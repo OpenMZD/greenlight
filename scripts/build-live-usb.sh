@@ -164,9 +164,10 @@ canonicalize_path() {
 reject_tmp_mount() {
   local p="$1"
   local label="$2"
+  [[ "$(uname -s)" == "Darwin" ]] || return 0
   case "$p" in
     /tmp|/tmp/*|/private/tmp|/private/tmp/*)
-      echo "ERROR: refusing to Docker bind-mount ${label} under /tmp (${p}); use a directory under \$HOME or <repo>/dist" >&2
+      echo "ERROR: refusing to Docker bind-mount ${label} under /tmp (${p}) on macOS/Colima; use a directory under \$HOME or <repo>/dist" >&2
       exit 2
       ;;
   esac
@@ -299,7 +300,9 @@ if [[ "$ELF_ONLY" -eq 0 ]]; then
       exit 1
     fi
     if grep -q -- '--out-dir' "${LOCAL_CPRXD}/scripts/build-armhf.sh"; then
-      "${LOCAL_CPRXD}/scripts/build-armhf.sh" --out-dir "${LOCAL_STAGE_DIR}"
+      CPRXD_BUILD_ARGS=(--out-dir "${LOCAL_STAGE_DIR}")
+      [[ "$CLEAN_TARGET" -eq 1 ]] && CPRXD_BUILD_ARGS+=(--clean)
+      "${LOCAL_CPRXD}/scripts/build-armhf.sh" "${CPRXD_BUILD_ARGS[@]}"
     else
       "${LOCAL_CPRXD}/scripts/build-armhf.sh" "${LOCAL_STAGE_DIR}/cprxd-armhf"
     fi
@@ -312,7 +315,9 @@ if [[ "$ELF_ONLY" -eq 0 ]]; then
   # Optional host-side mzd-kit prebuild helper if present
   if [[ -n "$LOCAL_MZD_KIT" && -x "${LOCAL_MZD_KIT}/scripts/build-armhf-bins.sh" ]]; then
     echo "=== Building local mzd-kit ARMv7 bins via ${LOCAL_MZD_KIT}/scripts/build-armhf-bins.sh ==="
-    "${LOCAL_MZD_KIT}/scripts/build-armhf-bins.sh" "${LOCAL_STAGE_DIR}"
+    MZD_KIT_BUILD_ARGS=(--targets mzdd,mzdctl --out-dir "${LOCAL_STAGE_DIR}")
+    [[ "$CLEAN_TARGET" -eq 1 ]] && MZD_KIT_BUILD_ARGS+=(--clean)
+    "${LOCAL_MZD_KIT}/scripts/build-armhf-bins.sh" "${MZD_KIT_BUILD_ARGS[@]}"
     if [[ -s "${LOCAL_STAGE_DIR}/mzdd" && -s "${LOCAL_STAGE_DIR}/mzdctl" ]]; then
       LOCAL_MZDD_PREBUILT=1
     else

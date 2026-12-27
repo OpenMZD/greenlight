@@ -319,10 +319,11 @@ def main(argv: list[str]) -> int:
         for is_inner, attr_offset, inner in iter_lint_directive_bodies(cleaned):
             lineno = cleaned[:attr_offset].count("\n") + 1
             line_text = lines[lineno - 1].strip() if lineno <= len(lines) else ""
-            if BLANKET_LINT_RE.search(inner):
+            inner_norm = re.sub(r"\s*::\s*", "::", inner)
+            if BLANKET_LINT_RE.search(inner_norm):
                 blanket_hits.append((rel, lineno, line_text))
             for lint in TRACKED_LINTS:
-                cnt = len(re.findall(rf"\b{re.escape(lint)}\b", inner))
+                cnt = len(re.findall(rf"\b{re.escape(lint)}\b", inner_norm))
                 if cnt:
                     if is_inner:
                         inner_tracked_hits.append((rel, lineno, lint, line_text))

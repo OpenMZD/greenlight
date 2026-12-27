@@ -147,11 +147,14 @@ if [ -d /local-mzd-kit ]; then
 
   EFF_BASE_PATH="/tmp/local-mzd-kit-out/${BASE_BUNDLE}"
   if [ -x /local-mzd-kit/scripts/patch-base-overlay.sh ]; then
+    mkdir -p /tmp/local-mzd-kit-out/bins
+    cp /tmp/local-mzd-kit-out/mzdd /tmp/local-mzd-kit-out/bins/mzdd
+    cp /tmp/local-mzd-kit-out/mzdctl /tmp/local-mzd-kit-out/bins/mzdctl
     /local-mzd-kit/scripts/patch-base-overlay.sh \
+      --in-container \
       --base "/bundle-cache/${BASE_BUNDLE}" \
-      --mzdd /tmp/local-mzd-kit-out/mzdd \
-      --mzdctl /tmp/local-mzd-kit-out/mzdctl \
-      --drive-diag "$LOCAL_DRIVE_DIAG" \
+      --bins-dir /tmp/local-mzd-kit-out/bins \
+      --init-dir /local-mzd-kit/bsp/mazda-gen1/init \
       --out "$EFF_BASE_PATH"
   else
     python3 -B /src/scripts/lib/cpio_rootfs.py patch-base \
@@ -219,6 +222,10 @@ run_pack_pass() {
     local stage_ir="${dist_dir}/stage-ir"
     local staged_rootfs_tar="${dist_dir}/staged-rootfs.tar"
     rm -rf "$stage_ir" "$staged_rootfs_tar"
+    local stage_extra=()
+    if (mzd-pack --help 2>&1 || true) | grep -Fq -- '--live-only-no-rootfs'; then
+      stage_extra+=(--live-only-no-rootfs)
+    fi
     local stage_out
     stage_out="$(mzd-pack pack \
       --format live-usb \
@@ -227,6 +234,7 @@ run_pack_pass() {
       --base "$EFF_BASE_PATH" \
       --layer "cprxd=${EFF_CPRXD_PATH}" \
       --binary "${dist_dir}/greenlightd-armhf" \
+      ${stage_extra[@]+"${stage_extra[@]}"} \
       --out "$stage_ir" 2>&1)" || {
       printf '%s\n' "$stage_out" >&2
       exit 1
