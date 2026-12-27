@@ -82,7 +82,9 @@ PRIV_HITS=$(grep -rnE \
   "${ROOT_DIR}/mzd-kit.lock" \
   "${ROOT_DIR}/README.md" \
   "${ROOT_DIR}/crates/" \
-  --exclude-dir=target 2>/dev/null || true)
+  "${ROOT_DIR}/scripts/" \
+  "${ROOT_DIR}/.github/" \
+  --exclude-dir=target --exclude-dir=__pycache__ 2>/dev/null || true)
 if [[ -n "${PRIV_HITS}" ]]; then
   echo "${PRIV_HITS}" >&2
   fail "Private host/IP/UDID or local /Users/* path leaked into tracked Guest files"
@@ -262,8 +264,22 @@ else
   pass "Zero Instant::now() subtraction panics across ${#PROD_RS[@]} production source file(s)"
 fi
 
-# [10/10] Structural maintainability, Clippy ratchet & .hypot() ban
-echo "[10/10] Structural maintainability, Clippy allow ratchet & .hypot() ban"
+# [10/10] Structural maintainability, Clippy ratchet, helper syntax & .hypot() ban
+echo "[10/10] Structural maintainability, Clippy allow/expect ratchet, scripts/lib syntax & .hypot() ban"
+if [[ -d "${ROOT_DIR}/scripts/lib" ]]; then
+  PY_LIB_ERR=0
+  for pyf in "${ROOT_DIR}"/scripts/lib/*.py; do
+    [[ -f "$pyf" ]] || continue
+    if ! python3 -B -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), filename=sys.argv[1])' "$pyf"; then
+      PY_LIB_ERR=1
+    fi
+  done
+  if [[ "$PY_LIB_ERR" -eq 0 ]]; then
+    pass "All scripts/lib/*.py helpers parse cleanly"
+  else
+    fail "Syntax error in scripts/lib/*.py"
+  fi
+fi
 if [[ -x "${SCRIPT_DIR}/check-structure.sh" ]]; then
   if "${SCRIPT_DIR}/check-structure.sh" --root "${ROOT_DIR}"; then
     pass "Structural maintainability & Clippy allow ratchet verified"

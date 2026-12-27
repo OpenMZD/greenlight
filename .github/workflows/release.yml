@@ -33,7 +33,7 @@ env:
 
 jobs:
   verify-workspace:
-    name: Safety Gate (9/9), HIL (6/6), Format, Clippy & Full Workspace Tests
+    name: Safety Gate (10/10), HIL (6/6), Format, Clippy & Full Workspace Tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

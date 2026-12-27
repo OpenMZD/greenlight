@@ -35,15 +35,15 @@ jobs:
 
       - name: Verify Shell & Python Script Syntax (bash -n & py_compile)
         run: |
-          for f in scripts/*.sh; do
+          for f in scripts/*.sh scripts/lib/*.sh; do
             [ -f "$f" ] || { echo "Expected shell script not found: $f" >&2; exit 1; }
             bash -n "$f"
           done
           PY_TMP="$(mktemp -d /tmp/gl-py-syntax.XXXXXX)"
           trap 'rm -rf "$PY_TMP"' EXIT
-          for f in scripts/*.py; do
+          for f in scripts/*.py scripts/lib/*.py; do
             [ -f "$f" ] || { echo "Expected Python script not found: $f" >&2; exit 1; }
-            python3 -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$f" "$PY_TMP/$(basename "$f").pyc"
+            python3 -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$f" "$PY_TMP/$(printf '%s' "$f" | tr '/' '_').pyc"
           done
 
       - name: Verify Pure Layer-2 Guest Safety, GLSL ES 1.00, DRM, Privacy & Structure Invariants (10/10)
