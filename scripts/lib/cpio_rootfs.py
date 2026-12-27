@@ -52,11 +52,20 @@ def iter_cpio_entries(
         if pos >= total:
             break
         stream_base = pos
+        if pos + 110 > total:
+            raise RuntimeError(
+                f"Truncated CPIO header at offset {pos} ({total - pos} bytes remaining)"
+            )
         if cpio_bytes[pos : pos + 6] not in CPIO_MAGICS:
             raise RuntimeError(
                 f"Unexpected CPIO magic at offset {pos}: {cpio_bytes[pos : pos + 6]!r}"
             )
-        while pos + 110 <= total:
+        saw_trailer = False
+        while pos < total:
+            if pos + 110 > total:
+                raise RuntimeError(
+                    f"Truncated CPIO entry header at offset {pos} ({total - pos} bytes remaining)"
+                )
             hdr = cpio_bytes[pos : pos + 110]
             if hdr[0:6] not in CPIO_MAGICS:
                 raise RuntimeError(f"Bad CPIO entry magic at offset {pos}: {hdr[0:6]!r}")
@@ -68,15 +77,23 @@ def iter_cpio_entries(
             devmin = int(hdr[70:78], 16)
             namesize = int(hdr[94:102], 16)
             name_start = pos + 110
+            if namesize < 1 or name_start + namesize > total:
+                raise RuntimeError(
+                    f"Invalid or truncated CPIO namesize={namesize} at offset {pos}"
+                )
+            if cpio_bytes[name_start + namesize - 1] != 0:
+                raise RuntimeError(f"Unterminated CPIO entry name at offset {pos}")
             name = cpio_bytes[name_start : name_start + namesize - 1].decode(
                 "utf-8", "surrogateescape"
             )
             data_start = stream_base + (((name_start - stream_base) + namesize + 3) & ~3)
             data_end = data_start + filesize
-            if data_end > total:
+            next_pos = stream_base + (((data_end - stream_base) + 3) & ~3)
+            if data_start > total or data_end > total or next_pos > total:
                 raise RuntimeError(f"Truncated CPIO entry {name!r} at offset {pos}")
-            pos = stream_base + (((data_end - stream_base) + 3) & ~3)
+            pos = next_pos
             if name == "TRAILER!!!":
+                saw_trailer = True
                 stream_idx += 1
                 break
             yield (
@@ -88,6 +105,10 @@ def iter_cpio_entries(
                 devmin,
                 name,
                 cpio_bytes[data_start:data_end],
+            )
+        if not saw_trailer:
+            raise RuntimeError(
+                f"Truncated CPIO stream starting at offset {stream_base}: missing TRAILER!!!"
             )
 
 
@@ -106,19 +127,37 @@ def patch_newc_cpio(raw: bytes, replacements: dict[str, bytes]) -> bytes:
         if pos > pad_start:
             out.extend(raw[pad_start:pos])
         stream_base = pos
+        if pos + 110 > total:
+            raise RuntimeError(
+                f"Truncated CPIO header at offset {pos} ({total - pos} bytes remaining)"
+            )
         if raw[pos : pos + 6] not in CPIO_MAGICS:
             raise RuntimeError(f"Unexpected CPIO magic {raw[pos : pos + 6]!r} at offset {pos}")
-        while pos + 110 <= total:
+        saw_trailer = False
+        while pos < total:
+            if pos + 110 > total:
+                raise RuntimeError(
+                    f"Truncated CPIO entry header at offset {pos} ({total - pos} bytes remaining)"
+                )
             hdr = raw[pos : pos + 110]
             if hdr[0:6] not in CPIO_MAGICS:
                 raise RuntimeError(f"Bad CPIO entry magic {hdr[0:6]!r} at offset {pos}")
             filesize = int(hdr[54:62], 16)
             namesize = int(hdr[94:102], 16)
             name_start = pos + 110
+            if namesize < 1 or name_start + namesize > total:
+                raise RuntimeError(
+                    f"Invalid or truncated CPIO namesize={namesize} at offset {pos}"
+                )
             name_raw = raw[name_start : name_start + namesize]
+            if name_raw[-1] != 0:
+                raise RuntimeError(f"Unterminated CPIO entry name at offset {pos}")
             name = name_raw[:-1].decode("utf-8", "surrogateescape")
             data_start = stream_base + (((name_start - stream_base) + namesize + 3) & ~3)
-            next_pos = stream_base + (((data_start - stream_base) + filesize + 3) & ~3)
+            data_end = data_start + filesize
+            next_pos = stream_base + (((data_end - stream_base) + 3) & ~3)
+            if data_start > total or data_end > total or next_pos > total:
+                raise RuntimeError(f"Truncated CPIO entry {name!r} at offset {pos}")
             norm = normalize_rel_path(name) if name != "TRAILER!!!" else ""
             if norm in replacements:
                 seen[norm] += 1
@@ -140,7 +179,12 @@ def patch_newc_cpio(raw: bytes, replacements: dict[str, bytes]) -> bytes:
                 out.extend(raw[pos:next_pos])
             pos = next_pos
             if name == "TRAILER!!!":
+                saw_trailer = True
                 break
+        if not saw_trailer:
+            raise RuntimeError(
+                f"Truncated CPIO stream starting at offset {stream_base}: missing TRAILER!!!"
+            )
     for key, count in seen.items():
         if count != 1:
             raise RuntimeError(f"Expected exactly 1 CPIO match for {key!r}, got {count}")

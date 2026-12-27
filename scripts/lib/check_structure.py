@@ -21,7 +21,7 @@ TRACKED_LINTS = (
 )
 
 BLANKET_LINT_RE = re.compile(
-    r"\b(?:warnings|clippy::all|clippy::pedantic|clippy::complexity)\b"
+    r"\b(?:warnings|clippy::all|clippy::pedantic|clippy::complexity|clippy::restriction|clippy::nursery)\b"
 )
 ATTR_OPEN_RE = re.compile(r"#!?\s*\[")
 LINT_DIRECTIVE_RE = re.compile(r"(?:^|[\s,(])(?:allow|expect)\s*\(")
@@ -161,7 +161,6 @@ def iter_lint_directive_bodies(cleaned: str) -> list[tuple[int, str]]:
         m = ATTR_OPEN_RE.search(cleaned, pos)
         if m is None:
             break
-        attr_start = m.start()
         j = m.end()
         depth = 1
         while j < n and depth > 0:
@@ -183,7 +182,7 @@ def iter_lint_directive_bodies(cleaned: str) -> list[tuple[int, str]]:
                     pdepth -= 1
                 p += 1
             if pdepth == 0:
-                results.append((attr_start + dm.start(), attr_body[dm.end() : p - 1]))
+                results.append((m.end() + dm.start(), attr_body[dm.end() : p - 1]))
         pos = j
     return results
 
@@ -231,7 +230,7 @@ def main(argv: list[str]) -> int:
             inline_test_loc = 0
             prod_clean_lines: list[str] = []
         else:
-            cfg_line = find_inline_cfg_test_line(lines)
+            cfg_line = find_inline_cfg_test_line(cleaned_lines)
             if cfg_line is not None:
                 prod_loc = cfg_line
                 inline_test_loc = total - cfg_line
