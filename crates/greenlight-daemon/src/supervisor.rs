@@ -70,8 +70,8 @@ use mzd_protocol::{
     IgnitionState, InputKind, InputPhase, MAINT_ACTION_RESET_OIL_CHANGE,
     MAINT_ACTION_RESET_OIL_DETERIORATION, MAINT_ACTION_RESET_SCHEDULED_MAINT,
     MAINT_ACTION_RESET_TIRE_ROTATION, MAINT_ACTION_SET_OIL_MONITOR_MODE, MaintenanceAction,
-    MzdFlags, MzdInputEvent, NightModePolicy, RadioBand, RotaryId, StateSnapshot, UsbUpdateMode,
-    VehicleGear, VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue,
+    MzdFlags, MzdInputEvent, NightModePolicy, PowerPhase, RadioBand, RotaryId, StateSnapshot,
+    UsbUpdateMode, VehicleGear, VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::io::RawFd;
@@ -1724,6 +1724,7 @@ fn apply_power_wake_sleep(
     engine.handle_input(KodoInput::WakeSleep { awake }, elapsed_s);
     if awake {
         subsys.set_audio_output_ready(true);
+        subsys.maybe_recover_carplay_after_cancelled_quiesce(engine.frame().pairing_active);
     } else {
         subsys.on_sleep_or_dark();
         subsys.sync_post_idr_gate_to_engine(engine);
@@ -1807,11 +1808,23 @@ fn reboot_stock_ack_error_notice(
     }
 }
 
-/// Edge-tracked Display `SCREEN_OFF` and Power (`acc_on && !stealth_dark`) wake synchronizer.
+fn phase_is_sleep_or_shutdown(phase: PowerPhase) -> bool {
+    matches!(
+        phase,
+        PowerPhase::PreWake
+            | PowerPhase::PowerHold
+            | PowerPhase::Quiescing
+            | PowerPhase::PoweringDown
+    )
+}
+
+/// Edge-tracked Display `SCREEN_OFF` and Power wake synchronizer with crank-sag ride-through.
 ///
 /// Prevents unrelated `HalEvent::Power` / `HalEvent::Display` updates from aborting a manual
-/// Screen Off exhale or waking a manually blanked display, while guaranteeing zero-touch wake on:
-/// - `acc_on && !stealth_dark` transitions `false -> true` (ACC Off -> On or Stealth-Dark exit)
+/// Screen Off exhale or waking a manually blanked display, rides through transient starter-crank
+/// `PowerPhase::AccOffDebounce` dips while already awake without triggering sleep/disconnect, and
+/// guarantees zero-touch wake on:
+/// - `acc_on && !stealth_dark && !quiescing` transitions `false -> true`
 /// - Layer-1 `SCREEN_OFF` transitions `true -> false` (wake-on-touch/knob or ACC-On clear).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DisplayPowerSync {
@@ -1824,7 +1837,10 @@ impl DisplayPowerSync {
         let last_power_awake = if init_snap.seq == 0 {
             true
         } else {
-            init_snap.is_acc_on() && (init_snap.flags & MzdFlags::STEALTH_DARK) == 0
+            let phase = PowerPhase::try_from(init_snap.power_phase).ok();
+            init_snap.is_acc_on()
+                && (init_snap.flags & (MzdFlags::STEALTH_DARK | MzdFlags::QUIESCING)) == 0
+                && !phase.is_some_and(phase_is_sleep_or_shutdown)
         };
         let last_screen_off = (init_snap.flags & MzdFlags::SCREEN_OFF) != 0;
         Self {
@@ -1841,13 +1857,37 @@ impl DisplayPowerSync {
         self.last_power_awake
     }
 
+    /// Synchronize power-awake state when `HalEvent::ShutdownRequested` fires directly (e.g., if
+    /// `ShutdownRequested` arrives ahead of `HalEvent::Power { power_phase: Quiescing, .. }`
+    /// following an `AccOffDebounce` crank-sag ride-through), so a subsequent cancelled-quiesce
+    /// `Running` event observes a clean `false -> true` wake edge.
+    fn on_shutdown_requested(&mut self) {
+        self.last_power_awake = false;
+    }
+
     fn on_screen_off_observed(&mut self, screen_off: bool, snap: &StateSnapshot) -> bool {
         let woke = self.last_screen_off && !screen_off;
         self.last_screen_off = screen_off;
         let power_awake = if snap.seq == 0 {
             self.last_power_awake
         } else {
-            snap.is_acc_on() && (snap.flags & MzdFlags::STEALTH_DARK) == 0
+            let phase = PowerPhase::try_from(snap.power_phase).ok();
+            let snap_stealth = (snap.flags & MzdFlags::STEALTH_DARK) != 0;
+            let snap_quiescing = (snap.flags & MzdFlags::QUIESCING) != 0
+                || matches!(
+                    phase,
+                    Some(PowerPhase::Quiescing | PowerPhase::PoweringDown)
+                );
+            let riding_crank_debounce = self.last_power_awake
+                && !snap.is_acc_on()
+                && !snap_stealth
+                && !snap_quiescing
+                && phase == Some(PowerPhase::AccOffDebounce);
+            riding_crank_debounce
+                || (snap.is_acc_on()
+                    && !snap_stealth
+                    && !snap_quiescing
+                    && !phase.is_some_and(phase_is_sleep_or_shutdown))
         };
         if woke && power_awake {
             self.last_power_awake = true;
@@ -1860,10 +1900,24 @@ impl DisplayPowerSync {
         &mut self,
         acc_on: bool,
         stealth_dark: bool,
+        quiescing: bool,
+        power_phase: PowerPhase,
         snap: &StateSnapshot,
     ) -> (Option<bool>, bool) {
-        let awake = acc_on && !stealth_dark;
         let prev = self.last_power_awake;
+        // Ride through transient starter-crank ACC dips while already awake: Layer-1 `mzdd` keeps
+        // display & CarPlay hot during `PowerPhase::AccOffDebounce`, only entering sleep/teardown
+        // once `Quiescing` / `PowerHold` / `PoweringDown` / `ShutdownRequested` commits.
+        if prev
+            && !acc_on
+            && !stealth_dark
+            && !quiescing
+            && power_phase == PowerPhase::AccOffDebounce
+        {
+            return (None, false);
+        }
+        let awake =
+            acc_on && !stealth_dark && !quiescing && !phase_is_sleep_or_shutdown(power_phase);
         self.last_power_awake = awake;
         if !awake {
             if prev {
@@ -2715,19 +2769,26 @@ fn apply_canonical_setting_change(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ShutdownDisconnectOutcome {
+    /// `true` when `DisconnectSession` was accepted on a connected `cprxd` control socket.
+    sent_disconnect: bool,
+    /// `true` when the active Continuity Unix connection dropped on write error.
+    unix_dropped: bool,
+}
+
 /// Immediately transmit `ContinuityCommand::DisconnectSession { clear_bt_last: false, bt_mac: None }`
 /// to `cprxd` during `HalEvent::ShutdownRequested` (ACC OFF / quiesce) so CarPlay sends RTSP
 /// `TEARDOWN` and suppresses BT paging before `CmdPowerdownReady` tears down `hostapd` & `wlan0`,
 /// while preserving `bt-last.txt` for the next ACC ON.
-///
-/// Returns `true` if the Continuity Unix connection dropped on write error.
 fn send_shutdown_carplay_disconnect(
     continuity_bridge: Option<&mut ContinuityIpcBridge>,
     now_ms: u64,
-) -> bool {
+) -> ShutdownDisconnectOutcome {
     let Some(cb) = continuity_bridge else {
-        return false;
+        return ShutdownDisconnectOutcome::default();
     };
+    let was_connected = cb.is_connected();
     let dropped_disc = cb.send_command(
         now_ms,
         ContinuityCommand::DisconnectSession {
@@ -2739,7 +2800,10 @@ fn send_shutdown_carplay_disconnect(
         now_ms,
         ContinuityCommand::SetAudioOutputReady { ready: false },
     );
-    dropped_disc || dropped_ready
+    ShutdownDisconnectOutcome {
+        sent_disconnect: was_connected && !dropped_disc,
+        unix_dropped: dropped_disc || dropped_ready,
+    }
 }
 
 /// Immediately tear down local CarPlay DMABUF/SHM video surfaces when the user disconnects,
@@ -4052,6 +4116,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         }
         if power_sync.on_screen_off_observed((snap.flags & MzdFlags::SCREEN_OFF) != 0, &snap) {
             subsys.set_audio_output_ready(power_sync.is_power_awake());
+            if power_sync.is_power_awake() {
+                subsys.maybe_recover_carplay_after_cancelled_quiesce(engine.frame().pairing_active);
+            }
             if !engine.frame().awake {
                 let dmabuf_now = backend
                     .as_ref()
@@ -4265,6 +4332,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         gl_log!(
                             "MZD_SHUTDOWN_REQUESTED: reason={reason:?} deadline_ms={deadline_ms} -> disconnecting CarPlay & flushing $MZD_GUEST_DIR"
                         );
+                        power_sync.on_shutdown_requested();
                         subsys.set_audio_output_ready(false);
                         subsys.on_sleep_or_dark();
                         subsys.sync_post_idr_gate_to_engine(&mut engine);
@@ -4272,7 +4340,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         if let Some(cmd) = backlight_scale.on_shutdown_reset() {
                             let _ = send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, cmd);
                         }
-                        if send_shutdown_carplay_disconnect(continuity_bridge.as_mut(), now_ms) {
+                        let disc =
+                            send_shutdown_carplay_disconnect(continuity_bridge.as_mut(), now_ms);
+                        subsys.on_shutdown_carplay_disconnect_sent(disc.sent_disconnect);
+                        if disc.unix_dropped {
                             subsys.on_continuity_disconnected(now_ms, &mut engine, elapsed_s);
                         }
                         if !drive_recorded_this_boot {
@@ -4313,6 +4384,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         }
                         if power_sync.on_screen_off_observed(screen_off, &snap) {
                             subsys.set_audio_output_ready(power_sync.is_power_awake());
+                            if power_sync.is_power_awake() {
+                                subsys.maybe_recover_carplay_after_cancelled_quiesce(
+                                    engine.frame().pairing_active,
+                                );
+                            }
                             if !engine.frame().awake {
                                 let dmabuf_now = backend
                                     .as_ref()
@@ -4336,6 +4412,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     HalEvent::Power {
                         acc_on,
                         stealth_dark,
+                        quiescing,
+                        power_phase,
                         ignition,
                         battery_mv,
                         ..
@@ -4364,9 +4442,19 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 &mut last_synced_maint_plan,
                             );
                         }
-                        let (wake_opt, clear_screen_off) =
-                            power_sync.on_power_event(acc_on, stealth_dark, &snap);
+                        let (wake_opt, clear_screen_off) = power_sync.on_power_event(
+                            acc_on,
+                            stealth_dark,
+                            quiescing,
+                            power_phase,
+                            &snap,
+                        );
                         subsys.set_audio_output_ready(power_sync.is_power_awake());
+                        if wake_opt == Some(true) {
+                            subsys.maybe_recover_carplay_after_cancelled_quiesce(
+                                engine.frame().pairing_active,
+                            );
+                        }
                         if let Some(awake) = wake_opt {
                             let dmabuf_now = backend
                                 .as_ref()
@@ -7225,21 +7313,28 @@ mod tests {
         // 1. Manual Screen Off exhale while ACC stays ON: unrelated Display/Power updates MUST NOT
         //    abort sleep exhale or spuriously wake a manually blanked screen.
         assert!(!sync.on_screen_off_observed(false, &snap));
-        assert_eq!(sync.on_power_event(true, false, &snap), (None, false));
+        assert_eq!(
+            sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+            (None, false)
+        );
 
         // Once Layer 1 latches SCREEN_OFF=1, unrelated Power ticks still MUST NOT wake.
         snap.flags |= MzdFlags::SCREEN_OFF;
         assert!(!sync.on_screen_off_observed(true, &snap));
-        assert_eq!(sync.on_power_event(true, false, &snap), (None, false));
+        assert_eq!(
+            sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+            (None, false)
+        );
 
         // Wake-on-touch clears SCREEN_OFF (true -> false) -> wakes Kodo cleanly.
         snap.flags &= !MzdFlags::SCREEN_OFF;
         assert!(sync.on_screen_off_observed(false, &snap));
 
-        // 2. ACC Off -> Sleep -> SCREEN_OFF=1 -> ACC On wakes immediately with zero touch!
-        snap.flags &= !MzdFlags::ACC_ON;
+        // 2. ACC Off -> Quiescing Sleep -> SCREEN_OFF=1 -> ACC On wakes immediately with zero touch!
+        snap.flags = MzdFlags::QUIESCING;
+        snap.power_phase = PowerPhase::Quiescing as u8;
         assert_eq!(
-            sync.on_power_event(false, false, &snap),
+            sync.on_power_event(false, false, true, PowerPhase::Quiescing, &snap),
             (Some(false), false)
         );
         snap.flags |= MzdFlags::SCREEN_OFF;
@@ -7249,31 +7344,45 @@ mod tests {
         // on_screen_off_observed wakes immediately and synchronizes last_power_awake=true
         // so the subsequent HalEvent::Power(acc_on=true) is a clean no-op.
         snap.flags = MzdFlags::ACC_ON;
+        snap.power_phase = PowerPhase::Running as u8;
         assert!(sync.on_screen_off_observed(false, &snap));
         assert!(sync.is_power_awake());
-        assert_eq!(sync.on_power_event(true, false, &snap), (None, false));
+        assert_eq!(
+            sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+            (None, false)
+        );
 
         // Case B: Layer 1 still had SCREEN_OFF=1 when HalEvent::Power(acc_on=true) arrived ->
         // wakes Kodo AND emits defense-in-depth SetScreenOff(false).
-        snap.flags = MzdFlags::SCREEN_OFF;
+        snap.flags = MzdFlags::SCREEN_OFF | MzdFlags::QUIESCING;
+        snap.power_phase = PowerPhase::Quiescing as u8;
         assert_eq!(
-            sync.on_power_event(false, false, &snap),
+            sync.on_power_event(false, false, true, PowerPhase::Quiescing, &snap),
             (Some(false), false)
         );
         assert!(!sync.on_screen_off_observed(true, &snap));
-        assert_eq!(sync.on_power_event(true, false, &snap), (Some(true), true));
+        assert_eq!(
+            sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+            (Some(true), true)
+        );
         // Next tick observes Layer 1 clearing SCREEN_OFF after SetScreenOff(false).
         snap.flags = MzdFlags::ACC_ON;
+        snap.power_phase = PowerPhase::Running as u8;
         assert!(sync.on_screen_off_observed(false, &snap));
 
         // Case C: ACC Off -> ACC On mid-exhale (before SCREEN_OFF ever latches) still wakes!
-        snap.flags = 0;
+        snap.flags = MzdFlags::QUIESCING;
+        snap.power_phase = PowerPhase::Quiescing as u8;
         assert_eq!(
-            sync.on_power_event(false, false, &snap),
+            sync.on_power_event(false, false, true, PowerPhase::Quiescing, &snap),
             (Some(false), false)
         );
         snap.flags = MzdFlags::ACC_ON;
-        assert_eq!(sync.on_power_event(true, false, &snap), (Some(true), false));
+        snap.power_phase = PowerPhase::Running as u8;
+        assert_eq!(
+            sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+            (Some(true), false)
+        );
 
         // 3. Startup while SCREEN_OFF or ACC Off starts asleep.
         let sleeping_snap = StateSnapshot {
@@ -8705,13 +8814,15 @@ mod tests {
 
         // Door-open Pre-Wake receives ACC ON + stealth_dark=false -> wakes cleanly!
         snap.flags = MzdFlags::ACC_ON;
-        let (wake_opt, _) = sync.on_power_event(true, false, &snap);
+        snap.power_phase = PowerPhase::Running as u8;
+        let (wake_opt, _) = sync.on_power_event(true, false, false, PowerPhase::Running, &snap);
         assert_eq!(wake_opt, Some(true));
         assert!(sync.is_power_awake());
 
-        // ACC OFF -> returns cleanly to not-awake
-        snap.flags = 0;
-        let (sleep_opt, _) = sync.on_power_event(false, false, &snap);
+        // ACC OFF quiesce -> returns cleanly to not-awake
+        snap.flags = MzdFlags::QUIESCING;
+        snap.power_phase = PowerPhase::Quiescing as u8;
+        let (sleep_opt, _) = sync.on_power_event(false, false, true, PowerPhase::Quiescing, &snap);
         assert_eq!(sleep_opt, Some(false));
         assert!(!sync.is_power_awake());
     }
@@ -9217,7 +9328,13 @@ mod tests {
             .unwrap();
         let mut server = ContinuityUnixConn::new(peer_stream);
 
-        assert!(!send_shutdown_carplay_disconnect(Some(&mut bridge), 42_000));
+        assert_eq!(
+            send_shutdown_carplay_disconnect(Some(&mut bridge), 42_000),
+            ShutdownDisconnectOutcome {
+                sent_disconnect: true,
+                unix_dropped: false,
+            }
+        );
         let env = server.recv().unwrap().expect("expected DisconnectSession");
         assert_eq!(env.ts_ms, 42_000);
         assert_eq!(
@@ -9237,8 +9354,20 @@ mod tests {
             ContinuityMessage::Command(ContinuityCommand::SetAudioOutputReady { ready: false })
         );
 
-        // Absent bridge is cleanly ignored without error.
-        assert!(!send_shutdown_carplay_disconnect(None, 42_100));
+        // Absent bridge is cleanly ignored without arming recovery.
+        assert_eq!(
+            send_shutdown_carplay_disconnect(None, 42_100),
+            ShutdownDisconnectOutcome::default()
+        );
+
+        // Unconnected bridge is cleanly ignored without arming recovery.
+        let missing_sock = dir.join("missing.sock");
+        let mut disconnected_bridge = ContinuityIpcBridge::connect_at(&missing_sock);
+        assert!(!disconnected_bridge.is_connected());
+        assert_eq!(
+            send_shutdown_carplay_disconnect(Some(&mut disconnected_bridge), 42_200),
+            ShutdownDisconnectOutcome::default()
+        );
 
         drop(bridge);
         let _ = std::fs::remove_dir_all(&dir);
@@ -10346,9 +10475,18 @@ mod tests {
         assert!(!sync.is_power_awake());
 
         // Redundant `false -> false` power events during Pre-Wake MUST return `(None, false)`.
-        assert_eq!(sync.on_power_event(false, true, &snap), (None, false));
-        assert_eq!(sync.on_power_event(false, false, &snap), (None, false));
-        assert_eq!(sync.on_power_event(true, true, &snap), (None, false));
+        assert_eq!(
+            sync.on_power_event(false, true, false, PowerPhase::PreWake, &snap),
+            (None, false)
+        );
+        assert_eq!(
+            sync.on_power_event(false, false, false, PowerPhase::AccOffDebounce, &snap),
+            (None, false)
+        );
+        assert_eq!(
+            sync.on_power_event(true, true, false, PowerPhase::PreWake, &snap),
+            (None, false)
+        );
         assert!(!sync.is_power_awake());
 
         // Full supervisor Boot Veil wiring mirrors `run_cmu_supervisor`:
@@ -10366,14 +10504,20 @@ mod tests {
         let mut acc_emitted = false;
 
         // Redundant Pre-Wake power events produce `None`, leaving Boot Veil armed for wake.
-        for (acc_on, stealth) in [(false, true), (false, false), (true, true)] {
-            let (wake_opt, clear_off) = sync.on_power_event(acc_on, stealth, &snap);
+        for (acc_on, stealth, phase) in [
+            (false, true, PowerPhase::PreWake),
+            (false, false, PowerPhase::AccOffDebounce),
+            (true, true, PowerPhase::PreWake),
+        ] {
+            let (wake_opt, clear_off) = sync.on_power_event(acc_on, stealth, false, phase, &snap);
             assert_eq!((wake_opt, clear_off), (None, false));
         }
 
         // Real `false -> true` ACC ON wakes straight into `BootRevealMode::BootVeil`!
         snap.flags = MzdFlags::ACC_ON;
-        let (wake_opt, clear_off) = sync.on_power_event(true, false, &snap);
+        snap.power_phase = PowerPhase::Running as u8;
+        let (wake_opt, clear_off) =
+            sync.on_power_event(true, false, false, PowerPhase::Running, &snap);
         assert_eq!((wake_opt, clear_off), (Some(true), false));
         apply_power_wake_sleep(
             true,
@@ -10398,14 +10542,24 @@ mod tests {
         // 2. Real `true -> false` transition emits `(Some(false), false)` ONCE; a subsequent
         //    redundant `false -> false` emits `(None, false)`; then `false -> true` with
         //    `SCREEN_OFF=1` emits `(Some(true), true)`.
-        snap.flags = MzdFlags::SCREEN_OFF;
+        snap.flags = MzdFlags::SCREEN_OFF | MzdFlags::QUIESCING;
+        snap.power_phase = PowerPhase::Quiescing as u8;
         assert_eq!(
-            sync.on_power_event(false, false, &snap),
+            sync.on_power_event(false, false, true, PowerPhase::Quiescing, &snap),
             (Some(false), false)
         );
-        assert_eq!(sync.on_power_event(false, false, &snap), (None, false));
-        assert_eq!(sync.on_power_event(true, false, &snap), (Some(true), true));
-        assert_eq!(sync.on_power_event(true, false, &snap), (None, false));
+        assert_eq!(
+            sync.on_power_event(false, false, true, PowerPhase::Quiescing, &snap),
+            (None, false)
+        );
+        assert_eq!(
+            sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+            (Some(true), true)
+        );
+        assert_eq!(
+            sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+            (None, false)
+        );
     }
 
     #[test]
@@ -11781,5 +11935,363 @@ mod tests {
             }
         }
         assert_eq!(responded, Some((Some("BB:BB".to_string()), true)));
+    }
+
+    #[test]
+    fn display_power_sync_rides_through_crank_sag_acc_off_debounce_and_sleeps_on_quiesce() {
+        use greenlight_carplay::{ButtonRouterConfig, ContinuityCommand};
+
+        // 1. Starter-crank sag while awake (`Running -> AccOffDebounce -> Running`):
+        //    DisplayPowerSync MUST remain awake with zero sleep edge and zero audio-ready drop.
+        let mut snap = StateSnapshot {
+            seq: 1,
+            flags: MzdFlags::ACC_ON,
+            power_phase: PowerPhase::Running as u8,
+            ..Default::default()
+        };
+        let mut sync = DisplayPowerSync::from_initial_snapshot(&snap);
+        assert!(sync.is_power_awake());
+        assert!(!sync.initial_should_sleep());
+
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        subsys.set_audio_output_ready(sync.is_power_awake());
+        subsys.on_continuity_connected();
+        subsys.outbox_continuity.clear();
+
+        snap.seq = 2;
+        snap.flags = 0;
+        snap.power_phase = PowerPhase::AccOffDebounce as u8;
+        assert_eq!(
+            sync.on_power_event(false, false, false, PowerPhase::AccOffDebounce, &snap),
+            (None, false),
+            "transient starter-crank AccOffDebounce while awake must ride through"
+        );
+        assert!(sync.is_power_awake());
+        subsys.set_audio_output_ready(sync.is_power_awake());
+        assert!(subsys.is_audio_output_ready());
+        assert!(
+            subsys.outbox_continuity.is_empty(),
+            "crank-sag ride-through must emit zero SetAudioOutputReady(false) IPC"
+        );
+
+        // ACC recovers after engine crank completes -> clean no-op, already awake!
+        snap.seq = 3;
+        snap.flags = MzdFlags::ACC_ON;
+        snap.power_phase = PowerPhase::Running as u8;
+        assert_eq!(
+            sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+            (None, false)
+        );
+        assert!(sync.is_power_awake());
+
+        // Manual Screen Off cleared by touch during brief AccOffDebounce still wakes cleanly.
+        snap.seq = 4;
+        snap.flags = MzdFlags::SCREEN_OFF;
+        snap.power_phase = PowerPhase::AccOffDebounce as u8;
+        assert!(!sync.on_screen_off_observed(true, &snap));
+        snap.seq = 5;
+        snap.flags = 0;
+        assert!(sync.on_screen_off_observed(false, &snap));
+        assert!(sync.is_power_awake());
+
+        // 2. Real ACC OFF (`Running -> AccOffDebounce -> Quiescing -> Running` cancelled quiesce):
+        //    sleeps cleanly when Quiescing commits, then wakes cleanly when ACC returns ON.
+        snap.seq = 6;
+        snap.flags = 0;
+        snap.power_phase = PowerPhase::AccOffDebounce as u8;
+        assert_eq!(
+            sync.on_power_event(false, false, false, PowerPhase::AccOffDebounce, &snap),
+            (None, false)
+        );
+        snap.seq = 7;
+        snap.flags = MzdFlags::QUIESCING;
+        snap.power_phase = PowerPhase::Quiescing as u8;
+        assert_eq!(
+            sync.on_power_event(false, false, true, PowerPhase::Quiescing, &snap),
+            (Some(false), false)
+        );
+        assert!(!sync.is_power_awake());
+        // SCREEN_OFF clearing spuriously while Quiescing MUST NOT wake.
+        snap.flags = MzdFlags::QUIESCING | MzdFlags::SCREEN_OFF;
+        assert!(!sync.on_screen_off_observed(true, &snap));
+        snap.flags = MzdFlags::QUIESCING;
+        assert!(!sync.on_screen_off_observed(false, &snap));
+        assert!(!sync.is_power_awake());
+        // Cancelled quiesce -> ACC returns ON -> clean wake!
+        snap.seq = 8;
+        snap.flags = MzdFlags::ACC_ON;
+        snap.power_phase = PowerPhase::Running as u8;
+        assert_eq!(
+            sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+            (Some(true), false)
+        );
+        assert!(sync.is_power_awake());
+
+        // 3. ShutdownRequested arriving ahead of Power(Quiescing) after AccOffDebounce:
+        //    on_shutdown_requested() flips awake -> false so Power(Quiescing) is deduplicated
+        //    and subsequent cancelled-quiesce Running sees false -> true cleanly!
+        assert_eq!(
+            sync.on_power_event(false, false, false, PowerPhase::AccOffDebounce, &snap),
+            (None, false)
+        );
+        sync.on_shutdown_requested();
+        assert!(!sync.is_power_awake());
+        assert_eq!(
+            sync.on_power_event(false, false, true, PowerPhase::Quiescing, &snap),
+            (None, false)
+        );
+        assert_eq!(
+            sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+            (Some(true), false)
+        );
+        assert!(sync.is_power_awake());
+
+        // 4. PowerHold while awake sleeps cleanly (never rides through PowerHold).
+        snap.seq = 9;
+        snap.flags = MzdFlags::POWER_HOLD_ACTIVE;
+        snap.power_phase = PowerPhase::PowerHold as u8;
+        assert_eq!(
+            sync.on_power_event(false, false, false, PowerPhase::PowerHold, &snap),
+            (Some(false), false)
+        );
+        assert!(!sync.is_power_awake());
+
+        // 5. Cold start in AccOffDebounce or Quiescing starts asleep and stays asleep on debounce.
+        let cold_debounce = StateSnapshot {
+            seq: 1,
+            flags: 0,
+            power_phase: PowerPhase::AccOffDebounce as u8,
+            ..Default::default()
+        };
+        let mut sync_cold = DisplayPowerSync::from_initial_snapshot(&cold_debounce);
+        assert!(!sync_cold.is_power_awake());
+        assert!(sync_cold.initial_should_sleep());
+        assert_eq!(
+            sync_cold.on_power_event(
+                false,
+                false,
+                false,
+                PowerPhase::AccOffDebounce,
+                &cold_debounce
+            ),
+            (None, false)
+        );
+        assert!(!sync_cold.is_power_awake());
+
+        let cold_quiesce = StateSnapshot {
+            seq: 1,
+            flags: MzdFlags::ACC_ON | MzdFlags::QUIESCING,
+            power_phase: PowerPhase::Quiescing as u8,
+            ..Default::default()
+        };
+        assert!(!DisplayPowerSync::from_initial_snapshot(&cold_quiesce).is_power_awake());
+
+        // Sanity: SetAudioOutputReady stays unused when no audio transition occurred.
+        assert!(
+            !subsys
+                .outbox_continuity
+                .iter()
+                .any(|c| matches!(c, ContinuityCommand::SetAudioOutputReady { ready: false }))
+        );
+    }
+
+    #[test]
+    fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_disconnect() {
+        use greenlight_carplay::{ButtonRouterConfig, ContinuityCommand, ContinuityEvent};
+
+        let mut engine = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        let wf = BootWaterfall::new(FlightEmitter::new("cancelled-quiesce-test"));
+        let mut acc_emitted = true;
+
+        subsys.on_continuity_connected();
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Driver iPhone".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut engine,
+            1.0,
+        );
+        subsys.outbox_continuity.clear();
+
+        // 1. ShutdownRequested transmits DisconnectSession -> engine sleeps -> in-flight
+        //    pre-disconnect SessionState(true) while asleep MUST NOT disarm recovery ->
+        //    cancelled quiesce ACC ON emits SetAudioOutputReady(true) + ConnectSession(None) once!
+        let mut snap = StateSnapshot {
+            seq: 1,
+            flags: MzdFlags::ACC_ON,
+            power_phase: PowerPhase::Running as u8,
+            ..Default::default()
+        };
+        let mut power_sync = DisplayPowerSync::from_initial_snapshot(&snap);
+
+        power_sync.on_shutdown_requested();
+        subsys.set_audio_output_ready(false);
+        subsys.on_sleep_or_dark();
+        engine.handle_input(KodoInput::WakeSleep { awake: false }, 2.0);
+        subsys.on_shutdown_carplay_disconnect_sent(true);
+        subsys.outbox_continuity.clear();
+
+        // Stale in-flight SessionState(true) while asleep must not clear recovery latch.
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Driver iPhone".into()),
+                wireless: true,
+            },
+            2_010,
+            &mut engine,
+            2.01,
+        );
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: false,
+                device_name: None,
+                wireless: true,
+            },
+            2_050,
+            &mut engine,
+            2.05,
+        );
+        subsys.outbox_continuity.clear();
+
+        // Cancelled quiesce: ACC returns ON -> emits SetAudioOutputReady(true) then ConnectSession(None).
+        snap.seq = 2;
+        snap.flags = MzdFlags::ACC_ON;
+        snap.power_phase = PowerPhase::Running as u8;
+        let (wake_opt, _) =
+            power_sync.on_power_event(true, false, false, PowerPhase::Running, &snap);
+        assert_eq!(wake_opt, Some(true));
+        apply_power_wake_sleep(
+            true,
+            false,
+            false,
+            3_000,
+            3.0,
+            &snap,
+            80,
+            &mut acc_emitted,
+            &wf,
+            &mut engine,
+            &mut subsys,
+        );
+        let ready_pos = subsys
+            .outbox_continuity
+            .iter()
+            .position(|c| matches!(c, ContinuityCommand::SetAudioOutputReady { ready: true }))
+            .expect("expected SetAudioOutputReady(true) on wake");
+        let connect_pos = subsys
+            .outbox_continuity
+            .iter()
+            .position(|c| matches!(c, ContinuityCommand::ConnectSession { bt_mac: None }))
+            .expect("expected ConnectSession(bt_mac=None) on cancelled quiesce wake");
+        assert!(
+            ready_pos < connect_pos,
+            "SetAudioOutputReady(true) must precede ConnectSession(None)"
+        );
+        assert_eq!(
+            subsys
+                .outbox_continuity
+                .iter()
+                .filter(|c| matches!(c, ContinuityCommand::ConnectSession { .. }))
+                .count(),
+            1
+        );
+
+        // Calling recovery a second time is a strict one-shot no-op.
+        subsys.outbox_continuity.clear();
+        assert!(!subsys.maybe_recover_carplay_after_cancelled_quiesce(false));
+        assert!(subsys.outbox_continuity.is_empty());
+
+        // 2. Explicit user Disconnect BEFORE ShutdownRequested MUST be respected on cancelled quiesce!
+        subsys.on_disconnect_carplay_session(None, false, false, 4_000, &mut engine, 4.0);
+        subsys.outbox_continuity.clear();
+        power_sync.on_shutdown_requested();
+        subsys.set_audio_output_ready(false);
+        engine.handle_input(KodoInput::WakeSleep { awake: false }, 5.0);
+        subsys.on_shutdown_carplay_disconnect_sent(true);
+        subsys.outbox_continuity.clear();
+
+        let (wake_opt2, _) =
+            power_sync.on_power_event(true, false, false, PowerPhase::Running, &snap);
+        assert_eq!(wake_opt2, Some(true));
+        apply_power_wake_sleep(
+            true,
+            false,
+            false,
+            6_000,
+            6.0,
+            &snap,
+            80,
+            &mut acc_emitted,
+            &wf,
+            &mut engine,
+            &mut subsys,
+        );
+        assert!(
+            !subsys
+                .outbox_continuity
+                .iter()
+                .any(|c| matches!(c, ContinuityCommand::ConnectSession { .. })),
+            "cancelled quiesce must NOT override prior explicit user disconnect"
+        );
+
+        // 3. Subsequent user Connect clears user_disconnected so a future cancelled quiesce DOES recover.
+        subsys.on_connect_carplay_session(
+            Some("AA:BB:CC:DD:EE:FF".into()),
+            Some("Driver iPhone".into()),
+            None,
+            false,
+            7_000,
+            &mut engine,
+            7.0,
+        );
+        subsys.outbox_continuity.clear();
+        power_sync.on_shutdown_requested();
+        engine.handle_input(KodoInput::WakeSleep { awake: false }, 8.0);
+        subsys.on_shutdown_carplay_disconnect_sent(true);
+        // Active pairing window blocks wake recovery cleanly.
+        assert!(!subsys.maybe_recover_carplay_after_cancelled_quiesce(true));
+        assert!(subsys.outbox_continuity.is_empty());
+
+        // Re-arm and verify state.shm SCREEN_OFF wake path also recovers when already awake.
+        subsys.on_shutdown_carplay_disconnect_sent(true);
+        assert!(subsys.maybe_recover_carplay_after_cancelled_quiesce(false));
+        assert!(
+            subsys
+                .outbox_continuity
+                .iter()
+                .any(|c| matches!(c, ContinuityCommand::ConnectSession { bt_mac: None }))
+        );
+
+        // 4. Normal Pre-Wake -> ACC ON without ShutdownRequested emits zero ConnectSession.
+        let mut prewake_subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        let mut prewake_engine = KodoEngine::new_live();
+        prewake_engine.handle_input(KodoInput::WakeSleep { awake: false }, 0.0);
+        prewake_subsys.on_continuity_connected();
+        prewake_subsys.outbox_continuity.clear();
+        apply_power_wake_sleep(
+            true,
+            false,
+            false,
+            1_500,
+            1.5,
+            &snap,
+            80,
+            &mut acc_emitted,
+            &wf,
+            &mut prewake_engine,
+            &mut prewake_subsys,
+        );
+        assert!(
+            !prewake_subsys
+                .outbox_continuity
+                .iter()
+                .any(|c| matches!(c, ContinuityCommand::ConnectSession { .. })),
+            "normal Pre-Wake -> ACC ON without ShutdownRequested must not emit ConnectSession"
+        );
     }
 }

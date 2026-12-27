@@ -195,7 +195,7 @@ impl KodoEngine {
                 if scr == Screen::Reverse {
                     self.enter_reverse(false);
                 } else if !(self.screen == Screen::Reverse && self.hw_reverse_engaged) {
-                    if scr != Screen::Home {
+                    if scr != Screen::Home && scr != Screen::CarPlay {
                         self.disarm_boot_auto_launch();
                     }
                     // Host-driven programmatic screen sync (e.g. ModeArbitrator / glctl) MUST NOT

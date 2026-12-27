@@ -703,6 +703,13 @@ pub struct GuestSubsystems {
     /// Last `ready` value sent via `ContinuityCommand::SetAudioOutputReady` on the active
     /// `/run/cprxd/control.sock` connection (`None` until synced on this connection).
     last_sent_audio_output_ready: Option<bool>,
+    /// True after explicit user disconnect/forget/clear/cancel intent so a subsequent cancelled
+    /// shutdown quiesce does not override the user's explicit disconnect.
+    user_disconnected_carplay: bool,
+    /// True after `HalEvent::ShutdownRequested` transmitted `DisconnectSession` to `cprxd`
+    /// (without prior explicit user disconnect); next ACC-ON wake emits
+    /// `ConnectSession { bt_mac: None }` to clear `cprxd`'s `user_disconnected` latch.
+    shutdown_disconnected_carplay: bool,
     /// Configurable lazy `Take Screen` idle timeout & post-IDR reveal state machine (`#61`).
     lazy_take: LazyTakeScreenMachine,
     /// Monotonic counter of decoded CarPlay video frames observed by the compositor, used to
@@ -780,6 +787,8 @@ impl GuestSubsystems {
             last_sent_nav_split: None,
             audio_output_ready: true,
             last_sent_audio_output_ready: None,
+            user_disconnected_carplay: false,
+            shutdown_disconnected_carplay: false,
             lazy_take: LazyTakeScreenMachine::new(lazy_take_cfg),
             latest_video_frame_gen: 0,
             last_hud_nav_sent: None,
@@ -985,6 +994,8 @@ impl GuestSubsystems {
         now_ms: u64,
     ) {
         self.bt_pairing_active = false;
+        self.user_disconnected_carplay = false;
+        self.shutdown_disconnected_carplay = false;
         self.deferred_wifi_priority_during_pairing = false;
         if !self.continuity_hid_peer {
             self.suppress_stale_video_until_session = false;
@@ -1053,6 +1064,8 @@ impl GuestSubsystems {
         now_s: f64,
     ) {
         self.pairing_handoff = None;
+        self.user_disconnected_carplay = false;
+        self.shutdown_disconnected_carplay = false;
         let prev_device = self.last_carplay_device.clone();
         if force_local_teardown || self.modes.carplay_connected() {
             self.push_continuity(ContinuityCommand::DisconnectSession {
@@ -1095,6 +1108,8 @@ impl GuestSubsystems {
             return;
         }
         self.on_cancel_carplay_connect();
+        self.user_disconnected_carplay = true;
+        self.shutdown_disconnected_carplay = false;
         self.push_continuity(ContinuityCommand::DisconnectSession {
             clear_bt_last: false,
             bt_mac,
@@ -1232,6 +1247,32 @@ impl GuestSubsystems {
     /// Door-Open Stealth Pre-Wake dark mode.
     pub fn on_sleep_or_dark(&mut self) {
         self.lazy_take.on_sleep_or_dark();
+    }
+
+    /// Record whether `HalEvent::ShutdownRequested` transmitted `DisconnectSession` over the live
+    /// Continuity socket. When `sent_disconnect` is true without prior explicit user disconnect
+    /// or active pairing mode, arms cancelled-quiesce recovery so a subsequent ACC-ON wake clears
+    /// `cprxd`'s `user_disconnected` latch.
+    pub fn on_shutdown_carplay_disconnect_sent(&mut self, sent_disconnect: bool) {
+        if sent_disconnect && !self.user_disconnected_carplay && !self.bt_pairing_active {
+            self.shutdown_disconnected_carplay = true;
+        }
+    }
+
+    /// If a prior `HalEvent::ShutdownRequested` transmitted `DisconnectSession` and ACC has now
+    /// returned ON (cancelled quiesce), emit `ConnectSession { bt_mac: None }` once so `cprxd`
+    /// clears its `user_disconnected` latch and resumes automatic CarPlay reconnection.
+    pub fn maybe_recover_carplay_after_cancelled_quiesce(&mut self, pairing_active: bool) -> bool {
+        if !self.shutdown_disconnected_carplay {
+            return false;
+        }
+        self.shutdown_disconnected_carplay = false;
+        if self.user_disconnected_carplay || self.bt_pairing_active || pairing_active {
+            return false;
+        }
+        gl_log!("CARPLAY_CANCELLED_QUIESCE_RECOVER: sending ConnectSession(bt_mac=None)");
+        self.push_continuity(ContinuityCommand::ConnectSession { bt_mac: None });
+        true
     }
 
     /// Observe arrival of a newly decoded CarPlay video frame (`frame_gen` strictly monotonic).
@@ -1648,6 +1689,10 @@ impl GuestSubsystems {
         self.pairing_handoff = None;
         self.explicit_connect_target = None;
         self.pending_carplay_foreground_since_ms = None;
+        self.shutdown_disconnected_carplay = false;
+        if !self.bt_pairing_active {
+            self.user_disconnected_carplay = true;
+        }
         engine.clear_pending_carplay_foreground();
         // Mark backgrounded when explicitly disconnecting a live/prior session (or any direct
         // non-pairing disconnect), while leaving first-time pairing on a fresh boot armed.
@@ -1672,6 +1717,7 @@ impl GuestSubsystems {
         self.pairing_handoff = None;
         self.explicit_connect_target = None;
         if active {
+            self.shutdown_disconnected_carplay = false;
             self.pending_carplay_foreground_since_ms = None;
             self.deferred_wifi_priority_during_pairing = false;
             self.suppress_stale_video_until_session = true;
@@ -1701,6 +1747,8 @@ impl GuestSubsystems {
         self.pairing_handoff = None;
         self.explicit_connect_target = None;
         self.pending_carplay_foreground_since_ms = None;
+        self.user_disconnected_carplay = true;
+        self.shutdown_disconnected_carplay = false;
         engine.clear_pending_carplay_foreground();
         self.mark_backgrounded_after_disconnect_intent(false);
         engine.disarm_boot_auto_launch();
@@ -1724,6 +1772,8 @@ impl GuestSubsystems {
         self.pairing_handoff = None;
         self.explicit_connect_target = None;
         self.pending_carplay_foreground_since_ms = None;
+        self.user_disconnected_carplay = true;
+        self.shutdown_disconnected_carplay = false;
         engine.clear_pending_carplay_foreground();
         self.mark_backgrounded_after_disconnect_intent(false);
         engine.disarm_boot_auto_launch();
@@ -2067,6 +2117,10 @@ impl GuestSubsystems {
                 let mut distinct_device = false;
                 let mut target_mismatch = false;
                 if connected {
+                    self.user_disconnected_carplay = false;
+                    if engine.frame().awake {
+                        self.shutdown_disconnected_carplay = false;
+                    }
                     self.suppress_stale_video_until_session = false;
                     let target_match =
                         self.evaluate_explicit_target(device_name.as_deref(), now_ms);
@@ -8127,5 +8181,65 @@ mod tests {
         );
         assert!(!subsys.location_streaming);
         assert_eq!(subsys.location_mask, NmeaSentenceMask::empty());
+    }
+
+    #[test]
+    fn boot_veil_to_carplay_via_subsystems_preserves_exiting_to_carplay_transition() {
+        use greenlight_kodo::state::{BootVeilPhase, PairedDeviceUi};
+
+        // Case 1: Session connects during active BootVeil before first H.264 IDR arrives, then
+        // `on_video_stream_live(true)` resolves pending foreground via `GoScreen(Screen::CarPlay)`:
+        // BootVeil MUST transition directly `Active -> ExitingToCarPlay` (never `ExitingToHome`!).
+        let mut eng = KodoEngine::new_live();
+        eng.set_paired_devices(&[PairedDeviceUi::new("Driver iPhone", false, true)]);
+        assert!(eng.try_arm_boot_veil());
+        assert_eq!(eng.boot_veil_phase(), BootVeilPhase::Active);
+
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        subsys.on_continuity_connected();
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Driver iPhone".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut eng,
+            1.0,
+        );
+        assert_eq!(eng.boot_veil_phase(), BootVeilPhase::Active);
+        assert!(eng.is_pending_carplay_foreground());
+
+        eng.handle_input(KodoInput::CarPlayVideoReady(true), 1.3);
+        assert!(subsys.on_video_stream_live(true, 1_300, &mut eng, 1.3));
+        assert_eq!(eng.frame().screen, Screen::CarPlay);
+        assert_eq!(eng.boot_veil_phase(), BootVeilPhase::ExitingToCarPlay);
+        assert!(eng.frame().cp_enter_from_boot_veil);
+        assert_eq!(eng.frame().cp_enter_start_bg_vis, 0.0);
+        assert!(!eng.frame().boot_auto_launch_armed);
+
+        // Case 2: `carplay_video_ready` is ALREADY true when `SessionState(true)` arrives during
+        // active BootVeil -> immediate `GoScreen(Screen::CarPlay)` also enters `ExitingToCarPlay`.
+        let mut eng2 = KodoEngine::new_live();
+        eng2.set_paired_devices(&[PairedDeviceUi::new("Driver iPhone", false, true)]);
+        assert!(eng2.try_arm_boot_veil());
+        eng2.handle_input(KodoInput::CarPlayVideoReady(true), 0.5);
+        let mut subsys2 = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        subsys2.on_continuity_connected();
+        subsys2.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Driver iPhone".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut eng2,
+            1.0,
+        );
+        assert_eq!(eng2.frame().screen, Screen::CarPlay);
+        assert_eq!(eng2.boot_veil_phase(), BootVeilPhase::ExitingToCarPlay);
+        assert!(eng2.frame().cp_enter_from_boot_veil);
+        assert_eq!(eng2.frame().cp_enter_start_bg_vis, 0.0);
+        assert!(!eng2.frame().boot_auto_launch_armed);
     }
 }

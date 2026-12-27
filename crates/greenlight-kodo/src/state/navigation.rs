@@ -365,16 +365,15 @@ impl KodoEngine {
         if scr == Screen::CarPlay && !was_carplay {
             self.boot_veil_consumed = true;
             self.boot_veil_armed_for_wake = false;
+            self.boot_auto_launch_armed = false;
             let prev_cp_w = self.springs.cp_w.v.clamp(0.0, 1.0);
             self.cp_exit_to = None;
             self.cp_exit_elapsed_s = 0.0;
             if prev_screen != Screen::Reverse {
                 let from_boot_veil = self.boot_veil_phase == BootVeilPhase::Active;
                 if from_boot_veil {
-                    self.boot_veil_armed_for_wake = false;
                     self.boot_veil_phase = BootVeilPhase::ExitingToCarPlay;
                     self.boot_veil_exit_elapsed_s = 0.0;
-                    self.boot_auto_launch_armed = false;
                 }
                 self.cp_enter_from_boot_veil = from_boot_veil;
                 let return_screen = if prev_screen == Screen::CarPlayStandby {

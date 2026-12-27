@@ -12750,3 +12750,62 @@ fn warnings_audit_regressions_paused_confirm_ignition_cycles_hardkeys_and_detail
         }
     }
 }
+
+#[test]
+fn go_screen_carplay_preserves_active_boot_veil_direct_dissolve_and_other_screens_still_disarm() {
+    // 1. Active BootVeil + `clear_pending_carplay_foreground()` + `KodoInput::GoScreen(CarPlay)`
+    //    (exact `GuestSubsystems` handoff sequence) MUST transition directly `Active ->
+    //    ExitingToCarPlay` without prematurely converting BootVeil to `ExitingToHome`.
+    let mut eng = KodoEngine::new_live();
+    eng.set_paired_devices(&[PairedDeviceUi::new("Driver iPhone", false, true)]);
+    assert!(eng.try_arm_boot_veil());
+    assert_eq!(eng.boot_veil_phase(), BootVeilPhase::Active);
+    assert!(eng.frame().boot_auto_launch_armed);
+
+    eng.arm_pending_carplay_foreground();
+    eng.clear_pending_carplay_foreground();
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.0);
+
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(
+        eng.boot_veil_phase(),
+        BootVeilPhase::ExitingToCarPlay,
+        "GoScreen(CarPlay) must preserve direct BootVeil -> ExitingToCarPlay obsidian dissolve"
+    );
+    assert!(eng.frame().cp_enter_from_boot_veil);
+    assert_eq!(eng.frame().cp_enter_start_bg_vis, 0.0);
+    assert!(!eng.frame().boot_auto_launch_armed);
+
+    // 2. When BootVeil is Inactive (e.g. zero-phone boot) with `boot_auto_launch_armed == true`,
+    //    `GoScreen(CarPlay)` still disarms `boot_auto_launch_armed` cleanly.
+    let mut eng_inactive = KodoEngine::new_live();
+    assert_eq!(eng_inactive.boot_veil_phase(), BootVeilPhase::Inactive);
+    assert!(eng_inactive.frame().boot_auto_launch_armed);
+    eng_inactive.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.0);
+    assert_eq!(eng_inactive.frame().screen, Screen::CarPlay);
+    assert!(!eng_inactive.frame().boot_auto_launch_armed);
+    assert!(!eng_inactive.frame().cp_enter_from_boot_veil);
+
+    // 3. Non-Home, non-CarPlay `GoScreen(scr)` from active BootVeil MUST still disarm and exit
+    //    BootVeil cleanly (`ExitingToHome`).
+    for scr in [
+        Screen::Settings,
+        Screen::Vehicle,
+        Screen::Fm,
+        Screen::Maps,
+        Screen::CarPlayStandby,
+    ] {
+        let mut e = KodoEngine::new_live();
+        e.set_paired_devices(&[PairedDeviceUi::new("Driver iPhone", false, true)]);
+        assert!(e.try_arm_boot_veil());
+        assert_eq!(e.boot_veil_phase(), BootVeilPhase::Active);
+        e.handle_input(KodoInput::GoScreen(scr), 1.0);
+        assert_eq!(e.frame().screen, scr);
+        assert_eq!(
+            e.boot_veil_phase(),
+            BootVeilPhase::ExitingToHome,
+            "GoScreen({scr:?}) must still disarm BootVeil cleanly"
+        );
+        assert!(!e.frame().boot_auto_launch_armed);
+    }
+}
