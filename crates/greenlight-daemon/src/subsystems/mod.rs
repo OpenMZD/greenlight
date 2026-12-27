@@ -6,6 +6,7 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+mod acc_resume;
 #[cfg(unix)]
 pub mod unix_ipc;
 
@@ -634,6 +635,7 @@ pub struct GuestSubsystems {
     oem_icons_loaded: bool,
 
     continuity_session_active: bool,
+    acc_session: acc_resume::AccSession,
     continuity_hid_peer: bool,
     /// `true` once `on_continuity_connected()` has synced initial state (`SetNightMode`,
     /// `SetNavGain`, `SetNavSplit`, `SetOemIcons`) on the active `/run/cprxd/control.sock`
@@ -749,6 +751,7 @@ impl GuestSubsystems {
             oem_icons_loaded: oem_icons.is_some(),
             oem_icons,
             continuity_session_active: false,
+            acc_session: acc_resume::AccSession::Idle,
             continuity_hid_peer: false,
             continuity_boot_synced: false,
             bt_pairing_active: false,
@@ -798,6 +801,18 @@ impl GuestSubsystems {
     }
 
     pub fn push_continuity(&mut self, cmd: ContinuityCommand) {
+        // Phone selection and pairing always supersede automatic recovery. The shutdown
+        // disconnect goes directly to the bridge, bypassing this user-command queue.
+        if matches!(
+            cmd,
+            ContinuityCommand::ConnectSession { .. }
+                | ContinuityCommand::DisconnectSession { .. }
+                | ContinuityCommand::SetPairingMode { .. }
+                | ContinuityCommand::ForgetDevice { .. }
+                | ContinuityCommand::ClearPairings
+        ) {
+            self.acc_session = acc_resume::AccSession::Idle;
+        }
         push_bounded(&mut self.outbox_continuity, cmd, "continuity");
     }
 
@@ -1083,6 +1098,7 @@ impl GuestSubsystems {
         bt_mac: Option<String>,
         carplay_live: bool,
     ) {
+        self.acc_session = acc_resume::AccSession::Idle;
         self.pairing_handoff = None;
         self.explicit_connect_target = None;
         if carplay_live || self.modes.carplay_connected() {
@@ -1737,6 +1753,7 @@ impl GuestSubsystems {
     /// to `/run/cprxd/control.sock` so `cprxd` receives Mazda OEM icons, night mode, and pairing
     /// state BEFORE the first CarPlay RTSP `/info` exchange.
     pub fn on_continuity_connected(&mut self) {
+        self.acc_session = acc_resume::AccSession::Idle;
         self.continuity_hid_peer = true;
         self.continuity_boot_synced = true;
         self.last_sent_nav_gain_db = None;
@@ -1767,6 +1784,7 @@ impl GuestSubsystems {
     /// Handle EOF/drop on `/run/cprxd/control.sock` (e.g. `cprxd` restart): clear active
     /// CarPlay session state and immediately restore balanced Wi-Fi/BT radio coexistence in `mzdd`.
     pub fn on_continuity_disconnected(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
+        self.acc_session = acc_resume::AccSession::Idle;
         self.continuity_hid_peer = false;
         self.continuity_boot_synced = false;
         self.last_sent_nav_gain_db = None;
@@ -2047,7 +2065,8 @@ impl GuestSubsystems {
             ContinuityEvent::SessionState {
                 connected,
                 device_name,
-                ..
+                wireless,
+                bt_mac,
             } => {
                 self.continuity_hid_peer = true;
                 if connected && self.bt_pairing_active {
@@ -2063,6 +2082,7 @@ impl GuestSubsystems {
                     self.push_phone_time(PhoneTimeUpdate::Disconnected);
                     return;
                 }
+                self.acc_session.observe(connected, wireless, bt_mac);
                 self.continuity_session_active = connected;
                 let mut distinct_device = false;
                 let mut target_mismatch = false;
@@ -3581,6 +3601,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine,
@@ -3631,6 +3652,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             3_920,
             &mut engine,
@@ -3717,6 +3739,7 @@ mod tests {
                 connected: true,
                 device_name: Some("New iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             6_000,
             &mut engine,
@@ -3762,6 +3785,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine,
@@ -3802,6 +3826,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             2_200,
             &mut engine,
@@ -3834,6 +3859,7 @@ mod tests {
                 connected: false,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             3_000,
             &mut engine,
@@ -3851,6 +3877,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             3_500,
             &mut engine,
@@ -3900,6 +3927,7 @@ mod tests {
                 connected: true,
                 device_name: None,
                 wireless: true,
+                bt_mac: None,
             },
             5_100,
             &mut engine,
@@ -3940,6 +3968,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine,
@@ -3979,6 +4008,7 @@ mod tests {
                 connected: false,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             3_000,
             &mut engine,
@@ -3989,6 +4019,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             3_500,
             &mut engine,
@@ -4030,6 +4061,7 @@ mod tests {
                 connected: false,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             after_grace_ms + 500,
             &mut engine,
@@ -4040,6 +4072,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             after_grace_ms + 1_000,
             &mut engine,
@@ -4066,6 +4099,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             9_500,
             &mut engine,
@@ -4093,6 +4127,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine,
@@ -4161,6 +4196,7 @@ mod tests {
                 connected: false,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             5_500,
             &mut engine,
@@ -4174,6 +4210,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             6_000,
             &mut engine,
@@ -4194,6 +4231,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine,
@@ -4211,6 +4249,7 @@ mod tests {
                 connected: false,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             3_000,
             &mut engine,
@@ -4221,6 +4260,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Passenger iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             3_500,
             &mut engine,
@@ -4245,6 +4285,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Passenger iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             4_500,
             &mut engine,
@@ -4267,6 +4308,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine,
@@ -4289,6 +4331,7 @@ mod tests {
                 connected: false,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             3_200,
             &mut engine,
@@ -4299,6 +4342,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             3_400,
             &mut engine,
@@ -4341,6 +4385,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine,
@@ -4354,6 +4399,7 @@ mod tests {
                 connected: false,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             2_000,
             &mut engine,
@@ -4367,6 +4413,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             2_500,
             &mut engine,
@@ -4390,6 +4437,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             3_000,
             &mut engine2,
@@ -4428,6 +4476,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine,
@@ -4575,6 +4624,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine,
@@ -4617,6 +4667,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine2,
@@ -4643,6 +4694,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine3,
@@ -4667,6 +4719,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine4,
@@ -4678,6 +4731,7 @@ mod tests {
                 connected: false,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             2_000,
             &mut engine4,
@@ -4693,6 +4747,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             2_500,
             &mut engine4,
@@ -4721,6 +4776,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine,
@@ -4863,6 +4919,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alex's iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine,
@@ -5221,6 +5278,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alex's iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut eng,
@@ -5334,6 +5392,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alexander\u{2019}s iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut eng,
@@ -5374,6 +5433,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alexander's iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             2_300,
             &mut eng,
@@ -5390,6 +5450,7 @@ mod tests {
                 connected: true,
                 device_name: Some("iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             3_200,
             &mut eng,
@@ -5599,6 +5660,7 @@ mod tests {
                 connected: true,
                 device_name: Some("iPhone SE".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_200,
             &mut eng,
@@ -5655,6 +5717,7 @@ mod tests {
                 connected: true,
                 device_name: Some("iPhone SE".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_200,
             &mut eng2,
@@ -5692,6 +5755,7 @@ mod tests {
                 connected: true,
                 device_name: Some("iPhone SE".into()),
                 wireless: true,
+                bt_mac: None,
             },
             2_000,
             &mut eng3,
@@ -5716,6 +5780,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Broken Stream iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             5_000,
             &mut eng4,
@@ -5747,6 +5812,7 @@ mod tests {
                 connected: true,
                 device_name: Some("iPhone SE".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut eng5,
@@ -5777,6 +5843,7 @@ mod tests {
                 connected: true,
                 device_name: Some("iPhone SE".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut eng6,
@@ -5804,6 +5871,7 @@ mod tests {
                 connected: true,
                 device_name: Some("iPhone SE".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut eng7,
@@ -5835,6 +5903,7 @@ mod tests {
                 connected: true,
                 device_name: Some("iPhone SE".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut eng8,
@@ -5879,6 +5948,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut eng,
@@ -6308,6 +6378,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alex's iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             100,
             &mut eng,
@@ -6389,6 +6460,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alexander’s iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut eng,
@@ -6420,6 +6492,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alexander’s iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_500,
             &mut eng2,
@@ -6472,6 +6545,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alexander’s iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             5_800,
             &mut eng,
@@ -6559,6 +6633,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alexander’s iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             5_800,
             &mut eng2,
@@ -6595,6 +6670,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alexander’s iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             5_950,
             &mut eng3,
@@ -6635,6 +6711,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alexander’s iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             5_950,
             &mut eng3b,
@@ -6676,6 +6753,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alexander’s iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             5_000,
             &mut eng4,
@@ -6737,6 +6815,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alexander’s iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             4_500,
             &mut eng,
@@ -6816,6 +6895,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alexander’s iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_500,
             &mut eng_set,
@@ -7216,6 +7296,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alexander’s iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             900,
             &mut eng,
@@ -7238,6 +7319,7 @@ mod tests {
                 connected: false,
                 device_name: None,
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut eng,
@@ -7264,6 +7346,7 @@ mod tests {
                 connected: false,
                 device_name: None,
                 wireless: true,
+                bt_mac: None,
             },
             1_050,
             &mut eng,
@@ -7363,6 +7446,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             100,
             &mut eng,
@@ -7478,6 +7562,7 @@ mod tests {
                 connected: false,
                 device_name: None,
                 wireless: true,
+                bt_mac: None,
             },
             32_500,
             &mut eng,
@@ -7506,6 +7591,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             100,
             &mut eng,
@@ -7654,6 +7740,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             100,
             &mut eng,
@@ -7748,6 +7835,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             100,
             &mut eng,
@@ -7892,6 +7980,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             100,
             &mut eng,
@@ -8041,6 +8130,7 @@ mod tests {
                 connected: false,
                 device_name: None,
                 wireless: true,
+                bt_mac: None,
             },
             2_000,
             &mut eng,

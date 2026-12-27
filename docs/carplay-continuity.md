@@ -72,6 +72,25 @@ While `ReverseCamera` borrow is active, all Commander navigation keys return `Ro
    - `CallState { call }`: call `call_timer.update(&call, now_mono_ms)` + `modes.set_phone_call(call_timer.is_in_call().then_some(Entity::Controller))`; feed `call_timer.elapsed_secs(now_mono_ms)` into Kodo's `(400, 34)` top-bar mid-call timer.
    - `LocationControl { active, mask }`: enable/disable 1 Hz `SendLocation` push from vehicle GNSS or `BenchLocationFeed`.
 
+#### Cancelled accessory shutdown
+
+On a Mazda6, the ACC signal fell for 1.82 s after pre-wake. Greenlight sent
+`DisconnectSession` during shutdown. The same receiver process survived the return of
+power and suppressed three automatic reconnects because it treated the disconnect as a
+user choice. A targeted `ConnectSession` restored the session.
+
+Greenlight now remembers the interrupted wireless peer in memory for up to 30 seconds
+after an `AccOff` shutdown. It requires the receiver's optional `session_state.bt_mac`
+and a matching live HAL pairing. Missing identity leaves reconnection to the user.
+After session teardown and ACC recovery, Greenlight allows one second for Wi-Fi
+startup because IPC V1 has no access point readiness event. It waits through Reverse,
+then queues at most one targeted connection. Normal focus and first-frame rules apply.
+Phone selection, pairing, an active call, another session or a receiver disconnect
+cancel recovery. No phone identifier is written to the recovery log or persisted.
+
+The three-process simulator reproduced reconnection after ACC returned and deferral
+until Reverse ended. Vehicle timing and wireless reception still need verification.
+
 ### B. Inside `greenlight-carplay-rx`
 
 1. **AirPlay `/info` OEM Return Icons**:

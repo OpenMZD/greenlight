@@ -431,6 +431,9 @@ pub enum ContinuityEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         device_name: Option<String>,
         wireless: bool,
+        /// Optional receiver-provided peer identity (IPC V1 §3.4). Absent on older receivers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bt_mac: Option<String>,
     },
     /// CarPlay reported a resource / mode state update.
     ModesChanged { snapshot: ModeStateSnapshot },

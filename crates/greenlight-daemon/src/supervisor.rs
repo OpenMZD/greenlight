@@ -3766,6 +3766,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut prev_set_scroll_sample = (0.0f32, 0.0f32, 0.0f32);
     let mut bt_devices: Vec<BluetoothDevice> =
         cached_paired_devices_to_bt(&storage.settings().cached_paired_devices);
+    // An on-disk boot cache alone cannot authorize an automatic reconnect.
+    let mut bt_devices_live = false;
     let mut boot_bt_cache =
         BootBtCacheState::new(!storage.settings().cached_paired_devices.is_empty());
     let mut bt_pairing = BtPairingSync::default();
@@ -4102,6 +4104,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             // HAL disconnected: clear cached read-only vehicle warnings & ack latches cleanly so
             // stale faults never persist across a `mzdd` restart or transport drop.
             ignition_observed = false;
+            bt_devices_live = false;
             engine.handle_input(KodoInput::ClearVehicleWarnings, elapsed_s);
         }
         was_mzd_connected = mzd_connected_now;
@@ -4127,6 +4130,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             bt_devices = cached_paired_devices_to_bt(
                                 &storage.settings().cached_paired_devices,
                             );
+                            bt_devices_live = false;
                             boot_bt_cache.arm_cached_devices();
                             if !acc_on_reveal_emitted && !engine.frame().awake {
                                 engine.arm_boot_veil_for_wake();
@@ -4274,6 +4278,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         }
                         if send_shutdown_carplay_disconnect(continuity_bridge.as_mut(), now_ms) {
                             subsys.on_continuity_disconnected(now_ms, &mut engine, elapsed_s);
+                        } else if continuity_bridge
+                            .as_ref()
+                            .is_some_and(ContinuityIpcBridge::is_connected)
+                        {
+                            subsys.on_shutdown_disconnect(reason, now_ms);
                         }
                         if !drive_recorded_this_boot {
                             let tel = engine.vehicle_telemetry();
@@ -4426,6 +4435,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         fault,
                         ..
                     } => {
+                        bt_devices_live = mzd_connected_now
+                            && bt_ready
+                            && !discoverable
+                            && fault.is_none()
+                            && !devices.is_empty();
                         if boot_bt_cache.should_preserve_cached_on_bt_event(
                             &devices,
                             discoverable,
@@ -5456,6 +5470,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 UiEvent::ClearPairings => {
+                    bt_devices_live = false;
                     if carplay_live {
                         teardown_local_carplay_video(
                             &mut telemetry,
@@ -5802,6 +5817,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 KodoAction::ForgetPairedDevice { index, name } => {
+                    bt_devices_live = false;
                     boot_bt_cache.on_user_mutation();
                     if let Some(dev) = bt_devices.get(index).filter(|d| d.name == name.as_str()) {
                         let addr = dev.address.clone();
@@ -5890,6 +5906,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 KodoAction::RequestClearPairings => {
+                    bt_devices_live = false;
                     boot_bt_cache.on_user_mutation();
                     let _ = storage.clear_cached_paired_devices();
                     active_connect_bt_mac = None;
@@ -6100,6 +6117,15 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         }
 
         if let Some(ref mut cb) = continuity_bridge {
+            if cb.is_connected() {
+                subsys.poll_acc_resume(
+                    now_ms,
+                    &snap,
+                    engine.frame(),
+                    (bt_devices_live && mzd_connected_now && pending_ssp_addr.is_none())
+                        .then_some(bt_devices.as_slice()),
+                );
+            }
             while let Some(cmd) = subsys.outbox_continuity.pop_front() {
                 if cb.send_command(now_ms, cmd) {
                     subsys.on_continuity_disconnected(now_ms, &mut engine, elapsed_s);
@@ -6282,6 +6308,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         if sec != last_1hz_sec {
             last_1hz_sec = sec;
             if boot_bt_cache.should_expire_grace(boot_t.elapsed(), carplay_live) {
+                bt_devices_live = false;
                 bt_devices.clear();
                 engine.set_paired_devices(&[]);
                 let _ = storage.clear_cached_paired_devices();
@@ -7414,6 +7441,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Test iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine,
@@ -7681,6 +7709,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             500,
             &mut engine,
@@ -7752,6 +7781,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             2_000,
             &mut engine,
@@ -7860,6 +7890,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Passenger iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             3_500,
             &mut engine,
@@ -8443,6 +8474,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alexander\u{2019}s iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             10_000,
             &mut engine,
@@ -8547,6 +8579,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alexander\u{2019}s iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             49_587,
             &mut engine,
@@ -8581,6 +8614,7 @@ mod tests {
                 connected: true,
                 device_name: Some("iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             52_000,
             &mut engine,
@@ -10108,6 +10142,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alexander’s iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             5_800,
             &mut eng,
@@ -10177,6 +10212,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Alexander’s iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             5_950,
             &mut eng_wait,
@@ -10992,6 +11028,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             100,
             &mut engine,
@@ -11174,6 +11211,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Test iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine,
@@ -11356,6 +11394,7 @@ mod tests {
                     connected: true,
                     device_name: Some("Test iPhone".into()),
                     wireless: true,
+                    bt_mac: None,
                 },
                 1_000,
                 &mut engine,
@@ -11461,6 +11500,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Test iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine,
@@ -11526,6 +11566,7 @@ mod tests {
                 connected: true,
                 device_name: Some("Test iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine,
