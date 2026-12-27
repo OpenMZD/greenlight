@@ -2,18 +2,17 @@
 
 use super::nav::NavRoute;
 use super::{
-    AudioSource, AudioStream, BootVeilPhase, ConfirmKind, EconomyChartView, FM_PRESETS, FmMode,
-    HOME_ITEMS, HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
-    HOME_STOP_VEHICLE, HardKey, KM_PER_MILE, KodoAction, KodoEngine, KodoMaintenanceSchedules,
-    LifecycleOpState, MaintenanceAction, MaintenanceEditRowKind, MaintenanceServiceId,
-    MapGuidanceUiState, PAIRING_WINDOW_SECS, Screen, SettingKind, SettingsRowAction, SettingsZone,
-    StandbyMode, VehicleTab, VehicleZone,
+    AudioSource, AudioStream, EconomyChartView, FM_PRESETS, FmMode, HOME_ITEMS, HOME_STOP_CARPLAY,
+    HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, HOME_STOP_VEHICLE, HardKey, KM_PER_MILE,
+    KodoAction, KodoEngine, KodoMaintenanceSchedules, LifecycleOpState, MaintenanceAction,
+    MaintenanceEditRowKind, MaintenanceServiceId, MapGuidanceUiState, Screen, SettingKind,
+    SettingsRowAction, SettingsZone, StandbyMode, VehicleTab, VehicleZone,
 };
 
 impl KodoEngine {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn cmd_rotate(&mut self, delta: i32) {
-        if !self.awake {
+        if !self.sleep.is_awake() {
             self.set_awake(true);
             return;
         }
@@ -37,21 +36,20 @@ impl KodoEngine {
         }
 
         // Reusable Zero-Box Confirmation Overlay captures Commander Rotate smoothly (Cancel <-> Action)
-        if self.confirm.is_some() {
+        if self.modals.is_open() {
             self.ripple_energy = 1.0;
             self.step_confirm_focus(delta);
             return;
         }
 
-        // Wave 22B + Wave 25: Commander turn dissolves Boot Veil to Home, EXCEPT ignore a stray
-        // 1-detent bump (`boot-003`) while CarPlay is already actively handshaking in the dark
-        // (`carplay_live || pending_carplay_foreground`); deliberate spins (`delta.abs() >= 2`),
-        // CommanderPush, hard keys, and touch still dismiss immediately!
-        if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
+        // Commander turn dissolves Boot Veil to Home, EXCEPT ignore a stray 1-detent bump while
+        // CarPlay is already actively handshaking in the dark (`carplay_live || pending_carplay_foreground`);
+        // deliberate spins (`delta.abs() >= 2`), CommanderPush, hard keys, and touch still dismiss immediately!
+        if self.boot_veil.is_active() && self.screen == Screen::Home {
             if (self.carplay_live || self.pending_carplay_foreground) && delta.abs() <= 1 {
                 return;
             }
-            self.dismiss_boot_veil_to_home(true);
+            self.dismiss_boot_veil_to_home(true, false);
             return;
         }
 
@@ -59,12 +57,12 @@ impl KodoEngine {
             Screen::Reverse | Screen::CarPlay => {}
             Screen::Home => {
                 self.home_dragging = false;
-                if self.pairing_horizon_open {
+                if self.horizon.is_pairing_open() {
                     // Calm Bluetooth pairing screen does not consume rotary scroll: zero BG pulse!
                     return;
                 }
                 self.ripple_energy = 1.0;
-                if self.device_horizon_open {
+                if self.horizon.is_device_horizon_open() {
                     self.disarm_boot_auto_launch();
                     self.pending_carplay_foreground = false;
                     let max_idx = self.paired_devices.len() as i32; // includes "Pair Phone" stop
@@ -290,7 +288,7 @@ impl KodoEngine {
 
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub(crate) fn cmd_push(&mut self) {
-        if !self.awake {
+        if !self.sleep.is_awake() {
             self.set_awake(true);
             return;
         }
@@ -307,15 +305,15 @@ impl KodoEngine {
             return;
         }
 
-        if self.confirm.is_some() {
+        if self.modals.is_open() {
             self.ripple_energy = 1.0;
             self.confirm_focused_overlay();
             return;
         }
 
-        // Wave 22B: Commander push while on Boot Veil cleanly reveals Greenlight Home (no blind click!).
-        if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
-            self.dismiss_boot_veil_to_home(true);
+        // Commander push while on Boot Veil cleanly reveals Greenlight Home (no blind click!).
+        if self.boot_veil.is_active() && self.screen == Screen::Home {
+            self.dismiss_boot_veil_to_home(true, false);
             return;
         }
 
@@ -328,19 +326,17 @@ impl KodoEngine {
                 self.go_screen(Screen::Home);
             }
             Screen::Home => {
-                if self.pairing_horizon_open {
-                    if self.pairing_active {
+                if self.horizon.is_pairing_open() {
+                    if self.pairing.is_active() {
                         self.exit_pairing_horizon();
                     } else {
                         // Expired / paused -> "Pair Again"
-                        self.pairing_active = true;
-                        self.pairing_remaining_s = PAIRING_WINDOW_SECS;
-                        self.pairing_expired = false;
+                        self.pairing.start();
                         self.push_action(KodoAction::StartBtPairing);
                     }
                     return;
                 }
-                if self.device_horizon_open {
+                if self.horizon.is_device_horizon_open() {
                     if self.dev_idx >= self.paired_devices.len() {
                         // Focused on "Pair Phone" stop -> bloom Pairing right in place on same Horizon!
                         self.start_pairing_horizon(Screen::Home, true);
@@ -478,13 +474,11 @@ impl KodoEngine {
             }
             Screen::CarPlayStandby => match self.standby_mode {
                 StandbyMode::Pairing => {
-                    if self.pairing_active {
+                    if self.pairing.is_active() {
                         self.exit_pairing_screen();
                     } else {
                         // Expired / paused -> "Pair Again"
-                        self.pairing_active = true;
-                        self.pairing_remaining_s = PAIRING_WINDOW_SECS;
-                        self.pairing_expired = false;
+                        self.pairing.start();
                         self.push_action(KodoAction::StartBtPairing);
                     }
                 }
@@ -610,7 +604,7 @@ impl KodoEngine {
     /// Single hierarchical Back router shared by BOTH `HardKey::Back` AND every top-left `<`
     /// touch chevron (`HIT_TOP_BACK*`), making physical Back and touch Back impossible to diverge.
     pub(crate) fn navigate_back(&mut self) {
-        if !self.awake {
+        if !self.sleep.is_awake() {
             return;
         }
         if self.screen == Screen::Reverse {
@@ -624,12 +618,12 @@ impl KodoEngine {
             self.try_dismiss_lifecycle_failure();
             return;
         }
-        if self.confirm.is_some() {
+        if self.modals.is_open() {
             self.cancel_confirm();
             return;
         }
-        if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
-            self.dismiss_boot_veil_to_home(true);
+        if self.boot_veil.is_active() && self.screen == Screen::Home {
+            self.dismiss_boot_veil_to_home(true, false);
             return;
         }
         match self.nav_stack.top() {
@@ -716,9 +710,9 @@ impl KodoEngine {
                 }
             }
             NavRoute::Home => {
-                if self.pairing_horizon_open {
+                if self.horizon.is_pairing_open() {
                     self.exit_pairing_horizon();
-                } else if self.device_horizon_open {
+                } else if self.horizon.is_device_horizon_open() {
                     self.close_device_horizon(false);
                 } else if self.carplay_live {
                     // CarPlay-Primary Spatial Model: Backing out from Native Home returns directly to CarPlay.
@@ -776,7 +770,7 @@ impl KodoEngine {
             HardKey::CommanderPush => self.cmd_push(),
             HardKey::Back => self.cmd_back(),
             HardKey::Home => {
-                if !self.awake {
+                if !self.sleep.is_awake() {
                     self.set_awake(true);
                     return;
                 }
@@ -790,14 +784,14 @@ impl KodoEngine {
                 if self.is_lifecycle_op_blocking_input() {
                     return;
                 }
-                if self.confirm.is_some() {
+                if self.modals.is_open() {
                     self.cancel_confirm();
                     return;
                 }
                 self.disarm_boot_auto_launch();
                 self.pending_carplay_foreground = false;
-                if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
-                    self.dismiss_boot_veil_to_home(true);
+                if self.boot_veil.is_active() && self.screen == Screen::Home {
+                    self.dismiss_boot_veil_to_home(true, false);
                     return;
                 }
                 match self.screen {
@@ -806,7 +800,7 @@ impl KodoEngine {
                         self.go_screen(Screen::Home);
                     }
                     Screen::Home => {
-                        if self.pairing_horizon_open || self.device_horizon_open {
+                        if self.horizon.is_device_horizon_open() {
                             self.stop_pairing_if_active();
                             self.close_device_horizon(false);
                             self.home_idx = HOME_STOP_CARPLAY;
@@ -836,7 +830,7 @@ impl KodoEngine {
                 }
             }
             HardKey::Nav => {
-                if !self.awake {
+                if !self.sleep.is_awake() {
                     self.set_awake(true);
                 }
                 if self.screen == Screen::Reverse && self.hw_reverse_engaged {
@@ -845,15 +839,14 @@ impl KodoEngine {
                 if self.is_lifecycle_op_blocking_input() {
                     return;
                 }
-                if self.confirm.is_some() {
-                    let was_critical =
-                        matches!(self.confirm, Some(ConfirmKind::CriticalWarning { .. }));
+                if self.modals.is_open() {
+                    let was_critical = self.modals.is_critical_active();
                     self.cancel_confirm();
-                    if was_critical || self.confirm.is_some() {
+                    if was_critical || self.modals.is_open() {
                         return;
                     }
                 }
-                self.dismiss_boot_veil_to_home(true);
+                self.dismiss_boot_veil_to_home(true, false);
                 self.disarm_boot_auto_launch();
                 let native_tbt_active = matches!(
                     self.map_guidance_state,
@@ -884,7 +877,7 @@ impl KodoEngine {
                 }
             }
             HardKey::Music => {
-                if !self.awake {
+                if !self.sleep.is_awake() {
                     self.set_awake(true);
                 }
                 if self.screen == Screen::Reverse && self.hw_reverse_engaged {
@@ -893,15 +886,14 @@ impl KodoEngine {
                 if self.is_lifecycle_op_blocking_input() {
                     return;
                 }
-                if self.confirm.is_some() {
-                    let was_critical =
-                        matches!(self.confirm, Some(ConfirmKind::CriticalWarning { .. }));
+                if self.modals.is_open() {
+                    let was_critical = self.modals.is_critical_active();
                     self.cancel_confirm();
-                    if was_critical || self.confirm.is_some() {
+                    if was_critical || self.modals.is_open() {
                         return;
                     }
                 }
-                self.dismiss_boot_veil_to_home(true);
+                self.dismiss_boot_veil_to_home(true, false);
                 self.disarm_boot_auto_launch();
                 if self.screen == Screen::Fm {
                     let next = match self.audio_source {
@@ -914,19 +906,19 @@ impl KodoEngine {
                 }
             }
             HardKey::Down => {
-                if !self.awake {
+                if !self.sleep.is_awake() {
                     self.set_awake(true);
                     return;
                 }
                 if self.screen != Screen::Reverse && self.is_lifecycle_op_blocking_input() {
                     return;
                 }
-                if self.confirm.is_some() && self.screen != Screen::Reverse {
+                if self.modals.is_open() && self.screen != Screen::Reverse {
                     self.step_confirm_focus(1);
                     return;
                 }
-                if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
-                    self.dismiss_boot_veil_to_home(true);
+                if self.boot_veil.is_active() && self.screen == Screen::Home {
+                    self.dismiss_boot_veil_to_home(true, false);
                     return;
                 }
                 if self.screen == Screen::Maps {
@@ -934,7 +926,7 @@ impl KodoEngine {
                         self.apply_map_pan_screen_delta(0.0, -85.0);
                     }
                 } else if self.screen == Screen::Home {
-                    if self.device_horizon_open || self.pairing_horizon_open {
+                    if self.horizon.is_device_horizon_open() {
                         // Already dropped into Spatial Device / Pairing Horizon
                     } else if self.home_idx == HOME_STOP_CARPLAY {
                         if self.can_down_bump_devices() {
@@ -984,28 +976,28 @@ impl KodoEngine {
                 }
             }
             HardKey::Up => {
-                if !self.awake {
+                if !self.sleep.is_awake() {
                     self.set_awake(true);
                     return;
                 }
                 if self.screen != Screen::Reverse && self.is_lifecycle_op_blocking_input() {
                     return;
                 }
-                if self.confirm.is_some() && self.screen != Screen::Reverse {
+                if self.modals.is_open() && self.screen != Screen::Reverse {
                     self.step_confirm_focus(-1);
                     return;
                 }
-                if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
-                    self.dismiss_boot_veil_to_home(true);
+                if self.boot_veil.is_active() && self.screen == Screen::Home {
+                    self.dismiss_boot_veil_to_home(true, false);
                     return;
                 }
                 if self.screen == Screen::Maps {
                     if self.map_pack_loaded {
                         self.apply_map_pan_screen_delta(0.0, 85.0);
                     }
-                } else if self.screen == Screen::Home && self.pairing_horizon_open {
+                } else if self.screen == Screen::Home && self.horizon.is_pairing_open() {
                     self.exit_pairing_horizon();
-                } else if self.screen == Screen::Home && self.device_horizon_open {
+                } else if self.screen == Screen::Home && self.horizon.is_device_horizon_open() {
                     // Consistent Mazda Up-Bump grammar: lift smoothly back up to Home above Horizon!
                     self.close_device_horizon(false);
                 } else if self.screen == Screen::Settings && self.expanded_phone_idx.is_some() {
@@ -1055,19 +1047,19 @@ impl KodoEngine {
                 }
             }
             HardKey::Left => {
-                if !self.awake {
+                if !self.sleep.is_awake() {
                     self.set_awake(true);
                     return;
                 }
                 if self.screen != Screen::Reverse && self.is_lifecycle_op_blocking_input() {
                     return;
                 }
-                if self.confirm.is_some() && self.screen != Screen::Reverse {
+                if self.modals.is_open() && self.screen != Screen::Reverse {
                     self.step_confirm_focus(-1);
                     return;
                 }
-                if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
-                    self.dismiss_boot_veil_to_home(true);
+                if self.boot_veil.is_active() && self.screen == Screen::Home {
+                    self.dismiss_boot_veil_to_home(true, false);
                     return;
                 }
                 if self.screen == Screen::Maps {
@@ -1093,19 +1085,19 @@ impl KodoEngine {
                 }
             }
             HardKey::Right => {
-                if !self.awake {
+                if !self.sleep.is_awake() {
                     self.set_awake(true);
                     return;
                 }
                 if self.screen != Screen::Reverse && self.is_lifecycle_op_blocking_input() {
                     return;
                 }
-                if self.confirm.is_some() && self.screen != Screen::Reverse {
+                if self.modals.is_open() && self.screen != Screen::Reverse {
                     self.step_confirm_focus(1);
                     return;
                 }
-                if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
-                    self.dismiss_boot_veil_to_home(true);
+                if self.boot_veil.is_active() && self.screen == Screen::Home {
+                    self.dismiss_boot_veil_to_home(true, false);
                     return;
                 }
                 if self.screen == Screen::Maps {

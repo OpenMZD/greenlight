@@ -29,16 +29,18 @@ pub struct CpuDrmDisplay {
     last_frame: FallbackFrame,
 }
 
-#[allow(clippy::struct_excessive_bools)]
+/// Live shared-memory CarPlay frame passed to the CPU emergency DRM fallback.
+#[derive(Clone, Copy)]
+pub struct CpuCarPlayFrame<'a> {
+    pub buf: &'a [u32],
+    pub updated: bool,
+}
+
 pub struct CpuPresentArgs<'a> {
     pub engine: &'a KodoEngine,
     pub rev_hw: bool,
-    pub now_live_cp: bool,
-    pub shm_carplay_live: bool,
-    pub proj_frame_updated: bool,
-    pub proj_buf: &'a [u32],
-    pub cam_live: bool,
-    pub cam_buf: &'a [u32],
+    pub carplay_frame: Option<CpuCarPlayFrame<'a>>,
+    pub camera_frame: Option<&'a [u32]>,
     pub frame_start: Instant,
 }
 
@@ -107,8 +109,10 @@ impl CpuDrmDisplay {
         {
             match rendered_view {
                 ActiveView::BackupCamera => {
-                    if args.cam_live && args.cam_buf.len() >= frame_pixels {
-                        if d.present_xrgb8888(&args.cam_buf[..frame_pixels]).is_ok() {
+                    if let Some(cam_buf) = args.camera_frame
+                        && cam_buf.len() >= frame_pixels
+                    {
+                        if d.present_xrgb8888(&cam_buf[..frame_pixels]).is_ok() {
                             self.last_frame = FallbackFrame::Camera;
                             presented = true;
                         }
@@ -120,12 +124,11 @@ impl CpuDrmDisplay {
                     }
                 }
                 ActiveView::CarPlay
-                    if args.now_live_cp
-                        && args.shm_carplay_live
-                        && args.proj_buf.len() >= frame_pixels =>
+                    if let Some(cp) = args.carplay_frame
+                        && cp.buf.len() >= frame_pixels =>
                 {
-                    if (args.proj_frame_updated || self.last_frame != FallbackFrame::CarPlay)
-                        && d.present_xrgb8888(&args.proj_buf[..frame_pixels]).is_ok()
+                    if (cp.updated || self.last_frame != FallbackFrame::CarPlay)
+                        && d.present_xrgb8888(&cp.buf[..frame_pixels]).is_ok()
                     {
                         self.last_frame = FallbackFrame::CarPlay;
                         presented = true;

@@ -2,14 +2,17 @@
 //! 48-point morphing focal glyph, CarPlay Standby / SSP Pairing (#28), Honest v1.0 Settings IA (#29),
 //! and 100% Commander + Touch direct-manipulation engine.
 
+pub mod boot_veil;
 mod controls;
 pub mod data;
 mod devices;
 mod frame_sync;
 pub mod glyph;
+pub mod horizon;
 mod input;
 mod lifecycle;
 mod maps;
+pub mod modal_stack;
 pub mod nav;
 mod navigation;
 pub mod pose;
@@ -17,6 +20,7 @@ mod settings;
 pub mod springs;
 mod step;
 mod touch;
+pub mod transitions;
 mod types;
 pub mod vehicle;
 pub mod warnings;
@@ -24,6 +28,7 @@ pub mod warnings;
 #[cfg(test)]
 mod tests;
 
+pub use boot_veil::BootVeilState;
 pub use data::{
     AUDIO_EQ_UI_ORDER, AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP, BCM_AUTO_RELOCK_OPTIONS,
     BCM_AUTO_RELOCK_VALUES, BCM_DISTANCE_UNIT_OPTIONS, BCM_DOOR_LOCK_OPTIONS,
@@ -53,6 +58,8 @@ pub use greenlight_compositor::HudManeuver;
 pub use greenlight_maps::{
     GeoCoord, PIXELS_PER_TILE, ViewportCamera, fractional_tile_to_geo, geo_to_fractional_tile,
 };
+pub use horizon::{BtPairingSession, HorizonState, PairingExitTarget, PairingOrigin};
+pub use modal_stack::{ModalOpenOutcome, ModalScope, ModalStack, modal_scope};
 pub use mzd_protocol::{
     AudioEqDescriptor, AudioEqParam, BodyLightingWipersEvent, CapabilitySupport,
     EnergyEconomyEvent, HalHello, IgnitionState, MaintenanceAction, MaintenanceEvent,
@@ -70,6 +77,7 @@ pub use springs::{
     KodoSprings, Spring, WAKE_REVEAL_D, WAKE_REVEAL_K, WAKE_SLEEP_D, WAKE_SLEEP_K, rubber_band,
     smoothstep, step_spring,
 };
+pub use transitions::{CarPlayTransition, SleepLifecycle};
 pub use types::*;
 pub use vehicle::*;
 pub use warnings::*;
@@ -103,15 +111,7 @@ pub struct KodoEngine {
     pub(crate) tone: TonePreset,
     pub(crate) day_mode: bool,
     pub(crate) carplay_live: bool,
-    pub(crate) awake: bool,
-    pub(crate) cold_boot_reveal_armed: bool,
-    /// Anchors every step across the `520 ms` 4-stage First Breath reveal (`wake < 0.995`)
-    /// to `<= 1/60 s` so early kernel scheduling jitter never teleports or skips multiple reveal frames.
-    pub(crate) cold_boot_reveal_step_clamps: u8,
-    /// Elapsed seconds along the deterministic `520 ms` 4-stage First Breath reveal (`0..=0.520`).
-    pub(crate) wake_reveal_elapsed_s: f32,
-    pub(crate) deep_sleep_requested: bool,
-    pub(crate) pending_sleep_after_reverse: bool,
+    pub(crate) sleep: SleepLifecycle,
     pub(crate) screen: Screen,
     pub(crate) prev_screen: Screen,
     pub(crate) nav_stack: NavStack,
@@ -138,42 +138,22 @@ pub struct KodoEngine {
     /// post-IDR frame), instructing user-initiated CarPlay re-entries to hold the active native
     /// screen crisp and emit `KodoAction::FocusCarPlay` rather than switching onto the stale frame.
     pub(crate) carplay_post_idr_gate: bool,
-    /// Wave 22B: Sculpted Low-Profile Mazda Crest Boot Veil phase.
-    pub(crate) boot_veil_phase: BootVeilPhase,
-    /// Strict one-shot latch: once Boot Veil has activated/exited, OR normal cold-boot Home/Reverse/
-    /// CarPlay/ACC-ON wake has occurred, Boot Veil can NEVER activate or replay a second time!
-    pub(crate) boot_veil_consumed: bool,
-    /// Door-Open Pre-Wake arming: activates Boot Veil with `elapsed = 0.0` at the exact instant
-    /// stealth-dark sleep transitions to `awake = true` (if still eligible).
-    pub(crate) boot_veil_armed_for_wake: bool,
-    /// Elapsed visible seconds on Boot Veil (paused during sleep/Reverse; drives `7.2 s` sweep,
-    /// `250 ms` reveal fade-in, `1.25 s/rev` spinner, and `8.0 s` phone-absent fallback).
-    pub(crate) boot_veil_elapsed_s: f32,
-    /// Elapsed seconds within the `140 ms` Boot Veil dissolve (`ExitingToCarPlay` / `ExitingToHome`).
-    pub(crate) boot_veil_exit_elapsed_s: f32,
-    /// True across the full `320 ms` `Veil -> CarPlay` unblur (`1.12 -> 1.00`, `fade_from_dark = 1.0`).
-    pub(crate) cp_enter_from_boot_veil: bool,
-    /// Swallows `Move`/`Up` of a `TouchEventKind::Down` that dismissed the Boot Veil so a dismiss
-    /// tap never accidentally clicks an unseen Home tile.
-    pub(crate) boot_veil_swallow_touch: bool,
+    /// One-shot Sculpted Low-Profile Mazda Crest Boot Veil state machine.
+    pub(crate) boot_veil: BootVeilState,
 
     // Home, Spatial Device Horizon & In-Place Pairing (Drive #8)
     pub(crate) home_idx: usize,
     pub(crate) home_dragging: bool,
     pub(crate) dive_dragging: bool,
-    pub(crate) device_horizon_open: bool,
+    pub(crate) horizon: HorizonState,
     pub(crate) dev_idx: usize,
-    pub(crate) pairing_horizon_open: bool,
-    pub(crate) pairing_origin_was_device_horizon: bool,
     pub(crate) carplay_device_name: StackStr<32>,
     pub(crate) carplay_fault: Option<StackStr<64>>,
     pub(crate) standby_mode: StandbyMode,
     pub(crate) standby_row_idx: usize,
     pub(crate) pairing_origin_screen: Screen,
     pub(crate) standby_wait_elapsed_s: f32,
-    pub(crate) pairing_active: bool,
-    pub(crate) pairing_remaining_s: f32,
-    pub(crate) pairing_expired: bool,
+    pub(crate) pairing: BtPairingSession,
     pub(crate) bt_adapter_name: StackStr<32>,
     /// Calm 10 s UI handoff hold `(phone_name, remaining_s)` keeping `"Starting CarPlay…"` /
     /// `"Connecting…"` steady across BT ACL drop -> Wi-Fi CarPlay attach and explicit `Connect`.
@@ -189,11 +169,7 @@ pub struct KodoEngine {
     pub(crate) phone_inline_action: usize,
 
     // Reusable Zero-Box Focus Confirmation Overlay (#28, #29, #55)
-    pub(crate) confirm: Option<ConfirmKind>,
-    pub(crate) confirm_visual: Option<ConfirmKind>,
-    pub(crate) paused_confirm: Option<ConfirmKind>,
-    pub(crate) confirm_focus_right: bool,
-    pub(crate) confirm_focus_idx: u8,
+    pub(crate) modals: ModalStack,
     pub(crate) status_notice: StackStr<64>,
     pub(crate) status_notice_timer: f32,
     // Zero-SD Dual-Boot, Uninstall & Passive Ed25519 USB Key state (#54, #55)
@@ -270,16 +246,9 @@ pub struct KodoEngine {
     pub(crate) reverse_exit_phase: ReverseExitPhase,
     pub(crate) reverse_exit_elapsed_s: f32,
     pub(crate) carplay_video_ready: bool,
-    pub(crate) cp_enter_from: Option<Screen>,
-    pub(crate) cp_exit_to: Option<Screen>,
-    pub(crate) cp_exit_elapsed_s: f32,
-    pub(crate) cp_enter_start_bg_vis: f32,
-    pub(crate) cp_enter_wait_s: f32,
-    pub(crate) cp_unblur_elapsed_s: f32,
+    pub(crate) cp_transition: CarPlayTransition,
     /// Exact native screen & Home stop saved on entering CarPlay for stateful Long-Press Home return.
     pub(crate) carplay_return_target: CarPlayReturnTarget,
-    pub(crate) acc_off_exhale_elapsed_s: f32,
-    pub(crate) acc_off_exhale_start_wake: f32,
     pub(crate) ripple_energy: f32,
     pub(crate) cp_wave: f32,
 
@@ -372,12 +341,7 @@ impl KodoEngine {
             tone: TonePreset::Adaptive,
             day_mode: false,
             carplay_live: true,
-            awake: true,
-            cold_boot_reveal_armed: false,
-            cold_boot_reveal_step_clamps: 0,
-            wake_reveal_elapsed_s: 0.0,
-            deep_sleep_requested: false,
-            pending_sleep_after_reverse: false,
+            sleep: SleepLifecycle::default(),
             screen: Screen::Home,
             prev_screen: Screen::Home,
             nav_stack: NavStack::new(),
@@ -388,40 +352,26 @@ impl KodoEngine {
             explicit_launch_pending: false,
             pending_carplay_foreground: false,
             carplay_post_idr_gate: false,
-            boot_veil_phase: BootVeilPhase::Inactive,
-            boot_veil_consumed: false,
-            boot_veil_armed_for_wake: false,
-            boot_veil_elapsed_s: 0.0,
-            boot_veil_exit_elapsed_s: 0.0,
-            cp_enter_from_boot_veil: false,
-            boot_veil_swallow_touch: false,
+            boot_veil: BootVeilState::Unarmed,
             home_idx: 0,
             home_dragging: false,
             dive_dragging: false,
-            device_horizon_open: false,
+            horizon: HorizonState::Closed,
             dev_idx: 0,
-            pairing_horizon_open: false,
-            pairing_origin_was_device_horizon: false,
             carplay_device_name: StackStr::from_str_trunc("Wireless CarPlay"),
             carplay_fault: None,
             standby_mode: StandbyMode::DeviceList,
             standby_row_idx: 0,
             pairing_origin_screen: Screen::Home,
             standby_wait_elapsed_s: 0.0,
-            pairing_active: false,
-            pairing_remaining_s: PAIRING_WINDOW_SECS,
-            pairing_expired: false,
+            pairing: BtPairingSession::Idle,
             bt_adapter_name: StackStr::from_str_trunc("Mazda Greenlight"),
             connecting_hold: None,
             just_paired_hint: false,
             expanded_phone_idx: None,
             expanded_phone_name: StackStr::new(),
             phone_inline_action: 0,
-            confirm: None,
-            confirm_visual: None,
-            paused_confirm: None,
-            confirm_focus_right: false,
-            confirm_focus_idx: 0,
+            modals: ModalStack::new(),
             status_notice: StackStr::new(),
             status_notice_timer: 0.0,
             lifecycle: SystemLifecycleUiState::default(),
@@ -485,15 +435,8 @@ impl KodoEngine {
             reverse_exit_phase: ReverseExitPhase::Idle,
             reverse_exit_elapsed_s: 0.0,
             carplay_video_ready: true,
-            cp_enter_from: None,
-            cp_exit_to: None,
-            cp_exit_elapsed_s: 0.0,
-            cp_enter_start_bg_vis: 0.0,
-            cp_enter_wait_s: 0.0,
-            cp_unblur_elapsed_s: 0.0,
+            cp_transition: CarPlayTransition::Idle,
             carplay_return_target: CarPlayReturnTarget::default(),
-            acc_off_exhale_elapsed_s: 0.0,
-            acc_off_exhale_start_wake: 0.0,
             ripple_energy: 0.0,
             cp_wave: 2.0,
             active_audio_stream: AudioStream::Music,
@@ -598,10 +541,7 @@ impl KodoEngine {
         if self.hw_reverse_engaged || self.screen == Screen::Reverse {
             return;
         }
-        self.cold_boot_reveal_armed = true;
-        self.cold_boot_reveal_step_clamps = 0;
-        self.wake_reveal_elapsed_s = 0.0;
-        self.awake = true;
+        self.sleep.arm_cold_boot_reveal();
         self.springs.wake.snap(0.0);
         self.sync_frame_immediate();
     }
@@ -611,21 +551,14 @@ impl KodoEngine {
     /// zero overshoot). Safe to call idempotently or when already revealed.
     pub fn begin_cold_boot_reveal(&mut self) {
         if self.hw_reverse_engaged || self.screen == Screen::Reverse {
-            self.cold_boot_reveal_armed = false;
-            self.cold_boot_reveal_step_clamps = 0;
-            self.wake_reveal_elapsed_s = WAKE_REVEAL_SECS;
+            self.sleep.begin_cold_boot_reveal(true, self.springs.wake.v);
             self.springs.wake.snap(1.0);
             self.sync_frame_immediate();
             return;
         }
-        if self.cold_boot_reveal_armed || self.springs.wake.v < 0.05 {
-            self.cold_boot_reveal_step_clamps = 48;
-            self.wake_reveal_elapsed_s = 0.0;
-        }
-        self.cold_boot_reveal_armed = false;
-        self.boot_veil_consumed = true;
-        self.boot_veil_armed_for_wake = false;
-        self.awake = true;
+        self.sleep
+            .begin_cold_boot_reveal(false, self.springs.wake.v);
+        self.boot_veil.consume();
         self.springs.wake.k = WAKE_REVEAL_K;
         self.springs.wake.d = WAKE_REVEAL_D;
         self.springs.wake.target = 1.0;
@@ -633,46 +566,38 @@ impl KodoEngine {
     }
 
     pub fn is_cold_boot_reveal_armed(&self) -> bool {
-        self.cold_boot_reveal_armed
+        self.sleep.is_cold_boot_reveal_armed()
     }
 
-    /// Internal: enter `BootVeilPhase::Active` immediately (`wake = 1.0`, `t_veil = 0.0`, zero Home
-    /// flash), strictly guarded by one-shot `boot_veil_consumed` so Boot Veil can NEVER replay
+    /// Internal: enter `BootVeilState::Active` immediately (`wake = 1.0`, `t_veil = 0.0`, zero Home
+    /// flash), strictly guarded by one-shot `BootVeilState` so Boot Veil can NEVER replay
     /// after initial cold boot, CarPlay connect, Reverse, or ACC crank bounce.
     pub(crate) fn activate_boot_veil_now(&mut self) {
-        if self.boot_veil_consumed {
+        if !self.boot_veil.activate() {
             return;
         }
-        self.boot_veil_consumed = true;
-        self.boot_veil_armed_for_wake = false;
-        self.boot_veil_phase = BootVeilPhase::Active;
-        self.boot_veil_elapsed_s = 0.0;
-        self.boot_veil_exit_elapsed_s = 0.0;
-        self.cp_enter_from_boot_veil = false;
-        self.cold_boot_reveal_armed = false;
-        self.cold_boot_reveal_step_clamps = 0;
-        self.awake = true;
-        self.wake_reveal_elapsed_s = WAKE_REVEAL_SECS;
+        self.cp_transition.clear_boot_veil_flag();
+        self.sleep.snap_settled_awake();
         self.springs.wake.snap(1.0);
         self.springs.home_w.snap(1.0);
         self.sync_frame_immediate();
     }
 
-    /// Arm the Wave 22B Sculpted Mazda Crest Boot Veil strictly ONCE on cold boot when at least one
+    /// Arm the Sculpted Mazda Crest Boot Veil strictly ONCE on cold boot when at least one
     /// paired phone is known, `boot_auto_launch_armed == true`, and no higher-priority Reverse,
     /// pairing, or blocking confirmation/lifecycle overlay is active.
     ///
     /// Returns `true` if the Boot Veil is now `Active` (Frame 1 renders the Veil with zero Home
     /// flash!), or `false` if normal Kodo Home First Breath reveal should run instead.
     pub fn try_arm_boot_veil(&mut self) -> bool {
-        if self.boot_veil_consumed
+        if self.boot_veil.is_consumed()
             || self.hw_reverse_engaged
             || self.screen != Screen::Home
             || !self.boot_auto_launch_armed
             || self.paired_devices.is_empty()
             || self.carplay_live
-            || self.pairing_active
-            || self.confirm.is_some()
+            || self.pairing.is_active()
+            || self.modals.is_open()
             || self.is_lifecycle_op_blocking_input()
         {
             return false;
@@ -684,8 +609,8 @@ impl KodoEngine {
     /// Dismiss an active Sculpted Mazda Crest Boot Veil smoothly into Home (e.g., if a pending
     /// first-IDR timeout expires after ACC ON so the driver is never stranded on the Veil).
     pub fn dismiss_boot_veil_if_active(&mut self, disarm_auto_launch: bool) {
-        if self.boot_veil_phase == BootVeilPhase::Active {
-            self.dismiss_boot_veil_to_home(disarm_auto_launch);
+        if self.boot_veil.is_active() {
+            self.dismiss_boot_veil_to_home(disarm_auto_launch, false);
             self.sync_frame_immediate();
         }
     }
@@ -693,21 +618,33 @@ impl KodoEngine {
     /// Arm Door-Open Stealth Pre-Wake so transitioning `awake: false -> true` opens directly onto
     /// the Sculpted Mazda Crest Boot Veil with `t_veil = 0.0` (if still eligible at ACC ON).
     pub fn arm_boot_veil_for_wake(&mut self) {
-        if !self.boot_veil_consumed
-            && !self.paired_devices.is_empty()
-            && self.boot_auto_launch_armed
-            && !self.carplay_live
-        {
-            self.boot_veil_armed_for_wake = true;
+        if !self.paired_devices.is_empty() && self.boot_auto_launch_armed && !self.carplay_live {
+            self.boot_veil.arm_for_wake();
         }
     }
 
     pub fn is_boot_veil_active(&self) -> bool {
-        self.boot_veil_phase == BootVeilPhase::Active
+        self.boot_veil.is_active()
     }
 
     pub fn boot_veil_phase(&self) -> BootVeilPhase {
-        self.boot_veil_phase
+        self.boot_veil.phase()
+    }
+
+    pub fn boot_veil_state(&self) -> BootVeilState {
+        self.boot_veil
+    }
+
+    pub fn sleep_lifecycle(&self) -> SleepLifecycle {
+        self.sleep
+    }
+
+    pub fn horizon_state(&self) -> HorizonState {
+        self.horizon
+    }
+
+    pub fn carplay_transition(&self) -> CarPlayTransition {
+        self.cp_transition
     }
 
     /// Bottom-right Boot Veil paired target device name (falls back to `"Connecting…"` strictly
@@ -730,31 +667,27 @@ impl KodoEngine {
 
     /// Begin the smooth `140 ms` (`scale 1.00 -> 0.96`, `alpha 1.0 -> 0.0`) Boot Veil dissolve
     /// straight into Greenlight Kodo Home (or FM/Maps if invoked ahead of a Music/Nav jump).
-    pub(crate) fn dismiss_boot_veil_to_home(&mut self, disarm_auto_launch: bool) {
-        self.boot_veil_consumed = true;
-        self.boot_veil_armed_for_wake = false;
+    pub(crate) fn dismiss_boot_veil_to_home(
+        &mut self,
+        disarm_auto_launch: bool,
+        swallow_touch: bool,
+    ) {
         if disarm_auto_launch {
             self.boot_auto_launch_armed = false;
             self.pending_carplay_foreground = false;
         }
-        if self.boot_veil_phase == BootVeilPhase::Active {
-            self.boot_veil_phase = BootVeilPhase::ExitingToHome;
-            self.boot_veil_exit_elapsed_s = 0.0;
-            self.cp_enter_from_boot_veil = false;
-            self.wake_reveal_elapsed_s = WAKE_REVEAL_SECS;
+        if self.boot_veil.begin_exit_to_home(swallow_touch) {
+            self.cp_transition.clear_boot_veil_flag();
+            self.sleep.snap_settled_awake();
             self.springs.wake.snap(1.0);
         }
     }
 
-    /// Immediately clear the Boot Veil (`Inactive`, `alpha = 0.0`) for blocking modals,
+    /// Immediately clear the Boot Veil (`Consumed`, `alpha = 0.0`) for blocking modals,
     /// Step-3 lifecycle overlays, sleep, or Reverse -> CarPlay handoff.
     pub(crate) fn cancel_boot_veil_immediate(&mut self) {
-        self.boot_veil_consumed = true;
-        self.boot_veil_armed_for_wake = false;
-        self.boot_veil_phase = BootVeilPhase::Inactive;
-        self.boot_veil_exit_elapsed_s = 0.0;
-        self.cp_enter_from_boot_veil = false;
-        self.boot_veil_swallow_touch = false;
+        self.boot_veil.cancel_immediate();
+        self.cp_transition.clear_boot_veil_flag();
     }
 
     /// Queue seamless foreground CarPlay entry strictly once the first real video IDR binds

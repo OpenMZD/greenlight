@@ -33,16 +33,15 @@ pub(super) fn inhibited_row_alpha(day_w: f32) -> f32 {
 /// Computes `(row_alpha, label_alpha)` for a Settings row, ensuring safety-inhibited rows
 /// are never double-dimmed by `valley_dim` (when browsing top tabs) or `row_dim` (unfocused pane).
 #[inline]
-#[allow(clippy::fn_params_excessive_bools)]
 pub(super) fn settings_row_alphas(
-    in_rail: bool,
+    zone: SettingsZone,
     is_foc: bool,
-    is_adj: bool,
     is_inhibited: bool,
     adj_w: f32,
     browse_alpha: f32,
     day_w: f32,
 ) -> (f32, f32) {
+    let in_rail = zone == SettingsZone::Rail;
     let valley_dim = day_mix(0.80, 0.90, day_w);
     let row_dim = day_mix(0.84, 0.92, day_w);
     if is_inhibited {
@@ -57,7 +56,7 @@ pub(super) fn settings_row_alphas(
         } else {
             1.0 - 0.72 * adj_w
         } * browse_alpha;
-        let label_alpha = if is_foc || is_adj || in_rail {
+        let label_alpha = if is_foc || in_rail {
             row_alpha
         } else {
             row_dim * row_alpha
@@ -308,9 +307,8 @@ impl KodoRenderer {
             let is_adj = f.set_zone == SettingsZone::Adjust && i == f.set_row_idx;
             let disabled_badge = engine.setting_row_disabled_badge(row.id);
             let (mut row_alpha, mut label_alpha) = settings_row_alphas(
-                in_rail,
+                f.set_zone,
                 is_foc || is_exp,
-                is_adj,
                 disabled_badge.is_some(),
                 adj_w,
                 browse_alpha,

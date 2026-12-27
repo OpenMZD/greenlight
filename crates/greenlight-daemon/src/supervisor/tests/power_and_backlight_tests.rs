@@ -12,9 +12,9 @@ use crate::supervisor::boot_waterfall::{
 };
 use crate::supervisor::camera_video::resolve_reverse_camera_signal;
 use crate::supervisor::power::{
-    BacklightScaleSync, ColdBootBacklightConfig, DisplayPowerSync, PowerWakeInput,
-    ShutdownDisconnectOutcome, apply_power_wake_sleep, handle_hal_hello_guest_ready,
-    send_shutdown_carplay_disconnect,
+    BacklightScaleSync, ColdBootBacklightConfig, DisplayPowerSync, PowerDisplayState,
+    PowerWakeInput, ShutdownDisconnectOutcome, apply_power_wake_sleep,
+    handle_hal_hello_guest_ready, send_shutdown_carplay_disconnect,
 };
 use crate::supervisor::vehicle_echo::{
     PendingHalAckTracker, send_hal_cmd_tracked, signal_guest_ready_tracked,
@@ -1365,4 +1365,111 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
     );
 
     verify_reverse_shutdown_cancelled_quiesce(&snap);
+}
+
+#[test]
+fn typed_power_display_state_tracks_prewake_awake_crank_quiescing_and_screen_off() {
+    let mut snap = StateSnapshot {
+        seq: 1,
+        flags: MzdFlags::STEALTH_DARK,
+        power_phase: PowerPhase::PreWake as u8,
+        ..Default::default()
+    };
+    let mut sync = DisplayPowerSync::from_initial_snapshot(&snap);
+    assert_eq!(
+        sync.state(),
+        PowerDisplayState::PreWakeDark {
+            screen_blanked: false,
+        }
+    );
+    assert!(sync.initial_should_sleep());
+
+    // ACC-ON wake moves PreWakeDark -> Awake.
+    snap.flags = MzdFlags::ACC_ON;
+    snap.power_phase = PowerPhase::Running as u8;
+    assert_eq!(
+        sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+        (Some(true), false)
+    );
+    assert_eq!(
+        sync.state(),
+        PowerDisplayState::Awake {
+            screen_blanked: false,
+            crank_debounce: false,
+        }
+    );
+
+    // Transient starter-crank AccOffDebounce rides through inside Awake { crank_debounce: true }.
+    snap.flags = 0;
+    snap.power_phase = PowerPhase::AccOffDebounce as u8;
+    assert_eq!(
+        sync.on_power_event(false, false, false, PowerPhase::AccOffDebounce, &snap),
+        (None, false)
+    );
+    assert_eq!(
+        sync.state(),
+        PowerDisplayState::Awake {
+            screen_blanked: false,
+            crank_debounce: true,
+        }
+    );
+
+    // Recovery back to Running clears crank_debounce with zero spurious wake/sleep edges.
+    snap.flags = MzdFlags::ACC_ON;
+    snap.power_phase = PowerPhase::Running as u8;
+    assert_eq!(
+        sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+        (None, false)
+    );
+    assert_eq!(
+        sync.state(),
+        PowerDisplayState::Awake {
+            screen_blanked: false,
+            crank_debounce: false,
+        }
+    );
+
+    // Manual SCREEN_OFF flips screen_blanked inside Awake without dropping power-awake.
+    snap.flags = MzdFlags::ACC_ON | MzdFlags::SCREEN_OFF;
+    assert!(!sync.on_screen_off_observed(true, &snap));
+    assert_eq!(
+        sync.state(),
+        PowerDisplayState::Awake {
+            screen_blanked: true,
+            crank_debounce: false,
+        }
+    );
+    assert!(sync.is_power_awake());
+
+    // ShutdownRequested moves directly into Quiescing while preserving screen_blanked.
+    sync.on_shutdown_requested();
+    assert_eq!(
+        sync.state(),
+        PowerDisplayState::Quiescing {
+            screen_blanked: true,
+        }
+    );
+    assert!(!sync.is_power_awake());
+
+    // Deep sleep transitions to Sleeping; clearing SCREEN_OFF while Sleeping does NOT wake.
+    snap.flags = MzdFlags::SCREEN_OFF;
+    snap.power_phase = PowerPhase::PoweringDown as u8;
+    assert_eq!(
+        sync.on_power_event(false, false, false, PowerPhase::PoweringDown, &snap),
+        (None, false)
+    );
+    assert_eq!(
+        sync.state(),
+        PowerDisplayState::Sleeping {
+            screen_blanked: true,
+        }
+    );
+    snap.flags = 0;
+    assert!(!sync.on_screen_off_observed(false, &snap));
+    assert_eq!(
+        sync.state(),
+        PowerDisplayState::Sleeping {
+            screen_blanked: false,
+        }
+    );
 }

@@ -2176,7 +2176,7 @@ fn lazy_take_screen_default_zero_is_disabled() {
     m.mark_screen_taken_by_accessory();
     assert!(!m.is_screen_taken_by_accessory());
     assert_eq!(
-        m.tick(600_000, true, true, true, false),
+        m.tick(600_000, LazyTakeScreenContext::NativeAway),
         LazyTakeTickAction::None
     );
     assert!(!m.is_screen_taken_by_accessory());
@@ -2212,7 +2212,7 @@ fn lazy_take_screen_idle_trigger_post_idr_reveal_stale_immunity_and_failsafe() {
     // Short trip (< 2 s) returns immediately hot without Take(Accessory).
     m.note_away_from_carplay(1_000);
     assert_eq!(
-        m.tick(2_999, true, true, true, false),
+        m.tick(2_999, LazyTakeScreenContext::NativeAway),
         LazyTakeTickAction::None
     );
     assert_eq!(
@@ -2223,11 +2223,11 @@ fn lazy_take_screen_idle_trigger_post_idr_reveal_stale_immunity_and_failsafe() {
     // Continuous away >= 2 s triggers EmitTakeAccessory exactly once.
     m.note_away_from_carplay(5_000);
     assert_eq!(
-        m.tick(6_500, true, true, true, false),
+        m.tick(6_500, LazyTakeScreenContext::NativeAway),
         LazyTakeTickAction::None
     );
     assert_eq!(
-        m.tick(7_000, true, true, true, false),
+        m.tick(7_000, LazyTakeScreenContext::NativeAway),
         LazyTakeTickAction::EmitTakeAccessory {
             idle_ms: 2_000,
             threshold_secs: 2,
@@ -2235,7 +2235,7 @@ fn lazy_take_screen_idle_trigger_post_idr_reveal_stale_immunity_and_failsafe() {
     );
     assert!(m.is_screen_taken_by_accessory());
     assert_eq!(
-        m.tick(12_000, true, true, true, false),
+        m.tick(12_000, LazyTakeScreenContext::NativeAway),
         LazyTakeTickAction::None
     );
 
@@ -2280,7 +2280,7 @@ fn lazy_take_screen_idle_trigger_post_idr_reveal_stale_immunity_and_failsafe() {
     // Delayed/dropped IDR hits bounded 1500 ms fail-safe timeout so UI never wedges.
     m.note_away_from_carplay(20_000);
     assert_eq!(
-        m.tick(22_000, true, true, true, false),
+        m.tick(22_000, LazyTakeScreenContext::NativeAway),
         LazyTakeTickAction::EmitTakeAccessory {
             idle_ms: 2_000,
             threshold_secs: 2,
@@ -2294,11 +2294,11 @@ fn lazy_take_screen_idle_trigger_post_idr_reveal_stale_immunity_and_failsafe() {
         }
     );
     assert_eq!(
-        m.tick(24_499, true, true, true, false),
+        m.tick(24_499, LazyTakeScreenContext::NativeAway),
         LazyTakeTickAction::None
     );
     assert_eq!(
-        m.tick(24_500, true, true, true, false),
+        m.tick(24_500, LazyTakeScreenContext::NativeAway),
         LazyTakeTickAction::RevealFailSafeTimeout { waited_ms: 1_500 }
     );
     assert_eq!(m.phase(), LazyTakeScreenPhase::Hot);
@@ -2312,11 +2312,11 @@ fn lazy_take_screen_reverse_preemption_stealth_dark_and_disconnect_reset() {
 
     // 1. Stealth Pre-Wake / asleep (!awake) MUST NEVER trigger Take(Accessory).
     assert_eq!(
-        m.tick(1_000, true, true, false, false),
+        m.tick(1_000, LazyTakeScreenContext::Sleeping),
         LazyTakeTickAction::None
     );
     assert_eq!(
-        m.tick(10_000, true, true, false, false),
+        m.tick(10_000, LazyTakeScreenContext::Sleeping),
         LazyTakeTickAction::None
     );
     assert_eq!(m.phase(), LazyTakeScreenPhase::Hot);
@@ -2324,12 +2324,12 @@ fn lazy_take_screen_reverse_preemption_stealth_dark_and_disconnect_reset() {
     // 2. Reverse during away-idle countdown MUST clear countdown and never trigger Take(Accessory).
     m.note_away_from_carplay(11_000);
     assert_eq!(
-        m.tick(12_500, true, true, true, true),
+        m.tick(12_500, LazyTakeScreenContext::ReverseActive),
         LazyTakeTickAction::None
     );
     assert_eq!(m.phase(), LazyTakeScreenPhase::Hot);
     assert_eq!(
-        m.tick(15_000, true, false, true, true),
+        m.tick(15_000, LazyTakeScreenContext::ReverseActive),
         LazyTakeTickAction::None
     );
     assert!(!m.is_screen_taken_by_accessory());
@@ -2337,7 +2337,7 @@ fn lazy_take_screen_reverse_preemption_stealth_dark_and_disconnect_reset() {
     // 3. Reverse during post-IDR reveal wait preempts immediately (0 ms).
     m.note_away_from_carplay(20_000);
     assert_eq!(
-        m.tick(22_000, true, true, true, false),
+        m.tick(22_000, LazyTakeScreenContext::NativeAway),
         LazyTakeTickAction::EmitTakeAccessory {
             idle_ms: 2_000,
             threshold_secs: 2,
@@ -2351,10 +2351,10 @@ fn lazy_take_screen_reverse_preemption_stealth_dark_and_disconnect_reset() {
 
     // 4. CarPlay disconnect resets ScreenTakenByAccessory cleanly.
     m.note_away_from_carplay(30_000);
-    let _ = m.tick(32_000, true, true, true, false);
+    let _ = m.tick(32_000, LazyTakeScreenContext::NativeAway);
     assert!(m.is_screen_taken_by_accessory());
     assert_eq!(
-        m.tick(32_500, false, true, true, false),
+        m.tick(32_500, LazyTakeScreenContext::Disconnected),
         LazyTakeTickAction::None
     );
     assert_eq!(m.phase(), LazyTakeScreenPhase::Hot);

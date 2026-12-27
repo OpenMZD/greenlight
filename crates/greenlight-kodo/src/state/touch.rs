@@ -18,7 +18,7 @@ use super::nav::NavRoute;
 use super::settings::{SettingsRowTarget, settings_row_screen_y_with_layout};
 use super::springs::rubber_band;
 use super::{
-    AudioSource, AudioStream, BootVeilPhase, FmMode, KodoAction, KodoEngine, LifecycleOpState,
+    AudioSource, AudioStream, FmMode, KodoAction, KodoEngine, LifecycleOpState,
     MaintenanceEditRowKind, MaintenanceServiceId, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen,
     SettingKind, SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind, VOL_TOUCH_Y_BOT,
     VOL_TOUCH_Y_TOP, VehicleTab, VehicleZone, VolHudPhase, ease_out_cubic_01,
@@ -187,15 +187,15 @@ impl TouchDrag {
 
 impl KodoEngine {
     pub(crate) fn handle_touch(&mut self, kind: TouchEventKind, x: f32, y: f32, now_s: f64) {
-        if self.boot_veil_swallow_touch {
+        if self.boot_veil.should_swallow_touch() {
             match kind {
                 TouchEventKind::Move => return,
                 TouchEventKind::Up | TouchEventKind::Cancel => {
-                    self.boot_veil_swallow_touch = false;
+                    self.boot_veil.clear_swallow_touch();
                     return;
                 }
                 TouchEventKind::Down => {
-                    self.boot_veil_swallow_touch = false;
+                    self.boot_veil.clear_swallow_touch();
                 }
             }
         }
@@ -208,11 +208,11 @@ impl KodoEngine {
     }
 
     fn is_carplay_return_touch_target(&self, x: f32, y: f32) -> bool {
-        if !self.carplay_live || self.confirm.is_some() || self.is_lifecycle_op_blocking_input() {
+        if !self.carplay_live || self.modals.is_open() || self.is_lifecycle_op_blocking_input() {
             return false;
         }
         match self.screen {
-            Screen::Home if !self.device_horizon_open && !self.pairing_horizon_open => {
+            Screen::Home if !self.horizon.is_device_horizon_open() => {
                 HIT_HOME_CARPLAY_STATUS.contains_half_open(x, y)
             }
             Screen::Settings | Screen::Fm => {
@@ -229,7 +229,7 @@ impl KodoEngine {
     }
 
     fn touch_down(&mut self, x: f32, y: f32, now_s: f64) {
-        if !self.awake {
+        if !self.sleep.is_awake() {
             self.set_awake(true);
             return;
         }
@@ -242,8 +242,7 @@ impl KodoEngine {
             && !self.is_carplay_return_touch_target(x, y)
             && (self.screen != Screen::Home
                 || self.home_idx != HOME_STOP_CARPLAY
-                || self.device_horizon_open
-                || self.pairing_horizon_open)
+                || self.horizon.is_device_horizon_open())
         {
             self.pending_carplay_foreground = false;
         }
@@ -279,7 +278,7 @@ impl KodoEngine {
             vy: 0.0,
             moved: false,
             mode: DragMode::Tap,
-            home_start_scroll: if self.device_horizon_open {
+            home_start_scroll: if self.horizon.is_device_horizon_open() {
                 self.springs.dev_pos_s.v
             } else {
                 self.springs.home_scroll.v
@@ -300,7 +299,7 @@ impl KodoEngine {
             && self.effective_vol_alpha() > 0.35
             && HIT_VOL_CRESCENT.contains(x, y)
             && (self.screen == Screen::Reverse
-                || (self.confirm.is_none() && !self.is_lifecycle_op_blocking_input()))
+                || (!self.modals.is_open() && !self.is_lifecycle_op_blocking_input()))
         {
             drag.mode = DragMode::Vol;
             drag.moved = true;
@@ -309,16 +308,15 @@ impl KodoEngine {
             return;
         }
 
-        // Priority 1b (Wave 22B): Any touch outside an active Volume crescent while on Boot Veil
+        // Priority 1b: Any touch outside an active Volume crescent while on Boot Veil
         // immediately disarms boot auto-launch and dissolves Veil (`140 ms`) straight to Home
         // without blindly activating an unseen Home tile!
-        if self.boot_veil_phase == BootVeilPhase::Active
+        if self.boot_veil.is_active()
             && self.screen == Screen::Home
-            && self.confirm.is_none()
+            && !self.modals.is_open()
             && !self.is_lifecycle_op_blocking_input()
         {
-            self.dismiss_boot_veil_to_home(true);
-            self.boot_veil_swallow_touch = true;
+            self.dismiss_boot_veil_to_home(true, true);
             return;
         }
 
@@ -329,7 +327,7 @@ impl KodoEngine {
         }
 
         // If Confirmation Overlay is active (and not in Reverse), capture cleanly!
-        if self.screen != Screen::Reverse && self.confirm.is_some() {
+        if self.screen != Screen::Reverse && self.modals.is_open() {
             self.drag = Some(drag);
             return;
         }
@@ -411,7 +409,7 @@ impl KodoEngine {
 
         // Never start background Home/Settings drags while Confirm or Step-3 overlay is open!
         if self.screen != Screen::Reverse
-            && (self.confirm.is_some() || self.is_lifecycle_op_blocking_input())
+            && (self.modals.is_open() || self.is_lifecycle_op_blocking_input())
         {
             self.drag = Some(drag);
             return;
@@ -478,30 +476,30 @@ impl KodoEngine {
                 self.drag = Some(drag);
                 return;
             } else if self.screen == Screen::Home
-                && !self.pairing_horizon_open
+                && !self.horizon.is_pairing_open()
                 && dy.abs() > dx.abs() * 1.15
-                && ((!self.device_horizon_open
+                && ((!self.horizon.is_device_horizon_open()
                     && self.home_idx == HOME_STOP_CARPLAY
                     && self.can_down_bump_devices()
                     && dy < 0.0
                     && (160.0..=640.0).contains(&drag.x0)
                     && (70.0..=405.0).contains(&drag.y0))
-                    || (self.device_horizon_open && dy > 0.0 && drag.y0 >= 64.0))
+                    || (self.horizon.is_device_horizon_open() && dy > 0.0 && drag.y0 >= 64.0))
             {
                 drag.mode = DragMode::DeviceDive;
                 drag.moved = true;
                 self.dive_dragging = true;
                 self.disarm_boot_auto_launch();
                 self.pending_carplay_foreground = false;
-                if !self.device_horizon_open {
+                if !self.horizon.is_device_horizon_open() {
                     let idx = self.primary_display_device_index().unwrap_or(0);
                     self.dev_idx = idx;
                     self.springs.dev_pos_s.snap(idx as f32);
                 }
             } else if self.screen == Screen::Home && dx.abs() > dy.abs() {
-                if self.pairing_horizon_open {
+                if self.horizon.is_pairing_open() {
                     // Stay calm during Bluetooth pairing view
-                } else if self.device_horizon_open {
+                } else if self.horizon.is_device_horizon_open() {
                     drag.mode = DragMode::DeviceSwipe;
                     drag.moved = true;
                 } else {
@@ -699,15 +697,15 @@ impl KodoEngine {
             }
             DragMode::DeviceDive => {
                 let s = self.springs.dive_s.v;
+                let was_open = self.horizon.is_device_horizon_open();
                 let commit_open = if is_cancel {
-                    self.device_horizon_open
-                } else if !self.device_horizon_open {
+                    was_open
+                } else if !was_open {
                     s >= 0.35 || (rel_vy <= -380.0 && s >= 0.08)
                 } else {
                     !(s <= 0.65 || (rel_vy >= 380.0 && s <= 0.92))
                 };
-                self.device_horizon_open = commit_open;
-                self.pairing_horizon_open = false;
+                self.horizon.commit_device_dive(commit_open);
                 self.springs.dive_s.target = if commit_open { 1.0 } else { 0.0 };
                 self.springs.pairing_morph_s.target = 0.0;
                 self.springs.dive_s.vel = (-rel_vy / FULL_DIVE_PX).clamp(-8.0, 8.0) * 0.85;
@@ -814,7 +812,7 @@ impl KodoEngine {
         // B3 Spatial-Split Focus Confirmation / USB Overlay touch parity:
         // Right-column 78 px vertical rows with same-row touch-down == touch-up drag-across guard.
         // Wave 32 invariant: tapping top-left `<` back zone also routes straight into `navigate_back()`.
-        if let Some(kind) = self.confirm {
+        if let Some(kind) = self.modals.active() {
             let back_rect = top_back_hit_rect(self.screen).unwrap_or(HIT_TOP_BACK);
             if back_rect.contains_half_open(d.x0, d.y0) && back_rect.contains_half_open(x, y) {
                 self.navigate_back();
@@ -1052,7 +1050,7 @@ impl KodoEngine {
             }
             Screen::Home => {
                 // In-Place Bloomed Pairing Horizon touch parity
-                if self.pairing_horizon_open {
+                if self.horizon.is_pairing_open() {
                     if HIT_HORIZON_BREADCRUMB.contains_x_incl_y_excl(x, y) {
                         self.exit_pairing_horizon();
                     } else if HIT_PAIRING_HORIZON_CTA.contains(x, y) {
@@ -1061,7 +1059,7 @@ impl KodoEngine {
                     return;
                 }
                 // Spatial Device Horizon touch parity (NO top-left `<`; top-center "CarPlay" lifts back!)
-                if self.device_horizon_open {
+                if self.horizon.is_device_horizon_open() {
                     if HIT_HORIZON_BREADCRUMB.contains_x_incl_y_excl(x, y) {
                         self.close_device_horizon(false);
                         return;

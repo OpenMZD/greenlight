@@ -12,10 +12,13 @@ use super::drm_flip::{
     classify_gles_missed_vsync,
 };
 use super::screen_label;
-use crate::display::CpuPresentArgs;
+use crate::display::{CpuCarPlayFrame, CpuPresentArgs};
 use crate::kodo_host::PacedDmabufClient;
 use crate::kodo_host::linux_gles::{KodoGlesHost, KodoSwapMetrics};
-use crate::log_ts::{CarPlayVideoFpsTracker, UiFpsLogTracker, mono_now_ms, mono_now_us};
+use crate::log_ts::{
+    CarPlayVideoFpsTracker, FrameCadence, FrameMetricsSample, UiFpsLogTracker, mono_now_ms,
+    mono_now_us,
+};
 use greenlight_daemon::profiler::BootStage;
 use greenlight_kodo::state::KodoEngine;
 use greenlight_recorder::{FlightEmitter, FlightEvent};
@@ -111,15 +114,19 @@ impl FrameTelemetryState {
                 u8::from(demand_driven),
             );
         }
-        self.fps_tracker.record_frame_with_mode(
-            metrics.render_us,
-            telem.gpu_wait_us,
-            meta.frame_us,
-            metrics.kawase_ran,
-            actual_missed_vsync,
-            meta.scene.in_transition,
-            demand_driven,
-        );
+        self.fps_tracker.record_frame_sample(FrameMetricsSample {
+            render_us: metrics.render_us,
+            gpu_wait_us: telem.gpu_wait_us,
+            frame_us: meta.frame_us,
+            kawase_ran: metrics.kawase_ran,
+            missed_vsync: actual_missed_vsync,
+            in_transition: meta.scene.in_transition,
+            cadence: if demand_driven {
+                FrameCadence::DemandDriven
+            } else {
+                FrameCadence::Fixed60Hz
+            },
+        });
         if !self.guest_warmed_emitted && host.is_post_warm_ready() {
             self.guest_warmed_emitted = true;
             emit_guest_warmed_once(
@@ -378,15 +385,19 @@ impl SupervisorCtx {
         let Some(DisplayBackend::CpuDrm(ref mut cpu)) = self.backend else {
             return;
         };
+        let carplay_frame =
+            (in_live_carplay && cp_vid.shm_carplay_live).then_some(CpuCarPlayFrame {
+                buf: &self.scratch.proj_buf,
+                updated: cp_vid.proj_frame_updated,
+            });
+        let camera_frame = cam_vid
+            .cam_locked
+            .then_some(self.scratch.cam_buf.as_slice());
         let presented = cpu.present_frame(CpuPresentArgs {
             engine: &self.engine,
             rev_hw: self.motion.rev_hw,
-            now_live_cp: in_live_carplay,
-            shm_carplay_live: cp_vid.shm_carplay_live,
-            proj_frame_updated: cp_vid.proj_frame_updated,
-            proj_buf: &self.scratch.proj_buf,
-            cam_live: cam_vid.cam_locked,
-            cam_buf: &self.scratch.cam_buf,
+            carplay_frame,
+            camera_frame,
             frame_start,
         });
         if !presented {

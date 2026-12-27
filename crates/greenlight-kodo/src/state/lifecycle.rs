@@ -12,7 +12,7 @@ use super::warnings::{
 };
 use super::{
     ConfirmKind, InterlockBlockReason, KodoAction, KodoEngine, LifecycleOpKind, LifecycleOpState,
-    MaintenanceServiceId, Screen, SettingCategoryId, SettingRowId, SettingsZone,
+    MaintenanceServiceId, ModalOpenOutcome, Screen, SettingCategoryId, SettingRowId, SettingsZone,
     SystemLifecycleUiState, UsbKeyKind, UsbOsBundleUi, UsbUpdateMode, VehicleTab, VehicleZone,
 };
 
@@ -98,41 +98,28 @@ impl KodoEngine {
             None => {
                 // Auto-dismiss at 0 ms on USB removal (`present == false`).
                 self.usb_os_bundle_dismissed_fp = None;
-                if matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. })) {
-                    self.confirm = None;
-                }
-                if matches!(
-                    self.paused_confirm,
-                    Some(ConfirmKind::UsbOsBundlePrompt { .. })
-                ) {
-                    self.paused_confirm = None;
-                }
+                self.modals
+                    .dismiss_matching(|k| matches!(k, ConfirmKind::UsbOsBundlePrompt { .. }));
             }
             Some(bundle) => {
                 let swapped_bundle = prev.is_some_and(|p| p.fingerprint != bundle.fingerprint);
                 if swapped_bundle {
                     self.usb_os_bundle_dismissed_fp = None;
-                    if matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. })) {
-                        self.confirm = None;
-                    }
-                    if matches!(
-                        self.paused_confirm,
-                        Some(ConfirmKind::UsbOsBundlePrompt { .. })
-                    ) {
-                        self.paused_confirm = None;
-                    }
-                } else if matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. }))
-                    && prev != Some(bundle)
+                    self.modals
+                        .dismiss_matching(|k| matches!(k, ConfirmKind::UsbOsBundlePrompt { .. }));
+                } else if matches!(
+                    self.modals.active(),
+                    Some(ConfirmKind::UsbOsBundlePrompt { .. })
+                ) && prev != Some(bundle)
                 {
                     // Refresh live metadata (e.g. `can_install` flipped) safely with `Cancel` default.
                     self.open_confirm(ConfirmKind::UsbOsBundlePrompt { bundle });
                     return;
-                } else if matches!(
-                    self.paused_confirm,
-                    Some(ConfirmKind::UsbOsBundlePrompt { .. })
-                ) && prev != Some(bundle)
-                {
-                    self.paused_confirm = Some(ConfirmKind::UsbOsBundlePrompt { bundle });
+                } else if prev != Some(bundle) {
+                    self.modals.refresh_paused(
+                        |k| matches!(k, ConfirmKind::UsbOsBundlePrompt { .. }),
+                        ConfirmKind::UsbOsBundlePrompt { bundle },
+                    );
                 }
                 self.maybe_present_usb_os_bundle_prompt();
             }
@@ -146,28 +133,15 @@ impl KodoEngine {
         self.lifecycle.speed_kph_x10 = speed_kph_x10;
         self.vehicle_tel.speed_kph_x10 = speed_kph_x10;
         if speed_kph_x10 > 0 {
-            if matches!(
-                self.confirm,
-                Some(
+            self.modals.dismiss_matching(|k| {
+                matches!(
+                    k,
                     ConfirmKind::UsbOsBundlePrompt { .. }
                         | ConfirmKind::UsbKeyPrompt { .. }
                         | ConfirmKind::UsbUpdateConfirm { .. }
                         | ConfirmKind::MaintenanceReset { .. }
                 )
-            ) {
-                self.confirm = None;
-            }
-            if matches!(
-                self.paused_confirm,
-                Some(
-                    ConfirmKind::UsbOsBundlePrompt { .. }
-                        | ConfirmKind::UsbKeyPrompt { .. }
-                        | ConfirmKind::UsbUpdateConfirm { .. }
-                        | ConfirmKind::MaintenanceReset { .. }
-                )
-            ) {
-                self.paused_confirm = None;
-            }
+            });
         } else {
             self.maybe_present_usb_os_bundle_prompt();
         }
@@ -189,8 +163,8 @@ impl KodoEngine {
         }
         if self.hw_reverse_engaged
             || self.screen == Screen::Reverse
-            || !self.awake
-            || self.confirm.is_some()
+            || !self.sleep.is_awake()
+            || self.modals.is_open()
             || !matches!(self.lifecycle.op_state, LifecycleOpState::Idle)
             || self.effective_usb_bundle_interlock_block(false).is_some()
         {
@@ -382,16 +356,9 @@ impl KodoEngine {
         }
         self.lifecycle.live_usb_try = live_usb_try;
         self.rebuild_system_settings_rows_preserving_focus();
-        if live_usb_try && matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. })) {
-            self.confirm = None;
-        }
-        if live_usb_try
-            && matches!(
-                self.paused_confirm,
-                Some(ConfirmKind::UsbOsBundlePrompt { .. })
-            )
-        {
-            self.paused_confirm = None;
+        if live_usb_try {
+            self.modals
+                .dismiss_matching(|k| matches!(k, ConfirmKind::UsbOsBundlePrompt { .. }));
         }
         self.sync_frame_immediate();
     }
@@ -426,90 +393,52 @@ impl KodoEngine {
         }
 
         // Defense-in-depth: live-USB Try mode never keeps a USB OS bundle modal open.
-        if next.live_usb_try && matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. }))
-        {
-            self.confirm = None;
-        }
-        if next.live_usb_try
-            && matches!(
-                self.paused_confirm,
-                Some(ConfirmKind::UsbOsBundlePrompt { .. })
-            )
-        {
-            self.paused_confirm = None;
+        if next.live_usb_try {
+            self.modals
+                .dismiss_matching(|k| matches!(k, ConfirmKind::UsbOsBundlePrompt { .. }));
         }
 
         // Auto-dismiss passive USB Key prompt / USB Update confirm at 0 ms on unplug or motion!
         if !usb_now_present {
-            if matches!(
-                self.confirm,
-                Some(ConfirmKind::UsbKeyPrompt { .. } | ConfirmKind::UsbUpdateConfirm { .. })
-            ) {
-                self.confirm = None;
-            }
-            if matches!(
-                self.paused_confirm,
-                Some(ConfirmKind::UsbKeyPrompt { .. } | ConfirmKind::UsbUpdateConfirm { .. })
-            ) {
-                self.paused_confirm = None;
-            }
+            self.modals.dismiss_matching(|k| {
+                matches!(
+                    k,
+                    ConfirmKind::UsbKeyPrompt { .. } | ConfirmKind::UsbUpdateConfirm { .. }
+                )
+            });
         }
 
         // If vehicle starts moving or an interlock trips mid-confirm -> 0 ms abort!
         if next.is_moving_or_unparked() || next.interlock_block.is_some() {
-            if matches!(self.confirm, Some(ConfirmKind::MaintenanceReset { .. }))
-                && self.maintenance_action_disabled_badge().is_some()
-            {
-                self.confirm = None;
+            if self.maintenance_action_disabled_badge().is_some() {
+                self.modals
+                    .dismiss_matching(|k| matches!(k, ConfirmKind::MaintenanceReset { .. }));
             }
+            if self.effective_usb_bundle_interlock_block(false).is_some() {
+                self.modals
+                    .dismiss_matching(|k| matches!(k, ConfirmKind::UsbOsBundlePrompt { .. }));
+            }
+            let usb_update_block = self.effective_interlock_block(LifecycleOpKind::UsbUpdate);
+            let reboot_stock_block = self.effective_interlock_block(LifecycleOpKind::RebootToStock);
+            let moving_or_unparked = next.is_moving_or_unparked();
+            self.modals.dismiss_matching(|k| {
+                matches!(k, ConfirmKind::UsbKeyPrompt { kind: usb_kind, .. }
+                    if moving_or_unparked
+                        || (usb_kind == UsbKeyKind::Update && usb_update_block.is_some()))
+            });
             if matches!(
-                self.paused_confirm,
-                Some(ConfirmKind::MaintenanceReset { .. })
-            ) && self.maintenance_action_disabled_badge().is_some()
+                self.modals.active(),
+                Some(ConfirmKind::UsbUpdateConfirm { .. })
+            ) && let Some(reason) = usb_update_block
             {
-                self.paused_confirm = None;
-            }
-            if matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. }))
-                && self.effective_usb_bundle_interlock_block(false).is_some()
-            {
-                self.confirm = None;
-            }
-            if matches!(
-                self.paused_confirm,
-                Some(ConfirmKind::UsbOsBundlePrompt { .. })
-            ) && self.effective_usb_bundle_interlock_block(false).is_some()
-            {
-                self.paused_confirm = None;
-            }
-            if let Some(ConfirmKind::UsbKeyPrompt { kind: usb_kind, .. }) = self.confirm
-                && (next.is_moving_or_unparked()
-                    || (usb_kind == UsbKeyKind::Update
-                        && self
-                            .effective_interlock_block(LifecycleOpKind::UsbUpdate)
-                            .is_some()))
-            {
-                self.confirm = None;
-            }
-            if let Some(ConfirmKind::UsbKeyPrompt { kind: usb_kind, .. }) = self.paused_confirm
-                && (next.is_moving_or_unparked()
-                    || (usb_kind == UsbKeyKind::Update
-                        && self
-                            .effective_interlock_block(LifecycleOpKind::UsbUpdate)
-                            .is_some()))
-            {
-                self.paused_confirm = None;
-            }
-            if matches!(self.confirm, Some(ConfirmKind::UsbUpdateConfirm { .. }))
-                && let Some(reason) = self.effective_interlock_block(LifecycleOpKind::UsbUpdate)
-            {
-                self.confirm = None;
+                self.modals.clear_active();
                 if self.screen != Screen::Reverse {
                     self.set_status_notice_for(reason.notice_text(LifecycleOpKind::UsbUpdate), 3.0);
                 }
-            } else if self.confirm == Some(ConfirmKind::RebootToStock)
-                && let Some(reason) = self.effective_interlock_block(LifecycleOpKind::RebootToStock)
+            } else if self.modals.active() == Some(ConfirmKind::RebootToStock)
+                && let Some(reason) = reboot_stock_block
             {
-                self.confirm = None;
+                self.modals.clear_active();
                 if self.screen != Screen::Reverse {
                     self.set_status_notice_for(
                         reason.notice_text(LifecycleOpKind::RebootToStock),
@@ -517,30 +446,16 @@ impl KodoEngine {
                     );
                 }
             }
-            if (matches!(
-                self.paused_confirm,
-                Some(ConfirmKind::UsbUpdateConfirm { .. })
-            ) && self
-                .effective_interlock_block(LifecycleOpKind::UsbUpdate)
-                .is_some())
-                || (self.paused_confirm == Some(ConfirmKind::RebootToStock)
-                    && self
-                        .effective_interlock_block(LifecycleOpKind::RebootToStock)
-                        .is_some())
-            {
-                self.paused_confirm = None;
-            }
+            self.modals.dismiss_matching(|k| {
+                (matches!(k, ConfirmKind::UsbUpdateConfirm { .. }) && usb_update_block.is_some())
+                    || (k == ConfirmKind::RebootToStock && reboot_stock_block.is_some())
+            });
         }
 
         // Step-3 pure-obsidian op screen takes priority over non-SSP confirm overlays (both active
         // and any lower-priority confirm stashed behind a Critical warning).
         if !matches!(next.op_state, LifecycleOpState::Idle) {
-            if !matches!(self.confirm, Some(ConfirmKind::SspPasskey { .. })) {
-                self.confirm = None;
-            }
-            if !matches!(self.paused_confirm, Some(ConfirmKind::SspPasskey { .. })) {
-                self.paused_confirm = None;
-            }
+            self.modals.dismiss_on_lifecycle_op();
         }
         if matches!(next.op_state, LifecycleOpState::Idle) {
             self.sync_critical_warning_modal();
@@ -554,8 +469,8 @@ impl KodoEngine {
             && !next.is_moving_or_unparked()
             && !self.hw_reverse_engaged
             && matches!(self.screen, Screen::Home | Screen::Settings)
-            && self.awake
-            && self.confirm.is_none()
+            && self.sleep.is_awake()
+            && !self.modals.is_open()
             && matches!(next.op_state, LifecycleOpState::Idle)
             && let Some(usb) = next.usb_key
             && usb.inserted_after_boot
@@ -592,87 +507,57 @@ impl KodoEngine {
     }
 
     pub(crate) fn set_confirm_focus_idx(&mut self, idx: u8) {
-        let max_idx = self
-            .confirm
-            .map_or(1, ConfirmKind::action_count)
-            .saturating_sub(1);
-        let clamped = idx.min(max_idx);
-        self.confirm_focus_idx = clamped;
-        self.confirm_focus_right = clamped > 0;
+        self.modals.set_focus_idx(idx);
     }
 
     pub(crate) fn step_confirm_focus(&mut self, delta: i32) {
-        let max_idx = self
-            .confirm
-            .map_or(1, ConfirmKind::action_count)
-            .saturating_sub(1) as i32;
-        let next = (i32::from(self.confirm_focus_idx) + delta).clamp(0, max_idx) as u8;
-        self.set_confirm_focus_idx(next);
+        self.modals.step_focus(delta);
     }
 
     /// Open the Reusable Zero-Box Focus Confirmation Overlay (0 ms preempted by hardware Reverse!).
-    ///
-    /// Precedence contract:
-    /// - FMVSS 111 Reverse always preempts every modal at 0 ms.
-    /// - [`ConfirmKind::CriticalWarning`] supersedes non-critical overlays non-destructively by
-    ///   stashing any active lower-priority overlay in `paused_confirm` and restoring it once all
-    ///   queued Critical warnings are acknowledged via `OK`/`Back`.
-    /// - If a [`ConfirmKind::CriticalWarning`] is currently displayed, any incoming lower-priority
-    ///   overlay (such as `SspPasskey` or `UsbOsBundlePrompt`) is parked cleanly in `paused_confirm`
-    ///   rather than replacing the Critical safety alert.
     pub fn open_confirm(&mut self, kind: ConfirmKind) {
         if self.hw_reverse_engaged && !matches!(kind, ConfirmKind::SspPasskey { .. }) {
             return;
         }
-        if !matches!(kind, ConfirmKind::CriticalWarning { .. })
-            && matches!(self.confirm, Some(ConfirmKind::CriticalWarning { .. }))
-        {
-            self.replace_paused_confirm(Some(kind));
-            return;
-        }
-        if matches!(kind, ConfirmKind::CriticalWarning { .. }) {
-            if let Some(prev) = self.confirm
-                && !matches!(prev, ConfirmKind::CriticalWarning { .. })
-            {
-                self.replace_paused_confirm(Some(prev));
+        match self.modals.open(kind) {
+            ModalOpenOutcome::ParkedBehindCritical {
+                decline_superseded_ssp,
+            } => {
+                if decline_superseded_ssp {
+                    self.push_action(KodoAction::RespondSspConfirm { accepted: false });
+                }
             }
-        } else if matches!(kind, ConfirmKind::SspPasskey { .. }) {
-            // `supervisor.rs` / BlueZ holds a single active SSP address slot and already replaced
-            // it before calling `open_confirm(SspPasskey)`; clear any stashed earlier SSP passkey
-            // directly without emitting `RespondSspConfirm { accepted: false }`, which would
-            // silently reject the brand-new passkey!
-            self.paused_confirm = None;
-        } else {
-            // Opening any other non-critical confirm supersedes any stashed `paused_confirm`,
-            // cleanly declining any superseded SSP handshake.
-            self.replace_paused_confirm(None);
+            ModalOpenOutcome::Opened {
+                default_focus_idx,
+                decline_superseded_ssp,
+            } => {
+                if decline_superseded_ssp {
+                    self.push_action(KodoAction::RespondSspConfirm { accepted: false });
+                }
+                // Any blocking confirmation modal immediately yields the Boot Veil so the modal
+                // renders cleanly over the underlying plane.
+                self.cancel_boot_veil_immediate();
+                // Cancel any in-flight Home/Map finger drag cleanly so async modals never pin scroll springs.
+                self.home_dragging = false;
+                self.map_dragging = false;
+                self.drag = None;
+                self.springs
+                    .confirm_focus_y
+                    .snap(crate::layout::confirm_action_y(
+                        kind.action_count(),
+                        default_focus_idx,
+                    ));
+                self.springs
+                    .confirm_danger
+                    .snap(kind.beam_danger_target(default_focus_idx));
+                self.sync_frame_immediate();
+            }
         }
-        // Any blocking confirmation modal (Critical warning, USB OS bundle, SSP passkey, USB key)
-        // immediately yields the Boot Veil so the modal renders cleanly over the underlying plane.
-        self.cancel_boot_veil_immediate();
-        let default_idx = kind.default_focus_idx();
-        // Cancel any in-flight Home/Map finger drag cleanly so async modals never pin scroll springs.
-        self.home_dragging = false;
-        self.map_dragging = false;
-        self.drag = None;
-        self.confirm = Some(kind);
-        self.confirm_visual = Some(kind);
-        self.set_confirm_focus_idx(default_idx);
-        self.springs
-            .confirm_focus_y
-            .snap(crate::layout::confirm_action_y(
-                kind.action_count(),
-                default_idx,
-            ));
-        self.springs
-            .confirm_danger
-            .snap(kind.beam_danger_target(default_idx));
-        self.sync_frame_immediate();
     }
 
     /// Close any open confirmation overlay cleanly (emitting `RespondSspConfirm { accepted: false }` if SSP).
     pub fn cancel_confirm(&mut self) {
-        if let Some(kind) = self.confirm.take() {
+        if let Some((kind, _)) = self.modals.take_active() {
             match kind {
                 ConfirmKind::SspPasskey { .. } => {
                     self.push_action(KodoAction::RespondSspConfirm { accepted: false });
@@ -696,10 +581,9 @@ impl KodoEngine {
 
     #[allow(clippy::too_many_lines)]
     pub(crate) fn confirm_focused_overlay(&mut self) {
-        let Some(kind) = self.confirm.take() else {
+        let Some((kind, focus_idx)) = self.modals.take_active() else {
             return;
         };
-        let focus_idx = self.confirm_focus_idx;
         let accepted = focus_idx > 0;
         match kind {
             ConfirmKind::SspPasskey { .. } => {
@@ -914,8 +798,8 @@ impl KodoEngine {
         if matches!(self.nav_stack.top(), NavRoute::VehicleWarningDetail(_)) {
             let _ = self.nav_stack.pop();
         }
-        if matches!(self.confirm, Some(ConfirmKind::CriticalWarning { .. })) {
-            self.confirm = None;
+        if self.modals.is_critical_active() {
+            self.modals.clear_active();
             self.try_restore_paused_confirm();
         }
         self.sync_frame_immediate();
@@ -992,15 +876,15 @@ impl KodoEngine {
     pub(crate) fn sync_critical_warning_modal(&mut self) {
         let can_show = !self.hw_reverse_engaged
             && self.screen != Screen::Reverse
-            && self.awake
+            && self.sleep.is_awake()
             && !self.is_lifecycle_op_blocking_input();
 
-        if let Some(ConfirmKind::CriticalWarning { id }) = self.confirm {
+        if let Some(ConfirmKind::CriticalWarning { id }) = self.modals.active() {
             let still_unacked_active = (self.warnings_active_mask & id.bit()) != 0
                 && (self.critical_acked_mask & id.bit()) == 0;
             if !can_show {
                 // Suppressed by Reverse / sleep / lifecycle op without marking acknowledged.
-                self.confirm = None;
+                self.modals.clear_active();
                 return;
             }
             if !still_unacked_active {
@@ -1009,7 +893,7 @@ impl KodoEngine {
                 {
                     self.open_confirm(ConfirmKind::CriticalWarning { id: next_id });
                 } else {
-                    self.confirm = None;
+                    self.modals.clear_active();
                     self.try_restore_paused_confirm();
                 }
             }
@@ -1048,32 +932,29 @@ impl KodoEngine {
         {
             self.open_confirm(ConfirmKind::CriticalWarning { id: next_id });
         } else {
-            self.confirm = None;
+            self.modals.clear_active();
             self.try_restore_paused_confirm();
             self.sync_frame_immediate();
         }
     }
 
     pub(crate) fn replace_paused_confirm(&mut self, next: Option<ConfirmKind>) {
-        let prev = self.paused_confirm.replace_with_opt(next);
-        if let Some(ConfirmKind::SspPasskey { .. }) = prev {
+        if self.modals.replace_paused(next) {
             // Never leave an unresponded BlueZ SSP handshake dangling if superseded/dropped.
-            if !matches!(next, Some(ConfirmKind::SspPasskey { .. })) {
-                self.push_action(KodoAction::RespondSspConfirm { accepted: false });
-            }
+            self.push_action(KodoAction::RespondSspConfirm { accepted: false });
         }
     }
 
     fn try_restore_paused_confirm(&mut self) {
-        if self.confirm.is_some()
+        if self.modals.is_open()
             || self.hw_reverse_engaged
             || self.screen == Screen::Reverse
-            || !self.awake
+            || !self.sleep.is_awake()
             || self.is_lifecycle_op_blocking_input()
         {
             return;
         }
-        let Some(paused) = self.paused_confirm.take() else {
+        let Some(paused) = self.modals.take_paused() else {
             return;
         };
         let still_valid = match paused {
@@ -1238,16 +1119,5 @@ impl KodoEngine {
         self.warnings_detail_id = Some(next_id);
         self.nav_stack
             .replace_top(NavRoute::VehicleWarningDetail(next_id));
-    }
-}
-
-trait OptionReplaceExt<T> {
-    fn replace_with_opt(&mut self, next: Option<T>) -> Option<T>;
-}
-
-impl<T> OptionReplaceExt<T> for Option<T> {
-    #[inline]
-    fn replace_with_opt(&mut self, next: Option<T>) -> Option<T> {
-        core::mem::replace(self, next)
     }
 }

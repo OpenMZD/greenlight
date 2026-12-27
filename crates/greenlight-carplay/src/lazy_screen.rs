@@ -149,6 +149,24 @@ pub struct LazyTakeScreenMachine {
     phase: LazyTakeScreenPhase,
 }
 
+/// Exclusive runtime context passed to [`LazyTakeScreenMachine::tick`].
+///
+/// Replaces four overlapping booleans (`carplay_connected`, `on_native_away_screen`, `awake`,
+/// `reverse_active`) with explicit precedence so mutually exclusive states cannot drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LazyTakeScreenContext {
+    /// CarPlay session is not connected.
+    Disconnected,
+    /// FMVSS 111 hardware Reverse is engaged (always preempts immediately).
+    ReverseActive,
+    /// Display is asleep / in Door-Open Stealth Pre-Wake dark mode.
+    Sleeping,
+    /// Display is awake on CarPlay (or non-away screen such as Standby).
+    CarPlayActive,
+    /// Display is awake on an eligible native Greenlight screen away from CarPlay.
+    NativeAway,
+}
+
 impl LazyTakeScreenMachine {
     pub const fn new(cfg: LazyTakeScreenConfig) -> Self {
         Self {
@@ -298,23 +316,22 @@ impl LazyTakeScreenMachine {
     }
 
     /// Advance idle & post-IDR fail-safe timers on each 60 Hz supervisor tick.
-    #[allow(clippy::fn_params_excessive_bools)]
-    pub fn tick(
-        &mut self,
-        now_ms: u64,
-        carplay_connected: bool,
-        on_native_away_screen: bool,
-        awake: bool,
-        reverse_active: bool,
-    ) -> LazyTakeTickAction {
-        if !carplay_connected {
-            self.phase = LazyTakeScreenPhase::Hot;
-            return LazyTakeTickAction::None;
+    pub fn tick(&mut self, now_ms: u64, ctx: LazyTakeScreenContext) -> LazyTakeTickAction {
+        match ctx {
+            LazyTakeScreenContext::Disconnected => {
+                self.phase = LazyTakeScreenPhase::Hot;
+                return LazyTakeTickAction::None;
+            }
+            LazyTakeScreenContext::ReverseActive => {
+                self.on_reverse_engaged();
+                return LazyTakeTickAction::None;
+            }
+            LazyTakeScreenContext::Sleeping
+            | LazyTakeScreenContext::CarPlayActive
+            | LazyTakeScreenContext::NativeAway => {}
         }
-        if reverse_active {
-            self.on_reverse_engaged();
-            return LazyTakeTickAction::None;
-        }
+        let awake = !matches!(ctx, LazyTakeScreenContext::Sleeping);
+        let on_native_away_screen = matches!(ctx, LazyTakeScreenContext::NativeAway);
         match self.phase {
             LazyTakeScreenPhase::AwaitingPostIdrReveal {
                 started_ms,

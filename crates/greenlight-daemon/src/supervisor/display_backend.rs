@@ -183,12 +183,8 @@ impl DisplayBackend {
                 let _ = cpu.present_frame(CpuPresentArgs {
                     engine,
                     rev_hw: init_rev,
-                    now_live_cp: false,
-                    shm_carplay_live: false,
-                    proj_frame_updated: false,
-                    proj_buf: &[],
-                    cam_live: false,
-                    cam_buf: &[],
+                    carplay_frame: None,
+                    camera_frame: None,
                     frame_start: Instant::now(),
                 });
                 Self::CpuDrm(Box::new(cpu))

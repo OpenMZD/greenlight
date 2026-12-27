@@ -39,8 +39,8 @@ pub use ipc::{
 pub use ipc::{ContinuityUnixConn, ContinuityUnixServer};
 pub use lazy_screen::{
     DEFAULT_POST_IDR_REVEAL_TIMEOUT_MS, LAZY_TAKE_SCREEN_ENV_VAR, LazyReclaimAction,
-    LazyTakeScreenConfig, LazyTakeScreenMachine, LazyTakeScreenPhase, LazyTakeTickAction,
-    MAX_LAZY_TAKE_SCREEN_SECS, PostIdrFrameAction, parse_lazy_take_screen_secs,
+    LazyTakeScreenConfig, LazyTakeScreenContext, LazyTakeScreenMachine, LazyTakeScreenPhase,
+    LazyTakeTickAction, MAX_LAZY_TAKE_SCREEN_SECS, PostIdrFrameAction, parse_lazy_take_screen_secs,
 };
 pub use location::{
     BENCH_GPS_ENV_VAR, BenchLocationFeed, BenchLocationProfile, GnssFix, GnssFixQuality,

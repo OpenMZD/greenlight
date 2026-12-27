@@ -3,10 +3,10 @@
 use mzd_protocol::{EEM_VALID_PULSES, IgnitionState, MAINT_VALID_OIL_DTR_ACTIVE, VehicleGear};
 
 use super::{
-    AudioStream, BootVeilPhase, CARPLAY_UNBLUR_SECS, ConfirmKind, GeoCoord, HOME_STOP_CARPLAY,
-    KodoAction, KodoEngine, KodoInput, MAP_ZOOM_DEFAULT_DRIVING, MAP_ZOOM_DEFAULT_OVERVIEW,
-    MAP_ZOOM_MAX, MAP_ZOOM_MIN, MapOrientation, RECENT_DRIVES_MAX, ReverseExitPhase, Screen,
-    SettingsZone, StackStr, StandbyMode, VehicleTab, VolHudDisplaySnapshot, VolHudPhase,
+    AudioStream, ConfirmKind, GeoCoord, HOME_STOP_CARPLAY, KodoAction, KodoEngine, KodoInput,
+    MAP_ZOOM_DEFAULT_DRIVING, MAP_ZOOM_DEFAULT_OVERVIEW, MAP_ZOOM_MAX, MAP_ZOOM_MIN,
+    MapOrientation, RECENT_DRIVES_MAX, ReverseExitPhase, Screen, SettingsZone, StackStr,
+    StandbyMode, VehicleTab, VolHudDisplaySnapshot, VolHudPhase,
 };
 
 impl KodoEngine {
@@ -15,7 +15,7 @@ impl KodoEngine {
     pub fn handle_input(&mut self, input: KodoInput, now_s: f64) {
         // Never swallow early driver interaction or First-IDR CarPlay attach while Frame-0 cold
         // reveal is armed: begin the ~300 ms First Breath reveal immediately (#43).
-        if self.cold_boot_reveal_armed
+        if self.sleep.is_cold_boot_reveal_armed()
             && matches!(
                 input,
                 KodoInput::CommanderRotate(_)
@@ -112,17 +112,15 @@ impl KodoEngine {
                         d.connecting = false;
                     }
                     self.rebuild_carplay_settings_rows();
-                    if self.boot_veil_phase == BootVeilPhase::Active {
-                        self.dismiss_boot_veil_to_home(false);
+                    if self.boot_veil.is_active() {
+                        self.dismiss_boot_veil_to_home(false, false);
                     }
-                    if self.pairing_horizon_open {
+                    if self.horizon.is_pairing_open() {
                         // Fail loudly: never strand the driver on a blank Pairing Horizon still
                         // instructing "On phone: Settings › Bluetooth" with zero CTA and zero error!
                         // Exit Pairing Horizon to Home Stop 0 so the amber "CarPlay Unavailable" +
                         // exact fault banner displays immediately (never interrupting FMVSS 111 Reverse).
-                        self.pairing_active = false;
-                        self.pairing_remaining_s = 0.0;
-                        self.pairing_expired = false;
+                        self.pairing.clear_silently();
                         self.home_idx = HOME_STOP_CARPLAY;
                         self.close_device_horizon(false);
                         if self.screen != Screen::Reverse && !self.hw_reverse_engaged {
@@ -144,12 +142,12 @@ impl KodoEngine {
                 });
             }
             KodoInput::SspConfirmCleared => {
-                if matches!(self.confirm, Some(ConfirmKind::SspPasskey { .. })) {
-                    self.confirm = None;
+                let had_active_ssp =
+                    matches!(self.modals.active(), Some(ConfirmKind::SspPasskey { .. }));
+                self.modals
+                    .dismiss_matching(|k| matches!(k, ConfirmKind::SspPasskey { .. }));
+                if had_active_ssp {
                     self.sync_critical_warning_modal();
-                }
-                if matches!(self.paused_confirm, Some(ConfirmKind::SspPasskey { .. })) {
-                    self.paused_confirm = None;
                 }
             }
             KodoInput::WakeSleep { awake } => self.set_awake(awake),
@@ -358,11 +356,11 @@ impl KodoEngine {
                     if self.pending_carplay_foreground {
                         self.pending_carplay_foreground = false;
                         if self.carplay_live
-                            && self.awake
+                            && self.sleep.is_awake()
                             && self.screen != Screen::Reverse
                             && !self.hw_reverse_engaged
-                            && !self.pairing_active
-                            && self.confirm.is_none()
+                            && !self.pairing.is_active()
+                            && !self.modals.is_open()
                             && !self.is_lifecycle_op_blocking_input()
                         {
                             self.stop_pairing_if_active();
@@ -372,17 +370,14 @@ impl KodoEngine {
                     } else if self.screen == Screen::CarPlay
                         && self.reverse_exit_phase == ReverseExitPhase::Idle
                     {
-                        self.cp_unblur_elapsed_s = 0.0;
+                        self.cp_transition.reset_unblur_for_video_ready();
                     } else if self.reverse_exit_phase == ReverseExitPhase::HoldingCarPlay {
                         self.reverse_exit_phase = ReverseExitPhase::UnblurringCarPlay;
                         self.reverse_exit_elapsed_s = 0.0;
                         self.springs.rev_w.snap(0.0);
                     }
                 } else if !ready && self.screen == Screen::CarPlay {
-                    // Keep blur ready if video drops before unblur completes.
-                    if self.cp_unblur_elapsed_s < CARPLAY_UNBLUR_SECS {
-                        self.cp_unblur_elapsed_s = 0.0;
-                    }
+                    self.cp_transition.reset_unblur_if_incomplete();
                 }
             }
             KodoInput::RightEdgeLuma(luma) => {
@@ -500,28 +495,15 @@ impl KodoEngine {
                     );
                 if self.is_vehicle_unparked_for_interlock() {
                     self.vehicle_maint_adjusting = false;
-                    if matches!(
-                        self.confirm,
-                        Some(
+                    self.modals.dismiss_matching(|k| {
+                        matches!(
+                            k,
                             ConfirmKind::UsbOsBundlePrompt { .. }
                                 | ConfirmKind::UsbKeyPrompt { .. }
                                 | ConfirmKind::UsbUpdateConfirm { .. }
                                 | ConfirmKind::MaintenanceReset { .. }
                         )
-                    ) {
-                        self.confirm = None;
-                    }
-                    if matches!(
-                        self.paused_confirm,
-                        Some(
-                            ConfirmKind::UsbOsBundlePrompt { .. }
-                                | ConfirmKind::UsbKeyPrompt { .. }
-                                | ConfirmKind::UsbUpdateConfirm { .. }
-                                | ConfirmKind::MaintenanceReset { .. }
-                        )
-                    ) {
-                        self.paused_confirm = None;
-                    }
+                    });
                     // If driver was mid-Adjust on a parked-only Vehicle setting and shifted into
                     // Drive or rolled forward, exit Adjust cleanly!
                     if self.screen == Screen::Settings
@@ -539,15 +521,8 @@ impl KodoEngine {
                 self.vehicle_tel.ignition = ignition;
                 if ignition != IgnitionState::Run {
                     self.vehicle_maint_adjusting = false;
-                    if matches!(self.confirm, Some(ConfirmKind::MaintenanceReset { .. })) {
-                        self.confirm = None;
-                    }
-                    if matches!(
-                        self.paused_confirm,
-                        Some(ConfirmKind::MaintenanceReset { .. })
-                    ) {
-                        self.paused_confirm = None;
-                    }
+                    self.modals
+                        .dismiss_matching(|k| matches!(k, ConfirmKind::MaintenanceReset { .. }));
                 }
                 if ignition == IgnitionState::Run {
                     self.ignition_run_observed = true;

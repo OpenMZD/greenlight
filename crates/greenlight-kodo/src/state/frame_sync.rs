@@ -6,11 +6,10 @@ use super::data::{HOME_ITEMS, compute_map_scale_bar};
 use super::glyph::morph_glyph_into;
 use super::pose::ComputedPoses;
 use super::{
-    BOOT_VEIL_EXIT_SCALE_END, BOOT_VEIL_EXIT_SECS, BootVeilPhase, CARPLAY_ENTER_DISSOLVE_END,
-    CARPLAY_UNBLUR_SECS, KodoEngine, LifecycleOpState, MAP_ZOOM_MAX, MAP_ZOOM_MIN, MapFrameState,
-    MapOrientation, REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS,
-    REVERSE_WARMUP_TIMEOUT_SECS, ReverseExitPhase, Screen, ease_out_cubic, ease_out_cubic_01,
-    reverse_fade_ease_out, smoothstep,
+    CARPLAY_ENTER_DISSOLVE_END, KodoEngine, LifecycleOpState, MAP_ZOOM_MAX, MAP_ZOOM_MIN,
+    MapFrameState, MapOrientation, REVERSE_EXIT_CARPLAY_UNBLUR_SECS,
+    REVERSE_EXIT_NATIVE_DISSOLVE_SECS, REVERSE_WARMUP_TIMEOUT_SECS, ReverseExitPhase, Screen,
+    ease_out_cubic, ease_out_cubic_01, reverse_fade_ease_out, smoothstep,
 };
 
 impl KodoEngine {
@@ -28,7 +27,7 @@ impl KodoEngine {
             && self.camera_warming_up
             && self.reverse_warmup_elapsed_s <= REVERSE_WARMUP_TIMEOUT_SECS;
         let holding_home_for_cp_idr = base_screen == Screen::CarPlay
-            && self.cp_enter_from == Some(Screen::Home)
+            && self.cp_transition.enter_from() == Some(Screen::Home)
             && !self.carplay_video_ready;
         self.springs.cp_bg_vis.target = if (base_screen == Screen::Home || holding_home_for_cp_idr)
             && self.carplay_live
@@ -69,11 +68,12 @@ impl KodoEngine {
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub(super) fn sync_frame_immediate(&mut self) {
         let is_rev = self.screen == Screen::Reverse || self.hw_reverse_engaged;
-        self.frame.awake = self.awake;
+        let awake = self.sleep.is_awake();
+        self.frame.awake = awake;
         self.frame.wake = self.springs.wake.v;
         let wake_u = self.springs.wake.v.clamp(0.0, 1.0);
         self.frame.wake_reveal_u = wake_u;
-        self.frame.wake_text = if self.awake {
+        self.frame.wake_text = if awake {
             ease_out_cubic_01((wake_u - 0.46) / 0.54)
         } else {
             ((self.springs.wake.v - 0.48) / 0.50).clamp(0.0, 1.0)
@@ -116,11 +116,7 @@ impl KodoEngine {
         self.frame.cp_unblur = if self.screen == Screen::CarPlay
             && self.reverse_exit_phase == ReverseExitPhase::Idle
         {
-            if self.carplay_video_ready {
-                ease_out_cubic(self.cp_unblur_elapsed_s, CARPLAY_UNBLUR_SECS)
-            } else {
-                0.0
-            }
+            self.cp_transition.unblur_progress(self.carplay_video_ready)
         } else if is_rev && warmup_active && self.prev_screen == Screen::CarPlay {
             if self.carplay_video_ready { 1.0 } else { 0.0 }
         } else {
@@ -129,7 +125,7 @@ impl KodoEngine {
         let active_cp_enter_from = if self.screen == Screen::CarPlay
             && self.reverse_exit_phase == ReverseExitPhase::Idle
         {
-            self.cp_enter_from
+            self.cp_transition.enter_from()
         } else {
             None
         };
@@ -138,31 +134,21 @@ impl KodoEngine {
             && self.screen != Screen::Reverse
             && self.reverse_exit_phase == ReverseExitPhase::Idle
         {
-            self.cp_exit_to
+            self.cp_transition.exit_to()
         } else {
             None
         };
         self.frame.cp_enter_start_bg_vis = if active_cp_enter_from.is_some() {
-            self.cp_enter_start_bg_vis
+            self.cp_transition.start_bg_vis()
         } else {
             0.0
         };
-        let (veil_a, veil_sc) = match self.boot_veil_phase {
-            BootVeilPhase::Inactive => (0.0, 1.0),
-            BootVeilPhase::Active => (1.0, 1.0),
-            BootVeilPhase::ExitingToCarPlay | BootVeilPhase::ExitingToHome => {
-                let p = ease_out_cubic(self.boot_veil_exit_elapsed_s, BOOT_VEIL_EXIT_SECS);
-                (
-                    (1.0 - p).clamp(0.0, 1.0),
-                    1.0 - (1.0 - BOOT_VEIL_EXIT_SCALE_END) * p,
-                )
-            }
-        };
-        self.frame.boot_veil_phase = self.boot_veil_phase;
-        self.frame.boot_veil_elapsed_s = self.boot_veil_elapsed_s;
+        let (veil_a, veil_sc) = self.boot_veil.alpha_and_scale();
+        self.frame.boot_veil_phase = self.boot_veil.phase();
+        self.frame.boot_veil_elapsed_s = self.boot_veil.elapsed_s();
         self.frame.boot_veil_alpha = veil_a;
         self.frame.boot_veil_scale = veil_sc;
-        self.frame.cp_enter_from_boot_veil = self.cp_enter_from_boot_veil
+        self.frame.cp_enter_from_boot_veil = self.cp_transition.from_boot_veil()
             && self.screen == Screen::CarPlay
             && self.reverse_exit_phase == ReverseExitPhase::Idle;
         self.frame.cp_enter_plane_alpha =
@@ -200,16 +186,16 @@ impl KodoEngine {
         self.frame.standby_mode = self.standby_mode;
         self.frame.standby_row_idx = self.standby_row_idx;
         self.frame.standby_row_y = self.springs.standby_row_y.v;
-        self.frame.pairing_active = self.pairing_active;
-        self.frame.pairing_remaining_s = self.pairing_remaining_s;
-        self.frame.pairing_expired = self.pairing_expired;
+        self.frame.pairing_active = self.pairing.is_active();
+        self.frame.pairing_remaining_s = self.pairing.remaining_s();
+        self.frame.pairing_expired = self.pairing.is_expired();
         self.frame.bt_adapter_name = self.bt_adapter_name;
 
         // Zero-CRUD Spatial Device Horizon, Boot Auto-Launch Latch & Settings inline phone expansion
         // (unconditionally suppressed at 0 ms during FMVSS 111 Reverse!)
         self.frame.boot_auto_launch_armed = self.boot_auto_launch_armed;
-        self.frame.device_horizon_open = !is_rev && self.device_horizon_open;
-        self.frame.pairing_horizon_open = !is_rev && self.pairing_horizon_open;
+        self.frame.device_horizon_open = !is_rev && self.horizon.is_device_horizon_open();
+        self.frame.pairing_horizon_open = !is_rev && self.horizon.is_pairing_open();
         self.frame.dive_s = if is_rev { 0.0 } else { self.springs.dive_s.v };
         self.frame.dev_idx = self.dev_idx;
         self.frame.dev_pos_s = self.springs.dev_pos_s.v;
@@ -235,7 +221,7 @@ impl KodoEngine {
 
         // FMVSS 111: Confirmation overlay, first-boot USB notice & Step-3 op overlay are
         // unconditionally suppressed at 0 ms during Reverse!
-        self.frame.confirm_active = if is_rev { None } else { self.confirm };
+        self.frame.confirm_active = if is_rev { None } else { self.modals.active() };
         self.frame.confirm_w = if is_rev {
             0.0
         } else {
@@ -244,14 +230,10 @@ impl KodoEngine {
         self.frame.confirm_visual = if is_rev {
             None
         } else {
-            self.confirm.or(if self.springs.confirm_w.v > 0.005 {
-                self.confirm_visual
-            } else {
-                None
-            })
+            self.modals.effective_visual(self.springs.confirm_w.v)
         };
-        self.frame.confirm_focus_right = self.confirm_focus_right;
-        self.frame.confirm_focus_idx = self.confirm_focus_idx;
+        self.frame.confirm_focus_right = self.modals.focus_right();
+        self.frame.confirm_focus_idx = self.modals.focus_idx();
         self.frame.confirm_focus_y = self.springs.confirm_focus_y.v;
         self.frame.confirm_focus_vel = self.springs.confirm_focus_y.vel;
         self.frame.confirm_danger = self.springs.confirm_danger.v.clamp(0.0, 1.0);

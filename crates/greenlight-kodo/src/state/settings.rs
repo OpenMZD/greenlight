@@ -1151,7 +1151,7 @@ impl KodoEngine {
         };
         match base {
             Screen::Home => {
-                if self.pairing_horizon_open {
+                if self.horizon.is_pairing_open() {
                     TonePalette {
                         col_a: [0.22, 0.52, 0.76],
                         col_b: [0.10, 0.24, 0.42],
@@ -1169,7 +1169,7 @@ impl KodoEngine {
                 }
             }
             Screen::CarPlayStandby => {
-                if self.standby_mode == StandbyMode::Pairing && self.pairing_active {
+                if self.standby_mode == StandbyMode::Pairing && self.pairing.is_active() {
                     TonePalette {
                         col_a: HOME_ITEMS[0].col_a,
                         col_b: HOME_ITEMS[0].col_b,

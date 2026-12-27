@@ -6,8 +6,11 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+pub mod reconnect;
 #[cfg(unix)]
 pub mod unix_ipc;
+
+pub use reconnect::{CarPlayReconnectPolicy, PairingCoexState, PairingHandoffState};
 
 use crate::clock_sync::{PhoneTimeObservation, PhoneTimeUpdate};
 use greenlight_carplay::modes::ResourceTransfer;
@@ -16,12 +19,12 @@ use greenlight_carplay::{
     CallTimerTracker, CarPlayHidAction, CarPlayManeuverType, CarPlayRouteGuidance,
     CarPlayRouteState, CarPlayUiUrl, CommanderHomeMapping, ContinuityCommand, ContinuityEvent,
     Entity, FavoritesMapping, GnssFix, GnssFixQuality as CarPlayGnssFixQuality,
-    LAZY_TAKE_SCREEN_ENV_VAR, LazyReclaimAction, LazyTakeScreenConfig, LazyTakeScreenMachine,
-    LazyTakeTickAction, MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB, ModeArbitrator, ModeChangeRequest,
-    ModeEffect, ModeTransferType, NativeDestination, NightModeOverride, NightModeSync,
-    NmeaSentenceMask, OemIconSet, PostIdrFrameAction, ResourceConstraint, ResourceKind,
-    RouteAction, encode_gpgga, encode_gphdt, encode_gprmc, encode_gpvtg, encode_nmea_bundle,
-    parse_lazy_take_screen_secs, verify_nmea_sentence,
+    LAZY_TAKE_SCREEN_ENV_VAR, LazyReclaimAction, LazyTakeScreenConfig, LazyTakeScreenContext,
+    LazyTakeScreenMachine, LazyTakeTickAction, MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB, ModeArbitrator,
+    ModeChangeRequest, ModeEffect, ModeTransferType, NativeDestination, NightModeOverride,
+    NightModeSync, NmeaSentenceMask, OemIconSet, PostIdrFrameAction, ResourceConstraint,
+    ResourceKind, RouteAction, encode_gpgga, encode_gphdt, encode_gprmc, encode_gpvtg,
+    encode_nmea_bundle, parse_lazy_take_screen_secs, verify_nmea_sentence,
 };
 use greenlight_kodo::state::{
     AudioSource, HOME_STOP_CARPLAY, HardKey, KodoEngine, KodoInput, LifecycleOpState, Screen,
@@ -590,22 +593,6 @@ impl CarPlayFocus {
     }
 }
 
-/// Bounded post-bond Bluetooth -> Wi-Fi CarPlay handoff shield (`Wave 10` multi-phone fix).
-///
-/// Immediately after bare BlueZ `Bonded=true`, iOS + BlueZ still need WL1285Q BT airtime
-/// (`bt_coex_state = 1`) for post-SSP SDP (`search_cb`) and iAP2 RFCOMM ch 19 before Wi-Fi
-/// credentials are sent. Holding off premature `SetRadioCoex { wifi_priority: true }` prevents
-/// `ETIMEDOUT 110` on the newly paired phone even if another already-paired phone advertises mDNS.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PairingHandoffState {
-    target_bt_mac: Option<String>,
-    started_at_ms: u64,
-    bt_coex_guard_until_ms: u64,
-    expires_at_ms: u64,
-    deferred_wifi_priority: bool,
-    target_bt_seen_connected: bool,
-}
-
 /// Target binding for an explicit user connect (`ConnectPairedDevice` or newly bonded phone) so
 /// a previously disconnected / other phone reconnecting over mDNS cannot hijack foreground focus.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -640,13 +627,8 @@ pub struct GuestSubsystems {
     /// `SetNavGain`, `SetNavSplit`, `SetOemIcons`) on the active `/run/cprxd/control.sock`
     /// connection so the follow-up `ContinuityEvent::Hello` 1 ms later does not duplicate them.
     continuity_boot_synced: bool,
-    bt_pairing_active: bool,
-    /// True when `cprxd` emitted `RadioPriority { wifi_priority: true }` while `bt_pairing_active`
-    /// was latched. Kept suppressed during pairing (`PAIR_COEX_1`) and flushed to `mzdd` when an
-    /// explicit cancel / timeout exits pairing mode without a new bond.
-    deferred_wifi_priority_during_pairing: bool,
-    /// Post-bond BT SDP / iAP2 handoff shield armed by `on_new_phone_paired()`.
-    pairing_handoff: Option<PairingHandoffState>,
+    /// Exclusive WL1285Q Bluetooth pairing window & post-bond radio coexistence state machine.
+    pairing_coex: PairingCoexState,
     /// Targeted explicit connect binding armed by `on_new_phone_paired()` / `on_connect_carplay_session()`.
     explicit_connect_target: Option<ExplicitConnectTarget>,
     /// Single-source-of-truth CarPlay screen focus state (`#33 #2`).
@@ -704,13 +686,9 @@ pub struct GuestSubsystems {
     /// Last `ready` value sent via `ContinuityCommand::SetAudioOutputReady` on the active
     /// `/run/cprxd/control.sock` connection (`None` until synced on this connection).
     last_sent_audio_output_ready: Option<bool>,
-    /// True after explicit user disconnect/forget/clear/cancel intent so a subsequent cancelled
-    /// shutdown quiesce does not override the user's explicit disconnect.
-    user_disconnected_carplay: bool,
-    /// True after `HalEvent::ShutdownRequested` transmitted `DisconnectSession` to `cprxd`
-    /// (without prior explicit user disconnect); next ACC-ON wake emits
-    /// `ConnectSession { bt_mac: None }` to clear `cprxd`'s `user_disconnected` latch.
-    shutdown_disconnected_carplay: bool,
+    /// Exclusive CarPlay reconnection policy (automatic, explicit user disconnect, cancelled
+    /// shutdown quiesce recovery, or active Bluetooth pairing window).
+    reconnect_policy: CarPlayReconnectPolicy,
     /// Configurable lazy `Take Screen` idle timeout & post-IDR reveal state machine (`#61`).
     lazy_take: LazyTakeScreenMachine,
     /// Monotonic counter of decoded CarPlay video frames observed by the compositor, used to
@@ -759,9 +737,7 @@ impl GuestSubsystems {
             continuity_session_active: false,
             continuity_hid_peer: false,
             continuity_boot_synced: false,
-            bt_pairing_active: false,
-            deferred_wifi_priority_during_pairing: false,
-            pairing_handoff: None,
+            pairing_coex: PairingCoexState::Idle,
             explicit_connect_target: None,
             carplay_focus: CarPlayFocus::default(),
             pending_carplay_foreground_since_ms: None,
@@ -788,8 +764,7 @@ impl GuestSubsystems {
             last_sent_nav_split: None,
             audio_output_ready: true,
             last_sent_audio_output_ready: None,
-            user_disconnected_carplay: false,
-            shutdown_disconnected_carplay: false,
+            reconnect_policy: CarPlayReconnectPolicy::Auto,
             lazy_take: LazyTakeScreenMachine::new(lazy_take_cfg),
             latest_video_frame_gen: 0,
             last_hud_nav_sent: None,
@@ -866,11 +841,19 @@ impl GuestSubsystems {
     }
 
     pub const fn is_bt_pairing_active(&self) -> bool {
-        self.bt_pairing_active
+        self.pairing_coex.is_pairing_window()
     }
 
-    pub fn is_pairing_handoff_active(&self) -> bool {
-        self.pairing_handoff.is_some()
+    pub const fn is_pairing_handoff_active(&self) -> bool {
+        self.pairing_coex.is_handoff_active()
+    }
+
+    pub const fn reconnect_policy(&self) -> CarPlayReconnectPolicy {
+        self.reconnect_policy
+    }
+
+    pub fn pairing_coex_state(&self) -> &PairingCoexState {
+        &self.pairing_coex
     }
 
     pub const fn is_pending_carplay_foreground(&self) -> bool {
@@ -994,10 +977,7 @@ impl GuestSubsystems {
         target_bt_connected: bool,
         now_ms: u64,
     ) {
-        self.bt_pairing_active = false;
-        self.user_disconnected_carplay = false;
-        self.shutdown_disconnected_carplay = false;
-        self.deferred_wifi_priority_during_pairing = false;
+        self.reconnect_policy.on_explicit_connect_or_pair();
         if !self.continuity_hid_peer {
             self.suppress_stale_video_until_session = false;
         }
@@ -1006,14 +986,8 @@ impl GuestSubsystems {
             wifi_priority: false,
         });
         let prev_device = self.last_carplay_device.clone();
-        self.pairing_handoff = Some(PairingHandoffState {
-            target_bt_mac: bt_mac.clone(),
-            started_at_ms: now_ms,
-            bt_coex_guard_until_ms: now_ms.saturating_add(PAIRING_HANDOFF_COEX_GUARD_MS),
-            expires_at_ms: now_ms.saturating_add(PAIRING_HANDOFF_TIMEOUT_MS),
-            deferred_wifi_priority: false,
-            target_bt_seen_connected: target_bt_connected,
-        });
+        self.pairing_coex
+            .begin_post_bond_handoff(bt_mac.clone(), target_bt_connected, now_ms);
         self.arm_explicit_connect_target(bt_mac.clone(), device_name, prev_device, now_ms);
         self.push_continuity(ContinuityCommand::ConnectSession { bt_mac });
     }
@@ -1022,23 +996,7 @@ impl GuestSubsystems {
     /// ACL detach after iAP2 `WifiCredentialsSent` + `LMP_DETACH` (`>= 500 ms` post-bond) releases
     /// the BT coex guard early and flushes any deferred `SetRadioCoex { wifi_priority: true }`.
     pub fn on_bt_devices_observed(&mut self, devices: &[BluetoothDevice], now_ms: u64) {
-        let mut flush_coex = false;
-        if let Some(ref mut handoff) = self.pairing_handoff
-            && let Some(ref target_mac) = handoff.target_bt_mac
-        {
-            let target_connected = devices
-                .iter()
-                .any(|d| d.address.eq_ignore_ascii_case(target_mac) && d.connected);
-            if target_connected {
-                handoff.target_bt_seen_connected = true;
-            } else if handoff.target_bt_seen_connected
-                && now_ms.saturating_sub(handoff.started_at_ms) >= PAIRING_HANDOFF_EARLY_DROP_MIN_MS
-            {
-                handoff.bt_coex_guard_until_ms = now_ms;
-                flush_coex = std::mem::take(&mut handoff.deferred_wifi_priority);
-            }
-        }
-        if flush_coex {
+        if self.pairing_coex.on_bt_devices_observed(devices, now_ms) {
             self.push_hal(HalCommand::SetRadioCoex {
                 wifi_priority: true,
             });
@@ -1064,9 +1022,8 @@ impl GuestSubsystems {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
-        self.pairing_handoff = None;
-        self.user_disconnected_carplay = false;
-        self.shutdown_disconnected_carplay = false;
+        self.pairing_coex.clear_handoff();
+        self.reconnect_policy.on_explicit_connect_or_pair();
         let prev_device = self.last_carplay_device.clone();
         if force_local_teardown || self.modes.carplay_connected() {
             self.push_continuity(ContinuityCommand::DisconnectSession {
@@ -1097,7 +1054,7 @@ impl GuestSubsystems {
         bt_mac: Option<String>,
         carplay_live: bool,
     ) {
-        self.pairing_handoff = None;
+        self.pairing_coex.clear_handoff();
         self.explicit_connect_target = None;
         if carplay_live || self.modes.carplay_connected() {
             if let CarPlayFocus::Backgrounded {
@@ -1109,8 +1066,7 @@ impl GuestSubsystems {
             return;
         }
         self.on_cancel_carplay_connect();
-        self.user_disconnected_carplay = true;
-        self.shutdown_disconnected_carplay = false;
+        self.reconnect_policy.on_user_forget_or_cancel();
         self.push_continuity(ContinuityCommand::DisconnectSession {
             clear_bt_last: false,
             bt_mac,
@@ -1125,7 +1081,7 @@ impl GuestSubsystems {
 
     /// Disarm pending explicit connect launch if the user cancels connecting.
     pub fn on_cancel_carplay_connect(&mut self) {
-        self.pairing_handoff = None;
+        self.pairing_coex.clear_handoff();
         self.explicit_connect_target = None;
         match &mut self.carplay_focus {
             CarPlayFocus::Disconnected {
@@ -1255,20 +1211,18 @@ impl GuestSubsystems {
     /// or active pairing mode, arms cancelled-quiesce recovery so a subsequent ACC-ON wake clears
     /// `cprxd`'s `user_disconnected` latch.
     pub fn on_shutdown_carplay_disconnect_sent(&mut self, sent_disconnect: bool) {
-        if sent_disconnect && !self.user_disconnected_carplay && !self.bt_pairing_active {
-            self.shutdown_disconnected_carplay = true;
-        }
+        self.reconnect_policy
+            .on_shutdown_disconnect_sent(sent_disconnect);
     }
 
     /// If a prior `HalEvent::ShutdownRequested` transmitted `DisconnectSession` and ACC has now
     /// returned ON (cancelled quiesce), emit `ConnectSession { bt_mac: None }` once so `cprxd`
     /// clears its `user_disconnected` latch and resumes automatic CarPlay reconnection.
     pub fn maybe_recover_carplay_after_cancelled_quiesce(&mut self, pairing_active: bool) -> bool {
-        if !self.shutdown_disconnected_carplay {
-            return false;
-        }
-        self.shutdown_disconnected_carplay = false;
-        if self.user_disconnected_carplay || self.bt_pairing_active || pairing_active {
+        if !self
+            .reconnect_policy
+            .take_cancelled_quiesce_recovery(pairing_active)
+        {
             return false;
         }
         gl_log!("CARPLAY_CANCELLED_QUIESCE_RECOVER: sending ConnectSession(bt_mac=None)");
@@ -1631,7 +1585,7 @@ impl GuestSubsystems {
         engine: &mut KodoEngine,
         now_s: f64,
     ) -> bool {
-        if self.bt_pairing_active && video_live {
+        if self.is_bt_pairing_active() && video_live {
             return false;
         }
         if self.suppress_stale_video_until_session {
@@ -1687,18 +1641,15 @@ impl GuestSubsystems {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
-        self.pairing_handoff = None;
+        self.pairing_coex.clear_handoff();
         self.explicit_connect_target = None;
         self.pending_carplay_foreground_since_ms = None;
-        self.shutdown_disconnected_carplay = false;
-        if !self.bt_pairing_active {
-            self.user_disconnected_carplay = true;
-        }
+        self.reconnect_policy.on_user_disconnect_session();
         engine.clear_pending_carplay_foreground();
         // Mark backgrounded when explicitly disconnecting a live/prior session (or any direct
         // non-pairing disconnect), while leaving first-time pairing on a fresh boot armed.
         let mark_bg =
-            force_local_teardown || self.modes.carplay_connected() || !self.bt_pairing_active;
+            force_local_teardown || self.modes.carplay_connected() || !self.is_bt_pairing_active();
         self.mark_backgrounded_after_disconnect_intent(!mark_bg);
         if mark_bg {
             engine.disarm_boot_auto_launch();
@@ -1714,19 +1665,18 @@ impl GuestSubsystems {
 
     /// Notify `cprxd` when the Bluetooth pairing window opens or closes (`IPC_V1.md` §3.3).
     pub fn on_set_pairing_mode(&mut self, active: bool) {
-        self.bt_pairing_active = active;
-        self.pairing_handoff = None;
         self.explicit_connect_target = None;
         if active {
-            self.shutdown_disconnected_carplay = false;
+            self.pairing_coex.enter_pairing_window();
+            self.reconnect_policy.enter_pairing_window();
             self.pending_carplay_foreground_since_ms = None;
-            self.deferred_wifi_priority_during_pairing = false;
             self.suppress_stale_video_until_session = true;
         } else {
+            self.reconnect_policy.exit_pairing_window();
             if !self.continuity_hid_peer {
                 self.suppress_stale_video_until_session = false;
             }
-            if std::mem::take(&mut self.deferred_wifi_priority_during_pairing) {
+            if self.pairing_coex.exit_pairing_window() {
                 self.push_hal(HalCommand::SetRadioCoex {
                     wifi_priority: true,
                 });
@@ -1745,11 +1695,10 @@ impl GuestSubsystems {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
-        self.pairing_handoff = None;
+        self.pairing_coex.clear_handoff();
         self.explicit_connect_target = None;
         self.pending_carplay_foreground_since_ms = None;
-        self.user_disconnected_carplay = true;
-        self.shutdown_disconnected_carplay = false;
+        self.reconnect_policy.on_user_forget_or_cancel();
         engine.clear_pending_carplay_foreground();
         self.mark_backgrounded_after_disconnect_intent(false);
         engine.disarm_boot_auto_launch();
@@ -1770,11 +1719,10 @@ impl GuestSubsystems {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
-        self.pairing_handoff = None;
+        self.pairing_coex.clear_handoff();
         self.explicit_connect_target = None;
         self.pending_carplay_foreground_since_ms = None;
-        self.user_disconnected_carplay = true;
-        self.shutdown_disconnected_carplay = false;
+        self.reconnect_policy.on_user_forget_or_cancel();
         engine.clear_pending_carplay_foreground();
         self.mark_backgrounded_after_disconnect_intent(false);
         engine.disarm_boot_auto_launch();
@@ -1805,7 +1753,7 @@ impl GuestSubsystems {
             let gain_db = mazda_nav_step_to_gain_db(level, max_level);
             self.emit_nav_gain_if_changed(gain_db);
         }
-        if self.bt_pairing_active {
+        if self.is_bt_pairing_active() {
             self.push_continuity(ContinuityCommand::SetPairingMode { active: true });
         }
         if let Some(ref icons) = self.oem_icons {
@@ -1825,8 +1773,7 @@ impl GuestSubsystems {
         self.last_sent_audio_output_ready = None;
         self.lazy_take.reset();
         self.continuity_session_active = false;
-        self.deferred_wifi_priority_during_pairing = false;
-        self.pairing_handoff = None;
+        self.pairing_coex.on_continuity_disconnected();
         self.explicit_connect_target = None;
         self.pending_carplay_foreground_since_ms = None;
         self.last_remote_screen_owner = None;
@@ -1872,7 +1819,7 @@ impl GuestSubsystems {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
-        if connected && self.bt_pairing_active {
+        if connected && self.is_bt_pairing_active() {
             return;
         }
         let was = self.modes.carplay_connected();
@@ -1948,7 +1895,7 @@ impl GuestSubsystems {
                 frame.screen == Screen::CarPlay || engine.is_pending_carplay_foreground();
             let kodo_allows_foreground = frame.awake
                 && !self.reverse_borrowed
-                && !self.bt_pairing_active
+                && !self.is_bt_pairing_active()
                 && !frame.pairing_active
                 && frame.confirm_active.is_none()
                 && matches!(frame.lifecycle_op_visible, LifecycleOpState::Idle);
@@ -1976,7 +1923,7 @@ impl GuestSubsystems {
                 && !was_backgrounded
                 && !target_mismatch
                 && !self.reverse_borrowed
-                && !self.bt_pairing_active
+                && !self.is_bt_pairing_active()
                 && !frame.pairing_active
                 && frame.confirm_active.is_none()
                 && matches!(frame.lifecycle_op_visible, LifecycleOpState::Idle);
@@ -2103,7 +2050,7 @@ impl GuestSubsystems {
                 ..
             } => {
                 self.continuity_hid_peer = true;
-                if connected && self.bt_pairing_active {
+                if connected && self.is_bt_pairing_active() {
                     // P1: Never allow a bouncing/auto-reconnecting already-paired phone to hijack
                     // the screen or auto-cancel an active Bluetooth pairing window (`PAIR_COEX_1`).
                     self.continuity_session_active = false;
@@ -2120,13 +2067,11 @@ impl GuestSubsystems {
                 let mut distinct_device = false;
                 let mut target_mismatch = false;
                 if connected {
-                    self.user_disconnected_carplay = false;
-                    // Also require `audio_output_ready` (false throughout ShutdownRequested
-                    // quiesce even when FMVSS 111 Reverse holds `engine.frame().awake == true`)
-                    // so an in-flight pre-disconnect `SessionState(true)` cannot disarm recovery.
-                    if engine.frame().awake && self.audio_output_ready {
-                        self.shutdown_disconnected_carplay = false;
-                    }
+                    // Require `engine.frame().awake && audio_output_ready` before disarming
+                    // cancelled-quiesce recovery so FMVSS 111 Reverse holding `awake == true`
+                    // during ShutdownRequested quiesce cannot wipe recovery on in-flight SessionState.
+                    self.reconnect_policy
+                        .on_session_connected(engine.frame().awake && self.audio_output_ready);
                     self.suppress_stale_video_until_session = false;
                     let target_match =
                         self.evaluate_explicit_target(device_name.as_deref(), now_ms);
@@ -2146,18 +2091,14 @@ impl GuestSubsystems {
                         }
                         TargetMatch::MatchedTarget | TargetMatch::AllowedUnverified => {
                             self.explicit_connect_target = None;
-                            if let Some(handoff) = self.pairing_handoff.take()
-                                && handoff.deferred_wifi_priority
-                            {
+                            if self.pairing_coex.finish_handoff_on_session_connected() {
                                 self.push_hal(HalCommand::SetRadioCoex {
                                     wifi_priority: true,
                                 });
                             }
                         }
                         TargetMatch::NoTarget => {
-                            if let Some(handoff) = self.pairing_handoff.take()
-                                && handoff.deferred_wifi_priority
-                            {
+                            if self.pairing_coex.finish_handoff_on_session_connected() {
                                 self.push_hal(HalCommand::SetRadioCoex {
                                     wifi_priority: true,
                                 });
@@ -2257,7 +2198,7 @@ impl GuestSubsystems {
                 let _ = self.modes.set_turn_by_turn(snapshot.turn_by_turn);
                 let _ = self.modes.set_phone_call(snapshot.phone_call);
                 let _ = self.modes.set_speech(snapshot.speech);
-                if !self.bt_pairing_active && snapshot.carplay_connected {
+                if !self.is_bt_pairing_active() && snapshot.carplay_connected {
                     self.modes.sync_main_audio_snapshot(
                         snapshot.main_audio_permanent_owner,
                         snapshot.main_audio_owner,
@@ -2289,7 +2230,7 @@ impl GuestSubsystems {
                         self.clear_local_controller_screen_borrow();
                         self.set_local_mode_screen_owner(Entity::Accessory);
                     }
-                } else if !self.bt_pairing_active && self.modes.carplay_connected() {
+                } else if !self.is_bt_pairing_active() && self.modes.carplay_connected() {
                     if snapshot.carplay_connected && controller_borrowing_screen {
                         // Honest transient screen Borrow (fresh Siri / Phone Call / TransientUi):
                         // temporarily display CarPlay while preserving `was_backgrounded` &
@@ -2503,21 +2444,8 @@ impl GuestSubsystems {
                 }
             }
             ContinuityEvent::RadioPriority { wifi_priority } => {
-                if self.bt_pairing_active && wifi_priority {
-                    self.deferred_wifi_priority_during_pairing = true;
-                } else if wifi_priority
-                    && let Some(ref mut handoff) = self.pairing_handoff
-                    && now_ms < handoff.bt_coex_guard_until_ms
-                {
-                    // Protect BlueZ post-SSP SDP + iAP2 RFCOMM ch 19 airtime on WL1285Q until the
-                    // brief guard window elapses (or the new phone finishes iAP2 LMP_DETACH).
-                    handoff.deferred_wifi_priority = true;
-                } else {
-                    self.deferred_wifi_priority_during_pairing = false;
-                    if let Some(ref mut handoff) = self.pairing_handoff {
-                        handoff.deferred_wifi_priority = false;
-                    }
-                    self.push_hal(HalCommand::SetRadioCoex { wifi_priority });
+                if let Some(fwd) = self.pairing_coex.on_radio_priority(wifi_priority, now_ms) {
+                    self.push_hal(HalCommand::SetRadioCoex { wifi_priority: fwd });
                 }
             }
             ContinuityEvent::DiagDump {
@@ -3232,7 +3160,7 @@ impl GuestSubsystems {
             match eff {
                 ModeEffect::FocusCarPlayScreen => {
                     if !self.reverse_borrowed
-                        && !self.bt_pairing_active
+                        && !self.is_bt_pairing_active()
                         && (!self.carplay_focus.is_backgrounded()
                             || self.carplay_focus.is_borrowed_by_controller())
                     {
@@ -3341,24 +3269,10 @@ impl GuestSubsystems {
 
     #[allow(clippy::too_many_lines)]
     pub fn tick(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
-        let mut flush_handoff_coex = false;
-        let mut handoff_expired = false;
-        if let Some(ref mut handoff) = self.pairing_handoff {
-            if now_ms >= handoff.bt_coex_guard_until_ms && handoff.deferred_wifi_priority {
-                handoff.deferred_wifi_priority = false;
-                flush_handoff_coex = true;
-            }
-            if now_ms >= handoff.expires_at_ms {
-                handoff_expired = true;
-            }
-        }
-        if flush_handoff_coex {
+        if self.pairing_coex.tick(now_ms) {
             self.push_hal(HalCommand::SetRadioCoex {
                 wifi_priority: true,
             });
-        }
-        if handoff_expired {
-            self.pairing_handoff = None;
         }
         if let Some(ref target) = self.explicit_connect_target
             && now_ms >= target.expires_at_ms
@@ -3413,14 +3327,18 @@ impl GuestSubsystems {
             self.sync_local_screen_owner(target_sync, now_ms, engine, now_s);
         }
 
-        let on_away_screen = Self::is_lazy_take_away_screen(engine.frame().screen);
-        match self.lazy_take.tick(
-            now_ms,
-            self.modes.carplay_connected(),
-            on_away_screen,
-            engine.frame().awake,
-            self.reverse_borrowed,
-        ) {
+        let lazy_ctx = if !self.modes.carplay_connected() {
+            LazyTakeScreenContext::Disconnected
+        } else if self.reverse_borrowed {
+            LazyTakeScreenContext::ReverseActive
+        } else if !engine.frame().awake {
+            LazyTakeScreenContext::Sleeping
+        } else if Self::is_lazy_take_away_screen(engine.frame().screen) {
+            LazyTakeScreenContext::NativeAway
+        } else {
+            LazyTakeScreenContext::CarPlayActive
+        };
+        match self.lazy_take.tick(now_ms, lazy_ctx) {
             LazyTakeTickAction::None => {}
             LazyTakeTickAction::EmitTakeAccessory {
                 idle_ms,

@@ -7233,8 +7233,8 @@ fn wave25b_prewake_redundant_sleep_preserves_boot_veil_while_crank_dip_stays_one
     eng_veil.enter_cold_stealth_sleep();
     eng_veil.arm_boot_veil_for_wake();
     assert!(!eng_veil.frame().awake);
-    assert!(eng_veil.boot_veil_armed_for_wake);
-    assert!(!eng_veil.boot_veil_consumed);
+    assert!(eng_veil.boot_veil.is_armed_for_wake());
+    assert!(!eng_veil.boot_veil.is_consumed());
 
     // Redundant `false -> false` sleep ticks during Pre-Wake:
     eng_veil.handle_input(KodoInput::WakeSleep { awake: false }, 0.5);
@@ -7243,27 +7243,27 @@ fn wave25b_prewake_redundant_sleep_preserves_boot_veil_while_crank_dip_stays_one
     assert!(!eng_veil.frame().awake);
     assert_eq!(eng_veil.frame().wake, 0.0);
     assert!(
-        eng_veil.boot_veil_armed_for_wake,
-        "redundant Pre-Wake set_awake(false) MUST NOT disarm boot_veil_armed_for_wake"
+        eng_veil.boot_veil.is_armed_for_wake(),
+        "redundant Pre-Wake set_awake(false) MUST NOT disarm BootVeilState::ArmedForWake"
     );
     assert!(
-        !eng_veil.boot_veil_consumed,
-        "redundant Pre-Wake set_awake(false) MUST NOT prematurely set boot_veil_consumed"
+        !eng_veil.boot_veil.is_consumed(),
+        "redundant Pre-Wake set_awake(false) MUST NOT prematurely consume BootVeilState"
     );
 
     // ACC ON (`false -> true`): arms Boot Veil immediately (zero Home flash!) and consumes one-shot.
     eng_veil.handle_input(KodoInput::WakeSleep { awake: true }, 5.42);
     assert!(eng_veil.frame().awake);
     assert_eq!(eng_veil.boot_veil_phase(), BootVeilPhase::Active);
-    assert!(eng_veil.boot_veil_consumed);
-    assert!(!eng_veil.boot_veil_armed_for_wake);
+    assert!(eng_veil.boot_veil.is_consumed());
+    assert!(!eng_veil.boot_veil.is_armed_for_wake());
 
     // Real `Awake -> Dark -> Awake` crank dip MUST cancel Boot Veil and NEVER replay it!
     eng_veil.handle_input(KodoInput::WakeSleep { awake: false }, 5.60);
     assert_eq!(eng_veil.boot_veil_phase(), BootVeilPhase::Inactive);
-    assert!(eng_veil.boot_veil_consumed);
+    assert!(eng_veil.boot_veil.is_consumed());
     eng_veil.arm_boot_veil_for_wake(); // one-shot latch blocks re-arming
-    assert!(!eng_veil.boot_veil_armed_for_wake);
+    assert!(!eng_veil.boot_veil.is_armed_for_wake());
     eng_veil.handle_input(KodoInput::WakeSleep { awake: true }, 5.80);
     assert_eq!(
         eng_veil.boot_veil_phase(),
@@ -9330,7 +9330,7 @@ fn back_key_and_top_back_touch_never_diverge() {
         let mut e_pair_settings = base.clone();
         e_pair_settings.carplay_live = false;
         e_pair_settings.standby_mode = StandbyMode::Pairing;
-        e_pair_settings.pairing_active = true;
+        e_pair_settings.pairing.start();
         e_pair_settings.pairing_origin_screen = Screen::Settings;
         e_pair_settings.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), t);
         assert_eq!(e_pair_settings.nav_stack().depth(), 3);
@@ -10656,7 +10656,7 @@ fn wave32b_exhaustive_reverse_interrupt_state_machine_matrix() {
         &|e, t| {
             e.carplay_live = false;
             e.standby_mode = StandbyMode::Pairing;
-            e.pairing_active = true;
+            e.pairing.start();
             e.pairing_origin_screen = Screen::Home;
             e.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), t);
         },
@@ -10667,7 +10667,7 @@ fn wave32b_exhaustive_reverse_interrupt_state_machine_matrix() {
         &|e, t| {
             e.carplay_live = false;
             e.standby_mode = StandbyMode::Pairing;
-            e.pairing_active = true;
+            e.pairing.start();
             e.pairing_origin_screen = Screen::Settings;
             e.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), t);
         },
@@ -12861,4 +12861,311 @@ fn go_screen_carplay_preserves_active_boot_veil_direct_dissolve_and_other_screen
     );
     assert!(!eng_rev.frame().cp_enter_from_boot_veil);
     assert!(!eng_rev.frame().boot_auto_launch_armed);
+}
+
+#[test]
+fn typed_boot_veil_state_enforces_one_shot_and_touch_swallow() {
+    use super::boot_veil::BootVeilState;
+
+    let mut bv = BootVeilState::default();
+    assert_eq!(bv, BootVeilState::Unarmed);
+    assert_eq!(bv.phase(), BootVeilPhase::Inactive);
+    assert!(!bv.is_consumed());
+
+    // Pre-wake arm & disarm before consumption.
+    bv.arm_for_wake();
+    assert_eq!(bv, BootVeilState::ArmedForWake);
+    assert!(bv.is_armed_for_wake());
+    assert!(!bv.is_consumed());
+    bv.disarm_wake_wait();
+    assert_eq!(bv, BootVeilState::Unarmed);
+    bv.arm_for_wake();
+
+    // Activate once; re-activating or re-arming is permanently blocked.
+    assert!(bv.activate());
+    assert_eq!(bv.phase(), BootVeilPhase::Active);
+    assert!(bv.is_consumed());
+    assert!(!bv.activate());
+    bv.arm_for_wake();
+    assert!(bv.is_active());
+
+    // Dismissing to Home with touch swallow retains swallow_touch even after 140 ms fade completes.
+    assert!(bv.begin_exit_to_home(true));
+    assert_eq!(bv.phase(), BootVeilPhase::ExitingToHome);
+    assert!(bv.should_swallow_touch());
+    bv.step(0.20, true, true);
+    assert_eq!(
+        bv,
+        BootVeilState::Consumed {
+            swallow_touch: true
+        }
+    );
+    assert!(bv.should_swallow_touch());
+    bv.clear_swallow_touch();
+    assert_eq!(
+        bv,
+        BootVeilState::Consumed {
+            swallow_touch: false
+        }
+    );
+    assert!(!bv.should_swallow_touch());
+    assert!(!bv.activate());
+}
+
+#[test]
+fn typed_boot_veil_state_enforces_reverse_pause_carplay_exit_and_timeout() {
+    use super::boot_veil::BootVeilState;
+
+    // Transient Reverse preserves Active while keeping elapsed timer intact.
+    let mut bv = BootVeilState::Unarmed;
+    assert!(bv.activate());
+    assert!(!bv.step(1.25, true, true));
+    bv.on_enter_reverse();
+    assert_eq!(bv, BootVeilState::Active { elapsed_s: 1.25 });
+    assert!(bv.should_keep_on_reverse_exit(true));
+    assert!(!bv.should_keep_on_reverse_exit(false));
+
+    // Active -> ExitingToCarPlay completes into Consumed; Reverse during Exiting consumes cleanly.
+    let mut bv_cp = BootVeilState::Unarmed;
+    assert!(bv_cp.activate());
+    assert!(bv_cp.begin_exit_to_carplay());
+    assert!(bv_cp.is_exiting_to_carplay());
+    bv_cp.on_enter_reverse();
+    assert_eq!(
+        bv_cp,
+        BootVeilState::Consumed {
+            swallow_touch: false
+        }
+    );
+
+    // Timeout after 8.0 s transitions Active -> ExitingToHome and signals caller.
+    let mut bv_to = BootVeilState::Unarmed;
+    assert!(bv_to.activate());
+    assert!(!bv_to.step(4.0, false, true));
+    assert_eq!(bv_to.elapsed_s(), 0.0);
+    assert!(bv_to.step(8.1, true, true));
+    assert_eq!(bv_to.phase(), BootVeilPhase::ExitingToHome);
+}
+
+#[test]
+fn typed_modal_stack_enforces_scope_precedence_and_ssp_single_slot_invariants() {
+    use super::modal_stack::{ModalOpenOutcome, ModalScope, ModalStack, modal_scope};
+
+    let crit = ConfirmKind::CriticalWarning {
+        id: WarningId::OilPressure,
+    };
+    let ssp_a = ConfirmKind::SspPasskey {
+        passkey: 111_222,
+        device_name: StackStr::from_str_trunc("Phone A"),
+    };
+    let ssp_b = ConfirmKind::SspPasskey {
+        passkey: 333_444,
+        device_name: StackStr::from_str_trunc("Phone B"),
+    };
+    let usb_prompt = ConfirmKind::UsbKeyPrompt {
+        kind: UsbKeyKind::Update,
+        version: StackStr::from_str_trunc("2.0.0"),
+    };
+    let clear = ConfirmKind::ClearPairings;
+
+    assert_eq!(modal_scope(crit), ModalScope::CriticalAlert);
+    assert_eq!(modal_scope(ssp_a), ModalScope::BluetoothHandshake);
+    assert_eq!(modal_scope(usb_prompt), ModalScope::GlobalPrompt);
+    assert_eq!(modal_scope(clear), ModalScope::ScreenScoped);
+
+    // Critical preempts SSP into paused without declining it.
+    let mut stack = ModalStack::new();
+    assert_eq!(
+        stack.open(ssp_a),
+        ModalOpenOutcome::Opened {
+            default_focus_idx: ssp_a.default_focus_idx(),
+            decline_superseded_ssp: false,
+        }
+    );
+    assert_eq!(
+        stack.open(crit),
+        ModalOpenOutcome::Opened {
+            default_focus_idx: crit.default_focus_idx(),
+            decline_superseded_ssp: false,
+        }
+    );
+    assert_eq!(stack.active(), Some(crit));
+    assert_eq!(stack.paused(), Some(ssp_a));
+
+    // A non-SSP modal arriving behind Critical supersedes paused SSP and MUST signal decline.
+    assert_eq!(
+        stack.open(usb_prompt),
+        ModalOpenOutcome::ParkedBehindCritical {
+            decline_superseded_ssp: true,
+        }
+    );
+    assert_eq!(stack.paused(), Some(usb_prompt));
+
+    // Reverse clears active Critical and paused GlobalPrompt, while preserving BluetoothHandshake.
+    stack.dismiss_on_reverse();
+    assert_eq!(stack.active(), None);
+    assert_eq!(stack.paused(), None);
+    assert_eq!(stack.visual(), None);
+
+    // New SspPasskey(B) while earlier SspPasskey(A) was paused must NOT emit spurious decline.
+    stack.open(ssp_a);
+    stack.open(crit);
+    stack.dismiss_on_reverse(); // leaves paused = Some(ssp_a)
+    assert_eq!(stack.paused(), Some(ssp_a));
+    assert_eq!(
+        stack.open(ssp_b),
+        ModalOpenOutcome::Opened {
+            default_focus_idx: ssp_b.default_focus_idx(),
+            decline_superseded_ssp: false,
+        }
+    );
+    assert_eq!(stack.active(), Some(ssp_b));
+    assert_eq!(stack.paused(), None);
+
+    // Entering CarPlay without preserve_paused declines paused SSP; with preserve_paused keeps it.
+    stack.open(crit);
+    assert_eq!(stack.paused(), Some(ssp_b));
+    assert!(!stack.dismiss_non_critical_on_carplay(true));
+    assert_eq!(stack.paused(), Some(ssp_b));
+    assert!(stack.dismiss_non_critical_on_carplay(false));
+    assert_eq!(stack.paused(), None);
+    assert_eq!(stack.active(), Some(crit));
+
+    // Sleep dismisses GlobalPrompt only, never CriticalAlert.
+    stack.open(usb_prompt); // parked behind Critical
+    stack.dismiss_on_sleep();
+    assert_eq!(stack.paused(), None);
+    assert_eq!(stack.active(), Some(crit));
+}
+
+#[test]
+fn typed_horizon_state_enforces_valid_transitions() {
+    use super::horizon::{HorizonState, PairingExitTarget, PairingOrigin};
+
+    let mut hz = HorizonState::default();
+    assert_eq!(hz, HorizonState::Closed);
+    assert!(!hz.is_device_horizon_open());
+    assert!(!hz.is_pairing_open());
+
+    hz.open_devices();
+    assert_eq!(hz, HorizonState::Devices);
+    assert!(hz.is_device_horizon_open());
+    assert!(!hz.is_pairing_open());
+
+    // Pairing opened from DeviceHorizon returns to Devices when phones exist, or Home when empty.
+    hz.open_pairing(PairingOrigin::DeviceHorizon);
+    assert!(hz.is_device_horizon_open());
+    assert!(hz.is_pairing_open());
+    assert_eq!(hz.exit_pairing(true), PairingExitTarget::DeviceHorizon);
+    assert_eq!(hz, HorizonState::Devices);
+
+    hz.open_pairing(PairingOrigin::DeviceHorizon);
+    assert_eq!(hz.exit_pairing(false), PairingExitTarget::Home);
+    assert_eq!(hz, HorizonState::Closed);
+
+    // Pairing opened from Settings returns to Settings and closes horizon.
+    hz.open_pairing(PairingOrigin::Settings);
+    assert_eq!(hz.exit_pairing(true), PairingExitTarget::Settings);
+    assert_eq!(hz, HorizonState::Closed);
+}
+
+#[test]
+fn typed_bt_pairing_session_enforces_exclusive_countdown_states() {
+    use super::horizon::BtPairingSession;
+
+    // BtPairingSession: Idle -> Active -> Expired (impossible to be both active and expired).
+    let mut sess = BtPairingSession::default();
+    assert_eq!(sess, BtPairingSession::Idle);
+    assert!(!sess.is_active());
+    assert!(!sess.is_expired());
+    assert!(!sess.stop_if_active());
+
+    sess.start();
+    assert!(sess.is_active());
+    assert!(!sess.is_expired());
+    assert!(!sess.tick(60.0));
+    assert!((sess.remaining_s() - 60.0).abs() < 0.01);
+    assert!(sess.tick(60.5));
+    assert_eq!(sess, BtPairingSession::Expired);
+    assert!(sess.is_expired());
+    assert!(!sess.is_active());
+    assert_eq!(sess.remaining_s(), 0.0);
+
+    sess.sync_external(true, 45.0, true);
+    assert!(sess.is_active());
+    assert!(!sess.is_expired());
+    assert!(sess.stop_if_active());
+    assert_eq!(sess, BtPairingSession::Idle);
+}
+
+#[test]
+fn typed_carplay_transition_enforces_entry_and_exit_exclusivity() {
+    use super::transitions::CarPlayTransition;
+
+    // CarPlayTransition: Entering -> SettledCarPlay -> Exiting -> Idle (mutually exclusive).
+    let mut cp = CarPlayTransition::default();
+    assert_eq!(cp, CarPlayTransition::Idle);
+    assert_eq!(cp.begin_enter(Screen::Home, false, 0.8, false, 0.0), 0.0);
+    assert_eq!(cp.enter_from(), Some(Screen::Home));
+    assert_eq!(cp.exit_to(), None);
+
+    // Holding for IDR stays in Entering until video arrives or 4.0 s timeout returns fallback.
+    assert_eq!(cp.step_entry(2.0, false, false), None);
+    assert!(matches!(cp, CarPlayTransition::Entering { .. }));
+    assert_eq!(cp.step_entry(2.1, false, false), Some(Screen::Home));
+
+    // When video arrives, unblur sweeps 320 ms and settles into SettledCarPlay.
+    cp.begin_enter(Screen::Home, false, 0.8, true, 0.0);
+    assert_eq!(cp.step_entry(0.40, false, true), None);
+    cp.finish_entry_if_done(true);
+    assert_eq!(cp, CarPlayTransition::SettledCarPlay);
+
+    // Mid-flight exit reversal preserves continuity cleanly.
+    assert!(!cp.begin_exit(Screen::Home, 1.0));
+    assert_eq!(cp.exit_to(), Some(Screen::Home));
+    assert_eq!(cp.enter_from(), None);
+    let mid_p = cp.step_exit(0.16, true).expect("active exit progress");
+    assert!(mid_p > 0.5 && mid_p < 1.0);
+    assert!(!cp.finish_exit_if_done());
+    assert_eq!(cp.step_exit(0.20, true), Some(1.0));
+    assert!(cp.finish_exit_if_done());
+    assert_eq!(cp, CarPlayTransition::Idle);
+}
+
+#[test]
+fn typed_sleep_lifecycle_enforces_single_deep_sleep_request_and_reverse_deferral() {
+    use super::transitions::SleepLifecycle;
+
+    // SleepLifecycle: ColdBootRevealArmed -> Awake -> ExhalingToSleep -> DeepSleep (single emit).
+    let mut sl = SleepLifecycle::default();
+    sl.snap_settled_awake();
+    assert!(sl.is_awake());
+    sl.arm_cold_boot_reveal();
+    assert!(sl.is_cold_boot_reveal_armed());
+    assert!(sl.is_awake());
+    assert_eq!(sl.wake_target(), 0.0);
+    sl.begin_cold_boot_reveal(false, 0.0);
+    assert!(sl.is_awake());
+    assert_eq!(sl.wake_target(), 1.0);
+    assert_eq!(sl.step_max_dt(0.0), 1.0 / 60.0);
+
+    // Reverse-deferred sleep latches and consumes once.
+    sl.defer_sleep_until_reverse_exit();
+    assert!(sl.pending_sleep_after_reverse());
+    assert!(sl.take_pending_sleep_after_reverse());
+    assert!(!sl.take_pending_sleep_after_reverse());
+
+    // ACC-OFF exhale emits RequestDeepSleep strictly once, never while hw_reverse_engaged.
+    assert!(sl.begin_sleep(1.0));
+    assert!(matches!(sl, SleepLifecycle::ExhalingToSleep { .. }));
+    assert!(!sl.take_deep_sleep_request(true, 0.0));
+    assert!(sl.take_deep_sleep_request(false, 0.01));
+    assert_eq!(sl, SleepLifecycle::DeepSleep);
+    assert!(!sl.take_deep_sleep_request(false, 0.0));
+
+    // Cold stealth pre-wake starts directly in DeepSleep and never emits spurious RequestDeepSleep.
+    sl.enter_cold_stealth_sleep();
+    assert_eq!(sl, SleepLifecycle::DeepSleep);
+    assert!(!sl.begin_sleep(0.0));
+    assert!(!sl.take_deep_sleep_request(false, 0.0));
 }
