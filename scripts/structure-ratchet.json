@@ -52,14 +52,14 @@
     "crates/greenlight-media/src/pcm.rs": 648,
     "crates/greenlight-media/src/player.rs": 970,
     "crates/greenlight-media/src/scanner.rs": 974,
-    "crates/greenlight-recorder/src/bin/greenlight-recorder.rs": 1248,
+    "crates/greenlight-recorder/src/bin/greenlight-recorder.rs": 1249,
     "crates/greenlight-recorder/src/lib.rs": 772,
     "crates/greenlight-sync/src/crypto.rs": 1214,
     "crates/greenlight-sync/src/ota.rs": 1640,
     "crates/greenlight-sync/src/wifi.rs": 1286
   },
   "legacy_inline_test_caps": {
-    "crates/greenlight-compositor/src/projection_shm.rs": 462,
+    "crates/greenlight-compositor/src/projection_shm.rs": 237,
     "crates/greenlight-daemon/src/clock_sync.rs": 570,
     "crates/greenlight-daemon/src/guest_storage.rs": 299,
     "crates/greenlight-daemon/src/kodo_host.rs": 537,
@@ -72,7 +72,7 @@
     "crates/greenlight-daemon/src/supervisor.rs": 5440,
     "crates/greenlight-kodo/src/layout.rs": 300,
     "crates/greenlight-kodo/src/msdf/mod.rs": 449,
-    "crates/greenlight-recorder/src/bin/greenlight-recorder.rs": 209,
+    "crates/greenlight-recorder/src/bin/greenlight-recorder.rs": 208,
     "crates/greenlight-recorder/src/lib.rs": 407
   },
   "max_clippy_allows": {

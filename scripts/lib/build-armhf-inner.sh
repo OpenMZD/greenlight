@@ -349,6 +349,7 @@ OUT_FILES=(greenlightd-armhf "greenlight-${RELEASE_VERSION}-live-usb.tar.zst")
 if [ "$MAKE_ZIP" = "1" ]; then
   cp -f "${FINAL_DIST}/greenlight-${RELEASE_VERSION}-live-usb.zip" "/out/greenlight-${RELEASE_VERSION}-live-usb.zip"
   chmod 0644 "/out/greenlight-${RELEASE_VERSION}-live-usb.zip"
+  OUT_FILES+=("greenlight-${RELEASE_VERSION}-live-usb.zip")
 fi
 if [ -f "${FINAL_DIST}/embedded-sha256.json" ] && [ "$CI_MODE" != "1" ]; then
   cp -f "${FINAL_DIST}/embedded-sha256.json" "/out/greenlight-${RELEASE_VERSION}-embedded-sha256.json"

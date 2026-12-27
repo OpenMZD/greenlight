@@ -23,7 +23,7 @@ TRACKED_LINTS = (
 BLANKET_LINT_RE = re.compile(
     r"\b(?:warnings|clippy::all|clippy::pedantic|clippy::complexity|clippy::restriction|clippy::nursery)\b"
 )
-ATTR_OPEN_RE = re.compile(r"#!?\s*\[")
+ATTR_OPEN_RE = re.compile(r"#\s*!?\s*\[")
 LINT_DIRECTIVE_RE = re.compile(r"(?:^|[\s,(])(?:allow|expect)\s*\(")
 CHAR_ESC_RE = re.compile(r"'\\(?:[nrt0'\\\"]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\})'")
 HYPOT_RE = re.compile(r"\.hypot\s*\(")
@@ -152,15 +152,22 @@ def strip_comments_and_strings(src: str) -> str:
     return "".join(out)
 
 
-def iter_lint_directive_bodies(cleaned: str) -> list[tuple[int, str]]:
-    """Extract (offset, inner_body) for every allow(...) / expect(...) inside #[...] / #![...], incl. cfg_attr."""
-    results: list[tuple[int, str]] = []
+CFG_TEST_ATTR_RE = re.compile(
+    r"^\s*#\[cfg\(\s*(?:test|all\((?!.*\bnot\s*\(\s*test\b)[^)]*\btest\b[^)]*\))\s*\)\]"
+)
+MOD_OPEN_RE = re.compile(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+
+
+def iter_lint_directive_bodies(cleaned: str) -> list[tuple[bool, int, str]]:
+    """Extract (is_inner, offset, inner_body) for every allow/expect inside #[...] / #![...], incl. cfg_attr."""
+    results: list[tuple[bool, int, str]] = []
     pos = 0
     n = len(cleaned)
     while pos < n:
         m = ATTR_OPEN_RE.search(cleaned, pos)
         if m is None:
             break
+        is_inner = "!" in cleaned[m.start() : m.end()]
         j = m.end()
         depth = 1
         while j < n and depth > 0:
@@ -182,18 +189,87 @@ def iter_lint_directive_bodies(cleaned: str) -> list[tuple[int, str]]:
                     pdepth -= 1
                 p += 1
             if pdepth == 0:
-                results.append((m.end() + dm.start(), attr_body[dm.end() : p - 1]))
+                results.append((is_inner, m.end() + dm.start(), attr_body[dm.end() : p - 1]))
         pos = j
     return results
 
 
-def find_inline_cfg_test_line(lines: list[str]) -> int | None:
-    for idx, line in enumerate(lines):
-        if re.match(r"^\s*#\[cfg\(test\)\]", line):
-            window = "\n".join(lines[idx : idx + 5])
-            if re.search(r"\bmod\s+\w+\s*\{", window):
-                return idx
-    return None
+def split_inline_cfg_test_spans(cleaned_lines: list[str]) -> tuple[set[int], list[tuple[int, str]]]:
+    """Identify exact 0-based line indices of all inline #[cfg(test)] mod { ... } blocks and return production lines."""
+    test_indices: set[int] = set()
+    prod_masked = list(cleaned_lines)
+    n = len(cleaned_lines)
+    idx = 0
+    while idx < n:
+        if CFG_TEST_ATTR_RE.match(cleaned_lines[idx]):
+            mod_line: int | None = None
+            open_col = -1
+            attr_depth = 0
+            for probe in range(idx, min(idx + 12, n)):
+                line_text = cleaned_lines[probe]
+                if probe == idx:
+                    # Check same-line `#[cfg(test)] mod tests {`
+                    after_cfg = line_text[CFG_TEST_ATTR_RE.match(line_text).end() :]  # type: ignore[union-attr]
+                    m = MOD_OPEN_RE.search(after_cfg)
+                    if m is not None:
+                        mod_line = probe
+                        open_col = CFG_TEST_ATTR_RE.match(line_text).end() + m.end() - 1  # type: ignore[union-attr]
+                        break
+                    continue
+                if attr_depth == 0:
+                    m = MOD_OPEN_RE.search(line_text)
+                    if m is not None:
+                        mod_line = probe
+                        open_col = m.end() - 1
+                        break
+                stripped = line_text.strip()
+                if not stripped:
+                    continue
+                if attr_depth == 0 and not stripped.startswith("#["):
+                    break
+                for ch in line_text:
+                    if ch == "[":
+                        attr_depth += 1
+                    elif ch == "]" and attr_depth > 0:
+                        attr_depth -= 1
+            if mod_line is not None:
+                depth = 0
+                end_line = mod_line
+                end_col = len(cleaned_lines[mod_line])
+                for cur in range(mod_line, n):
+                    start_c = open_col if cur == mod_line else 0
+                    line_s = cleaned_lines[cur]
+                    for col in range(start_c, len(line_s)):
+                        ch = line_s[col]
+                        if ch == "{":
+                            depth += 1
+                        elif ch == "}":
+                            depth -= 1
+                            if depth == 0:
+                                end_line = cur
+                                end_col = col + 1
+                                break
+                    if depth == 0:
+                        break
+                else:
+                    end_line = n - 1
+                    end_col = len(cleaned_lines[end_line])
+                test_indices.update(range(idx, end_line + 1))
+                for cur in range(idx, end_line + 1):
+                    if cur == end_line and end_col < len(prod_masked[cur]):
+                        # Preserve any trailing production code after `}` on the closing line
+                        prod_masked[cur] = (" " * end_col) + prod_masked[cur][end_col:]
+                    else:
+                        prod_masked[cur] = ""
+                idx = end_line + 1
+                continue
+        idx += 1
+    prod_lines = [
+        (i + 1, prod_masked[i])
+        for i in range(n)
+        if i not in test_indices or prod_masked[i].strip()
+    ]
+    return test_indices, prod_lines
 
 
 def main(argv: list[str]) -> int:
@@ -212,6 +288,7 @@ def main(argv: list[str]) -> int:
     inline_test_locs: dict[str, int] = {}
     clippy_allows: Counter[str] = Counter()
     blanket_hits: list[tuple[str, int, str]] = []
+    inner_tracked_hits: list[tuple[str, int, str, str]] = []
     hypot_hits: list[tuple[str, int, str]] = []
 
     rs_files = sorted(crates_dir.rglob("*.rs"))
@@ -224,40 +301,38 @@ def main(argv: list[str]) -> int:
 
         cleaned = strip_comments_and_strings(raw)
         cleaned_lines = cleaned.splitlines()
+        if len(cleaned_lines) < total:
+            cleaned_lines.extend([""] * (total - len(cleaned_lines)))
 
         if is_test_file:
             prod_loc = 0
             inline_test_loc = 0
-            prod_clean_lines: list[str] = []
+            prod_clean_lines: list[tuple[int, str]] = []
         else:
-            cfg_line = find_inline_cfg_test_line(cleaned_lines)
-            if cfg_line is not None:
-                prod_loc = cfg_line
-                inline_test_loc = total - cfg_line
-                prod_clean_lines = cleaned_lines[:cfg_line]
-            else:
-                prod_loc = total
-                inline_test_loc = 0
-                prod_clean_lines = cleaned_lines
+            test_indices, prod_clean_lines = split_inline_cfg_test_spans(cleaned_lines)
+            inline_test_loc = len(test_indices)
+            prod_loc = total - inline_test_loc
             prod_locs[rel] = prod_loc
             if inline_test_loc > 0:
                 inline_test_locs[rel] = inline_test_loc
 
-        for attr_offset, inner in iter_lint_directive_bodies(cleaned):
+        for is_inner, attr_offset, inner in iter_lint_directive_bodies(cleaned):
+            lineno = cleaned[:attr_offset].count("\n") + 1
+            line_text = lines[lineno - 1].strip() if lineno <= len(lines) else ""
+            if BLANKET_LINT_RE.search(inner):
+                blanket_hits.append((rel, lineno, line_text))
             for lint in TRACKED_LINTS:
                 cnt = len(re.findall(rf"\b{re.escape(lint)}\b", inner))
                 if cnt:
-                    clippy_allows[lint] += cnt
-            if BLANKET_LINT_RE.search(inner):
-                lineno = cleaned[:attr_offset].count("\n") + 1
-                blanket_hits.append(
-                    (rel, lineno, lines[lineno - 1].strip() if lineno <= len(lines) else "")
-                )
+                    if is_inner:
+                        inner_tracked_hits.append((rel, lineno, lint, line_text))
+                    else:
+                        clippy_allows[lint] += cnt
 
-        for idx, cl in enumerate(prod_clean_lines, 1):
+        for lineno, cl in prod_clean_lines:
             if HYPOT_RE.search(cl):
                 hypot_hits.append(
-                    (rel, idx, lines[idx - 1].strip() if idx <= len(lines) else cl.strip())
+                    (rel, lineno, lines[lineno - 1].strip() if lineno <= len(lines) else cl.strip())
                 )
 
     if print_current:
@@ -358,12 +433,18 @@ def main(argv: list[str]) -> int:
             f"({len(legacy_test_caps)} ratcheted legacy files)"
         )
 
-    # [3/4] Clippy structural allow/expect suppression ratchet & blanket-suppression ban
+    # [3/4] Clippy structural allow/expect suppression ratchet & blanket/inner-crate suppression ban
     print("[3/4] Clippy structural #[allow/expect(clippy::...)] suppression ratchet (strictly non-increasing)")
     allow_violations = 0
     for rel, lineno, text in blanket_hits:
         allow_violations += 1
         fail_msg(f"{rel}:{lineno}: forbidden blanket #[allow/expect(...)] attribute: {text}")
+    for rel, lineno, lint, text in inner_tracked_hits:
+        allow_violations += 1
+        fail_msg(
+            f"{rel}:{lineno}: forbidden crate/module-level inner #![allow/expect({lint})] "
+            f"(exempts entire crate/module and bypasses ratchet): {text}"
+        )
     for lint in TRACKED_LINTS:
         actual = clippy_allows.get(lint, 0)
         cap = allow_caps.get(lint, 0)
@@ -378,7 +459,9 @@ def main(argv: list[str]) -> int:
             f"{k.split('::', 1)[1]}={clippy_allows.get(k, 0)}/{allow_caps.get(k, 0)}"
             for k in TRACKED_LINTS
         )
-        pass_msg(f"Zero blanket suppressions; all tracked suppressions within ratchet ({summary})")
+        pass_msg(
+            f"Zero blanket/inner-crate suppressions; all tracked suppressions within ratchet ({summary})"
+        )
 
     # [4/4] Zero .hypot() calls in production Rust code
     print("[4/4] Production .hypot() ban (prevents hypotf@GLIBC_2.35 regressions)")
