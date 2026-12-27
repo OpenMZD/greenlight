@@ -143,6 +143,11 @@ fn push_event(q: &Arc<Mutex<VecDeque<UiEvent>>>, ev: UiEvent) {
     }
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    clippy::match_same_arms,
+    clippy::too_many_lines
+)]
 fn parse_udp_line(
     line: &str,
     q: &Arc<Mutex<VecDeque<UiEvent>>>,

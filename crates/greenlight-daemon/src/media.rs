@@ -580,6 +580,7 @@ fn handle_media_cmd<S: AudioOutSink, F: PcmSourceFactory>(
     }
 }
 
+#[allow(clippy::match_same_arms)]
 fn run_media_worker<S: AudioOutSink, F: PcmSourceFactory>(
     mut ctrl: PlaybackController<S, F>,
     pump_interval: Duration,

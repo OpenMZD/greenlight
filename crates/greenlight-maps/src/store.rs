@@ -117,6 +117,7 @@ fn path_has_dot_or_parent_traversal(path: &Path) -> bool {
 /// `openat(O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` anchored at the root FD (zero check-then-open
 /// symlink TOCTOU), `fstat` regular-file + `st_dev` verification, fallible buffer reservation,
 /// and bounded read cap.
+#[allow(clippy::too_many_lines)]
 pub fn read_pack_file_secure(path: &Path, cfg: &TileStoreConfig) -> Result<Vec<u8>, MapError> {
     if !path.is_absolute() || path_has_dot_or_parent_traversal(path) {
         return Err(MapError::PermissionDenied(

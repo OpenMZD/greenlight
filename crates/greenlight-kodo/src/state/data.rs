@@ -678,6 +678,7 @@ pub const fn vehicle_setting_key_slot(key: VehicleSettingKey) -> Option<usize> {
     }
 }
 
+#[allow(clippy::match_same_arms)]
 pub const fn vehicle_setting_default_i32(key: VehicleSettingKey) -> i32 {
     match key {
         VehicleSettingKey::WalkAwayLock
@@ -990,6 +991,7 @@ impl KodoVehicleState {
     }
 
     /// Build a Kodo [`SettingRow`] for one verified `VehicleSettingKey`.
+    #[allow(clippy::match_same_arms)]
     pub fn build_vehicle_setting_row(&self, key: VehicleSettingKey) -> SettingRow {
         let raw = self.bcm_value(key);
         let kind = match key {

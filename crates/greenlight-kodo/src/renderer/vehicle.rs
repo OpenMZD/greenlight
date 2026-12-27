@@ -359,6 +359,7 @@ fn push_bypass_arc_stream(
 }
 
 /// Draw the intact 2014–2016 BM Mazda3 5-Door Hatchback CAD wireframe (`0.96×`, `v3.0` alpha calibration).
+#[allow(clippy::too_many_lines)]
 fn push_mazda3_wireframe(r: &mut RibbonBatcher, cx: f32, cy: f32, scale: f32, body_alpha: f32) {
     let tx = |x: f32| cx + x * scale;
     let ty = |y: f32| cy + y * scale;
@@ -970,7 +971,7 @@ fn push_maint_life_bar(
 }
 
 /// Draw the Concept C top-down BM Mazda3 Hatchback CAD Bézier sculpture on the left half (`x=180, y=274, sc=0.88`).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn push_top_down_mazda_chassis(
     r: &mut RibbonBatcher,
     cx: f32,
@@ -1428,6 +1429,7 @@ impl KodoRenderer {
         self.flush_text(&mvp, false);
     }
 
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn draw_vehicle_ieloop_tab(
         &mut self,
         f: &KodoFrameState,
@@ -2159,6 +2161,7 @@ impl KodoRenderer {
         }
     }
 
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn draw_vehicle_economy_tab(
         &mut self,
         engine: &KodoEngine,
@@ -2893,6 +2896,7 @@ impl KodoRenderer {
         }
     }
 
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn draw_vehicle_maintenance_tab(
         &mut self,
         engine: &KodoEngine,
@@ -3788,6 +3792,7 @@ impl KodoRenderer {
     /// Uses full `800×480` below the unified top bar (zero car diagram, zero speed lockout),
     /// adaptive row density (`3` spacious rows at `148 / 98` when `<= 3`; `4` windowed rows at
     /// `118 / 82` + right scroll filament when `>= 4`), and zero heap allocations.
+    #[allow(clippy::too_many_lines)]
     fn draw_vehicle_warnings_list(
         &mut self,
         f: &KodoFrameState,

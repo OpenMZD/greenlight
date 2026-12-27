@@ -293,6 +293,7 @@ impl KodoEngine {
         self.go_screen_inner(dest, false, true);
     }
 
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn go_screen_inner(&mut self, scr: Screen, emit_focus_actions: bool, preserve_home_idx: bool) {
         if !self.awake {
             self.set_awake(true);

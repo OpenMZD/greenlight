@@ -246,6 +246,7 @@ pub fn apply_radio_mode_to_kodo(engine: &mut KodoEngine, radio_on: bool, now_s: 
 
 /// Map live `KodoEngine` state onto the shared `ActiveView` enum so both GLES2 and CPU
 /// DRM backends share one unified supervisor/event loop with zero duplicated view state.
+#[allow(clippy::match_same_arms)]
 pub fn kodo_frame_to_active_view(engine: &KodoEngine, rev_hw: bool) -> ActiveView {
     let frame = engine.frame();
     if rev_hw || frame.screen == Screen::Reverse {

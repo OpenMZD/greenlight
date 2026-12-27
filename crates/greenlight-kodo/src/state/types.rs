@@ -591,6 +591,7 @@ pub enum LifecycleOpState {
 
 /// Complete zero-allocation `Copy` Zero-SD dual-boot, uninstall & USB Key state snapshot (#54, #55).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SystemLifecycleUiState {
     pub storage_mode: StorageMode,
     /// True when an optional SD card is present in the Mazda CMU SD slot.
@@ -1333,6 +1334,7 @@ pub struct SettingCategory {
 
 /// Complete, immutable per-frame visual snapshot produced by `KodoEngine::step()` with zero allocations.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct KodoFrameState {
     pub time_s: f32,
     pub awake: bool,
@@ -1571,6 +1573,7 @@ pub struct KodoFrameState {
 }
 
 impl Default for KodoFrameState {
+    #[allow(clippy::too_many_lines)]
     fn default() -> Self {
         Self {
             time_s: 0.0,

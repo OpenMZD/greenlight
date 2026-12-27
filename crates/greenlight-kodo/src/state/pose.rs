@@ -172,6 +172,7 @@ pub fn compute_3d_poses_with_entry(
 
 /// Unified 3D spatial choreography supporting symmetric `-130 px / +0.14 rad <-> 0` glides in
 /// BOTH directions across all native planes (`Home`, `Settings`, `FM`, `Maps`, `CarPlayStandby`).
+#[allow(clippy::too_many_lines)]
 pub fn compute_3d_poses_with_transitions(
     springs: &KodoSprings,
     recede: f32,

@@ -155,7 +155,7 @@ impl UiFpsLogTracker {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
     pub fn record_frame_with_mode(
         &mut self,
         render_us: u64,
@@ -558,6 +558,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn ui_fps_tracker_logs_every_30s_when_healthy_and_immediately_on_anomaly() {
         let mut t = UiFpsLogTracker::new(0);
         // Initial boot confirmation emits once at 5 s so fast boot checks see locked 60.0 fps

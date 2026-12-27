@@ -19,6 +19,7 @@ use crate::tokens::{
 impl KodoRenderer {
     /// PASS 7b: CarPlay Standby & First-Time Pairing 3D Plane (Z=2, #28).
     /// Same 18 deg / 240 ms horizon unfold as FM & Settings; zero-box obsidian architecture.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn draw_carplay_standby_plane(
         &mut self,
         engine: &KodoEngine,

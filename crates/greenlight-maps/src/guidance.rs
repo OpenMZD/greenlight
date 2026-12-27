@@ -447,6 +447,7 @@ impl GuidanceEngine {
 
     /// Process a validated GNSS fix, advancing maneuvers and emitting coalesced `HudCommand`s
     /// and Wake-for-Nav triggers (`#1`).
+    #[allow(clippy::too_many_lines)]
     pub fn on_gps_fix(&mut self, raw_fix: GpsFix) -> Result<GuidanceUpdate, MapError> {
         let fix = GpsFix::new(
             raw_fix.coord,

@@ -896,6 +896,7 @@ impl KodoRenderer {
     /// `COMPOSITE_FRAG` into `fbo_backdrop`, `VOL_VEIL_FRAG` into `fbo_blur_c`, plus `MIST_FRAG`
     /// and `BLIT_2D_FRAG`/`MERCURY_FRAG` for Door-Open stealth Pre-Wake) without mutating
     /// `blur_valid`, `vol_frost_valid`, `mist_valid`, live populated FBOs, or default FBO `0`.
+    #[allow(clippy::too_many_lines)]
     fn warm_next_predraw_step(&mut self) -> bool {
         if self.predraw_warmed_mask == 0b0011_1111 {
             return false;

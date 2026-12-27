@@ -329,6 +329,7 @@ fn current_euid_is_root() -> bool {
 }
 
 /// Pure testable gate deciding whether live Linux `CLOCK_REALTIME` & `/dev/rtc0` writes are armed.
+#[allow(clippy::fn_params_excessive_bools)]
 pub fn is_real_cmu_clock_sync_env_with(
     is_linux_non_test: bool,
     is_root: bool,
@@ -750,6 +751,7 @@ impl<S: SystemClockSink> ClockSyncController<S> {
 
     /// Evaluate current best time, log source transitions, and (when running on live Linux CMU
     /// hardware) step `CLOCK_REALTIME` and/or write `/dev/rtc0` according to Stock-parity policy.
+    #[allow(clippy::too_many_lines)]
     pub fn sync_if_needed(&mut self, now_mono_ms: u64) -> ClockSyncStepReport {
         let mut report = ClockSyncStepReport::default();
         let Some(sel) = self.select_best(now_mono_ms) else {

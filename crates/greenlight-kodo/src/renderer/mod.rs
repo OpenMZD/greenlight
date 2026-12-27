@@ -459,6 +459,7 @@ pub(super) fn is_pure_black_frame(f: &KodoFrameState) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct FrameDrawStats {
     pub draw_calls: u32,
     pub ribbon_verts: usize,
@@ -521,6 +522,7 @@ pub struct FrameDrawStats {
     pub boot_veil_alpha_drawn: f32,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct KodoRenderer {
     gl: Gl,
     atlas: &'static MsdfAtlas,
@@ -1324,6 +1326,7 @@ impl KodoRenderer {
 
     /// Render one complete Kodo Obsidian v1.3 frame with optional zero-alloc culled offline vector
     /// map [`ViewportFrame`] (`#24`) into `target_fbo`. Performs ZERO heap allocations.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub fn render_frame_with_map(
         &mut self,
         engine: &KodoEngine,

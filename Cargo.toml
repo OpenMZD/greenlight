@@ -36,3 +36,12 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[workspace.lints.clippy]
+too_many_lines = "warn"
+too_many_arguments = "warn"
+struct_excessive_bools = "warn"
+fn_params_excessive_bools = "warn"
+cognitive_complexity = "warn"
+match_same_arms = "warn"
+redundant_else = "warn"

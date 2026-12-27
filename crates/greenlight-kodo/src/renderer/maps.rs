@@ -41,6 +41,7 @@ impl KodoRenderer {
     ///   with ZERO hardcoded demo cities.
     /// - Honest No-GPS state (`pack_loaded && !gps_valid`): overview zoom centered on real `.glmap`
     ///   pack bounds, vehicle cursor hidden, quiet `"Searching for GPS…"`.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub(super) fn draw_maps_plane(
         &mut self,
         f: &KodoFrameState,

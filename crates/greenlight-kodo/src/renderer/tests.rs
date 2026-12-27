@@ -902,6 +902,7 @@ mod mock_gl {
     }
     unsafe extern "C" fn mock_viewport(_: GLint, _: GLint, _: GLsizei, _: GLsizei) {}
 
+    #[allow(clippy::match_same_arms)]
     pub fn make_gl(mode: usize) -> Gl {
         GL_MODE.store(mode, Ordering::SeqCst);
         Gl::load_with(|name| match name {
@@ -1399,6 +1400,7 @@ fn drive4_bgra_ext_upload_zero_swizzle_and_fallback() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn drive4_vbo_ring_grows_lazily_on_dense_maps_burst_without_overflow() {
     use std::sync::atomic::Ordering;
 
@@ -1934,6 +1936,7 @@ fn drive8_device_action_overlay_cancel_and_confirm_renderer_parity() {
 /// 3. Kawase blur runs AT MOST ONCE per transition window (`0` during warmup, blur-hold,
 ///    unblur, native dissolve, retained Home->CarPlay, and ACC-OFF exhale!).
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
     use crate::state::{AudioSource, HardKey, KodoInput, PairedDeviceUi, ReverseExitPhase, Screen};
 
@@ -4037,6 +4040,7 @@ fn walkup3_bt_acl_shows_connecting_with_wifi_hint_and_connected_strictly_on_carp
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn walkup4_two_shader_fast_frame1_and_pipelined_2pass_carplay_transitions() {
     use crate::state::{KodoInput, Screen};
 
@@ -4367,6 +4371,7 @@ fn wave8_home_live_state_only_subtitles_and_clean_connecting_copy() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn wave10_settings_cp_dark_reveal_and_blit2d_cached_fbo_backdrop() {
     use crate::state::{KodoInput, Screen, UsbOsBundleUi};
 
@@ -4643,6 +4648,7 @@ fn wave10_settings_cp_dark_reveal_and_blit2d_cached_fbo_backdrop() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn wave11_settings_all_tabs_usb_and_volume_zero_vbo_grow_after_warmup() {
     use std::sync::atomic::Ordering;
 
@@ -4856,6 +4862,7 @@ fn wave11_settings_all_tabs_usb_and_volume_zero_vbo_grow_after_warmup() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn wave11_mist_frozen_during_native_transitions_and_settings_micro_animations() {
     use crate::state::{HardKey, KodoInput, PairedDeviceUi, Screen, SettingCategoryId, StackStr};
 
@@ -5194,6 +5201,7 @@ fn wave11_p1_2_predraw_preserves_live_blur_and_backdrop_cache_when_already_popul
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn wave12_nv12_prewarm_gated_on_deferred_warm_allowed_and_carplay_exit_mist_unfreezes_early() {
     use crate::state::KodoInput;
 
@@ -5600,6 +5608,7 @@ fn wave17a_mist_predraw_uses_gl_uniform_1f_for_scalar_uripple() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn wave19c_reverse_exit_native_and_carplay_never_flash_backup_cam_on_any_frame() {
     use crate::state::{KodoInput, ReverseExitPhase, Screen};
 
@@ -5807,6 +5816,7 @@ fn wave19c_reverse_exit_native_and_carplay_never_flash_backup_cam_on_any_frame()
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn wave20c_single_phase_reverse_exit_zero_zoom_out_and_frame0_paired_home() {
     use crate::state::{CarPlayLinkStatus, KodoInput, PairedDeviceUi, ReverseExitPhase, Screen};
 
@@ -5947,6 +5957,7 @@ fn wave20c_single_phase_reverse_exit_zero_zoom_out_and_frame0_paired_home() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn wave22b_boot_veil_renderer_fast_path_transitions_volume_and_zero_fullscreen_blend() {
     use crate::state::KodoInput;
 
@@ -6280,6 +6291,7 @@ fn wave25_cold_reverse_warms_when_settled_stale_blur_gates_dpfg_and_dark_idr_zer
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn wave29_vehicle_app_all_tabs_zero_gl_errors_zero_vbo_grow_and_settings_badges() {
     use crate::state::{
         CapabilitySupport, HOME_STOP_VEHICLE, HalHello, HardKey, KodoInput, KodoVehicleState,
@@ -6534,6 +6546,7 @@ fn wave29_vehicle_app_all_tabs_zero_gl_errors_zero_vbo_grow_and_settings_badges(
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn wave30_vehicle_v3_all_4_ieloop_states_skyline_recent_drives_and_drilldown_zero_vbo_grow() {
     use crate::state::{
         HardKey, KodoInput, KodoMaintenanceSchedules, MaintenanceScheduleSlot, PowertrainTelemetry,

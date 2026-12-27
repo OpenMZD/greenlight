@@ -11,6 +11,7 @@ use super::{
 };
 
 impl KodoEngine {
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn cmd_rotate(&mut self, delta: i32) {
         if !self.awake {
             self.set_awake(true);
@@ -287,6 +288,7 @@ impl KodoEngine {
         }
     }
 
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub(crate) fn cmd_push(&mut self) {
         if !self.awake {
             self.set_awake(true);
@@ -768,6 +770,7 @@ impl KodoEngine {
         self.nav_stack.reset_to(NavRoute::Vehicle(tab));
     }
 
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub(super) fn handle_key(&mut self, key: HardKey) {
         match key {
             HardKey::CommanderPush => self.cmd_push(),

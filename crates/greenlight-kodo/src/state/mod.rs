@@ -89,6 +89,7 @@ pub(crate) struct VolHudDisplaySnapshot {
 }
 
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct KodoEngine {
     frame: KodoFrameState,
     actions: Vec<KodoAction>,
@@ -351,6 +352,7 @@ impl KodoEngine {
     /// Initializes the Kodo Obsidian v1.3 engine for desktop simulator/preview, pre-allocating
     /// all tables, action ring, and 48-point focal glyph geometry so `step()` and `handle_input()`
     /// perform zero heap allocations.
+    #[allow(clippy::too_many_lines)]
     pub fn new() -> Self {
         let glyph_shapes = sample_all_glyphs();
         let springs = KodoSprings::new();

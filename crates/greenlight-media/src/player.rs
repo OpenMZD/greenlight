@@ -503,6 +503,7 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
 
     /// Smart Previous: if elapsed position exceeds [`SMART_PREV_RESTART_MS`] (3 s), restart
     /// the current track at 0 ms; otherwise jump to the previous track in the play order.
+    #[allow(clippy::match_same_arms)]
     pub fn prev_track(&mut self) -> Result<Option<usize>, MediaError> {
         if self.library.is_empty() {
             return Err(MediaError::EmptyLibrary);

@@ -298,6 +298,7 @@ impl LazyTakeScreenMachine {
     }
 
     /// Advance idle & post-IDR fail-safe timers on each 60 Hz supervisor tick.
+    #[allow(clippy::fn_params_excessive_bools)]
     pub fn tick(
         &mut self,
         now_ms: u64,

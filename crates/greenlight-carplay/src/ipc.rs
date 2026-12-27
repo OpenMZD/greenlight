@@ -1310,6 +1310,7 @@ impl CarPlayManeuverType {
     ///
     /// Note: Confirm specific iOS version nuances against live iAP2 `0x5202` bench captures before
     /// enabling production HUD rendering.
+    #[allow(clippy::match_same_arms)]
     pub fn from_iap2_code(code: u16, exit_number: Option<u8>) -> Self {
         match code {
             0 => Self::NoTurn,

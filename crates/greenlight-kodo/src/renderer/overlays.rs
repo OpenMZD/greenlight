@@ -96,6 +96,7 @@ impl KodoRenderer {
     ///   neutral ice-white by default, crossfading calmly to crimson ONLY on destructive focus.
     ///
     /// Preempted unconditionally at 0 ms by FMVSS 111 Reverse!
+    #[allow(clippy::too_many_lines)]
     pub(super) fn draw_confirm_overlay(&mut self, f: &KodoFrameState, day_boost: f32) {
         let Some(kind) = f.confirm_active.or(f.confirm_visual) else {
             return;
@@ -600,6 +601,7 @@ impl KodoRenderer {
 
     /// PASS 8c: Pure-Obsidian (`#000000`) Step-3 Lifecycle Progress / Complete / Failed screen (#55).
     /// Reuses existing RibbonBatcher + MsdfTextBatcher (0 new GLSL shaders, 0 FBOs, 0 allocs).
+    #[allow(clippy::too_many_lines)]
     pub(super) fn draw_lifecycle_op_overlay(&mut self, f: &KodoFrameState, day_boost: f32) {
         self.ribbons.clear();
         self.text.clear();
@@ -871,6 +873,7 @@ impl KodoRenderer {
         self.flush_text(&ORTHO_800X480, false);
     }
 
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub(super) fn draw_top_bar(&mut self, engine: &KodoEngine, f: &KodoFrameState, wake_text: f32) {
         let vis = wake_text * (1.0 - f.cp_w);
         if vis < 0.02 {

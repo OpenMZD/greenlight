@@ -17,6 +17,11 @@ use super::{
 impl KodoEngine {
     /// Advances all critically-damped springs, 3D projective poses, 48-point focal glyph morph,
     /// audio breath, USB progress, BT 120 s countdown, and timers by `dt_s` with strictly zero heap allocations.
+    #[allow(
+        clippy::cognitive_complexity,
+        clippy::match_same_arms,
+        clippy::too_many_lines
+    )]
     pub fn step(&mut self, dt_s: f32, now_s: f64) -> &KodoFrameState {
         // Anchor every step across the cold-boot First Breath reveal (`wake < 0.995`) to
         // <= 16.67 ms so early boot scheduling jitter never teleports or skips reveal frames;

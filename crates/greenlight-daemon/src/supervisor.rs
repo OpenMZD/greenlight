@@ -374,6 +374,7 @@ fn resolve_active_carplay_bt_mac(
 
 /// Identify the exact newly bonded / re-paired device from `HalEvent::Bluetooth` so post-bond
 /// `ConnectSession { bt_mac }` and `explicit_connect_target` bind strictly to the new phone.
+#[allow(clippy::fn_params_excessive_bools)]
 fn find_newly_paired_device<'a>(
     baseline: Option<&HashMap<String, bool>>,
     ssp_accepted_addr: Option<&str>,
@@ -1076,6 +1077,7 @@ impl BacklightScaleSync {
 
     /// Compute the initial pre-`CmdGuestReady` backlight ramp command (strictly before Layer 1
     /// lifts the LVDS backlight so physical LEDs start smoothly from `0` with zero flash!).
+    #[allow(clippy::fn_params_excessive_bools)]
     fn initial_cold_boot_cmd(
         &mut self,
         boot_veil_active: bool,
@@ -2237,6 +2239,7 @@ fn apply_gnss_maps_action(
 ///   so Frame 1 swaps the Veil strictly before `backlight_revealed` (zero Home flash!).
 /// - Cold boot with 0 paired phones: call `arm_cold_boot_reveal()` so `DisplayBackend::open()` paints
 ///   Frame 0 black modeset -> Frame 1 pre-warmed mist/horizon with the 520 ms First Breath reveal!
+#[allow(clippy::fn_params_excessive_bools)]
 fn prepare_cold_boot_engine(
     engine: &mut KodoEngine,
     init_rev: bool,
@@ -2967,7 +2970,7 @@ fn frame_in_transition(ef: &KodoFrameState, prev_set_scroll: (f32, f32, f32)) ->
 /// hardware or exit animation, and a fully warmed DRM/KMS host. Whenever `true`, `greenlightd`
 /// parks with no pending CRTC page flip between incoming `video.sock` `PRESENT` frames so every
 /// fresh CarPlay frame submits immediately and lands on `V_{N+1}` instead of `V_{N+2}`!
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 fn is_demand_carplay_eligible(
     host_ready: bool,
     rev_hw: bool,
@@ -3041,6 +3044,7 @@ const fn is_demand_flip_missed_vsync(
 /// intentional demand-CarPlay idle park (`demand_driven == false && was_idle_parked == true`),
 /// where `GlDisplay::swap_buffers()` computes `frame_delta_us > 17.5 ms` against the pre-park
 /// `last_vsync_us` even on a clean 1.4 ms exit frame.
+#[allow(clippy::fn_params_excessive_bools)]
 fn classify_gles_missed_vsync(
     is_drm_kms: bool,
     render_us: u64,
@@ -3104,6 +3108,7 @@ fn wait_for_demand_events(fds: &[RawFd], timeout_ms: i32) {
 
 /// Metadata retained while a demand-driven non-blocking DRM page flip is awaiting kernel VSync.
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 struct InFlightDemandFlip {
     pending: PendingKodoFlip,
     bound_dmabuf_idx: Option<u32>,
@@ -3273,6 +3278,7 @@ impl DemandFlipState {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct CompletedGlesFrameMeta {
     flip_t0: Instant,
     frame_us: u64,
@@ -3595,6 +3601,11 @@ impl InFlightDemandFlip {
 
 /// Entrypoint for `greenlightd --cmu`: pure Layer-2 60 FPS Guest loop over `/run/mzd/*`
 /// (runs identically on Mazda Connect Gen-1 hardware and inside `mzd-vm` on macOS/Linux).
+#[allow(
+    clippy::cognitive_complexity,
+    clippy::match_same_arms,
+    clippy::too_many_lines
+)]
 pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     install_term_signals();
     elevate_compositor_thread_nice();
@@ -7483,6 +7494,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn carplay_hid_single_frame_fling_commander_knobs_and_mid_touch_exit_over_unix_sock() {
         use std::os::unix::net::UnixDatagram;
 
@@ -7747,6 +7759,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn post_pair_handoff_cancels_bt_flushes_deferred_coex_exits_kodo_and_preserves_pair_coex_1() {
         let mut engine = KodoEngine::new_live();
         let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
@@ -8116,6 +8129,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn walkup4_same_phone_repair_exits_pairing_cancels_bt_flushes_coex_and_arms_hold() {
         let mut engine = KodoEngine::new_live();
         let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
@@ -8523,6 +8537,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn wave10_pair_new_phone_while_phone_a_live_protects_bt_coex_and_blocks_hijack() {
         let mut engine = KodoEngine::new_live();
         engine.begin_cold_boot_reveal();
@@ -9455,6 +9470,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn wave20c_boot_cached_paired_phone_hydrates_frame0_and_reconciles_bluez() {
         use greenlight_kodo::state::CarPlayLinkStatus;
 
@@ -9724,6 +9740,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn wave22c_backlight_scale_choreography_cold_boot_veil_exit_night_reverse_and_prewake() {
         // 1. Wave 25: Cold boot with Sculpted Crest Boot Veil uses unified 50% Day & Night over 380 ms.
         let mut bl_day = BacklightScaleSync::new();
@@ -9920,6 +9937,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn wave22c_p1_1_and_p1_2_hal_wire_handshake_preserves_cold_ramp_and_stealth_prewake_zero() {
         use mzd_protocol::{
             CapabilitySupport, GUEST_CAP_REVERSE_RENDER, GuestStorageBacking, GuestStorageInfo,
@@ -10207,6 +10225,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn wave23b_prewake_direct_carplay_pwm_320ms_and_boot_reveal_classifier() {
         use greenlight_carplay::{ButtonRouterConfig, ContinuityEvent};
 
@@ -11477,6 +11496,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn critical_warning_modal_intercepts_favorites_and_cancels_inflight_home_hold() {
         use greenlight_carplay::{Entity, FavoritesMapping};
         use greenlight_kodo::state::WarningId;
@@ -11667,6 +11687,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn carplay_active_finger_drag_never_fabricates_touch_down_on_critical_warning_modal() {
         use greenlight_kodo::layout::confirm_action_hit_rect;
         use greenlight_kodo::state::WarningId;
@@ -11938,6 +11959,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn display_power_sync_rides_through_crank_sag_acc_off_debounce_and_sleeps_on_quiesce() {
         use greenlight_carplay::{ButtonRouterConfig, ContinuityCommand};
 
@@ -12096,6 +12118,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_disconnect() {
         use greenlight_carplay::{ButtonRouterConfig, ContinuityCommand, ContinuityEvent};
 

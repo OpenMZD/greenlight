@@ -29,6 +29,7 @@ pub struct CpuDrmDisplay {
     last_frame: FallbackFrame,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct CpuPresentArgs<'a> {
     pub engine: &'a KodoEngine,
     pub rev_hw: bool,

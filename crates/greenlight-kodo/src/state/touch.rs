@@ -388,6 +388,7 @@ impl KodoEngine {
         self.drag = Some(drag);
     }
 
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn touch_move(&mut self, x: f32, y: f32, now_s: f64) {
         let Some(mut drag) = self.drag else {
             return;
@@ -669,6 +670,11 @@ impl KodoEngine {
         self.drag = Some(drag);
     }
 
+    #[allow(
+        clippy::cognitive_complexity,
+        clippy::match_same_arms,
+        clippy::too_many_lines
+    )]
     fn touch_finish(&mut self, x: f32, y: f32, now_s: f64, is_cancel: bool) {
         let Some(d) = self.drag.take() else {
             return;

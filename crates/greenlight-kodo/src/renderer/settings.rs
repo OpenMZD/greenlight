@@ -33,6 +33,7 @@ pub(super) fn inhibited_row_alpha(day_w: f32) -> f32 {
 /// Computes `(row_alpha, label_alpha)` for a Settings row, ensuring safety-inhibited rows
 /// are never double-dimmed by `valley_dim` (when browsing top tabs) or `row_dim` (unfocused pane).
 #[inline]
+#[allow(clippy::fn_params_excessive_bools)]
 pub(super) fn settings_row_alphas(
     in_rail: bool,
     is_foc: bool,
@@ -66,6 +67,7 @@ pub(super) fn settings_row_alphas(
 }
 
 impl KodoRenderer {
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub(super) fn draw_settings_planes(
         &mut self,
         engine: &KodoEngine,

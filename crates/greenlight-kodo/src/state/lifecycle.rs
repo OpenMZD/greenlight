@@ -398,6 +398,7 @@ impl KodoEngine {
 
     /// Update Zero-SD storage mode, optional SD card presence, first-boot removable-USB notice,
     /// vehicle safety interlocks, verified Ed25519 USB Key, and Step-3 lifecycle op state (#54, #55).
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub fn set_system_lifecycle(&mut self, next: SystemLifecycleUiState) {
         let prev = self.lifecycle;
         let usb_now_present = next.usb_key.is_some();
@@ -693,6 +694,7 @@ impl KodoEngine {
         self.sync_frame_immediate();
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn confirm_focused_overlay(&mut self) {
         let Some(kind) = self.confirm.take() else {
             return;

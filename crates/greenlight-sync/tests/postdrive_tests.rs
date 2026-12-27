@@ -360,6 +360,7 @@ fn wifi_sta_fails_closed_cleans_partial_firewall_restores_ap_and_validates_input
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn wifi_p0_2_secure_wpa_file_zeroize_symlink_defense_and_controller_drop() {
     let tmp = TempDir::new("wpa-sec");
     let run_dir = tmp.path().join("greenlight-run");
@@ -531,6 +532,7 @@ fn wifi_p0_2_secure_wpa_file_zeroize_symlink_defense_and_controller_drop() {
 // ── 5. Ed25519-Signed OTA Manifest, Streaming RAM Staging & A/B Commit (P0-4/P1-3/P1-4) ──
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
     let sk = Ed25519SigningKey::from_seed([0x42u8; 32]);
     let mut keyring = TrustedKeyring::new();
@@ -721,6 +723,7 @@ fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn signed_ota_p0_4_p1_3_p1_4_rejects_toml_injection_unverified_clock_duplicates_and_bad_urls() {
     let sk = Ed25519SigningKey::from_seed([0x77u8; 32]);
     let mut keyring = TrustedKeyring::new();
@@ -1086,6 +1089,7 @@ fn write_exec_script(path: &Path, body: &str) {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_validation() {
     let dir = TempDir::new("curl-ota");
     let ca_bundle = dir.path().join("ca-certificates.crt");

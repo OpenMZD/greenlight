@@ -304,6 +304,7 @@ pub enum CarPlayKeyResult {
 /// Commander HID state machine preserving held axes/buttons across rotary detents and
 /// guaranteeing a clean `"K 0 0 0 0 0 0"` release whenever live CarPlay focus ends.
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct CarPlayHidState {
     live: bool,
     sel: bool,

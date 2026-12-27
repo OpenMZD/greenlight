@@ -11,6 +11,7 @@ use super::{
 
 impl KodoEngine {
     /// Processes a single hardware Commander, Touch, or Car HAL input with zero heap allocations.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub fn handle_input(&mut self, input: KodoInput, now_s: f64) {
         // Never swallow early driver interaction or First-IDR CarPlay attach while Frame-0 cold
         // reveal is armed: begin the ~300 ms First Breath reveal immediately (#43).

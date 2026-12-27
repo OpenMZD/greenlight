@@ -17,6 +17,7 @@ use crate::tokens::{
 };
 
 impl KodoRenderer {
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub(super) fn draw_fm_plane(
         &mut self,
         engine: &KodoEngine,

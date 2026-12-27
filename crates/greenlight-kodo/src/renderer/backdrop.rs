@@ -478,7 +478,7 @@ impl KodoRenderer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) fn draw_base_composite(
         &mut self,
         f: &KodoFrameState,

@@ -275,6 +275,7 @@ impl KodoEngine {
     ///   strictly when >=1 verified ADD HUD or BCM control is active.
     /// - Shows the read-only `Amplifier` row in `System` strictly when `VBS_AM` EQ is verified.
     /// - Preserves focused category/row identity and cleanly exits `Adjust` if a focused row disappears.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub fn apply_vehicle_capabilities(&mut self, next: KodoVehicleState) {
         self.vehicle_state = next;
 

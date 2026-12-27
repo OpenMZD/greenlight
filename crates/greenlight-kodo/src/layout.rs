@@ -924,6 +924,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn every_interactive_visual_anchor_lands_strictly_inside_its_hit_rect() {
         // 1. Top bar anchors
         assert!(HIT_TOP_BACK.contains_half_open(BACK_CHEVRON_X, BACK_CHEVRON_Y));

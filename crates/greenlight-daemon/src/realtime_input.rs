@@ -709,6 +709,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn rt_bridge_forwards_carplay_fling_and_2finger_pinch_while_main_thread_blocked_and_releases_on_exit()
      {
         let dir = unique_tmp_dir("carplay");

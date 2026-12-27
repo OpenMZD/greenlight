@@ -1005,6 +1005,7 @@ impl KodoMaintenanceSchedules {
     }
 
     /// Evaluate live status, remaining life fraction, and overdue state for service `id`.
+    #[allow(clippy::match_same_arms)]
     pub fn evaluate_service(
         &self,
         id: MaintenanceServiceId,

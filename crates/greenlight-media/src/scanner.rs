@@ -531,6 +531,7 @@ fn path_has_dot_or_parent_traversal(path: &Path) -> bool {
 /// `openat(O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` traversal anchored at the allowed prefix FD
 /// (zero check-then-open symlink TOCTOU), distinct mount-device isolation, and same-`st_dev`
 /// verification.
+#[allow(clippy::redundant_else, clippy::too_many_lines)]
 pub fn open_audio_file_within_config(
     path: &Path,
     cfg: &ScannerConfig,
@@ -726,6 +727,7 @@ fn should_skip_name(name: &str) -> bool {
 
 /// Perform a bounded, symlink-safe, read-only traversal of a mounted USB root and parse
 /// sanitized metadata for all discovered WAV / FLAC / MP3 audio tracks.
+#[allow(clippy::too_many_lines)]
 pub fn scan_mount_root(root: &Path, cfg: &ScannerConfig) -> io::Result<ScanReport> {
     if path_has_parent_traversal(root) {
         return Err(io::Error::new(

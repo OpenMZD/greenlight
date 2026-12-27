@@ -763,6 +763,7 @@ impl ModeArbitrator {
         self.set_turn_by_turn_inner(owner, false)
     }
 
+    #[allow(clippy::match_same_arms)]
     fn set_turn_by_turn_inner(
         &mut self,
         owner: Option<Entity>,

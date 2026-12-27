@@ -811,6 +811,7 @@ fn decode_utf16_bytes(data: &[u8], big_endian: bool) -> String {
     String::from_utf16_lossy(&units)
 }
 
+#[allow(clippy::match_same_arms)]
 fn parse_mpeg_audio_props(scan: &[u8], audio_bytes: u64, fields: &mut ParsedFields) {
     const MPEG1_L3_BITRATES: [u32; 16] = [
         0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,

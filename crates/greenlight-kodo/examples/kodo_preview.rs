@@ -275,6 +275,11 @@ mod macos_preview {
         !crc
     }
 
+    #[allow(
+        clippy::cognitive_complexity,
+        clippy::match_same_arms,
+        clippy::too_many_lines
+    )]
     pub fn run() -> Result<(), String> {
         let args: Vec<String> = std::env::args().collect();
         let wave29_only = args.get(1).map(String::as_str) == Some("--wave29");

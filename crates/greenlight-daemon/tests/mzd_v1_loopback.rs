@@ -140,6 +140,7 @@ impl Drop for ChildGuard {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn fork_abc_in_process_loopback() {
     let tmp = TempDirGuard::new("abc");
     let mzd_dir = tmp.path().join("mzd");
@@ -599,6 +600,7 @@ fn send_cmd_expect_ack(
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn fork_c_live_mzd_vm_loopback() {
     let Some((vm_bin, explicit_env)) = resolve_mzd_vm_bin("fork_c_live_mzd_vm_loopback") else {
         return;
@@ -985,6 +987,7 @@ fn mzd_vm_live_greenlightd_renders_kodo_via_mzd_display() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn mzd_vm_live_greenlightd_reverse_camera_shm_and_acc_off_on_wake() {
     let Some((vm_bin, explicit_env)) =
         resolve_mzd_vm_bin("mzd_vm_live_greenlightd_reverse_camera_shm_and_acc_off_on_wake")
@@ -1247,6 +1250,7 @@ fn mzd_vm_live_greenlightd_reverse_camera_shm_and_acc_off_on_wake() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove() {
     let Some((vm_bin, explicit_env)) = resolve_mzd_vm_bin(
         "mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove",
@@ -2140,6 +2144,7 @@ fn read_exact_until_stop(stream: &mut impl Read, buf: &mut [u8], stop: &AtomicBo
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
     let required = require_real_3proc_test();
     let vm_bin = match find_mzd_vm_bin() {

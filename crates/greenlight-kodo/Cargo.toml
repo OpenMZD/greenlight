@@ -21,3 +21,6 @@ preview = []
 [[example]]
 name = "kodo_preview"
 required-features = ["preview"]
+
+[lints]
+workspace = true

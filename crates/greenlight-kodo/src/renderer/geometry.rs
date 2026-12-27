@@ -1890,6 +1890,7 @@ impl RibbonBatcher {
         self.push_volume_crescent_with_pearl(f, m, f.vol_pearl_w);
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn push_volume_crescent_with_pearl(
         &mut self,
         f: &KodoFrameState,
@@ -3227,6 +3228,7 @@ impl RibbonBatcher {
     }
 
     /// Crisp `36 px` Kodo Obsidian vector maneuver arrow centered at `(cx, cy)` for active TBT.
+    #[allow(clippy::too_many_lines)]
     pub fn push_maneuver_arrow(
         &mut self,
         cx: f32,

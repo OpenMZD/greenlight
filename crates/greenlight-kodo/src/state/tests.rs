@@ -24,6 +24,7 @@ fn wake_engine() -> KodoEngine {
 // ============================================================================
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn data_tables_and_helpers_match_spec() {
     let eng = KodoEngine::new();
 
@@ -774,6 +775,7 @@ fn ios_rubber_band_curve_and_home_live_swipe_inertial_flick() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn touch_parity_1tap_cycle_back_chevron_carplay_jump_beads_sliders_and_fm() {
     let mut eng = wake_engine();
 
@@ -1576,6 +1578,7 @@ fn night_scrim_call_timer_sync_and_live_rds_respect_fmvss111_reverse() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn issue_28_standby_modes_120s_expiry_ssp_confirm_and_0ms_reverse_preemption() {
     let mut eng = KodoEngine::new_live();
     let mut t = step_frames(&mut eng, 75, 1.0 / 60.0, 0.0);
@@ -1901,6 +1904,7 @@ fn p0_4_p2_2_p2_5_silent_goscreen_nav_ducking_default_live_call_tap_and_reverse_
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn issue_24_maps_honest_empty_no_gps_ergonomics_and_0ms_reverse_preemption() {
     // 1. Fresh live engine starts 100% honest: no pack loaded, no GPS lock, zero fake cities!
     let mut eng = KodoEngine::new_live();
@@ -2298,6 +2302,11 @@ fn issue_24_audit_regressions_confirm_lr_reverse_drag_cleanup_call_tap_and_ancho
 }
 
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    clippy::match_same_arms,
+    clippy::too_many_lines
+)]
 fn issue_31_capability_gated_oem_settings_trims_formatting_actions_focus_and_0ms_reverse() {
     use mzd_protocol::{
         AudioEqDescriptor, AudioEqParam, CapabilitySupport, GuestStorageBacking, GuestStorageInfo,
@@ -2940,6 +2949,7 @@ fn issue_55_first_boot_usb_notice_storage_and_optional_sd_maps() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
     let mut eng = KodoEngine::new_live();
     let t = step_frames(&mut eng, 30, 1.0 / 60.0, 0.0);
@@ -3525,6 +3535,7 @@ fn issue_55_zero_driving_hijack_passive_usb_key_prompt_and_zero_alloc() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
     let mut eng = KodoEngine::new_live();
     let t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
@@ -3930,6 +3941,7 @@ fn drive3_reverse_camera_legacy_bench_fade_and_exit_reset() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn drive8_single_pass_reverse_transitions_home_carplay_choreography_and_acc_off_exhale() {
     let mut eng = KodoEngine::new_live();
     let mut t = step_frames(&mut eng, 30, 1.0 / 60.0, 0.0);
@@ -4180,6 +4192,7 @@ fn drive8_single_pass_reverse_transitions_home_carplay_choreography_and_acc_off_
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn drive8_zero_crud_spatial_down_bump_boot_latch_and_settings_inline_phones() {
     let mut eng = KodoEngine::new_live();
     let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
@@ -4452,6 +4465,7 @@ fn drive8_zero_crud_spatial_down_bump_boot_latch_and_settings_inline_phones() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn drive8_concept7_crescent_ignition_retract_pearl_hysteresis_and_wave_pulse() {
     let mut eng = wake_engine();
     let dt = 1.0 / 60.0;
@@ -4819,6 +4833,7 @@ fn v1_silicon_p1_active_bt_pairing_never_auto_cancels_on_bouncing_carplay_connec
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn usb_os_bundle_modal_commander_touch_single_screen_install_and_try() {
     use crate::layout::confirm_action_y;
     use crate::tokens::CONFIRM_B3_ACTION_TEXT_X;
@@ -5157,6 +5172,7 @@ fn b3_z_depth_inhale_exhale_velocity_danger_and_reverse_preempt_springs() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn walkup_bug2_multi_detent_rotary_clamps_and_post_usb_dismiss_scrolls_all_stops() {
     let mut eng = KodoEngine::new_live();
     eng.set_paired_devices(&[
@@ -5620,6 +5636,7 @@ fn walkup4_bt_handoff_10s_hold_prevents_strobe_and_settings_inline_cancel_vs_dis
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn wave8_unified_carplay_entry_from_settings_cold_idr_grace_and_stateful_return() {
     let mut eng = wake_engine();
     let mut t = 2.0;
@@ -5841,6 +5858,7 @@ fn wave12_symmetric_320ms_carplay_transitions_3d_pose_all_screens_and_midflight_
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn wave12_device_dive_vertical_touch_swipe_down_up_overscroll_and_guards() {
     let mut eng = wake_engine();
     let dt = 1.0 / 60.0;
@@ -6736,6 +6754,7 @@ fn wave20c_single_phase_reverse_exit_and_zero_transient_restarting_flash() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn wave22b_boot_veil_lifecycle_carplay_user_inputs_timeout_modals_and_reverse() {
     let dt = 1.0 / 60.0;
 
@@ -6950,6 +6969,7 @@ fn wave22b_boot_veil_lifecycle_carplay_user_inputs_timeout_modals_and_reverse() 
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn wave23b_stealth_prewake_acc_on_direct_carplay_pending_idr_veil_modal_and_reverse() {
     let dt = 1.0 / 60.0;
 
@@ -7064,6 +7084,7 @@ fn wave23b_stealth_prewake_acc_on_direct_carplay_pending_idr_veil_modal_and_reve
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn wave25_cold_reverse_exit_to_carplay_mid_reverse_lock_loss_oneshot_veil_and_stray_rotary() {
     let dt = 1.0 / 60.0;
 
@@ -7300,6 +7321,7 @@ fn wave25c_usb_bundle_install_action_label_uses_upgrade_only_for_installed_green
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn wave29_all_31_vehicle_settings_roundtrip_door_lock_slicing_and_interlocks() {
     use mzd_protocol::{
         CapabilitySupport, GuestStorageBacking, GuestStorageInfo, HalHello, IgnitionState,
@@ -7548,6 +7570,7 @@ fn wave29_all_31_vehicle_settings_roundtrip_door_lock_slicing_and_interlocks() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn wave29_vehicle_app_3_tab_navigation_touch_confirm_resets_and_telemetry_math() {
     use crate::layout::{
         HIT_TOP_BACK, HIT_VEHICLE_ECO_RESET, VEHICLE_TAB_XS_3, VEHICLE_TAB_Y,
@@ -8024,6 +8047,7 @@ fn wave30_stability_filter_schmitt_deadband_zero_rounding_and_endpoint_latch() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn wave30_ieloop_0x0153_4state_boot_shadow_immunity_voltage_and_bars() {
     use mzd_protocol::{
         DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, DCDC_FLAG_FORCED_TERM, EEM_VALID_DCDC,
@@ -8797,6 +8821,7 @@ fn wave29_ieloop_sna_0xffff_and_regen_bar_lvl_1_to_10_guards() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn back_key_and_top_back_touch_never_diverge() {
     use crate::layout::{HIT_TOP_BACK, top_back_hit_rect};
     use mzd_protocol::{
@@ -9417,6 +9442,7 @@ fn back_key_and_top_back_touch_never_diverge() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn wave32a_nav_stack_lifecycle_maint_detail_single_back_and_reverse_preservation() {
     use crate::layout::{HIT_TOP_BACK, VEHICLE_TAB_XS_3, VEHICLE_TAB_Y, vehicle_maint_row_y};
     use mzd_protocol::{EEM_VALID_REGEN_EQUIP, EnergyEconomyEvent};
@@ -9531,6 +9557,7 @@ fn wave32a_nav_stack_lifecycle_maint_detail_single_back_and_reverse_preservation
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn wave32a_audit_regressions_pairing_origin_reverse_ieloop_replace_top_and_focus_cat() {
     use crate::layout::HIT_TOP_BACK;
     use mzd_protocol::{EEM_VALID_REGEN_EQUIP, EnergyEconomyEvent};
@@ -9678,6 +9705,7 @@ fn wave32a_audit_regressions_pairing_origin_reverse_ieloop_replace_top_and_focus
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn wave32b_oem_grouped_vehicle_settings_system_units_bypass_and_dynamic_resilience() {
     use crate::layout::{
         HIT_SETTINGS_RAIL, HIT_SUB_CARPLAY_STATUS, HIT_TOP_BACK_GROUP_TITLE,
@@ -10119,6 +10147,7 @@ fn wave32b_oem_grouped_vehicle_settings_system_units_bypass_and_dynamic_resilien
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn wave32b_exhaustive_reverse_interrupt_state_machine_matrix() {
     use crate::layout::{HIT_TOP_BACK, top_back_hit_rect};
     use mzd_protocol::{
@@ -11003,6 +11032,7 @@ fn touch_down_on_carplay_return_pills_preserves_pending_carplay_foreground_while
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn warnings_catalog_covers_all_29_0x0022_7_adas_3_body_valid_mask_sna_and_sorting() {
     use mzd_protocol::{
         ADAS_FAULT_ACC_FAIL, ADAS_FAULT_CAM_OVERTEMP, ADAS_FAULT_DRSS_FAIL, ADAS_FAULT_PCS_FAIL,
@@ -11389,6 +11419,7 @@ fn warnings_catalog_covers_all_29_0x0022_7_adas_3_body_valid_mask_sna_and_sortin
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn warnings_tpms_0120_non_hev_and_0143_hev_distinction_sna_and_no_critical_modal() {
     use mzd_protocol::{
         ADAS_FAULT_SCBS_UNAVAIL, BodyLightingWipersEvent, SAFETY_VALID_CCM, SAFETY_VALID_SCBS,
@@ -11671,6 +11702,7 @@ fn warnings_tpms_0120_non_hev_and_0143_hev_distinction_sna_and_no_critical_modal
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn warnings_critical_modal_dedup_queue_can_clear_reverse_preemption_and_paused_confirm() {
     use mzd_protocol::{
         BODY_VALID_LIGHTS_WIPERS, BodyLightingWipersEvent, IgnitionState, VehicleWarningsEvent,
@@ -11957,6 +11989,7 @@ fn warnings_critical_modal_dedup_queue_can_clear_reverse_preemption_and_paused_c
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn warnings_list_detail_scroll_windowing_live_mutations_and_zero_speed_lockout() {
     use crate::layout::{
         HIT_WARNING_DETAIL_NEXT, HIT_WARNING_DETAIL_PREV, VEHICLE_MAINT_WARNINGS_ROW,
@@ -12192,6 +12225,7 @@ fn warnings_list_detail_scroll_windowing_live_mutations_and_zero_speed_lockout()
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn warnings_audit_regressions_paused_confirm_ignition_cycles_hardkeys_and_detail_touch() {
     use crate::layout::{HIT_WARNING_DETAIL_NEXT, HIT_WARNING_DETAIL_PREV};
     use mzd_protocol::{

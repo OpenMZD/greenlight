@@ -333,6 +333,7 @@ sysfs /sys sysfs rw,nosuid,nodev,noexec 0 0
 // ── 2. Real Filesystem Scanner Security, Symlinks, FIFO & Bounds ─────────────
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn test_scanner_symlinks_dotfiles_fifo_bounds_and_sorting() {
     let tmp = TempDir::new("scanner");
     let usb_root = tmp.path().join("usb_stick");
@@ -888,6 +889,7 @@ impl PcmSourceFactory for StaticTestFactory {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn test_playback_controller_full_automotive_lifecycle() {
     let tmp = TempDir::new("e2e_player");
     let usb_a = tmp.path().join("usb_port_a");
@@ -1044,6 +1046,7 @@ fn test_playback_controller_full_automotive_lifecycle() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn test_transport_smart_prev_repeat_shuffle_eof_and_sink_fault_recovery() {
     let factory = StaticTestFactory {
         duration_ms: 5_000,

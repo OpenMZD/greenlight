@@ -444,6 +444,7 @@ fn lerp_coord(a: GeoCoord, b: GeoCoord, t: f64) -> GeoCoord {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn test_turn_by_turn_madison_route_hud_wake_for_nav_off_route_and_arrival() {
     let route = madison_isthmus_sample_route();
     let mut engine = GuidanceEngine::new(GuidanceConfig::default());

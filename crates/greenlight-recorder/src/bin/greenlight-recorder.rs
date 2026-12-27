@@ -276,6 +276,7 @@ mod linux_daemon {
         None
     }
 
+    #[allow(clippy::match_same_arms)]
     fn device_has_reserved_label(dev_path: &str) -> bool {
         let Ok(mut f) = File::open(dev_path) else {
             return false;
@@ -980,6 +981,7 @@ mod linux_daemon {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn run() {
         unsafe {
             // Run at low priority so 60 fps display/VPU/Wi-Fi/touch hot paths are NEVER perturbed.

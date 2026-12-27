@@ -625,6 +625,7 @@ enum TargetMatch {
 }
 
 /// Pure Layer-2 CarPlay & Button Coordinator emitting `mzd_protocol::HalCommand`s.
+#[allow(clippy::struct_excessive_bools)]
 pub struct GuestSubsystems {
     pub modes: ModeArbitrator,
     pub buttons: ButtonRouter,
@@ -1861,6 +1862,7 @@ impl GuestSubsystems {
         self.on_carplay_connected_inner(connected, false, false, now_ms, engine, now_s);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn on_carplay_connected_inner(
         &mut self,
         connected: bool,
@@ -2081,6 +2083,7 @@ impl GuestSubsystems {
         self.sync_post_idr_gate_to_engine(engine);
     }
 
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub fn on_continuity_event(
         &mut self,
         ev: ContinuityEvent,
@@ -2910,6 +2913,7 @@ impl GuestSubsystems {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn handle_button(
         &mut self,
         key: CarKey,
@@ -3335,6 +3339,7 @@ impl GuestSubsystems {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn tick(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
         let mut flush_handoff_coex = false;
         let mut handoff_expired = false;
@@ -3808,6 +3813,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn greenlight_73_explicit_back_out_blocks_reconnect_and_status_replay_focus_steal() {
         let mut engine = KodoEngine::new_live();
         let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
@@ -5041,6 +5047,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn walkup3_oem_icons_fallback_atomic_0644_nofollow_and_immediate_connect_push() {
         let base =
             std::env::temp_dir().join(format!("gl-walkup3-oem-icons-test-{}", std::process::id()));
@@ -5461,6 +5468,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn wave11b_gnss_fix_forwards_to_carplay_only_when_valid_and_streaming_and_updates_maps() {
         let mut eng = KodoEngine::new_live();
         let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
@@ -5640,6 +5648,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn wave12_pending_carplay_foreground_holds_native_until_idr_routes_buttons_and_times_out() {
         // 1. SE cold connect on Settings: `SessionState(true)` + `ModesChanged(Controller)` while
         //    `!carplay_video_ready` keep Settings crisp at 1.0 alpha until `CarPlayVideoReady(true)`!
@@ -6496,6 +6505,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn wave23b_stealth_prewake_preserves_controller_screen_and_wakes_straight_to_carplay() {
         let ctrl_snap = ModeStateSnapshot {
             carplay_connected: true,
@@ -6913,6 +6923,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn wave27_route_guidance_hud_fidelity_dedup_and_disconnect_clear() {
         let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
         let mut eng = KodoEngine::new_live();
@@ -7402,6 +7413,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn lazy_take_screen_idle_trigger_post_idr_reveal_failsafe_and_reverse_preempt() {
         let mut eng = KodoEngine::new_live();
         let mut subsys = GuestSubsystems::new_with_lazy_take(

@@ -81,6 +81,7 @@ pub enum ActiveView {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct HardwareStatus {
     pub kernel_version: String,
     pub vip_ok: bool,

@@ -66,6 +66,7 @@ impl KodoEngine {
 
     /// Mirrors discrete and immediate fields into `self.frame` right after `handle_input()`
     /// so safety cuts (`rev_w = 1.0`) and 1:1 touch drag positions are observable with 0ms latency.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub(super) fn sync_frame_immediate(&mut self) {
         let is_rev = self.screen == Screen::Reverse || self.hw_reverse_engaged;
         self.frame.awake = self.awake;

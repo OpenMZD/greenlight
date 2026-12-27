@@ -69,7 +69,7 @@ pub(super) fn push_horizontal_wash(
 
 /// Draw a procedural vector automotive telltale centered at `(cx, cy)` with nominal bounding box
 /// `size × size` pixels (designed on a `24 × 24` unit grid, scaled cleanly by `size / 24.0`).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn push_telltale_icon(
     r: &mut RibbonBatcher,
     kind: WarningIconKind,

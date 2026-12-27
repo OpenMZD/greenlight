@@ -25,6 +25,7 @@ use crate::tokens::{
 };
 
 impl KodoRenderer {
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub(super) fn draw_home_plane(
         &mut self,
         engine: &KodoEngine,
