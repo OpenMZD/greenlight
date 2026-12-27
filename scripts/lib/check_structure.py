@@ -21,12 +21,16 @@ TRACKED_LINTS = (
 )
 
 BLANKET_LINT_RE = re.compile(
-    r"\b(?:warnings|clippy::all|clippy::pedantic|clippy::complexity|clippy::restriction|clippy::nursery)\b"
+    r"\b(?:warnings|clippy::all|clippy::pedantic|clippy::complexity|"
+    r"clippy::restriction|clippy::nursery|clippy::perf|clippy::style|"
+    r"clippy::suspicious|clippy::correctness|clippy::cargo)\b"
 )
 ATTR_OPEN_RE = re.compile(r"#\s*!?\s*\[")
 LINT_DIRECTIVE_RE = re.compile(r"(?:^|[\s,(])(?:allow|expect)\s*\(")
 CHAR_ESC_RE = re.compile(r"'\\(?:[nrt0'\\\"]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\})'")
-HYPOT_RE = re.compile(r"\.hypot\s*\(")
+HYPOT_RE = re.compile(
+    r"(?:\.|(?:\b(?:f32|f64)|<\s*(?:f32|f64)\s*>)\s*::\s*)hypot\s*\("
+)
 
 
 def _is_ident_char(ch: str) -> bool:
@@ -152,10 +156,73 @@ def strip_comments_and_strings(src: str) -> str:
     return "".join(out)
 
 
-CFG_TEST_ATTR_RE = re.compile(
-    r"^\s*#\[cfg\(\s*(?:test|all\((?!.*\bnot\s*\(\s*test\b)[^)]*\btest\b[^)]*\))\s*\)\]"
-)
+CFG_ATTR_OPEN_RE = re.compile(r"^\s*#\s*\[\s*cfg\s*\(")
 MOD_OPEN_RE = re.compile(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+
+
+def _split_top_level_args(expr: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(expr):
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(expr[start:idx].strip())
+            start = idx + 1
+    parts.append(expr[start:].strip())
+    return parts
+
+
+def _is_test_only_cfg_expr(expr: str) -> bool:
+    s = expr.strip()
+    if s == "test":
+        return True
+    m = re.match(r"^all\s*\(", s)
+    if m is not None and s.endswith(")"):
+        depth = 1
+        for i in range(m.end(), len(s)):
+            if s[i] == "(":
+                depth += 1
+            elif s[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    if i == len(s) - 1:
+                        inner = s[m.end() : i]
+                        return any(
+                            _is_test_only_cfg_expr(arg)
+                            for arg in _split_top_level_args(inner)
+                        )
+                    return False
+    return False
+
+
+def match_cfg_test_attr(line: str) -> int | None:
+    """Return index right after `]` if line begins with a test-only #[cfg(...)] attribute, else None."""
+    m = CFG_ATTR_OPEN_RE.match(line)
+    if m is None:
+        return None
+    j = m.end()
+    n = len(line)
+    depth = 1
+    while j < n and depth > 0:
+        if line[j] == "(":
+            depth += 1
+        elif line[j] == ")":
+            depth -= 1
+        j += 1
+    if depth != 0:
+        return None
+    expr = line[m.end() : j - 1]
+    if not _is_test_only_cfg_expr(expr):
+        return None
+    rest = line[j:]
+    close_m = re.match(r"\s*\]", rest)
+    if close_m is None:
+        return None
+    return j + close_m.end()
 
 
 def iter_lint_directive_bodies(cleaned: str) -> list[tuple[bool, int, str]]:
@@ -201,7 +268,8 @@ def split_inline_cfg_test_spans(cleaned_lines: list[str]) -> tuple[set[int], lis
     n = len(cleaned_lines)
     idx = 0
     while idx < n:
-        if CFG_TEST_ATTR_RE.match(cleaned_lines[idx]):
+        cfg_end = match_cfg_test_attr(cleaned_lines[idx])
+        if cfg_end is not None:
             mod_line: int | None = None
             open_col = -1
             attr_depth = 0
@@ -209,11 +277,11 @@ def split_inline_cfg_test_spans(cleaned_lines: list[str]) -> tuple[set[int], lis
                 line_text = cleaned_lines[probe]
                 if probe == idx:
                     # Check same-line `#[cfg(test)] mod tests {`
-                    after_cfg = line_text[CFG_TEST_ATTR_RE.match(line_text).end() :]  # type: ignore[union-attr]
+                    after_cfg = line_text[cfg_end:]
                     m = MOD_OPEN_RE.search(after_cfg)
                     if m is not None:
                         mod_line = probe
-                        open_col = CFG_TEST_ATTR_RE.match(line_text).end() + m.end() - 1  # type: ignore[union-attr]
+                        open_col = cfg_end + m.end() - 1
                         break
                     continue
                 if attr_depth == 0:
