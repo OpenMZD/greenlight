@@ -12293,5 +12293,73 @@ mod tests {
                 .any(|c| matches!(c, ContinuityCommand::ConnectSession { .. })),
             "normal Pre-Wake -> ACC ON without ShutdownRequested must not emit ConnectSession"
         );
+
+        // 5. FMVSS 111 Reverse during ShutdownRequested holds `engine.frame().awake == true`
+        //    while `audio_output_ready == false`: an in-flight pre-disconnect `SessionState(true)`
+        //    MUST NOT prematurely clear `shutdown_disconnected_carplay` before cancelled quiesce!
+        let mut rev_engine = KodoEngine::new_live();
+        let mut rev_subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        rev_subsys.on_continuity_connected();
+        let mut rev_sync = DisplayPowerSync::from_initial_snapshot(&snap);
+        rev_subsys.sync_reverse_state(true, 10_000, &mut rev_engine, 10.0);
+        assert_eq!(rev_engine.frame().screen, Screen::Reverse);
+        assert!(rev_engine.hw_reverse_engaged());
+        rev_subsys.outbox_continuity.clear();
+
+        // ShutdownRequested arrives during hardware Reverse: engine stays awake (FMVSS 111),
+        // power_sync moves awake -> false, audio_output_ready moves -> false, recovery arms.
+        rev_sync.on_shutdown_requested();
+        rev_subsys.set_audio_output_ready(false);
+        rev_subsys.on_sleep_or_dark();
+        rev_engine.handle_input(KodoInput::WakeSleep { awake: false }, 10.1);
+        assert!(
+            rev_engine.frame().awake,
+            "FMVSS 111 Reverse must hold engine awake across ShutdownRequested"
+        );
+        assert!(!rev_subsys.is_audio_output_ready());
+        rev_subsys.on_shutdown_carplay_disconnect_sent(true);
+        rev_subsys.outbox_continuity.clear();
+
+        // In-flight SessionState(true) from before cprxd processed DisconnectSession arrives while
+        // engine.awake == true && !audio_output_ready: MUST NOT clear recovery!
+        rev_subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Driver iPhone".into()),
+                wireless: true,
+            },
+            10_110,
+            &mut rev_engine,
+            10.11,
+        );
+        rev_subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: false,
+                device_name: None,
+                wireless: true,
+            },
+            10_150,
+            &mut rev_engine,
+            10.15,
+        );
+        rev_subsys.outbox_continuity.clear();
+
+        // Cancelled quiesce: ACC returns ON (still in Reverse) -> emits SetAudioOutputReady(true)
+        // followed by ConnectSession(bt_mac=None)!
+        let (rev_wake_opt, _) =
+            rev_sync.on_power_event(true, false, false, PowerPhase::Running, &snap);
+        assert_eq!(rev_wake_opt, Some(true));
+        rev_subsys.set_audio_output_ready(rev_sync.is_power_awake());
+        assert!(
+            rev_subsys
+                .maybe_recover_carplay_after_cancelled_quiesce(rev_engine.frame().pairing_active)
+        );
+        assert!(
+            rev_subsys
+                .outbox_continuity
+                .iter()
+                .any(|c| matches!(c, ContinuityCommand::ConnectSession { bt_mac: None })),
+            "cancelled quiesce after Reverse+ShutdownRequested+in-flight SessionState(true) must emit ConnectSession(None)"
+        );
     }
 }

@@ -12808,4 +12808,23 @@ fn go_screen_carplay_preserves_active_boot_veil_direct_dissolve_and_other_screen
         );
         assert!(!e.frame().boot_auto_launch_armed);
     }
+
+    // 4. Active BootVeil -> software `GoScreen(Reverse)` -> `GoScreen(CarPlay)` MUST cancel
+    //    BootVeil cleanly (`Inactive`) rather than stranding `BootVeilPhase::Active` over CarPlay.
+    let mut eng_rev = KodoEngine::new_live();
+    eng_rev.set_paired_devices(&[PairedDeviceUi::new("Driver iPhone", false, true)]);
+    assert!(eng_rev.try_arm_boot_veil());
+    assert_eq!(eng_rev.boot_veil_phase(), BootVeilPhase::Active);
+    eng_rev.handle_input(KodoInput::GoScreen(Screen::Reverse), 1.0);
+    assert_eq!(eng_rev.frame().screen, Screen::Reverse);
+    assert_eq!(eng_rev.boot_veil_phase(), BootVeilPhase::Active);
+    eng_rev.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.1);
+    assert_eq!(eng_rev.frame().screen, Screen::CarPlay);
+    assert_eq!(
+        eng_rev.boot_veil_phase(),
+        BootVeilPhase::Inactive,
+        "GoScreen(CarPlay) from software Reverse must clear active BootVeil cleanly"
+    );
+    assert!(!eng_rev.frame().cp_enter_from_boot_veil);
+    assert!(!eng_rev.frame().boot_auto_launch_armed);
 }

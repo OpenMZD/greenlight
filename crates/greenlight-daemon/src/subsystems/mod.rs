@@ -2118,7 +2118,10 @@ impl GuestSubsystems {
                 let mut target_mismatch = false;
                 if connected {
                     self.user_disconnected_carplay = false;
-                    if engine.frame().awake {
+                    // Also require `audio_output_ready` (false throughout ShutdownRequested
+                    // quiesce even when FMVSS 111 Reverse holds `engine.frame().awake == true`)
+                    // so an in-flight pre-disconnect `SessionState(true)` cannot disarm recovery.
+                    if engine.frame().awake && self.audio_output_ready {
                         self.shutdown_disconnected_carplay = false;
                     }
                     self.suppress_stale_video_until_session = false;

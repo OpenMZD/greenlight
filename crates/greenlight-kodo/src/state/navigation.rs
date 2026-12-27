@@ -414,6 +414,7 @@ impl KodoEngine {
                     self.springs.cp_w.snap(0.0);
                 }
             } else {
+                self.cancel_boot_veil_immediate();
                 self.cp_enter_from = None;
                 self.cp_enter_from_boot_veil = false;
                 self.cp_enter_start_bg_vis = 0.0;
