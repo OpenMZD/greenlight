@@ -62,7 +62,11 @@ impl KodoEngine {
             MaintenanceEditRowKind::ToggleEnabled => {
                 let slot = self.vehicle_app.tel.maint_schedules.slot_mut(svc);
                 slot.enabled = !slot.enabled;
-                if slot.enabled {
+                let now_enabled = slot.enabled;
+                if svc == MaintenanceServiceId::Oil {
+                    self.vehicle_app.tel.oil_flex_auto_synced = true;
+                }
+                if now_enabled {
                     let odo = self.vehicle_app.tel.powertrain.odometer_km;
                     let day = self.vehicle_app.tel.utc_day;
                     let _ = self

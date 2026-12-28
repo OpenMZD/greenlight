@@ -100,7 +100,7 @@ pub struct PersistedMaintenanceSlot {
 impl Default for PersistedMaintenanceSlot {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             interval_km: 8_047,
             interval_months: 6,
             last_reset_odo_km: None,

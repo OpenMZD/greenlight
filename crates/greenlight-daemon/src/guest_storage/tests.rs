@@ -260,8 +260,8 @@ fn wave30_recent_drives_and_maintenance_schedules_roundtrip_and_legacy_compat() 
     let mut store = GuestStorage::open(dir.clone(), 4 * 1024 * 1024);
     assert!(store.settings().recent_drives.is_empty());
     assert!(store.settings().maintenance_schedules.oil_flexible);
-    assert!(store.settings().maintenance_schedules.oil.enabled);
-    assert!(store.settings().maintenance_schedules.tires.enabled);
+    assert!(!store.settings().maintenance_schedules.oil.enabled);
+    assert!(!store.settings().maintenance_schedules.tires.enabled);
     assert!(!store.settings().maintenance_schedules.scheduled.enabled);
 
     // 2. Record 8 drives (filtering out <1.0 km short hops and out-of-range fuel) -> keeps latest 6!

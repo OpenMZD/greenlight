@@ -114,15 +114,11 @@ pub(super) fn push_energy_stream(
     let uy = dy / len;
     let act = spec.intensity.clamp(0.0, 1.0) * vis * day_boost;
 
-    r.begin_path(x0, y0, [rgb[0], rgb[1], rgb[2], (0.20 * act).min(1.0)]);
-    r.path_line_to(x1, y1, [rgb[0], rgb[1], rgb[2], (0.20 * act).min(1.0)]);
-    r.stroke_path_glow(8.5, 0.25, false);
-
     r.push_segment(
         (x0, y0),
         (x1, y1),
-        2.6,
-        [rgb[0], rgb[1], rgb[2], (0.82 * act).min(1.0)],
+        2.8,
+        [rgb[0], rgb[1], rgb[2], (0.86 * act).min(1.0)],
         true,
     );
 
@@ -134,30 +130,23 @@ pub(super) fn push_energy_stream(
         let px = x0 + dx * raw;
         let py = y0 + dy * raw;
         let edge_fade = (raw * PI).sin().max(0.0).powf(1.2);
-        let tail_len = d.min(16.0);
+        let tail_len = d.min(18.0);
         if tail_len > 2.0 {
             let tx = px - ux * tail_len;
             let ty = py - uy * tail_len;
             r.push_segment_grad(
                 (tx, ty),
                 (px, py),
-                2.6,
+                2.8,
                 [rgb[0], rgb[1], rgb[2], 0.0],
-                [1.0, 1.0, 1.0, (0.36 * act * edge_fade).min(1.0)],
+                [1.0, 1.0, 1.0, (0.48 * act * edge_fade).min(1.0)],
             );
         }
-        r.push_radial_glow(
-            px,
-            py,
-            7.5,
-            0.28,
-            [rgb[0], rgb[1], rgb[2], (0.38 * act * edge_fade).min(1.0)],
-        );
         r.push_disc(
             px,
             py,
-            1.8,
-            [1.0, 1.0, 1.0, (0.52 * act * edge_fade).min(1.0)],
+            2.2,
+            [1.0, 1.0, 1.0, (0.72 * act * edge_fade).min(1.0)],
         );
         d += spacing;
     }
@@ -178,14 +167,9 @@ pub(super) fn push_bypass_arc_stream(
     let (x1, y1) = spec.end;
     let rgb = spec.rgb;
     let act = spec.intensity.clamp(0.0, 1.0) * vis * day_boost;
-    let glow_col = [rgb[0], rgb[1], rgb[2], (0.18 * act).min(1.0)];
-    r.begin_path(x0, y0, glow_col);
-    r.path_quad_to((cx, cy), (x1, y1), 22, glow_col);
-    r.stroke_path_glow(9.5, 0.24, false);
-
-    let core_col = [rgb[0], rgb[1], rgb[2], (0.82 * act).min(1.0)];
+    let core_col = [rgb[0], rgb[1], rgb[2], (0.86 * act).min(1.0)];
     r.begin_path(x0, y0, core_col);
-    r.path_quad_to((cx, cy), (x1, y1), 22, core_col);
+    r.path_quad_to((cx, cy), (x1, y1), 16, core_col);
     r.stroke_path(2.8, false, true);
 
     let phase = (spec.flow_px * 0.0039).rem_euclid(1.0);
@@ -198,22 +182,15 @@ pub(super) fn push_bypass_arc_stream(
         r.push_segment_grad(
             (tx, ty),
             (px, py),
-            2.6,
+            2.8,
             [rgb[0], rgb[1], rgb[2], 0.0],
-            [1.0, 1.0, 1.0, (0.36 * act * edge_fade).min(1.0)],
-        );
-        r.push_radial_glow(
-            px,
-            py,
-            7.5,
-            0.28,
-            [rgb[0], rgb[1], rgb[2], (0.38 * act * edge_fade).min(1.0)],
+            [1.0, 1.0, 1.0, (0.48 * act * edge_fade).min(1.0)],
         );
         r.push_disc(
             px,
             py,
-            1.8,
-            [1.0, 1.0, 1.0, (0.52 * act * edge_fade).min(1.0)],
+            2.2,
+            [1.0, 1.0, 1.0, (0.72 * act * edge_fade).min(1.0)],
         );
     }
 }

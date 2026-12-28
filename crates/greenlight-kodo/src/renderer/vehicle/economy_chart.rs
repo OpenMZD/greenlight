@@ -17,8 +17,8 @@ use crate::tokens::{RGB_SLATE_LIGHT, RGB_WHITE, rgba};
 
 const GX0: f32 = 58.0;
 const GX1: f32 = 744.0;
-const GY_TOP: f32 = 296.0;
-const GY_BOT: f32 = 420.0;
+const GY_TOP: f32 = 286.0;
+const GY_BOT: f32 = 424.0;
 
 impl KodoRenderer {
     pub(super) fn draw_economy_stage_header(
@@ -36,13 +36,13 @@ impl KodoRenderer {
         let reset_blocked = engine.maintenance_action_disabled_badge().is_some();
 
         let (stage_title, toggle_lbl) = match f.vehicle.eco_chart_view {
-            EconomyChartView::Skyline15Min => ("Last 15 Min Telemetry", "Recent Drives  ›"),
-            EconomyChartView::RecentDrives => ("Recent Drives", "15-Min Skyline  ›"),
+            EconomyChartView::Skyline15Min => ("15-Min History", "Recent Drives  ›"),
+            EconomyChartView::RecentDrives => ("Recent Drives", "15-Min History  ›"),
         };
         self.text.push_text(
             stage_title,
             GX0,
-            270.0,
+            262.0,
             FontWeight::Regular,
             20.0,
             TextAlign::Left,
@@ -51,31 +51,31 @@ impl KodoRenderer {
 
         let reset_col = if reset_focused {
             if reset_blocked {
-                rgba(RGB_SLATE_TEXT, 0.72 * text_a)
+                rgba(RGB_SLATE_TEXT, 0.82 * text_a)
             } else {
                 rgba(RGB_WHITE, text_a)
             }
         } else if reset_blocked {
-            rgba(RGB_SLATE_LIGHT, 0.42 * text_a)
+            rgba(RGB_SLATE_LIGHT, 0.64 * text_a)
         } else {
-            rgba(RGB_SLATE_LIGHT, 0.68 * text_a)
+            rgba(RGB_SLATE_TEXT, 0.72 * text_a)
         };
         self.text.push_text(
             "Reset",
             522.0,
-            270.0,
+            262.0,
             if reset_focused {
                 FontWeight::Medium
             } else {
                 FontWeight::Regular
             },
-            18.0,
+            20.0,
             TextAlign::Center,
             reset_col,
         );
         if reset_focused {
             self.ribbons.push_tapered_h_beam(BeamSpec {
-                center: (522.0, 286.0),
+                center: (522.0, 278.0),
                 span_radius: 34.0,
                 taper_power: 1.3,
                 half_w: 3.0,
@@ -88,7 +88,7 @@ impl KodoRenderer {
         self.text.push_text(
             toggle_lbl,
             GX1,
-            270.0,
+            262.0,
             if toggle_focused {
                 FontWeight::Medium
             } else {
@@ -107,7 +107,7 @@ impl KodoRenderer {
         );
         if toggle_focused {
             self.ribbons.push_tapered_h_beam(BeamSpec {
-                center: (GX1 - 74.0, 286.0),
+                center: (GX1 - 74.0, 278.0),
                 span_radius: 68.0,
                 taper_power: 1.3,
                 half_w: 3.4,
@@ -199,26 +199,26 @@ impl KodoRenderer {
             );
         }
 
-        // Clean time axis labels (`y = 446`)
+        // Clean time axis labels (`y = 450`)
         self.text.push_text(
             "-15m",
             GX0,
-            446.0,
+            450.0,
             FontWeight::Regular,
             20.0,
             TextAlign::Left,
-            rgba(RGB_SLATE_LIGHT, 0.74 * text_a),
+            rgba(RGB_SLATE_LIGHT, 0.76 * text_a),
         );
         if f.vehicle.ieloop_equipped {
             let leg = "i-ELOOP harvest crests";
             let leg_w = self.text.measure_width(leg, FontWeight::Regular, 20.0);
             let dot_x = 400.0 - (leg_w * 0.5) - 10.0;
             self.ribbons
-                .push_disc(dot_x, 446.0, 3.8, rgba(RGB_SKY_BRIGHT, 0.85 * vis));
+                .push_disc(dot_x, 450.0, 3.8, rgba(RGB_SKY_BRIGHT, 0.85 * vis));
             self.text.push_text(
                 leg,
                 dot_x + 10.0,
-                446.0,
+                450.0,
                 FontWeight::Regular,
                 20.0,
                 TextAlign::Left,
@@ -228,11 +228,11 @@ impl KodoRenderer {
         self.text.push_text(
             "Now",
             GX1,
-            446.0,
+            450.0,
             FontWeight::Regular,
             20.0,
             TextAlign::Right,
-            rgba(RGB_SLATE_LIGHT, 0.74 * text_a),
+            rgba(RGB_SLATE_LIGHT, 0.76 * text_a),
         );
     }
 
@@ -253,15 +253,14 @@ impl KodoRenderer {
             p.1 = y;
         }
         let fill_rgb = if has_ie { RGB_SKY_CYAN } else { RGB_EMERALD };
-        let fill_top_a = if has_ie { 0.28 } else { 0.26 } * vis;
-        let curve_glow_col = rgba(fill_rgb, (0.28 * vis * day_boost).min(1.0));
+        let fill_top_a = if has_ie { 0.24 } else { 0.22 } * vis;
         let curve_core_col = rgba(
             if has_ie {
                 RGB_SKY_BRIGHT
             } else {
                 RGB_EMERALD_BRIGHT
             },
-            vis,
+            (vis * day_boost).min(1.0),
         );
 
         // Build evaluated smooth quadratic-midpoint spline into fixed stack buffer
@@ -309,18 +308,13 @@ impl KodoRenderer {
             );
         }
 
-        // Glowing silk crest curve
-        for (is_glow, col) in [(true, curve_glow_col), (false, curve_core_col)] {
-            self.ribbons.begin_path(spline[0].0, spline[0].1, col);
-            for &(sx, sy) in &spline[1..s_len] {
-                self.ribbons.path_line_to(sx, sy, col);
-            }
-            if is_glow {
-                self.ribbons.stroke_path_glow(7.5, 0.28, false);
-            } else {
-                self.ribbons.stroke_path(2.4, false, true);
-            }
+        // Clean single-pass silk crest curve (trimmed for GC2000 60 fps fillrate)
+        self.ribbons
+            .begin_path(spline[0].0, spline[0].1, curve_core_col);
+        for &(sx, sy) in &spline[1..s_len] {
+            self.ribbons.path_line_to(sx, sy, curve_core_col);
         }
+        self.ribbons.stroke_path(2.6, false, true);
 
         // Cyan i-ELOOP harvest crest jewels seated on evaluated spline + white Now beacon
         for m in 0..n_pts {
@@ -333,15 +327,8 @@ impl KodoRenderer {
                     pts[m].1
                 };
                 if is_last {
-                    self.ribbons.push_radial_glow(
-                        pts[m].0,
-                        jy,
-                        11.0,
-                        0.22,
-                        rgba(RGB_WHITE, 0.45 * vis),
-                    );
                     self.ribbons
-                        .push_disc(pts[m].0, jy, 5.0, rgba(RGB_WHITE, vis));
+                        .push_disc(pts[m].0, jy, 5.2, rgba(RGB_WHITE, vis));
                 } else {
                     self.ribbons
                         .push_disc(pts[m].0, jy, 3.8, rgba(RGB_SKY_BRIGHT, vis));
@@ -374,9 +361,9 @@ impl KodoRenderer {
                 count += 1;
             }
         }
-        if let Some(now_v) = m.avg_opt {
+        if let Some(now_v) = m.this_drive_opt.or(m.avg_opt) {
             vals[count] = now_v;
-            labels[count] = "Now";
+            labels[count] = "This Drive";
             count += 1;
         }
 
@@ -389,7 +376,7 @@ impl KodoRenderer {
                 true,
             );
             self.text.push_text(
-                "Recent drives appear after each completed trip",
+                "Drive averages appear once underway",
                 400.0,
                 (GY_TOP + GY_BOT) * 0.5,
                 FontWeight::Regular,
@@ -400,13 +387,17 @@ impl KodoRenderer {
             return;
         }
 
-        let pillar_max = (m.max_val * 0.92).max(1.0);
+        let data_max = vals[..count].iter().copied().fold(0.0f32, f32::max);
+        let pillar_max = (data_max * 1.12)
+            .clamp(m.max_val * 0.45, m.max_val)
+            .max(1.0);
+        let bar_span = (GY_BOT - GY_TOP - 16.0).max(40.0);
         let step = (GX1 - GX0) / (count as f32);
         for ti in 0..count {
             let cx = GX0 + step * (ti as f32 + 0.5);
-            let is_now = labels[ti] == "Now";
+            let is_now = labels[ti] == "This Drive";
             let v = vals[ti];
-            let ph = ((v.min(pillar_max)) / pillar_max) * (GY_BOT - GY_TOP - 14.0);
+            let ph = ((v.min(pillar_max)) / pillar_max) * bar_span;
             let y_top = GY_BOT - ph.max(8.0);
             let col = if is_now { RGB_EMERALD } else { RGB_SKY_BRIGHT };
             self.ribbons.push_segment_grad(
@@ -427,7 +418,7 @@ impl KodoRenderer {
             self.text.push_text(
                 self.str_buf.as_str(),
                 cx,
-                y_top - 18.0,
+                y_top - 16.0,
                 if is_now {
                     FontWeight::Semibold
                 } else {
@@ -444,7 +435,7 @@ impl KodoRenderer {
             self.text.push_text(
                 labels[ti],
                 cx,
-                446.0,
+                450.0,
                 FontWeight::Regular,
                 20.0,
                 TextAlign::Center,

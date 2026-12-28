@@ -1,10 +1,12 @@
-//! Zero-allocation 15-minute Economy Skyline ring and Recent Drives history ring.
+//! Zero-allocation 15-minute Economy Skyline ring, packet-driven instant MPG ring, and Recent Drives.
 
 use mzd_protocol::{EEM_VALID_PULSES, EnergyEconomyEvent, PowertrainTelemetry};
 
-use super::{RECENT_DRIVES_MAX, SKYLINE_BUCKET_COUNT, US_MPG_L100_FACTOR};
+use super::{
+    FuelEconomyUnit, INST_PULSE_WINDOW, RECENT_DRIVES_MAX, SKYLINE_BUCKET_COUNT, US_MPG_L100_FACTOR,
+};
 
-/// One 1-minute bucket inside the Economy 15-Minute Skyline (`v3.0`, zero heap allocations).
+/// One 1-minute bucket inside the Economy 15-Minute History (`zero heap allocations`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SkylineBucket {
     pub valid: bool,
@@ -14,7 +16,7 @@ pub struct SkylineBucket {
     pub had_ieloop_harvest: bool,
 }
 
-/// Zero-allocation 15-minute live Economy Skyline ring + instant fuel economy & DFCO fuel-cut tracker.
+/// Zero-allocation 15-minute live Economy History ring + packet-driven instant MPG & DFCO tracker.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EconomySkylineRing {
     pub buckets: [SkylineBucket; SKYLINE_BUCKET_COUNT],
@@ -24,13 +26,19 @@ pub struct EconomySkylineRing {
     pub bucket_dist_km: f32,
     pub bucket_fuel_l: f32,
     pub bucket_regen_wh: f32,
-    /// Sliding ~1 s window accumulators for smooth instant fuel economy & DFCO coast detection.
-    pub inst_elapsed_s: f32,
-    pub inst_dist_km: f32,
-    pub inst_fuel_l: f32,
+    /// Packet-driven sliding window of the last `INST_PULSE_WINDOW` (`4`) `0x0107` packets
+    /// `(dist_km, fuel_l)` — eliminates beat aliasing against Mazda's `1.089 s` pulse cadence.
+    pub inst_packets: [(f32, f32); INST_PULSE_WINDOW],
+    pub inst_packets_len: usize,
+    /// Consecutive moving `0x0107` packets with zero fuel pulses (for DFCO coast gating).
+    pub consec_zero_fuel_moving: u8,
+    /// Elapsed wall time since the most recent accepted `0x0107` motion packet (staleness guard).
+    pub since_last_pulse_s: f32,
     pub instant_l_per_100km: Option<f32>,
     pub instant_is_dfco: bool,
     pub dfco_hold_s: f32,
+    pending_fuel_l: f32,
+    inst_dirty: bool,
     last_odo_pulse: Option<u32>,
     last_fuel_pulse: Option<u32>,
 }
@@ -44,12 +52,15 @@ impl Default for EconomySkylineRing {
             bucket_dist_km: 0.0,
             bucket_fuel_l: 0.0,
             bucket_regen_wh: 0.0,
-            inst_elapsed_s: 0.0,
-            inst_dist_km: 0.0,
-            inst_fuel_l: 0.0,
+            inst_packets: [(0.0, 0.0); INST_PULSE_WINDOW],
+            inst_packets_len: 0,
+            consec_zero_fuel_moving: 0,
+            since_last_pulse_s: 0.0,
             instant_l_per_100km: None,
             instant_is_dfco: false,
             dfco_hold_s: 0.0,
+            pending_fuel_l: 0.0,
+            inst_dirty: false,
             last_odo_pulse: None,
             last_fuel_pulse: None,
         }
@@ -68,36 +79,89 @@ impl EconomySkylineRing {
         }
     }
 
-    /// Integrate unwrapped `0x0107` odometer & fuel pulses into the instant and 1-minute buckets.
+    #[inline]
+    fn clear_instant_window(&mut self) {
+        self.inst_packets = [(0.0, 0.0); INST_PULSE_WINDOW];
+        self.inst_packets_len = 0;
+        self.consec_zero_fuel_moving = 0;
+        self.pending_fuel_l = 0.0;
+        self.inst_dirty = false;
+    }
+
+    #[inline]
+    fn push_inst_packet(&mut self, dist_km: f32, fuel_l: f32) {
+        if self.inst_packets_len < INST_PULSE_WINDOW {
+            self.inst_packets[self.inst_packets_len] = (dist_km, fuel_l);
+            self.inst_packets_len += 1;
+        } else {
+            self.inst_packets.copy_within(1..INST_PULSE_WINDOW, 0);
+            self.inst_packets[INST_PULSE_WINDOW - 1] = (dist_km, fuel_l);
+        }
+    }
+
+    /// Integrate unwrapped `0x0107` odometer & fuel pulses into the sliding packet ring and
+    /// 1-minute history bucket.
+    ///
+    /// Ignores non-`0x0107` merged `EnergyEconomyEvent` snapshots (`d_odo == 0 && d_fuel == 0`) so
+    /// unrelated `0x0149`/`0x0153` traffic never dilutes the 4-packet sliding window.
     pub fn ingest_pulses(&mut self, eco: &EnergyEconomyEvent) {
         if (eco.valid_mask & EEM_VALID_PULSES) == 0 {
             return;
         }
-        let d_odo = match self.last_odo_pulse {
-            Some(prev) if eco.odo_pulse_total >= prev => eco.odo_pulse_total - prev,
-            _ => 0,
-        };
-        let d_fuel = match self.last_fuel_pulse {
-            Some(prev) if eco.fuel_pulse_total >= prev => eco.fuel_pulse_total - prev,
-            _ => 0,
+        let (Some(prev_odo), Some(prev_fuel)) = (self.last_odo_pulse, self.last_fuel_pulse) else {
+            self.last_odo_pulse = Some(eco.odo_pulse_total);
+            self.last_fuel_pulse = Some(eco.fuel_pulse_total);
+            return;
         };
         self.last_odo_pulse = Some(eco.odo_pulse_total);
         self.last_fuel_pulse = Some(eco.fuel_pulse_total);
 
-        // Reject single-step glitch spikes (> 50 m or > 0.2 L in one pulse packet).
-        if d_odo <= 250 {
-            let km = (d_odo as f32) * 0.0002;
-            self.bucket_dist_km += km;
-            self.inst_dist_km += km;
+        if eco.odo_pulse_total < prev_odo || eco.fuel_pulse_total < prev_fuel {
+            self.clear_instant_window();
+            self.instant_l_per_100km = None;
+            self.instant_is_dfco = false;
+            self.dfco_hold_s = 0.0;
+            return;
         }
-        if d_fuel <= 1_000 {
-            let l = (d_fuel as f32) * 0.0002;
-            self.bucket_fuel_l += l;
-            self.inst_fuel_l += l;
+
+        let d_odo = eco.odo_pulse_total - prev_odo;
+        let d_fuel = eco.fuel_pulse_total - prev_fuel;
+        if d_odo == 0 && d_fuel == 0 {
+            return;
         }
+
+        // Reject single-step glitch spikes (> 120 m or > 0.2 L in one pulse packet).
+        if d_odo > 600 || d_fuel > 1_000 {
+            return;
+        }
+
+        let km = (d_odo as f32) * 0.0002;
+        let l = (d_fuel as f32) * 0.0002;
+        self.bucket_dist_km += km;
+        self.bucket_fuel_l += l;
+
+        if d_odo == 0 {
+            self.pending_fuel_l += l;
+            return;
+        }
+
+        let pkt_fuel = l + self.pending_fuel_l;
+        self.pending_fuel_l = 0.0;
+        if self.instant_is_dfco && pkt_fuel > 0.000_05 {
+            // Flush zero-fuel coast packets when fuel resumes so instant MPG recovers immediately.
+            self.inst_packets_len = 0;
+        }
+        self.push_inst_packet(km, pkt_fuel);
+        if km >= 0.002 && pkt_fuel <= 0.000_05 {
+            self.consec_zero_fuel_moving = self.consec_zero_fuel_moving.saturating_add(1);
+        } else {
+            self.consec_zero_fuel_moving = 0;
+        }
+        self.since_last_pulse_s = 0.0;
+        self.inst_dirty = true;
     }
 
-    /// Advance 1-second instant economy / DFCO coast detection and 60-second skyline bucketing.
+    /// Advance packet-driven instant economy, strict DFCO fuel-cut gating, and 60-second bucketing.
     pub fn step(
         &mut self,
         dt: f32,
@@ -113,54 +177,62 @@ impl EconomySkylineRing {
             self.bucket_regen_wh += (f32::from(rw) * dt) / 3600.0;
         }
 
-        // Instantaneous DFCO (deceleration fuel-cut coast) detection:
-        // Moving >= 10 km/h with engine spinning (> 500 RPM or unknown) and real `0x0107`
-        // zero-fuel-pulse distance (`dist >= 0.002 km` and `fuel <= 0.000_05 L`).
+        // Minimum speed floor (`8 km/h` ≈ `5 mph`) displays `---` at idle/crawl.
+        let moving_ok = speed_kph_x10 >= 80 || pt.pcm_speed_kph_x100.is_some_and(|s| s >= 800);
+        // DFCO fuel-cut coast requires `>= 10 km/h`, engine spinning (`>= 500 RPM` or unknown),
+        // and either lifted accelerator pedal (`accel_pedal_raw == Some(0)`) with a verified
+        // zero-fuel moving packet OR `>= 2` consecutive zero-fuel moving `0x0107` packets so
+        // light-throttle pulse quantization never flashes infinity.
         // NOTE: Do NOT use `0x0149 svd_fuel_rate_raw` — that field is `SvdFuelRate_D_Actl`
         // (fuel saved by i-stop/i-ELOOP in 8 nL/s), NOT fuel injection rate!
         let moving_fast = speed_kph_x10 >= 100 || pt.pcm_speed_kph_x100.is_some_and(|s| s >= 1_000);
         let engine_running = pt.engine_rpm.is_none_or(|r| r >= 500);
         let zero_pedal = pt.accel_pedal_raw == Some(0);
 
-        self.inst_elapsed_s += dt;
-        if self.inst_elapsed_s >= 1.0 {
-            let dist = self.inst_dist_km;
-            let fuel = self.inst_fuel_l;
-            if !moving_fast {
-                self.instant_is_dfco = false;
-                self.dfco_hold_s = 0.0;
-                self.instant_l_per_100km = None;
-            } else if engine_running && dist >= 0.002 && fuel <= 0.000_05 {
-                self.dfco_hold_s = (self.dfco_hold_s + self.inst_elapsed_s).min(10.0);
-                self.instant_is_dfco = true;
-                self.instant_l_per_100km = Some(0.0);
-            } else if dist >= 0.002 && fuel > 0.000_05 {
-                let raw_l100 = ((fuel / dist) * 100.0).clamp(0.5, 60.0);
-                self.instant_is_dfco = false;
-                self.dfco_hold_s = 0.0;
-                self.instant_l_per_100km = Some(match self.instant_l_per_100km {
-                    Some(prev) if prev > 0.1 => prev * 0.45 + raw_l100 * 0.55,
-                    _ => raw_l100,
-                });
-            }
-            self.inst_elapsed_s = 0.0;
-            self.inst_dist_km = 0.0;
-            self.inst_fuel_l = 0.0;
-        } else if moving_fast
-            && engine_running
-            && zero_pedal
-            && self.inst_dist_km >= 0.002
-            && self.inst_fuel_l <= 0.000_05
-        {
-            self.dfco_hold_s = (self.dfco_hold_s + dt).min(10.0);
-            if self.dfco_hold_s >= 0.45 {
-                self.instant_is_dfco = true;
-                self.instant_l_per_100km = Some(0.0);
-            }
-        } else if !moving_fast || self.inst_fuel_l > 0.000_05 {
+        self.since_last_pulse_s = (self.since_last_pulse_s + dt).min(30.0);
+
+        if !moving_ok || self.since_last_pulse_s > 6.0 {
+            self.instant_is_dfco = false;
             self.dfco_hold_s = 0.0;
-            if !moving_fast {
+            self.instant_l_per_100km = None;
+            self.clear_instant_window();
+        } else {
+            let dfco_sustained = self.consec_zero_fuel_moving >= 2;
+            let dfco_zero_pedal = zero_pedal && self.consec_zero_fuel_moving >= 1;
+            if moving_fast && engine_running && (dfco_sustained || dfco_zero_pedal) {
+                self.dfco_hold_s = (self.dfco_hold_s + dt).min(10.0);
+                if dfco_sustained || self.dfco_hold_s >= 0.45 {
+                    self.instant_is_dfco = true;
+                    self.instant_l_per_100km = Some(0.0);
+                    self.inst_dirty = false;
+                }
+            } else {
+                let was_dfco = self.instant_is_dfco;
+                self.dfco_hold_s = 0.0;
                 self.instant_is_dfco = false;
+                if was_dfco {
+                    self.inst_dirty = true;
+                }
+            }
+
+            if !self.instant_is_dfco
+                && self.inst_packets_len > 0
+                && (self.inst_dirty || self.instant_l_per_100km.is_none())
+            {
+                let mut sum_dist = 0.0f32;
+                let mut sum_fuel = 0.0f32;
+                for &(d, f) in &self.inst_packets[..self.inst_packets_len] {
+                    sum_dist += d;
+                    sum_fuel += f;
+                }
+                if sum_dist >= 0.002 && sum_fuel > 0.000_05 {
+                    let raw_l100 = ((sum_fuel / sum_dist) * 100.0).clamp(0.5, 60.0);
+                    self.instant_l_per_100km = Some(match self.instant_l_per_100km {
+                        Some(prev) if prev > 0.1 => prev * 0.35 + raw_l100 * 0.65,
+                        _ => raw_l100,
+                    });
+                }
+                self.inst_dirty = false;
             }
         }
 
@@ -198,6 +270,17 @@ impl EconomySkylineRing {
                 self.bucket_regen_wh = 0.0;
             }
         }
+    }
+
+    /// Live instantaneous fuel economy formatted in `unit` (capped at `99.9` in MPG/km/L; `None`
+    /// during DFCO fuel-cut or `< 8 km/h` idle/crawl).
+    #[inline]
+    pub fn instant_in_unit(&self, unit: FuelEconomyUnit) -> Option<f32> {
+        if self.instant_is_dfco {
+            return None;
+        }
+        self.instant_l_per_100km
+            .and_then(|l100| unit.instant_from_l_per_100km(l100))
     }
 
     /// Clear live skyline history (e.g., on confirmed `Reset Average Fuel`).
@@ -249,7 +332,7 @@ pub struct RecentDriveEntry {
     pub utc_day: u32,
 }
 
-/// Zero-allocation ring of up to 6 persisted recent drive averages (`v3.0` Recent Drives pillars).
+/// Zero-allocation ring of up to 6 persisted recent drive averages (`Recent Drives` pillars).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RecentDrivesRing {
     pub entries: [RecentDriveEntry; RECENT_DRIVES_MAX],

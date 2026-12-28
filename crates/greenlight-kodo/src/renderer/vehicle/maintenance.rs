@@ -295,20 +295,22 @@ impl KodoRenderer {
                 );
             }
 
-            push_maint_life_bar(
-                &mut self.ribbons,
-                ev,
-                &MaintLifeBarSpec {
-                    x0: 368.0,
-                    x1: 750.0,
-                    y: y + 33.0,
-                    focused: foc,
-                    time_s: f.time_s,
-                    reset_wave: if foc { f.vehicle.maint_reset_wave } else { 0.0 },
-                },
-                vis,
-                day_boost,
-            );
+            if ev.enabled {
+                push_maint_life_bar(
+                    &mut self.ribbons,
+                    ev,
+                    &MaintLifeBarSpec {
+                        x0: 368.0,
+                        x1: 750.0,
+                        y: y + 33.0,
+                        focused: foc,
+                        time_s: f.time_s,
+                        reset_wave: if foc { f.vehicle.maint_reset_wave } else { 0.0 },
+                    },
+                    vis,
+                    day_boost,
+                );
+            }
         }
 
         self.draw_maint_warnings_row(f, focus_idx, in_actions, style);

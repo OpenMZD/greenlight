@@ -1,4 +1,4 @@
-//! Vehicle Tab 2: Fuel Economy upper hero readout, `i-stop` indicators, and Instant ribbon.
+//! Vehicle Tab 2: Calm 2-column Fuel Economy stage (`Average` + `This Drive` left, `Current` right).
 
 use core::fmt::Write;
 
@@ -12,11 +12,11 @@ use crate::renderer::KodoRenderer;
 use crate::state::{EconomyChartView, FuelEconomyUnit, KM_PER_MILE, KodoEngine, KodoFrameState};
 use crate::tokens::{RGB_SLATE_LIGHT, RGB_WHITE, rgba};
 
-/// Derived fuel-economy figures shared across the upper stage and lower chart.
+/// Derived fuel-economy figures shared across the upper 2-column stage and lower chart.
 pub(super) struct EconomyMetrics {
     pub(super) unit: FuelEconomyUnit,
     pub(super) avg_opt: Option<f32>,
-    pub(super) trip_a_opt: Option<f32>,
+    pub(super) this_drive_opt: Option<f32>,
     pub(super) inst_opt: Option<f32>,
     pub(super) max_val: f32,
     pub(super) is_fuel_cut: bool,
@@ -30,15 +30,9 @@ impl EconomyMetrics {
         let avg_opt = tel
             .cluster_avg_in_unit(unit)
             .or_else(|| tel.trip_avg_in_unit(unit));
-        let trip_a_opt = tel.trip_avg_in_unit(unit);
+        let this_drive_opt = tel.trip_avg_in_unit(unit);
         let is_fuel_cut = tel.skyline.instant_is_dfco;
-        let inst_opt = if is_fuel_cut {
-            None
-        } else {
-            tel.skyline
-                .instant_l_per_100km
-                .and_then(|l100| unit.from_l_per_100km(l100))
-        };
+        let inst_opt = tel.skyline.instant_in_unit(unit);
         let above_avg = is_fuel_cut
             || match (inst_opt, avg_opt) {
                 (Some(inst), Some(avg)) => {
@@ -53,7 +47,7 @@ impl EconomyMetrics {
         Self {
             unit,
             avg_opt,
-            trip_a_opt,
+            this_drive_opt,
             inst_opt,
             max_val: unit.ribbon_max(),
             is_fuel_cut,
@@ -71,22 +65,8 @@ impl KodoRenderer {
     ) {
         let m = EconomyMetrics::from_frame(f);
 
-        // Subtle atmospheric obsidian aura behind hero MPG & skyline (`180, 175`)
-        let aura_rgb = if m.is_fuel_cut {
-            RGB_SKY_CYAN
-        } else {
-            RGB_EMERALD
-        };
-        self.ribbons.push_gaussian_aura(
-            180.0,
-            175.0,
-            170.0,
-            120.0,
-            rgba(aura_rgb, (0.13 * style.vis * style.day_boost).min(1.0)),
-        );
-
         self.draw_economy_hero_left(f, &m, style);
-        self.draw_economy_instant_ribbon(&m, style);
+        self.draw_economy_current_right(&m, style);
         self.draw_economy_stage_header(engine, f, style);
 
         match f.vehicle.eco_chart_view {
@@ -105,7 +85,17 @@ impl KodoRenderer {
         let vis = style.vis;
         let text_a = style.text_a;
 
-        // Monumental 62 px Drive Average + unit + Range · Trip A
+        // Calm label above monumental 62 px Cluster Average (aligned with Right `Current` at y=104)
+        self.text.push_text(
+            "Average",
+            58.0,
+            104.0,
+            FontWeight::Regular,
+            20.0,
+            TextAlign::Left,
+            rgba(RGB_SLATE_TEXT, 0.78 * text_a),
+        );
+
         self.str_buf.clear();
         if let Some(avg) = m.avg_opt {
             let _ = write!(self.str_buf, "{avg:.1}");
@@ -118,7 +108,7 @@ impl KodoRenderer {
         self.text.push_text(
             self.str_buf.as_str(),
             58.0,
-            166.0,
+            156.0,
             FontWeight::Semibold,
             62.0,
             TextAlign::Left,
@@ -127,39 +117,36 @@ impl KodoRenderer {
         self.text.push_text(
             m.unit.label(),
             58.0 + big_w + 10.0,
-            180.0,
+            170.0,
             FontWeight::Regular,
             22.0,
             TextAlign::Left,
             rgba(RGB_SLATE_TEXT, 0.84 * text_a),
         );
 
-        // Honest Range · Trip A subtitle
+        // Compact honest `This Drive X.X · Y mi` subtitle (capped <= 290 px -> >= 64 px obsidian gutter)
         self.str_buf.clear();
         let range_opt = tel.estimated_range_km();
         let dist_unit = if f.vehicle.imperial { "mi" } else { "km" };
-        match (range_opt, m.trip_a_opt) {
-            (Some(r_km), Some(ta)) => {
+        match (m.this_drive_opt, range_opt) {
+            (Some(td), Some(r_km)) => {
                 let r_disp = if f.vehicle.imperial {
                     (r_km / KM_PER_MILE).round() as u32
                 } else {
                     r_km.round() as u32
                 };
-                let _ = write!(
-                    self.str_buf,
-                    "Range {r_disp} {dist_unit}  ·  Trip A {ta:.1}"
-                );
+                let _ = write!(self.str_buf, "This Drive {td:.1}  ·  {r_disp} {dist_unit}");
             }
-            (Some(r_km), None) => {
+            (Some(td), None) => {
+                let _ = write!(self.str_buf, "This Drive {td:.1} {}", m.unit.label());
+            }
+            (None, Some(r_km)) => {
                 let r_disp = if f.vehicle.imperial {
                     (r_km / KM_PER_MILE).round() as u32
                 } else {
                     r_km.round() as u32
                 };
                 let _ = write!(self.str_buf, "Range {r_disp} {dist_unit}");
-            }
-            (None, Some(ta)) => {
-                let _ = write!(self.str_buf, "Trip A {ta:.1} {}", m.unit.label());
             }
             (None, None) => {
                 if let Some(km) = tel.trip_distance_km() {
@@ -168,20 +155,20 @@ impl KodoRenderer {
                     } else {
                         km
                     };
-                    let _ = write!(self.str_buf, "Trip {d:.1} {dist_unit}");
+                    let _ = write!(self.str_buf, "This Drive {d:.1} {dist_unit}");
                 } else {
-                    let _ = write!(self.str_buf, "Range --  ·  Trip A --");
+                    let _ = write!(self.str_buf, "This Drive --  ·  -- {dist_unit}");
                 }
             }
         }
         self.text.push_truncated(
             self.str_buf.as_str(),
-            306.0,
-            [58.0, 222.0],
+            290.0,
+            [58.0, 210.0],
             FontWeight::Regular,
             20.0,
             TextAlign::Left,
-            rgba(RGB_SLATE_TEXT, 0.78 * text_a),
+            rgba(RGB_SLATE_TEXT, 0.82 * text_a),
         );
 
         // Equipment-honest compact i-stop readiness dots ONLY when `tel.istop_equipped()` is true
@@ -190,7 +177,7 @@ impl KodoRenderer {
             self.text.push_text(
                 "i-stop",
                 sx,
-                246.0,
+                236.0,
                 FontWeight::Regular,
                 18.0,
                 TextAlign::Left,
@@ -214,11 +201,11 @@ impl KodoRenderer {
                 } else {
                     rgba(RGB_SLATE_LIGHT, 0.66 * text_a)
                 };
-                self.ribbons.push_disc(sx, 246.0, 3.8, dot_col);
+                self.ribbons.push_disc(sx, 236.0, 3.8, dot_col);
                 self.text.push_text(
                     lbl,
                     sx + 8.0,
-                    246.0,
+                    236.0,
                     FontWeight::Regular,
                     18.0,
                     TextAlign::Left,
@@ -229,11 +216,11 @@ impl KodoRenderer {
         }
     }
 
-    fn draw_economy_instant_ribbon(&mut self, m: &EconomyMetrics, style: VehicleStyle) {
+    fn draw_economy_current_right(&mut self, m: &EconomyMetrics, style: VehicleStyle) {
         let vis = style.vis;
         let text_a = style.text_a;
         let day_boost = style.day_boost;
-        let (bx0, bx1, by) = (378.0f32, 744.0f32, 186.0f32);
+        let (bx0, bx1, by) = (412.0f32, 744.0f32, 182.0f32);
         let inst_norm = if m.is_fuel_cut {
             if m.unit.higher_is_better() { 1.0 } else { 0.0 }
         } else {
@@ -245,40 +232,40 @@ impl KodoRenderer {
         let fx = bx0 + inst_norm * (bx1 - bx0);
 
         self.text.push_text(
-            "Instant",
+            "Current",
             bx0,
-            146.0,
+            104.0,
             FontWeight::Regular,
             20.0,
             TextAlign::Left,
-            rgba(RGB_SLATE_TEXT, 0.80 * text_a),
+            rgba(RGB_SLATE_TEXT, 0.78 * text_a),
         );
         let unit_lbl = m.unit.label();
         let uw = self.text.measure_width(unit_lbl, FontWeight::Medium, 22.0);
         self.text.push_text(
             unit_lbl,
             bx1,
-            148.0,
+            153.0,
             FontWeight::Medium,
             22.0,
             TextAlign::Right,
             if m.is_fuel_cut {
                 rgba(RGB_ICE_LIGHT, 0.88 * text_a)
             } else {
-                rgba(RGB_SLATE_TEXT, 0.80 * text_a)
+                rgba(RGB_SLATE_TEXT, 0.82 * text_a)
             },
         );
 
         if m.is_fuel_cut && m.unit.higher_is_better() {
-            push_dfco_infinity(&mut self.ribbons, (bx1 - uw - 28.0, 146.0), vis, day_boost);
+            push_dfco_infinity(&mut self.ribbons, (bx1 - uw - 28.0, 148.0), vis, day_boost);
         } else if m.is_fuel_cut {
             // Metric L/100km fuel-cut coast is strictly `0.0 L/100km`.
             self.text.push_text(
                 "0.0",
                 bx1 - uw - 10.0,
-                146.0,
+                148.0,
                 FontWeight::Semibold,
-                28.0,
+                34.0,
                 TextAlign::Right,
                 rgba(RGB_ICE_LIGHT, text_a),
             );
@@ -287,7 +274,7 @@ impl KodoRenderer {
             if let Some(v) = m.inst_opt {
                 let _ = write!(self.str_buf, "{v:.1}");
             } else {
-                let _ = write!(self.str_buf, "--.-");
+                let _ = write!(self.str_buf, "---");
             }
             let inst_col = if m.inst_opt.is_none() {
                 rgba(RGB_SLATE_LIGHT, 0.72 * text_a)
@@ -299,21 +286,21 @@ impl KodoRenderer {
             self.text.push_text(
                 self.str_buf.as_str(),
                 bx1 - uw - 10.0,
-                146.0,
+                148.0,
                 FontWeight::Semibold,
-                28.0,
+                34.0,
                 TextAlign::Right,
                 inst_col,
             );
         }
 
-        // Calibrated scale ticks (`0 / 30 / 60+` or metric)
+        // Calibrated scale ticks (`0 / 30 / 60+` or metric), aligned with Left subtitle at y=210
         let ticks = m.unit.ticks();
         for (idx, u) in [0.0f32, 0.5, 1.0].into_iter().enumerate() {
             let tx = bx0 + u * (bx1 - bx0);
             self.ribbons.push_segment(
-                (tx, by + 8.0),
-                (tx, by + 14.0),
+                (tx, by + 7.0),
+                (tx, by + 13.0),
                 1.2,
                 [1.0, 1.0, 1.0, 0.24 * vis],
                 false,
@@ -326,17 +313,17 @@ impl KodoRenderer {
             self.text.push_text(
                 ticks[idx],
                 tx,
-                by + 31.0,
+                by + 28.0,
                 FontWeight::Regular,
                 20.0,
                 align,
-                rgba(RGB_SLATE_LIGHT, 0.74 * text_a),
+                rgba(RGB_SLATE_LIGHT, 0.76 * text_a),
             );
         }
 
-        // Base track + living efficiency ribbon + Drive Average notch + tip bead
+        // Clean single-pass horizontal silk bar + Average reference notch + tip bead
         self.ribbons
-            .push_segment((bx0, by), (bx1, by), 4.8, [1.0, 1.0, 1.0, 0.16 * vis], true);
+            .push_segment((bx0, by), (bx1, by), 5.0, [1.0, 1.0, 1.0, 0.16 * vis], true);
         if m.is_fuel_cut || m.inst_opt.is_some() {
             let rib_rgb = if m.is_fuel_cut {
                 RGB_SKY_CYAN
@@ -346,20 +333,8 @@ impl KodoRenderer {
                 RGB_AMBER_RIB
             };
             if fx > bx0 + 1.0 {
-                let glow_col = rgba(rib_rgb, (0.28 * vis * day_boost).min(1.0));
-                self.ribbons.begin_path(bx0, by, glow_col);
-                self.ribbons.path_line_to(fx, by, glow_col);
-                self.ribbons.stroke_path_glow(10.0, 0.24, false);
                 self.ribbons
-                    .push_segment((bx0, by), (fx, by), 4.8, rgba(rib_rgb, vis), true);
-            } else if m.is_fuel_cut {
-                self.ribbons.push_radial_glow(
-                    fx,
-                    by,
-                    12.0,
-                    0.22,
-                    rgba(RGB_SKY_CYAN, (0.45 * vis * day_boost).min(1.0)),
-                );
+                    .push_segment((bx0, by), (fx, by), 5.0, rgba(rib_rgb, vis), true);
             }
             self.ribbons.push_disc(fx, by, 5.2, rgba(RGB_WHITE, vis));
         }

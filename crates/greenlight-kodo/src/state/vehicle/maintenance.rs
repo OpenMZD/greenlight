@@ -1,8 +1,12 @@
 //! Mazda3 Maintenance schedules, due-soon evaluation, and Stock cluster sync planner.
 
-use mzd_protocol::{MAINT_SCHED_DIST_MAX, MaintenanceAction, MaintenanceEvent};
+use mzd_protocol::{
+    MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_LEVEL_MONITOR,
+    MAINT_VALID_OIL_LEVEL_SENS_WARN, MaintenanceEvent,
+};
 
-use super::MAINT_SERVICE_COUNT;
+use super::super::types::OilLevelTone;
+use super::{KodoVehicleTelemetry, MAINT_SERVICE_COUNT};
 
 /// One of the 3 canonical Mazda3 Maintenance services rendered in Concept C.
 #[repr(u8)]
@@ -60,7 +64,7 @@ pub enum MaintenanceHealth {
     Overdue,
 }
 
-/// Interactive row inside Concept C's inline Maintenance drill-down editor.
+/// Interactive row inside the Maintenance inline drill-down editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaintenanceEditRowKind {
     ToggleEnabled,
@@ -69,6 +73,9 @@ pub enum MaintenanceEditRowKind {
     TimeSlider,
     ResetAction,
 }
+
+/// Maximum number of interactive rows in the Maintenance inline drill-down editor (`Fixed Oil`).
+pub const MAINT_EDIT_ROWS_MAX: usize = 5;
 
 /// Single persisted maintenance interval & baseline record (zero heap allocations, `Copy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,14 +147,14 @@ impl Default for KodoMaintenanceSchedules {
         Self {
             oil_flexible: true,
             oil: MaintenanceScheduleSlot {
-                enabled: true,
+                enabled: false,
                 interval_km: 8_047, // 5,000 mi
                 interval_months: 6,
                 last_reset_odo_km: None,
                 last_reset_utc_day: None,
             },
             tires: MaintenanceScheduleSlot {
-                enabled: true,
+                enabled: false,
                 interval_km: 8_047, // 5,000 mi
                 interval_months: 0,
                 last_reset_odo_km: None,
@@ -180,53 +187,6 @@ pub struct MaintenanceServiceEval {
     pub interval_months: u8,
 }
 
-/// Exact Stock Mazda cluster maintenance sync payloads (`0x0145 [D9 30/31]` + `0x0131 [DD 52/53/54]`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MaintenanceClusterSyncPlan {
-    /// Shortest remaining distance in km (`0..=0x1FFFE`), or `MAINT_SCHED_DIST_MAX` (`0x1FFFF`) inactive.
-    pub sched_dist_km: u32,
-    /// Wire-encoded shortest remaining period (`0..=30` days, `32..=66` months+30, `67` inactive; NEVER `31`).
-    pub sched_period_u8: u8,
-    /// `0x0131 [DD 52 val]`: `1` = Scheduled due wrench ON, `0` = clear.
-    pub sched_due: u8,
-    /// `0x0131 [DD 53 val]`: `1` = Tire Rotation due wrench ON, `0` = clear.
-    pub tire_due: u8,
-    /// `0x0131 [DD 54 val]`: `1` = Fixed Oil Change due wrench ON, `0` = clear.
-    pub oil_due: u8,
-}
-
-impl MaintenanceClusterSyncPlan {
-    /// Convert into the exact sequence of validated `MaintenanceAction` frames for `mzdd`.
-    pub const fn to_actions(self) -> [MaintenanceAction; 5] {
-        [
-            MaintenanceAction::set_scheduled_dist(self.sched_dist_km),
-            MaintenanceAction::set_scheduled_period(self.sched_period_u8),
-            if self.sched_due != 0 {
-                MaintenanceAction::set_scheduled_maint_due()
-            } else {
-                MaintenanceAction::clear_scheduled_maint()
-            },
-            if self.tire_due != 0 {
-                MaintenanceAction::set_tire_rotation_due()
-            } else {
-                MaintenanceAction::clear_tire_rotation()
-            },
-            if self.oil_due != 0 {
-                MaintenanceAction::set_oil_change_due()
-            } else {
-                MaintenanceAction::clear_oil_change()
-            },
-        ]
-    }
-}
-
-/// Encode shortest remaining maintenance days into Mazda `0x0145 [D9 31 period_u8]` wire byte
-/// via the canonical `mzd_protocol::MaintenanceAction::encode_scheduled_period_days` helper.
-#[inline]
-pub const fn encode_mazda_maint_period_days(rem_days: Option<i32>) -> u8 {
-    MaintenanceAction::encode_scheduled_period_days(rem_days)
-}
-
 impl KodoMaintenanceSchedules {
     pub fn sanitize(&mut self) {
         self.oil.sanitize(true);
@@ -252,7 +212,15 @@ impl KodoMaintenanceSchedules {
         }
     }
 
-    /// Auto-seed missing odometer/day baselines on enabled services once live CAN/clock arrives.
+    /// True when at least one fixed-interval schedule is explicitly enabled by the user.
+    ///
+    /// Flexible Oil Monitor is ECU-owned (`0x0157`) and never emits `0x0145`/`0x0131` cluster sync.
+    #[inline]
+    pub const fn has_any_fixed_schedule_enabled(&self) -> bool {
+        (self.oil.enabled && !self.oil_flexible) || self.tires.enabled || self.scheduled.enabled
+    }
+
+    /// Seed missing odometer/day baselines on explicitly user-enabled fixed services.
     /// Returns `true` if any baseline changed and should be persisted.
     pub fn auto_seed_baselines(
         &mut self,
@@ -261,6 +229,9 @@ impl KodoMaintenanceSchedules {
     ) -> bool {
         let mut changed = false;
         for id in MaintenanceServiceId::ALL {
+            if id == MaintenanceServiceId::Oil && self.oil_flexible {
+                continue;
+            }
             let slot = self.slot_mut(id);
             if !slot.enabled {
                 continue;
@@ -300,9 +271,12 @@ impl KodoMaintenanceSchedules {
         }
     }
 
-    /// Return the fixed list of interactive Concept C drill-down rows for `id` (zero alloc).
-    pub fn edit_rows(&self, id: MaintenanceServiceId) -> ([MaintenanceEditRowKind; 5], usize) {
-        let mut out = [MaintenanceEditRowKind::ResetAction; 5];
+    /// Return the fixed list of interactive Maintenance editor rows for `id` (zero alloc).
+    pub fn edit_rows(
+        &self,
+        id: MaintenanceServiceId,
+    ) -> ([MaintenanceEditRowKind; MAINT_EDIT_ROWS_MAX], usize) {
+        let mut out = [MaintenanceEditRowKind::ResetAction; MAINT_EDIT_ROWS_MAX];
         let mut n = 0usize;
         out[n] = MaintenanceEditRowKind::ToggleEnabled;
         n += 1;
@@ -438,67 +412,65 @@ impl KodoMaintenanceSchedules {
             interval_months: slot.interval_months,
         }
     }
+}
 
-    /// Compute exact cluster maintenance sync values (`SetScheduledDist`, `SetScheduledPeriod`,
-    /// and per-service `0xDD 52/53/54` due flags).
-    pub fn compute_cluster_sync_plan(
-        &self,
-        cur_odo_km: Option<u32>,
-        cur_utc_day: Option<u32>,
-        maint: &MaintenanceEvent,
-    ) -> MaintenanceClusterSyncPlan {
-        let eval_oil =
-            self.evaluate_service(MaintenanceServiceId::Oil, cur_odo_km, cur_utc_day, maint);
-        let eval_tires =
-            self.evaluate_service(MaintenanceServiceId::Tires, cur_odo_km, cur_utc_day, maint);
-        let eval_sched = self.evaluate_service(
-            MaintenanceServiceId::Scheduled,
-            cur_odo_km,
-            cur_utc_day,
-            maint,
-        );
+impl KodoVehicleTelemetry {
+    /// Flexible oil life remaining percentage (`0..=100`), or `None` if fixed-interval / unobserved.
+    #[inline]
+    pub const fn oil_life_pct(&self) -> Option<u8> {
+        self.maint.oil_life_pct()
+    }
 
-        let mut min_dist_km: Option<i32> = None;
-        let mut min_days: Option<i32> = None;
+    pub const fn is_oil_life_fixed_mode(&self) -> bool {
+        (self.maint.valid_mask & MAINT_VALID_OIL_DTR_ACTIVE) != 0
+            && self.maint.oil_deterioration_active == 0
+    }
 
-        for ev in [eval_oil, eval_tires, eval_sched] {
-            if !ev.enabled || ev.flexible_oil {
-                continue;
-            }
-            if let Some(dk) = ev.remaining_km {
-                min_dist_km = Some(match min_dist_km {
-                    Some(prev) => prev.min(dk),
-                    None => dk,
-                });
-            }
-            if let Some(dd) = ev.remaining_days {
-                min_days = Some(match min_days {
-                    Some(prev) => prev.min(dd),
-                    None => dd,
-                });
-            }
+    pub const fn is_oil_life_warn(&self) -> bool {
+        self.maint.is_oil_warning_active() || matches!(self.maint.oil_life_pct(), Some(p) if p < 20)
+    }
+
+    /// Decoded Mazda engine oil level monitor status & semantic tone (`0x011E`).
+    pub const fn oil_level_status(&self) -> (&'static str, OilLevelTone) {
+        if (self.maint.valid_mask & MAINT_VALID_OIL_LEVEL_SENS_WARN) != 0
+            && self.maint.oil_level_sens_warn != 0
+        {
+            return ("Sensor Fault", OilLevelTone::Fault);
         }
-
-        let sched_dist_km = match min_dist_km {
-            None => MAINT_SCHED_DIST_MAX,
-            Some(dk) => dk.clamp(0, 0x0001_FFFE) as u32,
-        };
-        let sched_period_u8 = encode_mazda_maint_period_days(min_days);
-
-        MaintenanceClusterSyncPlan {
-            sched_dist_km,
-            sched_period_u8,
-            sched_due: u8::from(
-                eval_sched.enabled && eval_sched.health == MaintenanceHealth::Overdue,
-            ),
-            tire_due: u8::from(
-                eval_tires.enabled && eval_tires.health == MaintenanceHealth::Overdue,
-            ),
-            oil_due: u8::from(
-                eval_oil.enabled
-                    && !eval_oil.flexible_oil
-                    && eval_oil.health == MaintenanceHealth::Overdue,
-            ),
+        if (self.maint.valid_mask & MAINT_VALID_OIL_LEVEL_MONITOR) == 0 {
+            return ("--", OilLevelTone::Muted);
         }
+        match self.maint.oil_level_monitor {
+            0 => ("Preparing", OilLevelTone::Muted),
+            1 => ("Measuring", OilLevelTone::Muted),
+            2 => ("Low — Add Oil", OilLevelTone::Warn),
+            3..=6 => ("Level OK", OilLevelTone::Good),
+            7..=10 => ("High", OilLevelTone::Warn),
+            11 => ("Not Equipped", OilLevelTone::Muted),
+            12 => ("Sensor Fault", OilLevelTone::Fault),
+            _ => ("--", OilLevelTone::Muted),
+        }
+    }
+
+    /// Decoded cluster service wrench status & semantic tone (`0x0143`).
+    pub const fn maint_wrench_status(&self) -> (&'static str, OilLevelTone) {
+        if (self.maint.valid_mask & MAINT_VALID_MAINT_WRENCH) == 0 {
+            return ("--", OilLevelTone::Muted);
+        }
+        if self.maint.is_wrench_active() {
+            ("Service Due", OilLevelTone::Warn)
+        } else {
+            ("All Clear", OilLevelTone::Good)
+        }
+    }
+
+    /// Evaluate live status of one Maintenance service (`Oil`, `Tires`, `Scheduled`).
+    pub fn evaluate_maint_service(&self, id: MaintenanceServiceId) -> MaintenanceServiceEval {
+        self.maint_schedules.evaluate_service(
+            id,
+            self.powertrain.odometer_km,
+            self.utc_day,
+            &self.maint,
+        )
     }
 }

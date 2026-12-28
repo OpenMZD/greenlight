@@ -4,12 +4,12 @@
 //! - **Tab 1 (`i-ELOOP`):** 2014–2016 BM Mazda3 5-door hatchback wireframe, curved horizon road,
 //!   spinning 18" 10-spoke wheels, 3-node interior power topology (`ALT` / 6-segment `EDLC Cap` /
 //!   `Cabin`), Direct-Connect Bypass Relay arc, and 3 bottom telemetry columns.
-//! - **Tab 2 (`Economy`):** Monumental `62 px` Drive Average, Range / Trip A, equipment-gated
-//!   `i-stop` indicators, live Instantaneous efficiency ribbon with DFCO coast vector lemniscate,
-//!   and toggleable `Last 15 Min Telemetry` Skyline / `Recent Drives` pillars.
-//! - **Tab 3 (`Maintenance`):** Top-down BM Mazda3 Bézier chassis sculpture, vertical light seam,
-//!   3 silk-bar service rows with 10-tick graduations, `Warnings` summary row, and inline
-//!   right-half drill-down editor.
+//! - **Tab 2 (`Economy`):** Calm 2-column top stage (`Average` + `This Drive` / `Range` left,
+//!   `Current` + horizontal silk bar right), equipment-gated `i-stop` indicators, and full-width
+//!   `15-Min History` / `Recent Drives` chart.
+//! - **Tab 3 (`Maintenance`):** Top-down BM Mazda3 chassis Bézier sculpture on the left,
+//!   4 interactive service rows (`Oil Change`, `Tire Rotation`, `Scheduled`, `Warnings`), and
+//!   inline drill-down schedule editor on the right.
 //! - **Warnings sub-pages:** Full-width `Warnings List` and `Warning Detail` views.
 
 mod chassis_art;

@@ -48,8 +48,49 @@ impl KodoEngine {
 
     pub(super) fn handle_maintenance_updated(&mut self, ev: MaintenanceEvent) {
         self.vehicle_app.tel.maint = ev;
+        let mut persist_needed = false;
         if (ev.valid_mask & MAINT_VALID_OIL_DTR_ACTIVE) != 0 {
-            self.vehicle_app.tel.maint_schedules.oil_flexible = ev.oil_deterioration_active != 0;
+            let ecu_flex = ev.oil_deterioration_active != 0;
+            if self.vehicle_app.tel.maint_schedules.oil_flexible != ecu_flex {
+                self.vehicle_app.tel.maint_schedules.oil_flexible = ecu_flex;
+                // If ECU reports Fixed mode and the user never configured a Fixed Oil baseline,
+                // keep Fixed Oil disabled rather than presenting an unconfigured schedule.
+                if !ecu_flex
+                    && self
+                        .vehicle_app
+                        .tel
+                        .maint_schedules
+                        .oil
+                        .last_reset_odo_km
+                        .is_none()
+                    && self
+                        .vehicle_app
+                        .tel
+                        .maint_schedules
+                        .oil
+                        .last_reset_utc_day
+                        .is_none()
+                {
+                    self.vehicle_app.tel.maint_schedules.oil.enabled = false;
+                }
+                persist_needed = true;
+            }
+        }
+        if persist_needed {
+            self.push_action(KodoAction::MaintenanceSchedulesUpdated(
+                self.vehicle_app.tel.maint_schedules,
+            ));
+        }
+        // Only auto-enable the read-only Flexible Oil readout when `oil_flexible == true` AND
+        // the ECU broadcasts a valid live `oil_life_pct` (never auto-seeds fixed baselines or
+        // pushes cluster `0x0145`/`0x0131` TX).
+        if self.vehicle_app.tel.maint_schedules.oil_flexible
+            && ev.oil_life_pct().is_some()
+            && !self.vehicle_app.tel.maint_schedules.oil.enabled
+            && !self.vehicle_app.tel.oil_flex_auto_synced
+        {
+            self.vehicle_app.tel.maint_schedules.oil.enabled = true;
+            self.vehicle_app.tel.oil_flex_auto_synced = true;
         }
     }
 
@@ -58,33 +99,10 @@ impl KodoEngine {
         if let Some(raw_fuel) = pt.fuel_level_raw {
             self.vehicle_app.tel.ingest_fuel_level_raw(raw_fuel);
         }
-        let odo = self.vehicle_app.tel.powertrain.odometer_km;
-        let day = self.vehicle_app.tel.utc_day;
-        if self
-            .vehicle_app
-            .tel
-            .maint_schedules
-            .auto_seed_baselines(odo, day)
-        {
-            self.push_action(KodoAction::MaintenanceSchedulesUpdated(
-                self.vehicle_app.tel.maint_schedules,
-            ));
-        }
     }
 
     pub(super) fn handle_utc_day_updated(&mut self, day: Option<u32>) {
         self.vehicle_app.tel.utc_day = day;
-        let odo = self.vehicle_app.tel.powertrain.odometer_km;
-        if self
-            .vehicle_app
-            .tel
-            .maint_schedules
-            .auto_seed_baselines(odo, day)
-        {
-            self.push_action(KodoAction::MaintenanceSchedulesUpdated(
-                self.vehicle_app.tel.maint_schedules,
-            ));
-        }
     }
 
     pub(super) fn handle_recent_drives_loaded(

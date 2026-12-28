@@ -2,8 +2,9 @@
 
 use std::f32::consts::TAU;
 
-use super::{RGB_ICE_LIGHT, RGB_SKY_CYAN};
+use super::RGB_ICE_LIGHT;
 use crate::renderer::geometry::{ArcGeom, Pt, RibbonBatcher};
+use crate::state::vehicle::IELOOP_WHEEL_SPOKES;
 use crate::tokens::{RGB_WHITE, rgba};
 
 /// Exact 2014–2016 BM Mazda3 5-Door Hatchback CAD wireframe coordinates (`1.13×`).
@@ -201,7 +202,7 @@ fn push_mazda3_sill_and_arches(
         },
         2.0,
         col_body,
-        18,
+        40,
         true,
     );
     let r_a0 = 17.6_f32.atan2(144.6 - CAR_RX);
@@ -215,7 +216,7 @@ fn push_mazda3_sill_and_arches(
         },
         2.0,
         col_body,
-        18,
+        40,
         true,
     );
 }
@@ -315,13 +316,13 @@ pub(super) fn push_mazda3_wheel(
     r: &mut RibbonBatcher,
     style: &WheelStyle,
     vis: f32,
-    day_boost: f32,
+    _day_boost: f32,
 ) {
-    push_wheel_tire_and_blur(r, style, vis, day_boost);
+    push_wheel_tire_and_blur(r, style, vis);
     push_wheel_rim_and_spokes(r, style, vis);
 }
 
-fn push_wheel_tire_and_blur(r: &mut RibbonBatcher, style: &WheelStyle, vis: f32, day_boost: f32) {
+fn push_wheel_tire_and_blur(r: &mut RibbonBatcher, style: &WheelStyle, vis: f32) {
     let (wx, wy) = style.center;
     let tire_r = style.tire_r;
     let rim_r = style.rim_r;
@@ -329,26 +330,12 @@ fn push_wheel_tire_and_blur(r: &mut RibbonBatcher, style: &WheelStyle, vis: f32,
     let wheel_glow = style.glow;
     let regen_hi = wheel_glow > 0.15;
 
-    if wheel_glow > 0.05 {
-        r.push_radial_glow(
-            wx,
-            wy,
-            tire_r + 22.0,
-            0.045,
-            [
-                RGB_SKY_CYAN[0],
-                RGB_SKY_CYAN[1],
-                RGB_SKY_CYAN[2],
-                (0.42 * wheel_glow * vis * day_boost).min(1.0),
-            ],
-        );
-    }
     let tire_col = if regen_hi {
         [
             125.0 / 255.0,
             211.0 / 255.0,
             252.0 / 255.0,
-            (0.90 * vis).min(1.0),
+            (0.92 * vis).min(1.0),
         ]
     } else {
         [
@@ -365,9 +352,9 @@ fn push_wheel_tire_and_blur(r: &mut RibbonBatcher, style: &WheelStyle, vis: f32,
             start_ang: 0.0,
             end_ang: TAU,
         },
-        1.75,
+        if regen_hi { 2.1 } else { 1.75 },
         tire_col,
-        24,
+        56,
         false,
     );
 
@@ -396,7 +383,7 @@ fn push_wheel_tire_and_blur(r: &mut RibbonBatcher, style: &WheelStyle, vis: f32,
             },
             7.0,
             mb_col,
-            20,
+            40,
             false,
         );
     }
@@ -427,7 +414,7 @@ fn push_wheel_rim_and_spokes(r: &mut RibbonBatcher, style: &WheelStyle, vis: f32
         },
         1.85,
         rim_col,
-        22,
+        48,
         false,
     );
     let inner_col = if regen_hi {
@@ -454,7 +441,7 @@ fn push_wheel_rim_and_spokes(r: &mut RibbonBatcher, style: &WheelStyle, vis: f32
         },
         1.1,
         inner_col,
-        18,
+        36,
         false,
     );
 
@@ -473,8 +460,8 @@ fn push_wheel_rim_and_spokes(r: &mut RibbonBatcher, style: &WheelStyle, vis: f32
             (0.64 * (1.0 - 0.35 * motion_blur) * vis).min(1.0),
         ]
     };
-    for k in 0..10 {
-        let a = -style.angle + (k as f32) * (TAU / 10.0);
+    for k in 0..IELOOP_WHEEL_SPOKES {
+        let a = -style.angle + (k as f32) * (TAU / (IELOOP_WHEEL_SPOKES as f32));
         let (sa, ca) = a.sin_cos();
         r.push_segment(
             (wx + ca * 6.2, wy + sa * 6.2),
@@ -493,7 +480,7 @@ fn push_wheel_rim_and_spokes(r: &mut RibbonBatcher, style: &WheelStyle, vis: f32
         },
         1.4,
         rim_col,
-        12,
+        24,
         false,
     );
     r.push_disc(

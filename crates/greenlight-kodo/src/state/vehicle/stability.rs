@@ -1,64 +1,109 @@
-//! Zero-rounding Schmitt-deadband + 60 fps glide stability filter for i-ELOOP readouts.
+//! Automotive EMA + sample-and-hold stability filter for calm i-ELOOP readouts and mode transitions.
+//!
+//! Graphical indicators (`display_cap_frac`) glide smoothly at 60 fps while printed numeric readouts
+//! (`Car Load`, `Bus V`, `Cap V`, `Cap %`, `Regen W`) low-pass filter incoming raw telemetry and
+//! commit on a calm sample-and-hold cadence with Schmitt hysteresis and clean display steps so
+//! digits never spin frame-by-frame.
+
+use super::IeloopElectricalState;
 
 /// Tuning constants for one [`StabilizedChannel`] readout filter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StabilizerConfig {
+    /// Exponential moving-average time constant in seconds (`0.0` = no pre-EMA).
+    pub ema_tau_s: f32,
+    /// Minimum sample-and-hold interval between committed text updates (seconds).
+    pub hold_s: f32,
+    /// Display quantization step size (e.g. `10.0` W, `0.1` V, `50.0` W, `1.0` %).
+    pub step_size: f32,
+    /// Optional larger quantization step `(threshold, large_step)` (e.g. `0.1 kW` above `1000 W`).
+    pub large_step: Option<(f32, f32)>,
+    /// Hysteresis deadband around the currently committed value before updating.
     pub deadband: f32,
-    pub min_drift: f32,
-    pub dwell_s: f32,
+    /// Smooth 60 fps graphical glide rate in Hz (`0.0` = no glide; `display == committed`).
     pub glide_hz: f32,
+    /// Optional endpoint latch `(lo, hi, depart_margin)` (e.g. `0%`/`100%` capacitor SOC).
     pub endpoint_latch: Option<(f32, f32, f32)>,
+    /// Snap immediately to `0.0` when `raw <= 0.0` and snap cleanly on `0 -> >0` onset.
     pub snap_zero_immediately: bool,
 }
 
 const LOAD_W_CFG: StabilizerConfig = StabilizerConfig {
-    deadband: 3.0,
-    min_drift: 0.8,
-    dwell_s: 0.45,
-    glide_hz: 8.0,
+    ema_tau_s: 1.0,
+    hold_s: 0.85,
+    step_size: 10.0,
+    large_step: None,
+    deadband: 20.0,
+    glide_hz: 0.0,
     endpoint_latch: None,
     snap_zero_immediately: false,
 };
 
 const CAP_PCT_CFG: StabilizerConfig = StabilizerConfig {
+    ema_tau_s: 0.25,
+    hold_s: 0.75,
+    step_size: 1.0,
+    large_step: None,
     deadband: 1.5,
-    min_drift: 0.5,
-    dwell_s: 0.45,
     glide_hz: 6.0,
     endpoint_latch: Some((0.0, 100.0, 2.0)),
     snap_zero_immediately: false,
 };
 
 const VOLT_CFG: StabilizerConfig = StabilizerConfig {
-    deadband: 0.06,
-    min_drift: 0.02,
-    dwell_s: 0.45,
-    glide_hz: 7.0,
+    ema_tau_s: 1.0,
+    hold_s: 0.85,
+    step_size: 0.1,
+    large_step: None,
+    deadband: 0.15,
+    glide_hz: 0.0,
     endpoint_latch: None,
     snap_zero_immediately: false,
 };
 
 const REGEN_W_CFG: StabilizerConfig = StabilizerConfig {
-    deadband: 15.0,
-    min_drift: 4.0,
-    dwell_s: 0.35,
-    glide_hz: 12.0,
+    ema_tau_s: 0.35,
+    hold_s: 0.50,
+    step_size: 50.0,
+    large_step: Some((1_000.0, 100.0)),
+    deadband: 45.0,
+    glide_hz: 0.0,
     endpoint_latch: None,
     snap_zero_immediately: true,
 };
 
-/// Single channel of the zero-rounding Schmitt-deadband + 60 fps glide stability filter.
-///
-/// Never rounds values to coarse 5 W / 10 W / 5% steps: suppresses 1–2 LSB sensor jitter via
-/// deadband hysteresis while converging to the exact sustained raw reading after `dwell_s` so
-/// there is zero permanent quantization bias.
+/// Minimum dwell time (seconds) before committing transient i-ELOOP electrical mode transitions.
+const ELEC_MODE_HOLD_S: f32 = 0.40;
+
+#[inline]
+fn quantize(val: f32, cfg: &StabilizerConfig) -> f32 {
+    let step = match cfg.large_step {
+        Some((thresh, big)) if val.abs() >= thresh => big,
+        _ => cfg.step_size,
+    };
+    if step > 0.0 {
+        (val / step).round() * step
+    } else {
+        val
+    }
+}
+
+#[inline]
+fn effective_deadband(ref_val: f32, cfg: &StabilizerConfig) -> f32 {
+    match cfg.large_step {
+        Some((thresh, big)) if ref_val.abs() >= thresh => cfg.deadband.max(big * 0.8),
+        _ => cfg.deadband,
+    }
+}
+
+/// Single channel of the EMA + sample-and-hold stability filter.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StabilizedChannel {
     initialized: bool,
+    ema: f32,
     committed: f32,
     display: f32,
-    pending_s: f32,
-    pending_sign: i8,
+    hold_elapsed_s: f32,
 }
 
 impl StabilizedChannel {
@@ -66,10 +111,10 @@ impl StabilizedChannel {
     pub const fn new() -> Self {
         Self {
             initialized: false,
+            ema: 0.0,
             committed: 0.0,
             display: 0.0,
-            pending_s: 0.0,
-            pending_sign: 0,
+            hold_elapsed_s: 0.0,
         }
     }
 
@@ -78,11 +123,13 @@ impl StabilizedChannel {
         self.initialized
     }
 
+    /// Graphical display value (smooth 60 fps glide when `glide_hz > 0.0`, else `committed`).
     #[inline]
     pub fn display(&self) -> Option<f32> {
         self.initialized.then_some(self.display)
     }
 
+    /// Calm sample-and-hold committed readout value for printed numeric text.
     #[inline]
     pub fn committed(&self) -> Option<f32> {
         self.initialized.then_some(self.committed)
@@ -94,10 +141,23 @@ impl StabilizedChannel {
             return;
         }
         self.initialized = true;
+        self.ema = val;
         self.committed = val;
         self.display = val;
-        self.pending_s = 0.0;
-        self.pending_sign = 0;
+        self.hold_elapsed_s = 0.0;
+    }
+
+    #[inline]
+    fn snap_quantized(&mut self, val: f32, cfg: &StabilizerConfig) {
+        if !val.is_finite() {
+            return;
+        }
+        let q = quantize(val, cfg);
+        self.initialized = true;
+        self.ema = val;
+        self.committed = q;
+        self.display = if cfg.glide_hz > 0.0 { val } else { q };
+        self.hold_elapsed_s = 0.0;
     }
 
     #[inline]
@@ -105,25 +165,36 @@ impl StabilizedChannel {
         *self = Self::new();
     }
 
-    /// Update channel with raw reading using `cfg` deadband, sustained-offset convergence, and glide rate.
+    /// Update channel with raw reading using `cfg` EMA smoothing, sample-and-hold cadence,
+    /// Schmitt deadband, endpoint latching, and optional graphical glide.
     pub fn update(&mut self, raw: f32, dt: f32, cfg: &StabilizerConfig) {
         if !raw.is_finite() {
             return;
         }
         if !self.initialized {
-            self.snap(raw);
+            self.snap_quantized(raw, cfg);
             return;
         }
-        if cfg.snap_zero_immediately && raw <= 0.0 {
-            self.committed = 0.0;
-            self.display = 0.0;
-            self.pending_s = 0.0;
-            self.pending_sign = 0;
-            return;
+        if cfg.snap_zero_immediately {
+            if raw <= 0.0 {
+                self.ema = 0.0;
+                self.committed = 0.0;
+                self.display = 0.0;
+                self.hold_elapsed_s = 0.0;
+                return;
+            }
+            if self.committed <= 0.0 {
+                self.snap_quantized(raw, cfg);
+                return;
+            }
         }
 
-        let delta = raw - self.committed;
-        let abs_d = delta.abs();
+        if cfg.ema_tau_s > 0.0 {
+            let alpha = 1.0 - (-dt / cfg.ema_tau_s).exp();
+            self.ema += (raw - self.ema) * alpha;
+        } else {
+            self.ema = raw;
+        }
 
         // Optional endpoint latch (e.g., 0% and 100% cap SOC require >= 2.0% departure to unlatch).
         let locked_at_endpoint = if let Some((lo, hi, margin)) = cfg.endpoint_latch {
@@ -133,40 +204,110 @@ impl StabilizedChannel {
             false
         };
 
-        if locked_at_endpoint {
-            self.pending_s = 0.0;
-            self.pending_sign = 0;
-        } else if abs_d > cfg.deadband {
-            self.committed = raw;
-            self.pending_s = 0.0;
-            self.pending_sign = 0;
-        } else if abs_d >= cfg.min_drift {
-            let sign = if delta > 0.0 { 1 } else { -1 };
-            if sign == self.pending_sign {
-                self.pending_s += dt;
-                if self.pending_s >= cfg.dwell_s {
-                    self.committed = raw;
-                    self.pending_s = 0.0;
-                    self.pending_sign = 0;
+        self.hold_elapsed_s = (self.hold_elapsed_s + dt).min(cfg.hold_s);
+        if !locked_at_endpoint && self.hold_elapsed_s >= cfg.hold_s {
+            let eff_db = effective_deadband(self.ema.max(self.committed), cfg);
+            let endpoint_snap = cfg.endpoint_latch.and_then(|(lo, hi, _)| {
+                if raw <= lo + 0.05 && (self.ema - lo) <= 1.0 {
+                    Some(lo)
+                } else if raw >= hi - 0.05 && (hi - self.ema) <= 1.0 {
+                    Some(hi)
+                } else {
+                    None
                 }
-            } else {
-                self.pending_sign = sign;
-                self.pending_s = dt;
+            });
+            if (self.ema - self.committed).abs() >= eff_db || endpoint_snap.is_some() {
+                let next = endpoint_snap.unwrap_or_else(|| quantize(self.ema, cfg));
+                if (next - self.committed).abs() > 1e-4 {
+                    self.committed = next;
+                    self.hold_elapsed_s = 0.0;
+                }
             }
-        } else {
-            self.pending_s = 0.0;
-            self.pending_sign = 0;
         }
 
-        let alpha = 1.0 - (-cfg.glide_hz * dt).exp();
-        self.display += (self.committed - self.display) * alpha;
-        if (self.committed - self.display).abs() < 0.015 {
+        if cfg.glide_hz > 0.0 {
+            let target = if locked_at_endpoint {
+                self.committed
+            } else {
+                self.ema
+            };
+            let alpha = 1.0 - (-cfg.glide_hz * dt).exp();
+            self.display += (target - self.display) * alpha;
+            if (target - self.display).abs() < 0.015 {
+                self.display = target;
+            }
+        } else {
             self.display = self.committed;
         }
     }
 }
 
-/// Complete zero-rounding numeric stability filter for i-ELOOP readouts.
+/// 400 ms dwell-hold filter preventing transient electrical mode flaps in `col1`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ElectricalModeHold {
+    initialized: bool,
+    held: IeloopElectricalState,
+    pending: Option<IeloopElectricalState>,
+    pending_s: f32,
+}
+
+impl ElectricalModeHold {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            initialized: false,
+            held: IeloopElectricalState::EngineOff,
+            pending: None,
+            pending_s: 0.0,
+        }
+    }
+
+    #[inline]
+    pub const fn held(&self) -> Option<IeloopElectricalState> {
+        if self.initialized {
+            Some(self.held)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn snap(&mut self, state: IeloopElectricalState) {
+        self.initialized = true;
+        self.held = state;
+        self.pending = None;
+        self.pending_s = 0.0;
+    }
+
+    /// Advance mode hysteresis with `raw` state; `EngineOff` entry/exit commits immediately while
+    /// live running mode transitions require `ELEC_MODE_HOLD_S` (~400 ms) of steady agreement.
+    pub fn update(&mut self, dt: f32, raw: IeloopElectricalState) -> IeloopElectricalState {
+        if !self.initialized
+            || raw == IeloopElectricalState::EngineOff
+            || self.held == IeloopElectricalState::EngineOff
+        {
+            self.snap(raw);
+            return self.held;
+        }
+        if raw == self.held {
+            self.pending = None;
+            self.pending_s = 0.0;
+            return self.held;
+        }
+        if self.pending == Some(raw) {
+            self.pending_s += dt.clamp(0.0, 0.1);
+            if self.pending_s >= ELEC_MODE_HOLD_S {
+                self.snap(raw);
+            }
+        } else {
+            self.pending = Some(raw);
+            self.pending_s = dt.clamp(0.0, 0.1);
+        }
+        self.held
+    }
+}
+
+/// Complete calm numeric & electrical-mode stability filter for i-ELOOP readouts.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DisplayStabilityFilter {
     pub load_w: StabilizedChannel,
@@ -174,6 +315,7 @@ pub struct DisplayStabilityFilter {
     pub bus_v: StabilizedChannel,
     pub cap_v: StabilizedChannel,
     pub regen_w: StabilizedChannel,
+    pub elec_mode: ElectricalModeHold,
 }
 
 impl DisplayStabilityFilter {
@@ -210,7 +352,17 @@ impl DisplayStabilityFilter {
         }
     }
 
-    /// Snap all channels cleanly to immediate raw telemetry (used for deterministic previews & tests).
+    /// Step the 400 ms electrical mode hold filter and return the calm display mode.
+    #[inline]
+    pub fn step_electrical_state(
+        &mut self,
+        dt: f32,
+        raw: IeloopElectricalState,
+    ) -> IeloopElectricalState {
+        self.elec_mode.update(dt, raw)
+    }
+
+    /// Snap all numeric channels cleanly to quantized raw telemetry (deterministic previews/tests).
     pub fn snap_all(
         &mut self,
         load_w: Option<u16>,
@@ -220,56 +372,118 @@ impl DisplayStabilityFilter {
         regen_w: Option<u16>,
     ) {
         match load_w {
-            Some(w) => self.load_w.snap(f32::from(w)),
+            Some(w) => self.load_w.snap_quantized(f32::from(w), &LOAD_W_CFG),
             None => self.load_w.clear(),
         }
         match cap_pct {
-            Some(p) => self.cap_pct.snap(p.clamp(0.0, 100.0)),
+            Some(p) => self
+                .cap_pct
+                .snap_quantized(p.clamp(0.0, 100.0), &CAP_PCT_CFG),
             None => self.cap_pct.clear(),
         }
         match bus_v {
-            Some(v) => self.bus_v.snap(v),
+            Some(v) => self.bus_v.snap_quantized(v, &VOLT_CFG),
             None => self.bus_v.clear(),
         }
         match cap_v {
-            Some(v) => self.cap_v.snap(v),
+            Some(v) => self.cap_v.snap_quantized(v, &VOLT_CFG),
             None => self.cap_v.clear(),
         }
         match regen_w {
-            Some(w) => self.regen_w.snap(f32::from(w)),
+            Some(w) => self.regen_w.snap_quantized(f32::from(w), &REGEN_W_CFG),
             None => self.regen_w.clear(),
         }
     }
 
+    /// Calm `10 W`-stepped cabin load readout for printed text (zero 60 fps digit-spinning).
     #[inline]
     pub fn display_load_w(&self) -> Option<u16> {
-        self.load_w.display().map(|v| v.round().max(0.0) as u16)
+        self.load_w.committed().map(|v| v.round().max(0.0) as u16)
     }
 
+    /// Calm integer capacitor charge percentage for printed text (zero 60 fps digit-spinning).
     #[inline]
     pub fn display_cap_pct(&self) -> Option<u8> {
         self.cap_pct
-            .display()
+            .committed()
             .map(|v| v.round().clamp(0.0, 100.0) as u8)
     }
 
+    /// Smooth 60 fps gliding capacitor charge fraction (`0.0..=1.0`) strictly for the graphical ring.
     #[inline]
     pub fn display_cap_frac(&self) -> Option<f32> {
         self.cap_pct.display().map(|v| (v / 100.0).clamp(0.0, 1.0))
     }
 
+    /// Calm `0.1 V`-stepped cabin 12 V bus voltage readout for printed text.
     #[inline]
     pub fn display_bus_v(&self) -> Option<f32> {
-        self.bus_v.display()
+        self.bus_v.committed()
     }
 
+    /// Calm `0.1 V`-stepped EDLC capacitor voltage readout for printed text.
     #[inline]
     pub fn display_cap_v(&self) -> Option<f32> {
-        self.cap_v.display()
+        self.cap_v.committed()
     }
 
+    /// Calm `50 W` / `0.1 kW`-stepped regen power readout for printed text (instant `0` snap).
     #[inline]
     pub fn display_regen_w(&self) -> Option<u16> {
-        self.regen_w.display().map(|v| v.round().max(0.0) as u16)
+        self.regen_w.committed().map(|v| v.round().max(0.0) as u16)
+    }
+}
+
+/// Exact spoke count on the 18" Mazda3 alloy wheels rendered in `side_profile.rs`.
+pub const IELOOP_WHEEL_SPOKES: usize = 10;
+/// Asymptotic visual angular speed ceiling (`rad/s`) for the 10-spoke i-ELOOP wheels.
+///
+/// At 60 fps (`dt = 1/60 s`), one inter-spoke pitch is `TAU / 10 ≈ 0.6283 rad` (`36°`).
+/// Capping visual angular velocity at `7.6 rad/s` holds per-frame advance strictly around
+/// `~20%` of one spoke pitch (`< 25%` wagon-wheel Nyquist onset = `9.42 rad/s`), preserving
+/// 1:1 true roll at parking/city speeds while preventing 60 fps shutter/reverse-spin aliasing
+/// at highway speeds.
+pub const IELOOP_WHEEL_OMEGA_MAX_RAD_S: f32 = 7.6;
+
+/// Smoothly capped visual wheel angular velocity (`rad/s`) from true ground speed (`m/s`).
+#[inline]
+pub fn ieloop_visual_wheel_omega(speed_mps: f32) -> f32 {
+    if speed_mps <= 0.05 {
+        return 0.0;
+    }
+    // Mazda3 205/60R16 / 215/45R18 rolling radius ≈ 0.326 m
+    let omega_phys = speed_mps / 0.326;
+    IELOOP_WHEEL_OMEGA_MAX_RAD_S * (omega_phys / IELOOP_WHEEL_OMEGA_MAX_RAD_S).tanh()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ieloop_wheel_spin_cap_prevents_60fps_wagon_wheel_aliasing() {
+        let spoke_pitch = core::f32::consts::TAU / (IELOOP_WHEEL_SPOKES as f32);
+        let max_safe_omega = 0.25 * spoke_pitch * 60.0;
+
+        // Stationary / sub-threshold creep stays at 0
+        assert_eq!(ieloop_visual_wheel_omega(0.0), 0.0);
+        assert_eq!(ieloop_visual_wheel_omega(0.04), 0.0);
+
+        // Low parking speed (~3.6 km/h = 1.0 m/s) preserves near-1:1 physical roll
+        let omega_low = ieloop_visual_wheel_omega(1.0);
+        let phys_low = 1.0 / 0.326;
+        assert!(omega_low > phys_low * 0.90 && omega_low <= phys_low);
+
+        // Monotonic across city/highway/autobahn speeds and strictly below 25% spoke/frame at 60 fps
+        let omega_60 = ieloop_visual_wheel_omega(60.0 / 3.6);
+        let omega_120 = ieloop_visual_wheel_omega(120.0 / 3.6);
+        let omega_200 = ieloop_visual_wheel_omega(200.0 / 3.6);
+        assert!(omega_low < omega_60);
+        assert!(omega_60 <= omega_120);
+        assert!(omega_120 <= omega_200);
+        assert!(
+            omega_200 < max_safe_omega,
+            "200 km/h omega {omega_200:.3} rad/s must stay strictly below 60 fps anti-alias cap {max_safe_omega:.3}"
+        );
     }
 }

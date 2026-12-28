@@ -1,5 +1,5 @@
-//! Native Vehicle App v3.0 preview suite (`--wave30`: 4 i-ELOOP states, Skyline/Recent Drives,
-//! and Concept C Maintenance summary + drill-down).
+//! Native Vehicle App preview suite (`--wave30`: i-ELOOP incl. Charging 12V, calm 2-column
+//! Economy History / Recent Drives, and Maintenance chassis list + inline schedule editor).
 
 use greenlight_kodo::state::{
     HardKey, KodoEngine, KodoInput, KodoMaintenanceSchedules, MaintenanceScheduleSlot,
@@ -77,7 +77,7 @@ fn v3_base_pt() -> PowertrainTelemetry {
         engine_rpm: Some(1_850),
         odometer_km: Some(98_420),
         fuel_level_raw: Some(124),
-        accel_pedal_raw: Some(0),
+        accel_pedal_raw: Some(14),
         can_battery_mv: Some(13_900),
         ..PowertrainTelemetry::default()
     }
@@ -96,10 +96,10 @@ fn make_v3_engine(wt_ref: &mut f64) -> KodoEngine {
         *wt_ref,
     );
     e.handle_input(
-        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Alexander's iPhone")),
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Driver iPhone")),
         *wt_ref,
     );
-    e.set_paired_devices(&[PairedDeviceUi::new("Alexander's iPhone", true, false)]);
+    e.set_paired_devices(&[PairedDeviceUi::new("Driver iPhone", true, false)]);
     e.handle_input(KodoInput::CarPlayConnected(true), *wt_ref);
     e.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), *wt_ref);
     e.handle_input(KodoInput::UtcDayUpdated(Some(20_808)), *wt_ref);
@@ -221,17 +221,47 @@ fn run_ieloop_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(), Stri
     );
     e4.handle_input(KodoInput::GoScreen(Screen::Vehicle), *wt);
     step_settled(&mut e4, 90, wt);
-    h.shot("04-ieloop-cold-standby", &e4)
+    h.shot("04-ieloop-cold-standby", &e4)?;
+
+    // 09. i-ELOOP — Honest Charging 12V (steady amber even with +480 W alternator surge!)
+    let mut e_chg = make_v3_engine(wt);
+    let eco_chg = EnergyEconomyEvent {
+        cap_soc_pct_warn: 42,
+        cap_charge_bar_lvl: 1,
+        energy_flow_state: 0,
+        cap_to_elec_active: 0,
+        regen_bar_lvl: 3,
+        regen_power_iel_raw: 480,
+        elec_load_iel_raw: 350,
+        dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+        dcdc_soc_chrg_over_u_rq: 17,
+        regen_ctl_stat: 2,
+        ..base_eco
+    };
+    e_chg.handle_input(KodoInput::BatteryVoltageUpdated(Some(14_400)), *wt);
+    e_chg.handle_input(KodoInput::EnergyEconomyUpdated(eco_chg), *wt);
+    e_chg.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 724,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        *wt,
+    );
+    e_chg.vehicle_telemetry_mut().regen_wh_accum = 11.6;
+    e_chg.handle_input(KodoInput::GoScreen(Screen::Vehicle), *wt);
+    step_settled(&mut e_chg, 90, wt);
+    h.shot("09-ieloop-charging12v", &e_chg)
 }
 
 fn run_economy_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(), String> {
     let base_eco = v3_base_eco();
 
-    // 05. Economy — 15-min Skyline
+    // 05. Economy — Calm 2-Column + 15-Min History (steady cruise Current MPG)
     let mut e5 = make_v3_engine(wt);
     e5.handle_input(
         KodoInput::VehicleMotionUpdated {
-            speed_kph_x10: 740,
+            speed_kph_x10: 966,
             gear: VehicleGear::Drive,
             parking_brake: false,
         },
@@ -245,13 +275,22 @@ fn run_economy_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(), Str
     e5.handle_input(KodoInput::EnergyEconomyUpdated(eco_trip), *wt);
     e5.handle_input(KodoInput::GoScreen(Screen::Vehicle), *wt);
     e5.handle_input(KodoInput::CommanderRotate(1), *wt);
-    let eco_dfco = EnergyEconomyEvent {
-        odo_pulse_total: eco_trip.odo_pulse_total + 100,
-        fuel_pulse_total: eco_trip.fuel_pulse_total,
-        ..eco_trip
-    };
-    e5.handle_input(KodoInput::EnergyEconomyUpdated(eco_dfco), *wt);
-    step_settled(&mut e5, 40, wt);
+    // Feed 4 realistic cruise 0x0107 packets (~38.4 MPG current)
+    let mut cur_odo = eco_trip.odo_pulse_total;
+    let mut cur_fuel = eco_trip.fuel_pulse_total;
+    for _ in 0..4 {
+        cur_odo += 150;
+        cur_fuel += 9;
+        e5.handle_input(
+            KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+                odo_pulse_total: cur_odo,
+                fuel_pulse_total: cur_fuel,
+                ..eco_trip
+            }),
+            *wt,
+        );
+        step_settled(&mut e5, 10, wt);
+    }
     e5.vehicle_telemetry_mut().skyline.seed_mpg_samples(
         &[
             26.4, 29.8, 34.2, 38.6, 31.5, 28.0, 35.4, 44.2, 39.8, 33.2, 30.4, 37.6, 42.0, 36.2,
@@ -266,8 +305,16 @@ fn run_economy_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(), Str
     assert_eq!(e5.frame().vehicle.tab, VehicleTab::Economy);
     h.shot("05-economy-skyline", &e5)?;
 
-    // 06. Economy — Recent Drives
+    // 06. Economy — Recent Drives (with live `This Drive` bar)
     let mut e6 = make_v3_engine(wt);
+    e6.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 966,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        *wt,
+    );
     e6.handle_input(
         KodoInput::RecentDrivesLoaded {
             entries: [
@@ -322,28 +369,28 @@ fn run_maintenance_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(),
         oil_flexible: true,
         oil: MaintenanceScheduleSlot {
             enabled: true,
-            interval_km: 12_070,
+            interval_km: 8_047,
             interval_months: 6,
             last_reset_odo_km: Some(96_000),
             last_reset_utc_day: Some(20_740),
         },
         tires: MaintenanceScheduleSlot {
             enabled: true,
-            interval_km: 12_070,
+            interval_km: 8_047,
             interval_months: 0,
-            last_reset_odo_km: Some(98_420 - (12_070 - 5_504)),
-            last_reset_utc_day: Some(20_650),
+            last_reset_odo_km: Some(98_420 - (8_047 - 5_472)), // 3,400 mi remaining
+            last_reset_utc_day: None,
         },
         scheduled: MaintenanceScheduleSlot {
             enabled: false,
-            interval_km: 24_140,
+            interval_km: 12_070,
             interval_months: 12,
-            last_reset_odo_km: Some(90_000),
-            last_reset_utc_day: Some(20_600),
+            last_reset_odo_km: None,
+            last_reset_utc_day: None,
         },
     };
 
-    // 07. Maintenance — Concept C Summary
+    // 07. Maintenance — Calm Full-Width List (Flexible 70%, Tires 3,400 mi, Scheduled Not Set, Warnings Clear)
     let mut e7 = make_v3_engine(wt);
     e7.handle_input(
         KodoInput::VehicleMotionUpdated {
@@ -362,11 +409,15 @@ fn run_maintenance_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(),
     assert_eq!(e7.frame().vehicle.tab, VehicleTab::Maintenance);
     h.shot("07-maintenance-chassis", &e7)?;
 
-    // 08. Maintenance — Concept C Inline Drill-Down
+    // 08. Maintenance — Clean Chassis + Inline Fixed Oil Drill-Down Editor
     let mut e8 = make_v3_engine(wt);
     let mut scheds_fixed = scheds;
     scheds_fixed.oil_flexible = false;
-    scheds_fixed.oil.last_reset_odo_km = Some(98_420 - 3_620);
+    scheds_fixed.oil.enabled = true;
+    scheds_fixed.oil.interval_km = 8_047; // 5,000 mi
+    scheds_fixed.oil.interval_months = 6;
+    scheds_fixed.oil.last_reset_odo_km = Some(98_420 - (8_047 - 5_472)); // 3,400 mi left
+    scheds_fixed.oil.last_reset_utc_day = Some(20_808 - 60); // 4 mo left
     e8.handle_input(
         KodoInput::VehicleMotionUpdated {
             speed_kph_x10: 0,
@@ -381,7 +432,7 @@ fn run_maintenance_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(),
     e8.handle_input(KodoInput::CommanderRotate(2), *wt);
     e8.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), *wt);
     e8.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), *wt);
-    e8.handle_input(KodoInput::CommanderRotate(2), *wt);
+    e8.handle_input(KodoInput::CommanderRotate(2), *wt); // Focus Distance Interval row
     step_settled(&mut e8, 65, wt);
     assert!(e8.frame().vehicle.maint_editing);
     h.shot("08-maintenance-drilldown", &e8)

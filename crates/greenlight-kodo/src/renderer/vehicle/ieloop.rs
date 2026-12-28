@@ -33,12 +33,17 @@ pub(super) struct IeloopVisual {
 impl IeloopVisual {
     fn from_frame(f: &KodoFrameState) -> Self {
         let tel = &f.vehicle.tel;
-        let elec_state = tel.electrical_state();
+        let elec_state = tel.display_electrical_state();
         let is_regen = elec_state == IeloopElectricalState::Regenerating;
         let is_supply = elec_state == IeloopElectricalState::CapacitorSupply;
         let is_direct = matches!(elec_state, IeloopElectricalState::Direct12V(_));
-        let is_cold = tel.is_cold_soak_snowflake();
-        let is_chg12v = elec_state == IeloopElectricalState::Direct12V(Direct12vSub::Charging12V);
+        let is_cold = tel.display_is_cold_soak_snowflake();
+        let is_chg12v = matches!(
+            elec_state,
+            IeloopElectricalState::Direct12V(
+                Direct12vSub::Charging12V | Direct12vSub::DpfRegen | Direct12vSub::HighLoad
+            )
+        );
 
         let cap_frac = f.vehicle.cap_s.clamp(0.0, 1.0);
         let regen_i = if is_regen {
@@ -104,7 +109,12 @@ impl IeloopVisual {
 
     #[inline]
     pub(super) fn is_chg12v(&self) -> bool {
-        self.elec_state == IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+        matches!(
+            self.elec_state,
+            IeloopElectricalState::Direct12V(
+                Direct12vSub::Charging12V | Direct12vSub::DpfRegen | Direct12vSub::HighLoad
+            )
+        )
     }
 
     #[inline]
@@ -131,29 +141,22 @@ impl KodoRenderer {
         let vis = style.vis;
         let day_boost = style.day_boost;
 
-        // Layer 1: Atmospheric sky + under-horizon aura
+        // Layer 1: Single restrained atmospheric horizon wash (trimmed for GC2000 60 fps fillrate)
         let sky_a = if v.is_regen() {
-            0.24
+            0.18
         } else if v.is_supply() {
-            0.19
+            0.15
         } else if v.is_direct() {
-            0.14
+            0.11
         } else {
-            0.08
+            0.06
         };
         self.ribbons.push_gaussian_aura(
             406.0,
-            ROAD_Y_APEX - 76.0,
-            240.0,
-            130.0,
+            ROAD_Y_APEX - 72.0,
+            190.0,
+            96.0,
             rgba(v.mood_rgb, (sky_a * vis * day_boost).min(1.0)),
-        );
-        self.ribbons.push_gaussian_aura(
-            400.0,
-            ROAD_Y_APEX + 8.0,
-            195.0,
-            48.0,
-            rgba(v.mood_rgb, (sky_a * 0.48 * vis * day_boost).min(1.0)),
         );
 
         // Layer 2: Intact 1.13× BM Mazda3 wireframe + curved Kodo horizon road + spinning wheels
@@ -174,32 +177,21 @@ impl KodoRenderer {
         );
 
         // Curved Kodo Horizon Road Line (`x = 16..784`, `ROAD_Y_APEX = 342`, `ROAD_BOW = 10`)
-        let peak_a = if v.is_engine_off() { 0.45 } else { 0.85 };
-        const ROAD_SEGS: usize = 24;
-        for (is_glow, width) in [(true, 6.0f32), (false, 1.8f32)] {
-            for i in 0..=ROAD_SEGS {
-                let u = i as f32 / ROAD_SEGS as f32;
-                let rx = 16.0 + u * 768.0;
-                let ry = road_arc_y(rx);
-                let edge_a = (u * PI).sin().max(0.0).powf(0.85);
-                let a = if is_glow {
-                    edge_a * 0.22 * vis * day_boost
-                } else {
-                    edge_a * peak_a * vis * day_boost
-                };
-                let col = rgba(v.mood_rgb, a.min(1.0));
-                if i == 0 {
-                    self.ribbons.begin_path(rx, ry, col);
-                } else {
-                    self.ribbons.path_line_to(rx, ry, col);
-                }
-            }
-            if is_glow {
-                self.ribbons.stroke_path_glow(width, 0.30, false);
+        let peak_a = if v.is_engine_off() { 0.45 } else { 0.88 };
+        const ROAD_SEGS: usize = 18;
+        for i in 0..=ROAD_SEGS {
+            let u = i as f32 / ROAD_SEGS as f32;
+            let rx = 16.0 + u * 768.0;
+            let ry = road_arc_y(rx);
+            let edge_a = (u * PI).sin().max(0.0).powf(0.85);
+            let col = rgba(v.mood_rgb, (edge_a * peak_a * vis * day_boost).min(1.0));
+            if i == 0 {
+                self.ribbons.begin_path(rx, ry, col);
             } else {
-                self.ribbons.stroke_path(width, false, false);
+                self.ribbons.path_line_to(rx, ry, col);
             }
         }
+        self.ribbons.stroke_path(2.2, false, false);
 
         // Speed-driven road surface ticks
         let speed_mph = (f32::from(tel.speed_kph_x10) * 0.1) / KM_PER_MILE;
@@ -297,41 +289,27 @@ impl KodoRenderer {
             .or_else(|| tel.regen_watts());
 
         let mut col1_val = StackStr::<24>::new();
-        let (col1_lbl, col1_col, col1_lbl_col) = match v.elec_state {
-            IeloopElectricalState::Regenerating => {
-                match regen_w_opt {
-                    Some(w) if w >= 1000 => {
-                        let _ = write!(col1_val, "+{:.1} kW", f32::from(w) * 0.001);
-                    }
-                    Some(w) => {
-                        let _ = write!(col1_val, "+{w} W");
-                    }
-                    None => {
-                        let _ = write!(col1_val, "--");
-                    }
+        match v.elec_state {
+            IeloopElectricalState::Regenerating => match regen_w_opt {
+                Some(w) if w >= 1000 => {
+                    let _ = write!(col1_val, "+{:.1} kW", f32::from(w) * 0.001);
                 }
-                (
-                    "Regen Power",
-                    rgba(RGB_SKY_BRIGHT, text_a),
-                    rgba(RGB_ICE_LIGHT, 0.88 * text_a),
-                )
-            }
-            IeloopElectricalState::CapacitorSupply => {
-                match cap_v_opt {
-                    Some(volts) => {
-                        let _ = write!(col1_val, "{volts:.1} V");
-                    }
-                    None => {
-                        let _ = write!(col1_val, "-- V");
-                    }
+                Some(w) => {
+                    let _ = write!(col1_val, "+{w} W");
                 }
-                (
-                    "Cap Voltage",
-                    rgba(RGB_EMERALD_BRIGHT, text_a),
-                    rgba(RGB_MINT_SOFT, 0.88 * text_a),
-                )
-            }
-            IeloopElectricalState::Direct12V(sub) => {
+                None => {
+                    let _ = write!(col1_val, "--");
+                }
+            },
+            IeloopElectricalState::CapacitorSupply => match cap_v_opt {
+                Some(volts) => {
+                    let _ = write!(col1_val, "{volts:.1} V");
+                }
+                None => {
+                    let _ = write!(col1_val, "-- V");
+                }
+            },
+            IeloopElectricalState::Direct12V(_) | IeloopElectricalState::EngineOff => {
                 match bus_v_opt {
                     Some(volts) => {
                         let _ = write!(col1_val, "{volts:.1} V");
@@ -340,40 +318,9 @@ impl KodoRenderer {
                         let _ = write!(col1_val, "-- V");
                     }
                 }
-                match sub {
-                    Direct12vSub::DcDcStandby => (
-                        "DC-DC Standby",
-                        [224.0 / 255.0, 242.0 / 255.0, 254.0 / 255.0, text_a],
-                        rgba(RGB_ICE_LIGHT, 0.86 * text_a),
-                    ),
-                    Direct12vSub::Charging12V => (
-                        "Charging 12V",
-                        rgba(RGB_AMBER_WARM, text_a),
-                        rgba(RGB_AMBER_WARM, 0.88 * text_a),
-                    ),
-                    Direct12vSub::Normal => (
-                        "Direct 12V",
-                        rgba(RGB_SILVER_BRIGHT, text_a),
-                        rgba(RGB_SLATE_TEXT, 0.86 * text_a),
-                    ),
-                }
             }
-            IeloopElectricalState::EngineOff => {
-                match bus_v_opt {
-                    Some(volts) => {
-                        let _ = write!(col1_val, "{volts:.1} V");
-                    }
-                    None => {
-                        let _ = write!(col1_val, "-- V");
-                    }
-                }
-                (
-                    "Engine Off",
-                    rgba(RGB_SLATE_LIGHT, text_a),
-                    rgba(RGB_SLATE_LIGHT, 0.82 * text_a),
-                )
-            }
-        };
+        }
+        let (col1_lbl, col1_col, col1_lbl_col) = ieloop_col1_style(v.elec_state, text_a);
 
         let mut col2_val = StackStr::<24>::new();
         match load_w_opt {
@@ -390,7 +337,7 @@ impl KodoRenderer {
         let col3_col = if tel.regen_wh_accum > 0.05 {
             rgba(RGB_ICE_LIGHT, text_a)
         } else {
-            rgba(RGB_SLATE_LIGHT, text_a)
+            rgba(RGB_SLATE_LIGHT, 0.78 * text_a)
         };
 
         let cols = [
@@ -436,5 +383,55 @@ impl KodoRenderer {
                 l_col,
             );
         }
+    }
+}
+
+fn ieloop_col1_style(
+    elec_state: IeloopElectricalState,
+    text_a: f32,
+) -> (&'static str, [f32; 4], [f32; 4]) {
+    match elec_state {
+        IeloopElectricalState::Regenerating => (
+            "Regen Power",
+            rgba(RGB_SKY_BRIGHT, text_a),
+            rgba(RGB_ICE_LIGHT, 0.88 * text_a),
+        ),
+        IeloopElectricalState::CapacitorSupply => (
+            "Cap Voltage",
+            rgba(RGB_EMERALD_BRIGHT, text_a),
+            rgba(RGB_MINT_SOFT, 0.88 * text_a),
+        ),
+        IeloopElectricalState::Direct12V(sub) => match sub {
+            Direct12vSub::DcDcStandby => (
+                "DC-DC Standby",
+                [224.0 / 255.0, 242.0 / 255.0, 254.0 / 255.0, text_a],
+                rgba(RGB_ICE_LIGHT, 0.86 * text_a),
+            ),
+            Direct12vSub::DpfRegen => (
+                "DPF Regen",
+                rgba(RGB_AMBER_WARM, text_a),
+                rgba(RGB_AMBER_WARM, 0.88 * text_a),
+            ),
+            Direct12vSub::Charging12V => (
+                "Charging 12V",
+                rgba(RGB_AMBER_WARM, text_a),
+                rgba(RGB_AMBER_WARM, 0.88 * text_a),
+            ),
+            Direct12vSub::HighLoad => (
+                "High Load",
+                rgba(RGB_AMBER_WARM, text_a),
+                rgba(RGB_AMBER_WARM, 0.88 * text_a),
+            ),
+            Direct12vSub::Normal => (
+                "Direct 12V",
+                rgba(RGB_SILVER_BRIGHT, text_a),
+                rgba(RGB_SLATE_TEXT, 0.86 * text_a),
+            ),
+        },
+        IeloopElectricalState::EngineOff => (
+            "Engine Off",
+            rgba(RGB_SLATE_LIGHT, text_a),
+            rgba(RGB_SLATE_LIGHT, 0.82 * text_a),
+        ),
     }
 }

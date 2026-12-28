@@ -172,8 +172,14 @@ pub(super) struct VehicleMotionGate {
     pub(super) gear: VehicleGear,
 }
 
-/// Push debounced Stock Mazda cluster maintenance sync frames (`0x0145`/`0x0131`) strictly when
-/// parked + IG-ON + non-Reverse, tracking command IDs silently (`is_user = false`).
+/// Push debounced, opt-in, edge-triggered Stock Mazda cluster maintenance sync frames
+/// (`0x0145`/`0x0131`) strictly when parked + IG-ON + non-Reverse, tracking command IDs silently
+/// (`is_user = false`).
+///
+/// - Never pushes ANY cluster sync frames when no fixed schedule is enabled and nothing was
+///   previously synced in this session (100% opt-in safety on fresh installs / Flexible-only cars).
+/// - Emits `0x0131` wrench clears (`DD 52/53/54 = 0`) strictly on `Overdue -> Ok` edges, never on
+///   boot or routine odometer ticks.
 pub(super) fn maybe_sync_maint_cluster_plan(
     mzd: &mut MzdGuestClient,
     hal_ack_tracker: &mut PendingHalAckTracker,
@@ -192,6 +198,10 @@ pub(super) fn maybe_sync_maint_cluster_plan(
         return;
     }
     let tel = engine.vehicle_telemetry();
+    let has_fixed = tel.maint_schedules.has_any_fixed_schedule_enabled();
+    if !has_fixed && maint_sync.last_synced_plan.is_none() {
+        return;
+    }
     let plan = tel.maint_schedules.compute_cluster_sync_plan(
         tel.powertrain.odometer_km,
         tel.utc_day,
@@ -200,8 +210,12 @@ pub(super) fn maybe_sync_maint_cluster_plan(
     if maint_sync.last_synced_plan == Some(plan) {
         return;
     }
+    let (actions, count) = plan.delta_actions(maint_sync.last_synced_plan);
+    if count == 0 {
+        return;
+    }
     let mut all_sent = true;
-    for action in plan.to_actions() {
+    for action in actions.into_iter().take(count).flatten() {
         if let Some(id) =
             send_hal_cmd_tracked(mzd, hal_ack_tracker, HalCommand::MaintenanceAction(action))
         {
@@ -215,9 +229,10 @@ pub(super) fn maybe_sync_maint_cluster_plan(
         }
     }
     if all_sent {
-        maint_sync.last_synced_plan = Some(plan);
+        maint_sync.last_synced_plan = if has_fixed { Some(plan) } else { None };
         gl_log!(
-            "MZD_MAINT_CLUSTER_SYNC: dist_km={} period={} due=[sched={},tire={},oil={}]",
+            "MZD_MAINT_CLUSTER_SYNC: sent={} dist_km={} period={} due=[sched={},tire={},oil={}]",
+            count,
             plan.sched_dist_km,
             plan.sched_period_u8,
             plan.sched_due,

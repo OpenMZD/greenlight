@@ -10,9 +10,10 @@ use crate::supervisor::display_backend::guest_ready_caps_for_display;
 use crate::supervisor::hal_dispatch::{HalTunerUpdate, apply_hal_tuner_event};
 use crate::supervisor::input_dispatch::should_skip_l1_input;
 use crate::supervisor::settings_maint::{
-    apply_canonical_setting_change, apply_user_maint_action_ack, enter_boot_menu_ack_error_notice,
-    hydrate_kodo_and_subsys_from_settings, maint_action_ack_error_notice,
-    reboot_stock_ack_error_notice, volume_action_to_hal_cmds,
+    MaintSyncState, VehicleMotionGate, apply_canonical_setting_change, apply_user_maint_action_ack,
+    enter_boot_menu_ack_error_notice, hydrate_kodo_and_subsys_from_settings,
+    maint_action_ack_error_notice, maybe_sync_maint_cluster_plan, reboot_stock_ack_error_notice,
+    volume_action_to_hal_cmds,
 };
 use crate::supervisor::vehicle_echo::{
     MAX_PENDING_HAL_ACKS, PendingHalAckTracker, VEHICLE_ECHO_GRACE, VehicleStateEchoGuard,
@@ -832,4 +833,169 @@ fn hal_tuner_zero_freq_and_non_fm_never_clamps_dial_or_wipes_rds() {
     let rds_new = engine.live_rds().expect("expected updated live RDS");
     assert_eq!(rds_new.ps.as_str(), "KODO");
     assert_eq!(rds_new.rt.as_str(), "Night Drive");
+}
+
+fn drain_maint_cmds(conn: &mut mzd_protocol::HalConn) -> Vec<MaintenanceAction> {
+    use mzd_protocol::HalFrame;
+    let mut out = Vec::new();
+    while let Ok(Some(frame)) = conn.try_recv() {
+        if let HalFrame::Command {
+            cmd: HalCommand::MaintenanceAction(act),
+            ..
+        } = frame
+        {
+            out.push(act);
+        }
+    }
+    out
+}
+
+fn spawn_maint_sync_loopback() -> (
+    PathBuf,
+    mzd_protocol::StateShmWriter,
+    mzd_protocol::InputServer,
+    crate::mzd_adapter::MzdGuestClient,
+    mzd_protocol::HalConn,
+) {
+    use crate::mzd_adapter::MzdGuestClient;
+    use mzd_protocol::{
+        HAL_SOCK_FILE, HalServer, INPUT_SOCK_FILE, InputServer, STATE_SHM_FILE, StateShmWriter,
+        StateSnapshot,
+    };
+    let dir = PathBuf::from(format!(
+        "/tmp/gl-sup-maint-sync-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shm_w =
+        StateShmWriter::create(&dir.join(STATE_SHM_FILE), &StateSnapshot::default()).unwrap();
+    let inp_srv = InputServer::bind(&dir.join(INPUT_SOCK_FILE)).unwrap();
+    let hal_srv = HalServer::bind(&dir.join(HAL_SOCK_FILE)).unwrap();
+    let mut mzd = MzdGuestClient::new(&dir);
+    assert!(mzd.connect_with_wait(Duration::from_secs(1)));
+    let dl = Instant::now() + Duration::from_secs(2);
+    let srv_conn = loop {
+        if let Ok(Some(c)) = hal_srv.accept_nonblocking() {
+            break c;
+        }
+        assert!(Instant::now() < dl, "timed out accepting HalServer conn");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    (dir, shm_w, inp_srv, mzd, srv_conn)
+}
+
+#[test]
+fn maint_cluster_sync_is_strictly_opt_in_and_edge_only_for_wrench_clears() {
+    use greenlight_kodo::state::{KodoInput, PowertrainTelemetry};
+    use mzd_protocol::{
+        IgnitionState, MAINT_SCHED_DIST_MAX, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT,
+        MaintenanceEvent, VehicleGear,
+    };
+
+    let (dir, _shm_w, _inp_srv, mut mzd, mut srv_conn) = spawn_maint_sync_loopback();
+    let mut ack_tracker = PendingHalAckTracker::default();
+    let mut maint_sync = MaintSyncState::default();
+    let mut engine = KodoEngine::new_live();
+    let motion = VehicleMotionGate {
+        rev_hw: false,
+        ignition: IgnitionState::Run,
+        speed_kph_x10: 0,
+        gear: VehicleGear::Park,
+    };
+
+    // 1. Fresh install + odometer + UTC day + Flexible Oil 70%: ZERO cluster TX on boot/ticks!
+    engine.handle_input(
+        KodoInput::PowertrainUpdated(PowertrainTelemetry {
+            odometer_km: Some(98_000),
+            ..PowertrainTelemetry::default()
+        }),
+        1.0,
+    );
+    engine.handle_input(KodoInput::UtcDayUpdated(Some(20_800)), 1.0);
+    engine.handle_input(
+        KodoInput::MaintenanceUpdated(MaintenanceEvent {
+            valid_mask: MAINT_VALID_OIL_DTR_ACTIVE | MAINT_VALID_OIL_DTR_PCT,
+            oil_deterioration_active: 1,
+            oil_deterioration_pct: 70,
+            ..MaintenanceEvent::default()
+        }),
+        1.1,
+    );
+    maybe_sync_maint_cluster_plan(&mut mzd, &mut ack_tracker, &engine, motion, &mut maint_sync);
+    assert!(drain_maint_cmds(&mut srv_conn).is_empty());
+
+    // 2. Enable Tire Rotation (3,000 km left) -> ONLY 0x0145 dist sent; ZERO 0x0131 clears!
+    {
+        let tires = &mut engine.vehicle_telemetry_mut().maint_schedules.tires;
+        tires.enabled = true;
+        tires.interval_km = 8_000;
+        tires.last_reset_odo_km = Some(93_000); // 3,000 km remaining at 98,000 km
+    }
+    maybe_sync_maint_cluster_plan(&mut mzd, &mut ack_tracker, &engine, motion, &mut maint_sync);
+    assert_eq!(
+        drain_maint_cmds(&mut srv_conn),
+        vec![MaintenanceAction::set_scheduled_dist(3_000)]
+    );
+
+    // Routine odometer tick (+100 km) -> ONLY 0x0145 dist updated; ZERO 0x0131 clears!
+    engine.handle_input(
+        KodoInput::PowertrainUpdated(PowertrainTelemetry {
+            odometer_km: Some(98_100),
+            ..PowertrainTelemetry::default()
+        }),
+        2.0,
+    );
+    maybe_sync_maint_cluster_plan(&mut mzd, &mut ack_tracker, &engine, motion, &mut maint_sync);
+    assert_eq!(
+        drain_maint_cmds(&mut srv_conn),
+        vec![MaintenanceAction::set_scheduled_dist(2_900)]
+    );
+
+    // 3. Overdue -> SetScheduledDist(0) + set_tire_rotation_due(1)
+    engine.handle_input(
+        KodoInput::PowertrainUpdated(PowertrainTelemetry {
+            odometer_km: Some(101_000),
+            ..PowertrainTelemetry::default()
+        }),
+        3.0,
+    );
+    maybe_sync_maint_cluster_plan(&mut mzd, &mut ack_tracker, &engine, motion, &mut maint_sync);
+    assert_eq!(
+        drain_maint_cmds(&mut srv_conn),
+        vec![
+            MaintenanceAction::set_scheduled_dist(0),
+            MaintenanceAction::set_tire_rotation_due(),
+        ]
+    );
+
+    // 4. Overdue -> Ok edge -> SetScheduledDist(1000) + clear_tire_rotation(0)
+    engine
+        .vehicle_telemetry_mut()
+        .maint_schedules
+        .tires
+        .last_reset_odo_km = Some(94_000); // 1,000 km remaining at 101,000 km
+    maybe_sync_maint_cluster_plan(&mut mzd, &mut ack_tracker, &engine, motion, &mut maint_sync);
+    assert_eq!(
+        drain_maint_cmds(&mut srv_conn),
+        vec![
+            MaintenanceAction::set_scheduled_dist(1_000),
+            MaintenanceAction::clear_tire_rotation(),
+        ]
+    );
+
+    // 5. Disabling last fixed schedule sends inactive dist sentinel once, then stays silent!
+    engine.vehicle_telemetry_mut().maint_schedules.tires.enabled = false;
+    maybe_sync_maint_cluster_plan(&mut mzd, &mut ack_tracker, &engine, motion, &mut maint_sync);
+    assert_eq!(
+        drain_maint_cmds(&mut srv_conn),
+        vec![MaintenanceAction::set_scheduled_dist(MAINT_SCHED_DIST_MAX)]
+    );
+    maybe_sync_maint_cluster_plan(&mut mzd, &mut ack_tracker, &engine, motion, &mut maint_sync);
+    assert!(drain_maint_cmds(&mut srv_conn).is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

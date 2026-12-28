@@ -81,8 +81,14 @@ impl KodoEngine {
     }
 
     pub(super) fn step_vehicle_kinematics(&mut self, dt: f32) {
-        // Native Vehicle App v3.0 live energy integration, stability filter, skyline & slow whisper kinematics
-        if let Some(regen_w) = self.vehicle_app.tel.regen_watts()
+        // Native Vehicle App live energy integration, stability filter, skyline & slow whisper kinematics
+        let raw_elec_state = self.vehicle_app.tel.electrical_state();
+        let raw_regen_w = if raw_elec_state == IeloopElectricalState::Regenerating {
+            self.vehicle_app.tel.regen_watts()
+        } else {
+            self.vehicle_app.tel.regen_watts().map(|_| 0)
+        };
+        if let Some(regen_w) = raw_regen_w
             && regen_w > 0
         {
             self.vehicle_app.tel.regen_wh_accum += (f32::from(regen_w) * dt) / 3600.0;
@@ -91,7 +97,6 @@ impl KodoEngine {
         let raw_cap_pct = self.vehicle_app.tel.usable_cap_frac().map(|f| f * 100.0);
         let raw_bus_v = self.vehicle_app.tel.bus_volts();
         let raw_cap_v = self.vehicle_app.tel.cap_volts();
-        let raw_regen_w = self.vehicle_app.tel.regen_watts();
         self.vehicle_app.tel.stability.step(
             dt,
             raw_load_w,
@@ -100,6 +105,11 @@ impl KodoEngine {
             raw_cap_v,
             raw_regen_w,
         );
+        let elec_state = self
+            .vehicle_app
+            .tel
+            .stability
+            .step_electrical_state(dt, raw_elec_state);
         let speed_kph_x10_now = self.vehicle_app.tel.speed_kph_x10;
         let pt_now = self.vehicle_app.tel.powertrain;
         let eco_now = self.vehicle_app.tel.eco;
@@ -110,16 +120,16 @@ impl KodoEngine {
 
         let speed_mps = f32::from(self.vehicle_app.tel.speed_kph_x10) / 36.0;
         if speed_mps > 0.05 {
-            // Mazda3 205/60R16 / 215/45R18 rolling radius ≈ 0.326 m
-            let omega = speed_mps / 0.326;
+            // Smooth asymptotic anti-alias wheel spin cap (prevents 60 fps wagon-wheel strobe on
+            // 10-spoke wheels while road_scroll_px and motion_blur still scale with real speed).
+            let omega_visual = crate::state::vehicle::ieloop_visual_wheel_omega(speed_mps);
             self.vehicle_app.tel.wheel_angle_rad = (self.vehicle_app.tel.wheel_angle_rad
-                + omega * dt)
+                + omega_visual * dt)
                 .rem_euclid(core::f32::consts::TAU);
             self.vehicle_app.tel.road_scroll_px = (self.vehicle_app.tel.road_scroll_px
                 + (speed_mps * 22.0).min(520.0) * dt)
                 .rem_euclid(128.0);
         }
-        let elec_state = self.vehicle_app.tel.electrical_state();
         let regen_active = elec_state == IeloopElectricalState::Regenerating;
         let supply_active = elec_state == IeloopElectricalState::CapacitorSupply;
         // Whisper-subtle v3.0 pulse drift: steady/bypass 24 px/s, regen 28 + 14 * regen_kw px/s

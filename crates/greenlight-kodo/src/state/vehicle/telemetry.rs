@@ -3,19 +3,17 @@
 use mzd_protocol::{
     EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS,
     EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, EEM_VALID_PULSES, EEM_VALID_UNITS,
-    EnergyEconomyEvent, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_LAMP_AMBER,
-    ISTOP_FLAG_LAMP_GREEN, ISTOP_FLAG_PT_READY, ISTOP_FLAG_READY, IgnitionState,
-    MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_LEVEL_MONITOR,
-    MAINT_VALID_OIL_LEVEL_SENS_WARN, MAINT_VALID_OLS_VARIANT, MaintenanceEvent,
-    PowertrainTelemetry, VehicleGear, VehicleSettingKey,
+    EnergyEconomyEvent, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_DENY_DPF,
+    ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN, ISTOP_FLAG_PT_READY, ISTOP_FLAG_READY,
+    IgnitionState, MAINT_VALID_OLS_VARIANT, MaintenanceEvent, PowertrainTelemetry, VehicleGear,
+    VehicleSettingKey,
 };
 
 use super::super::data::KodoVehicleState;
 use super::super::types::OilLevelTone;
 use super::{
     Direct12vSub, DisplayStabilityFilter, EconomySkylineRing, FuelEconomyUnit,
-    IeloopElectricalState, KodoMaintenanceSchedules, MaintenanceServiceEval, MaintenanceServiceId,
-    RecentDrivesRing,
+    IeloopElectricalState, KodoMaintenanceSchedules, RecentDrivesRing,
 };
 
 /// Zero-allocation live Vehicle telemetry snapshot (i-ELOOP `0x0153`, Economy Skyline,
@@ -47,6 +45,8 @@ pub struct KodoVehicleTelemetry {
     /// Slosh-damped `0x011B` fuel gauge level (0.25 L/unit) preventing 1 Hz driving range bounce.
     pub fuel_level_smoothed: Option<f32>,
     fuel_refuel_streak: i8,
+    /// Latches once Flexible Oil readout has been auto-enabled from valid live `0x0157` oil life.
+    pub(crate) oil_flex_auto_synced: bool,
 }
 
 impl Default for KodoVehicleTelemetry {
@@ -78,6 +78,7 @@ impl Default for KodoVehicleTelemetry {
             maint_schedules: KodoMaintenanceSchedules::default(),
             fuel_level_smoothed: None,
             fuel_refuel_streak: 0,
+            oil_flex_auto_synced: false,
         }
     }
 }
@@ -332,12 +333,12 @@ impl KodoVehicleTelemetry {
         if let Some(mv) = self.battery_mv
             && mv > 0
         {
-            return Some(f32::from(mv) * 0.001);
+            return Some(f32::from(mv) / 1000.0);
         }
         if let Some(mv) = self.powertrain.can_battery_mv
             && mv > 0
         {
-            return Some(f32::from(mv) * 0.001);
+            return Some(f32::from(mv) / 1000.0);
         }
         if self.eco.dcdc_valid() && self.eco.dcdc_out_u_rq != 0xFF && self.eco.dcdc_out_u_rq > 0 {
             return Some(0.0368 * f32::from(self.eco.dcdc_out_u_rq) + 8.11);
@@ -346,7 +347,7 @@ impl KodoVehicleTelemetry {
     }
 
     /// Authoritative 4-state i-ELOOP electrical topology (`Regenerating`, `CapacitorSupply`,
-    /// `Direct12V(Normal | DcDcStandby | Charging12V)`, or `EngineOff`).
+    /// `Direct12V(Normal | DcDcStandby | DpfRegen | Charging12V | HighLoad)`, or `EngineOff`).
     pub fn electrical_state(&self) -> IeloopElectricalState {
         if matches!(self.ignition, IgnitionState::Off | IgnitionState::Acc) {
             return IeloopElectricalState::EngineOff;
@@ -359,37 +360,41 @@ impl KodoVehicleTelemetry {
         }
 
         // 1. Active deceleration regeneration via canonical `EnergyEconomyEvent::is_regen_active()`
-        //    (strictly prioritizes live `0x0149` Watts over stale `0x0147` bars), with legacy
-        //    `0x0179` fallback only when `0x0153`, `0x0147`, and `0x0149` are ALL absent so
-        //    boot-time `0x0179 = [01, 00, 00]` never fakes active regen!
-        let totals_live = self.eco.regen_watts().is_some();
-        let is_regen_live = if totals_live {
-            self.eco.is_regen_active()
-        } else {
-            let legacy_flow_only = !self.eco.dcdc_valid()
-                && (self.eco.valid_mask & (EEM_VALID_IELOOP_BARS | EEM_VALID_IELOOP_TOTALS)) == 0;
-            let has_legacy_regen = legacy_flow_only
-                && (self.eco.valid_mask & EEM_VALID_IELOOP_FLOW) != 0
-                && (self.eco.energy_flow_state == 1 || self.eco.energy_flow_state == 3);
-            self.eco.is_regen_active() || has_legacy_regen
-        };
-        if is_regen_live {
-            return IeloopElectricalState::Regenerating;
+        //    (strictly prioritizes live `0x0149` Watts over stale `0x0147` bars), gated so cyan
+        //    capacitor harvest NEVER overrides closed-bypass 12 V battery recovery (`Charging12V`,
+        //    `dir_rly == 1 && DcdcSocChrgOver_U_Rq == 17`). Legacy `0x0179` fallback applies only
+        //    when `0x0153`, `0x0147`, and `0x0149` are ALL absent so boot-time `0x0179 = [01, 00, 00]`
+        //    never fakes active regen!
+        let dir_rly = self.eco.dcdc_direct_connect_relay().unwrap_or(false);
+        let charging_12v_bypass =
+            self.eco.dcdc_valid() && dir_rly && self.eco.dcdc_charging_12v_recovery();
+        if !charging_12v_bypass {
+            let totals_live = self.eco.regen_watts().is_some();
+            let is_regen_live = if totals_live {
+                self.eco.is_regen_active()
+            } else {
+                let legacy_flow_only = !self.eco.dcdc_valid()
+                    && (self.eco.valid_mask & (EEM_VALID_IELOOP_BARS | EEM_VALID_IELOOP_TOTALS))
+                        == 0;
+                let has_legacy_regen = legacy_flow_only
+                    && (self.eco.valid_mask & EEM_VALID_IELOOP_FLOW) != 0
+                    && (self.eco.energy_flow_state == 1 || self.eco.energy_flow_state == 3);
+                self.eco.is_regen_active() || has_legacy_regen
+            };
+            if is_regen_live {
+                return IeloopElectricalState::Regenerating;
+            }
         }
 
         // 2. Authoritative `0x0153` (`CAN 0x20A`) DC-DC & Direct-Connect Bypass Relay truth:
         if self.eco.dcdc_valid() {
             let ctl_start = self.eco.dcdc_ctl_start().unwrap_or(false);
-            let dir_rly = self.eco.dcdc_direct_connect_relay().unwrap_or(false);
             let forced_term = self.eco.dcdc_forced_termination().unwrap_or(false);
             if !ctl_start || forced_term {
                 return IeloopElectricalState::Direct12V(Direct12vSub::DcDcStandby);
             }
             if dir_rly {
-                if self.eco.dcdc_charging_12v_recovery() {
-                    return IeloopElectricalState::Direct12V(Direct12vSub::Charging12V);
-                }
-                return IeloopElectricalState::Direct12V(Direct12vSub::Normal);
+                return IeloopElectricalState::Direct12V(self.classify_direct_12v_bypass());
             }
             return IeloopElectricalState::CapacitorSupply;
         }
@@ -406,11 +411,55 @@ impl KodoVehicleTelemetry {
         IeloopElectricalState::Direct12V(Direct12vSub::Normal)
     }
 
+    /// Classify Mazda's 4 documented Direct-12 V bypass triggers (`DirCnnctRlyCtl == 1` with
+    /// DC-DC active and not force-terminated):
+    /// 1. Diesel DPF regeneration (`ISTOP_FLAG_DENY_DPF`)
+    /// 2. 12 V battery recovery charging (`DcdcSocChrgOver_U_Rq == 17`)
+    /// 3. High cabin electrical load (`>= 50 A`, or `>= 650 W` fallback if bus voltage unknown)
+    /// 4. Normal direct-12 V bypass
+    fn classify_direct_12v_bypass(&self) -> Direct12vSub {
+        let has_istop =
+            (self.eco.valid_mask & (EEM_VALID_ISTOP_STATE | EEM_VALID_ISTOP_READINESS)) != 0;
+        if has_istop && (self.eco.istop_flags & ISTOP_FLAG_DENY_DPF) != 0 {
+            return Direct12vSub::DpfRegen;
+        }
+        if self.eco.dcdc_charging_12v_recovery() {
+            return Direct12vSub::Charging12V;
+        }
+        let high_load = self
+            .elec_load_watts()
+            .is_some_and(|w| match self.bus_volts() {
+                Some(v) if v > 1.0 => (f32::from(w) / v) >= 50.0,
+                _ => w >= 650,
+            });
+        if high_load {
+            return Direct12vSub::HighLoad;
+        }
+        Direct12vSub::Normal
+    }
+
+    /// Calm display electrical state with ~400 ms dwell hysteresis on transient mode transitions.
+    #[inline]
+    pub fn display_electrical_state(&self) -> IeloopElectricalState {
+        self.stability
+            .elec_mode
+            .held()
+            .unwrap_or_else(|| self.electrical_state())
+    }
+
     /// True when `DcDcStandby` should show the subtle frosted Kodo snowflake (`❄`) inside the
     /// capacitor ring (coolant `< 12 °C` or coolant unobserved during cold-soak DC-DC standby).
     #[inline]
     pub fn is_cold_soak_snowflake(&self) -> bool {
         self.electrical_state() == IeloopElectricalState::Direct12V(Direct12vSub::DcDcStandby)
+            && self.powertrain.coolant_temp_c.is_none_or(|c| c < 12)
+    }
+
+    /// Display-held cold-soak snowflake indicator matching [`Self::display_electrical_state`].
+    #[inline]
+    pub fn display_is_cold_soak_snowflake(&self) -> bool {
+        self.display_electrical_state()
+            == IeloopElectricalState::Direct12V(Direct12vSub::DcDcStandby)
             && self.powertrain.coolant_temp_c.is_none_or(|c| c < 12)
     }
 
@@ -483,63 +532,90 @@ impl KodoVehicleTelemetry {
         }
         ("i-stop  STANDBY", OilLevelTone::Muted)
     }
+}
 
-    /// Flexible oil life remaining percentage (`0..=100`), or `None` if fixed-interval / unobserved.
-    #[inline]
-    pub const fn oil_life_pct(&self) -> Option<u8> {
-        self.maint.oil_life_pct()
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mzd_protocol::{
+        DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, DCDC_FLAG_FORCED_TERM, EEM_VALID_DCDC,
+    };
 
-    pub const fn is_oil_life_fixed_mode(&self) -> bool {
-        (self.maint.valid_mask & MAINT_VALID_OIL_DTR_ACTIVE) != 0
-            && self.maint.oil_deterioration_active == 0
-    }
+    #[test]
+    fn direct_12v_bypass_classifies_all_four_mazda_triggers() {
+        let mut tel = KodoVehicleTelemetry::default();
+        tel.powertrain.engine_rpm = Some(1_800);
+        tel.eco = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_DCDC | EEM_VALID_IELOOP_TOTALS,
+            dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+            dcdc_soc_chrg_over_u_rq: 31,
+            elec_load_iel_raw: 320,
+            ..EnergyEconomyEvent::default()
+        };
+        tel.battery_mv = Some(14_000);
 
-    pub const fn is_oil_life_warn(&self) -> bool {
-        self.maint.is_oil_warning_active() || matches!(self.maint.oil_life_pct(), Some(p) if p < 20)
-    }
+        // 4. Normal Direct 12V (o31, low load)
+        assert_eq!(
+            tel.electrical_state(),
+            IeloopElectricalState::Direct12V(Direct12vSub::Normal)
+        );
 
-    /// Decoded Mazda engine oil level monitor status & semantic tone (`0x011E`).
-    pub const fn oil_level_status(&self) -> (&'static str, OilLevelTone) {
-        if (self.maint.valid_mask & MAINT_VALID_OIL_LEVEL_SENS_WARN) != 0
-            && self.maint.oil_level_sens_warn != 0
-        {
-            return ("Sensor Fault", OilLevelTone::Fault);
-        }
-        if (self.maint.valid_mask & MAINT_VALID_OIL_LEVEL_MONITOR) == 0 {
-            return ("--", OilLevelTone::Muted);
-        }
-        match self.maint.oil_level_monitor {
-            0 => ("Preparing", OilLevelTone::Muted),
-            1 => ("Measuring", OilLevelTone::Muted),
-            2 => ("Low — Add Oil", OilLevelTone::Warn),
-            3..=6 => ("Level OK", OilLevelTone::Good),
-            7..=10 => ("High", OilLevelTone::Warn),
-            11 => ("Not Equipped", OilLevelTone::Muted),
-            12 => ("Sensor Fault", OilLevelTone::Fault),
-            _ => ("--", OilLevelTone::Muted),
-        }
-    }
+        // 3. High Load (`>= 50 A` at 14.0 V = 700 W; 690 W < 50 A stays Normal;
+        //    `>= 650 W` fallback when voltage unknown)
+        tel.eco.elec_load_iel_raw = 690;
+        assert_eq!(
+            tel.electrical_state(),
+            IeloopElectricalState::Direct12V(Direct12vSub::Normal)
+        );
+        tel.eco.elec_load_iel_raw = 700;
+        assert_eq!(
+            tel.electrical_state(),
+            IeloopElectricalState::Direct12V(Direct12vSub::HighLoad)
+        );
+        tel.battery_mv = None;
+        tel.eco.elec_load_iel_raw = 650;
+        assert_eq!(
+            tel.electrical_state(),
+            IeloopElectricalState::Direct12V(Direct12vSub::HighLoad)
+        );
+        tel.eco.elec_load_iel_raw = 640;
+        assert_eq!(
+            tel.electrical_state(),
+            IeloopElectricalState::Direct12V(Direct12vSub::Normal)
+        );
 
-    /// Decoded cluster service wrench status & semantic tone (`0x0143`).
-    pub const fn maint_wrench_status(&self) -> (&'static str, OilLevelTone) {
-        if (self.maint.valid_mask & MAINT_VALID_MAINT_WRENCH) == 0 {
-            return ("--", OilLevelTone::Muted);
-        }
-        if self.maint.is_wrench_active() {
-            ("Service Due", OilLevelTone::Warn)
-        } else {
-            ("All Clear", OilLevelTone::Good)
-        }
-    }
+        // 2. Charging 12V (`o17`) takes precedence over High Load
+        tel.eco.elec_load_iel_raw = 750;
+        tel.eco.dcdc_soc_chrg_over_u_rq = 17;
+        assert_eq!(
+            tel.electrical_state(),
+            IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+        );
 
-    /// Evaluate live status of one Concept C Maintenance service (`Oil`, `Tires`, `Scheduled`).
-    pub fn evaluate_maint_service(&self, id: MaintenanceServiceId) -> MaintenanceServiceEval {
-        self.maint_schedules.evaluate_service(
-            id,
-            self.powertrain.odometer_km,
-            self.utc_day,
-            &self.maint,
-        )
+        // 1. DPF Regen (`ISTOP_FLAG_DENY_DPF`) fails closed without i-stop valid mask,
+        //    and takes top bypass priority when either i-stop validity bit is present
+        tel.eco.istop_flags = ISTOP_FLAG_DENY_DPF;
+        assert_eq!(
+            tel.electrical_state(),
+            IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+        );
+        tel.eco.valid_mask |= EEM_VALID_ISTOP_STATE;
+        assert_eq!(
+            tel.electrical_state(),
+            IeloopElectricalState::Direct12V(Direct12vSub::DpfRegen)
+        );
+        tel.eco.valid_mask =
+            (tel.eco.valid_mask & !EEM_VALID_ISTOP_STATE) | EEM_VALID_ISTOP_READINESS;
+        assert_eq!(
+            tel.electrical_state(),
+            IeloopElectricalState::Direct12V(Direct12vSub::DpfRegen)
+        );
+
+        // Forced termination / standby still takes precedence over bypass sub-states
+        tel.eco.dcdc_flags |= DCDC_FLAG_FORCED_TERM;
+        assert_eq!(
+            tel.electrical_state(),
+            IeloopElectricalState::Direct12V(Direct12vSub::DcDcStandby)
+        );
     }
 }

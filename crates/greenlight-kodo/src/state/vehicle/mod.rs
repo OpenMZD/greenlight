@@ -3,17 +3,21 @@
 //! history ring, and Mazda3 Maintenance schedules + cluster sync planner.
 
 mod economy;
+mod maint_cluster_sync;
 mod maintenance;
 mod stability;
 mod telemetry;
 
 pub use economy::{EconomySkylineRing, RecentDriveEntry, RecentDrivesRing, SkylineBucket};
+pub use maint_cluster_sync::{MaintenanceClusterSyncPlan, encode_mazda_maint_period_days};
 pub use maintenance::{
-    KodoMaintenanceSchedules, MaintenanceClusterSyncPlan, MaintenanceEditRowKind,
-    MaintenanceHealth, MaintenanceScheduleSlot, MaintenanceServiceEval, MaintenanceServiceId,
-    encode_mazda_maint_period_days,
+    KodoMaintenanceSchedules, MAINT_EDIT_ROWS_MAX, MaintenanceEditRowKind, MaintenanceHealth,
+    MaintenanceScheduleSlot, MaintenanceServiceEval, MaintenanceServiceId,
 };
-pub use stability::{DisplayStabilityFilter, StabilizedChannel, StabilizerConfig};
+pub use stability::{
+    DisplayStabilityFilter, ElectricalModeHold, IELOOP_WHEEL_OMEGA_MAX_RAD_S, IELOOP_WHEEL_SPOKES,
+    StabilizedChannel, StabilizerConfig, ieloop_visual_wheel_omega,
+};
 pub use telemetry::KodoVehicleTelemetry;
 
 /// Conversion factor: `1 statute mile = 1.609344 km`.
@@ -23,6 +27,8 @@ pub const US_MPG_L100_FACTOR: f32 = 235.214_58;
 /// Exact conversion constant between UK (Imperial) MPG and L/100km (`282.480936`).
 pub const UK_MPG_L100_FACTOR: f32 = 282.480_93;
 
+/// Sliding packet window length for `0x0107` instantaneous fuel economy (~3.3–4.4 s).
+pub const INST_PULSE_WINDOW: usize = 4;
 /// Fixed-capacity 15-minute Economy Skyline ring length.
 pub const SKYLINE_BUCKET_COUNT: usize = 15;
 /// Fixed-capacity Recent Drives history ring length.
@@ -39,8 +45,12 @@ pub enum Direct12vSub {
     Normal,
     /// DC-DC converter offline / cold-soak standby (`DcdcCtlStrt == 0` or forced termination).
     DcDcStandby,
+    /// Diesel DPF regeneration holding direct-12 V bypass active (`ISTOP_FLAG_DENY_DPF`).
+    DpfRegen,
     /// Alternator/DC-DC holding 12 V battery recovery voltage cap (`DcdcSocChrgOver_U_Rq == 17`).
     Charging12V,
+    /// High cabin electrical load (`>= 50 A`, or `>= 650 W` fallback) exceeding DC-DC capacity.
+    HighLoad,
 }
 
 /// Authoritative 4-state i-ELOOP electrical topology derived from `0x0153` (`CAN 0x20A`) +
@@ -113,6 +123,17 @@ impl FuelEconomyUnit {
             Self::MpgUk => UK_MPG_L100_FACTOR / l_per_100km,
             Self::KmPerL => 100.0 / l_per_100km,
             Self::LPer100Km => l_per_100km,
+        })
+    }
+
+    /// Convert canonical `L/100km` for live instantaneous readout, capping MPG / km/L at Mazda's
+    /// `99.9` instrument-cluster ceiling (`2.35 L/100km` floor in US MPG mode).
+    #[inline]
+    pub fn instant_from_l_per_100km(self, l_per_100km: f32) -> Option<f32> {
+        let raw = self.from_l_per_100km(l_per_100km)?;
+        Some(match self {
+            Self::MpgUs | Self::MpgUk | Self::KmPerL => raw.min(99.9),
+            Self::LPer100Km => raw.clamp(0.5, 60.0),
         })
     }
 }

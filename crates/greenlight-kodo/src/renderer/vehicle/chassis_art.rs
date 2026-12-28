@@ -121,50 +121,39 @@ fn push_chassis_ambient_glow(
     match st.focus {
         ChassisHighlight::Warnings => {
             let base_a = if st.warn_active {
-                0.20 + st.pulse * 0.05
+                0.16 + st.pulse * 0.04
             } else {
-                0.10
+                0.08
             };
             let a = (base_a * vis * day_boost).min(1.0);
-            r.push_radial_glow(tx(0.0), ty(-46.0), 106.0 * sc, 0.024, rgba(st.warn_rgb, a));
-            r.push_radial_glow(tx(0.0), ty(46.0), 106.0 * sc, 0.024, rgba(st.warn_rgb, a));
+            r.push_radial_glow(tx(0.0), ty(0.0), 92.0 * sc, 0.028, rgba(st.warn_rgb, a));
         }
         ChassisHighlight::Oil => {
             let a = if spec.eval.health == MaintenanceHealth::Overdue {
-                0.34
+                0.26
             } else {
-                0.25
-            } + st.pulse * 0.12;
+                0.18
+            } + st.pulse * 0.08;
             r.push_radial_glow(
                 tx(0.0),
                 ty(-104.0),
-                108.0 * sc,
-                0.024,
+                84.0 * sc,
+                0.030,
                 rgba(st.pal.main, (a * vis * day_boost).min(1.0)),
             );
         }
         ChassisHighlight::Tires => {
-            for &(wx, wy) in &[(-64.0, -92.0), (64.0, -92.0), (-64.0, 92.0), (64.0, 92.0)] {
-                r.push_radial_glow(
-                    tx(wx),
-                    ty(wy),
-                    52.0 * sc,
-                    0.045,
-                    rgba(
-                        st.pal.main,
-                        ((0.32 + st.pulse * 0.08) * vis * day_boost).min(1.0),
-                    ),
-                );
-            }
+            // Trimmed for GC2000 60 fps fillrate: bright wheel fills + animated dashed rotation arcs
+            // already highlight Tire Rotation clearly without 4 stacked radial glow quads.
         }
         ChassisHighlight::Scheduled => {
             let scan_y = -100.0 + (spec.time_s * 72.0).rem_euclid(210.0);
             r.push_radial_glow(
                 tx(0.0),
                 ty(scan_y),
-                108.0 * sc,
-                0.025,
-                rgba(st.pal.main, (0.24 * vis * day_boost).min(1.0)),
+                84.0 * sc,
+                0.030,
+                rgba(st.pal.main, (0.18 * vis * day_boost).min(1.0)),
             );
         }
     }

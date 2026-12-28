@@ -30,9 +30,9 @@ impl KodoRenderer {
         let tel = &f.vehicle.tel;
         let vis = style.vis;
         let day_boost = style.day_boost;
-        let (alt_x, alt_y, alt_r) = (278.0f32, 236.0f32, 28.0f32);
+        let (alt_x, alt_y, alt_r) = (278.0f32, 234.0f32, 28.0f32);
         let (cap_x, cap_y, cap_r, ring_thick) = (418.0f32, 234.0f32, 66.0f32, 7.0f32);
-        let (cab_x, cab_y, cab_r) = (568.0f32, 228.0f32, 26.0f32);
+        let (cab_x, cab_y, cab_r) = (568.0f32, 234.0f32, 26.0f32);
 
         let rest_a = if v.is_direct() {
             0.13
@@ -65,7 +65,7 @@ impl KodoRenderer {
             &mut self.ribbons,
             &EnergyStreamSpec {
                 start: (alt_x + alt_r, alt_y),
-                end: (cap_x - cap_r - 1.0, cap_y + 2.0),
+                end: (cap_x - cap_r - 1.0, cap_y),
                 rgb: RGB_SKY_CYAN,
                 intensity: v.regen_i,
                 flow_px: tel.regen_flow_px,
@@ -78,7 +78,7 @@ impl KodoRenderer {
             &mut self.ribbons,
             &EnergyStreamSpec {
                 start: (cap_x + cap_r + 1.0, cap_y),
-                end: (cab_x - cab_r, cab_y + 2.0),
+                end: (cab_x - cab_r, cab_y),
                 rgb: RGB_EMERALD,
                 intensity: v.supply_i,
                 flow_px: tel.supply_flow_px,
@@ -116,7 +116,6 @@ impl KodoRenderer {
         let (alt_x, alt_y) = center;
         let vis = style.vis;
         let text_a = style.text_a;
-        let day_boost = style.day_boost;
         let is_regen = v.is_regen();
         let is_direct = v.is_direct();
         let is_chg12v = v.is_chg12v();
@@ -146,17 +145,6 @@ impl KodoRenderer {
         } else {
             [186.0 / 255.0, 206.0 / 255.0, 230.0 / 255.0, 0.44 * vis]
         };
-        if is_regen || is_direct {
-            let glow_rgb = if is_regen { RGB_SKY_CYAN } else { v.bypass_rgb };
-            let glow_a = if is_regen { 0.34 } else { 0.26 };
-            self.ribbons.push_radial_glow(
-                alt_x,
-                alt_y,
-                alt_r + 18.0,
-                0.055,
-                rgba(glow_rgb, (glow_a * vis * day_boost).min(1.0)),
-            );
-        }
         self.ribbons.push_disc(alt_x, alt_y, alt_r, alt_fill);
         self.ribbons.push_arc_stroke(
             ArcGeom {
@@ -167,7 +155,7 @@ impl KodoRenderer {
             },
             if is_regen || is_direct { 2.6 } else { 1.6 },
             alt_stroke,
-            20,
+            36,
             false,
         );
         self.text.push_text(
@@ -334,8 +322,8 @@ impl KodoRenderer {
                 },
                 ring_thick,
                 track_col,
-                10,
-                true,
+                8,
+                false,
             );
             if !is_cold && !is_engine_off {
                 let seg_fill = (cap_frac * (seg_count as f32) - (seg as f32)).clamp(0.0, 1.0);
@@ -348,26 +336,12 @@ impl KodoRenderer {
                         start_ang: a0,
                         end_ang: a_fill,
                     };
-                    self.ribbons.push_arc_glow(
-                        fill_arc,
-                        ring_thick * 1.1,
-                        0.26,
-                        rgba(cap_rgb, (0.32 * vis * day_boost).min(1.0)),
-                        10,
-                    );
                     self.ribbons.push_arc_stroke(
                         fill_arc,
                         ring_thick,
-                        rgba(cap_rgb, (0.90 * vis).min(1.0)),
-                        10,
-                        true,
-                    );
-                    self.ribbons.push_arc_stroke(
-                        fill_arc,
-                        ring_thick * 0.38,
-                        rgba(cap_bright, (0.95 * vis).min(1.0)),
-                        10,
-                        true,
+                        rgba(cap_rgb, (0.94 * vis * day_boost).min(1.0)),
+                        8,
+                        false,
                     );
                 }
             }
@@ -380,15 +354,8 @@ impl KodoRenderer {
             let (ts, tc) = tip_ang.sin_cos();
             let tx = cap_x + tc * ring_r;
             let ty = cap_y + ts * ring_r;
-            self.ribbons.push_radial_glow(
-                tx,
-                ty,
-                10.5,
-                0.24,
-                rgba(cap_rgb, (0.55 * vis * day_boost).min(1.0)),
-            );
             self.ribbons
-                .push_disc(tx, ty, 2.8, rgba(RGB_WHITE, 0.88 * vis));
+                .push_disc(tx, ty, 3.6, rgba(cap_bright, 0.94 * vis));
         }
     }
 
@@ -401,7 +368,6 @@ impl KodoRenderer {
     ) {
         let (cab_x, cab_y) = center;
         let vis = style.vis;
-        let day_boost = style.day_boost;
         let is_chg12v = v.is_chg12v();
         let cab_active = v.supply_i > 0.15 || v.bypass_i > 0.15;
         let cab_fill = if v.supply_i > 0.15 {
@@ -429,21 +395,6 @@ impl KodoRenderer {
         } else {
             [186.0 / 255.0, 206.0 / 255.0, 230.0 / 255.0, 0.44 * vis]
         };
-        if cab_active {
-            let glow_rgb = if v.supply_i > 0.15 {
-                RGB_EMERALD
-            } else {
-                v.bypass_rgb
-            };
-            let glow_a = if v.supply_i > 0.15 { 0.32 } else { 0.26 };
-            self.ribbons.push_radial_glow(
-                cab_x,
-                cab_y,
-                cab_r + 18.0,
-                0.055,
-                rgba(glow_rgb, (glow_a * vis * day_boost).min(1.0)),
-            );
-        }
         self.ribbons.push_disc(cab_x, cab_y, cab_r, cab_fill);
         self.ribbons.push_arc_stroke(
             ArcGeom {
@@ -454,7 +405,7 @@ impl KodoRenderer {
             },
             if cab_active { 2.6 } else { 1.6 },
             cab_stroke,
-            20,
+            36,
             false,
         );
         // Lightning bolt rendered as two crisp convex triangles
