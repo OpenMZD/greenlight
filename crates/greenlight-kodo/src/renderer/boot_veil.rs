@@ -106,7 +106,7 @@ impl KodoRenderer {
             self.last_stats.probe.boot_veil_alpha_drawn = a;
         }
         let sc = scale.clamp(0.85, 1.15);
-        let light = compute_crest_light_state(f.boot_veil_elapsed_s);
+        let light = compute_crest_light_state(f.boot_veil.elapsed_s);
 
         if let (Some(prog), Some(tex_normal)) =
             (self.ensure_crest_veil(), self.ensure_tex_crest_normal())
@@ -115,7 +115,7 @@ impl KodoRenderer {
             let half_h = CREST_QUAD_H_PX * 0.5 * sc;
             let gl = &self.gl;
             let opaque_mask = if a >= 0.999
-                || f.boot_veil_phase == crate::state::BootVeilPhase::ExitingToCarPlay
+                || f.boot_veil.phase == crate::state::BootVeilPhase::ExitingToCarPlay
             {
                 1.0
             } else {
@@ -159,7 +159,7 @@ impl KodoRenderer {
             spinner_cx,
             WHISPER_CENTER_Y,
             WHISPER_SPINNER_RADIUS_PX,
-            f.boot_veil_elapsed_s,
+            f.boot_veil.elapsed_s,
             whisper_a,
         );
         self.flush_ribbons(&ORTHO_800X480, false);
@@ -168,8 +168,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             label,
             WHISPER_MAX_TEXT_W_PX,
-            WHISPER_RIGHT_X,
-            WHISPER_CENTER_Y,
+            [WHISPER_RIGHT_X, WHISPER_CENTER_Y],
             FontWeight::Regular,
             WHISPER_FONT_PX,
             TextAlign::Right,

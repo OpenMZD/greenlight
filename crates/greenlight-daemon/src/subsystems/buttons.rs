@@ -130,7 +130,7 @@ impl GuestSubsystems {
         }
         let rev_hw = engine.hw_reverse_engaged();
         let modal_blocking = !rev_hw
-            && (engine.frame().confirm_active.is_some()
+            && (engine.frame().confirm.active.is_some()
                 || !matches!(engine.frame().lifecycle_op_visible, LifecycleOpState::Idle));
 
         if !pressed {
@@ -199,7 +199,7 @@ impl GuestSubsystems {
 
     pub(super) fn tick_button_router(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
         if !engine.hw_reverse_engaged()
-            && (engine.frame().confirm_active.is_some()
+            && (engine.frame().confirm.active.is_some()
                 || !matches!(engine.frame().lifecycle_op_visible, LifecycleOpState::Idle))
         {
             self.buttons.cancel_pending_home();
@@ -246,17 +246,17 @@ impl GuestSubsystems {
         let (cur_screen, is_home_carplay_tile, back_on_native_home) = {
             let f = engine.frame();
             let on_home_clear = f.screen == Screen::Home
-                && !f.device_horizon_open
-                && !f.pairing_horizon_open
-                && !f.pairing_active
-                && f.confirm_active.is_none();
+                && !f.pairing.horizon.is_device_horizon_open()
+                && !f.pairing.horizon.is_pairing_open()
+                && !f.pairing.session.is_active()
+                && f.confirm.active.is_none();
             (
                 f.screen,
                 on_home_clear && f.home_idx == HOME_STOP_CARPLAY && !engine.is_boot_veil_active(),
                 f.screen == Screen::Home
-                    && !f.pairing_horizon_open
-                    && !f.device_horizon_open
-                    && f.confirm_active.is_none(),
+                    && !f.pairing.horizon.is_pairing_open()
+                    && !f.pairing.horizon.is_device_horizon_open()
+                    && f.confirm.active.is_none(),
             )
         };
         let fav_toggles_carplay =
@@ -287,7 +287,7 @@ impl GuestSubsystems {
             return false;
         }
         let up = key == CarKey::SwcTrackNext;
-        match engine.frame().audio_source {
+        match engine.frame().audio.source {
             AudioSource::Fm => {
                 gl_log!(
                     "BUTTON_ROUTE: key={key:?} pressed=true action=NativeFmSeek(up={up}) screen={:?} cp_conn={} main_audio=Accessory",
@@ -324,7 +324,7 @@ impl GuestSubsystems {
                     NativeDestination::Navigation => Screen::Maps,
                     NativeDestination::Settings => Screen::Settings,
                 };
-                if target == Screen::Home && engine.frame().confirm_active.is_none() {
+                if target == Screen::Home && engine.frame().confirm.active.is_none() {
                     engine.handle_input(KodoInput::KeyPress(HardKey::Home), now_s);
                     let resulting = engine.frame().screen;
                     if resulting == Screen::CarPlay {

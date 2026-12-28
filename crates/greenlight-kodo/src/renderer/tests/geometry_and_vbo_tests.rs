@@ -221,8 +221,7 @@ fn map_label_glyph_budget_preserves_hud_headroom_and_prevents_partial_halo() {
             batch.push_truncated(
                 &label,
                 220.0,
-                200.0 + ox,
-                200.0 + oy,
+                [200.0 + ox, 200.0 + oy],
                 FontWeight::Regular,
                 18.0,
                 TextAlign::Center,
@@ -232,8 +231,7 @@ fn map_label_glyph_budget_preserves_hud_headroom_and_prevents_partial_halo() {
         batch.push_truncated(
             &label,
             220.0,
-            200.0,
-            200.0,
+            [200.0, 200.0],
             FontWeight::Regular,
             18.0,
             TextAlign::Center,
@@ -299,11 +297,6 @@ fn map_label_glyph_budget_preserves_hud_headroom_and_prevents_partial_halo() {
 fn issue_43_pure_black_frame0_predicate_respects_reverse_confirm_volume_and_carplay() {
     let mut f = KodoFrameState {
         wake: 0.0,
-        rev_w: 0.0,
-        cp_w: 0.0,
-        vol_alpha: 0.0,
-        confirm_w: 0.0,
-        confirm_active: None,
         ..KodoFrameState::default()
     };
     assert!(
@@ -312,35 +305,35 @@ fn issue_43_pure_black_frame0_predicate_respects_reverse_confirm_volume_and_carp
     );
 
     // FMVSS 111 Reverse ALWAYS bypasses zero-shader pure-black fast path!
-    f.rev_w = 1.0;
+    f.reverse.w = 1.0;
     assert!(!is_pure_black_frame(&f));
-    f.rev_w = 0.0;
+    f.reverse.w = 0.0;
 
     // Wake spark (>0.001), CarPlay (>0.001), Volume (>0.015), or active Confirm must NOT bypass
     f.wake = 0.01;
     assert!(!is_pure_black_frame(&f));
     f.wake = 0.0;
 
-    f.cp_w = 0.05;
+    f.carplay.w = 0.05;
     assert!(!is_pure_black_frame(&f));
-    f.cp_w = 0.0;
+    f.carplay.w = 0.0;
 
-    f.vol_alpha = 0.5;
+    f.volume.alpha = 0.5;
     assert!(!is_pure_black_frame(&f));
-    f.vol_alpha = 0.0;
+    f.volume.alpha = 0.0;
 
-    f.confirm_w = 0.5;
-    f.confirm_active = Some(crate::state::ConfirmKind::RebootToStock);
+    f.confirm.w = 0.5;
+    f.confirm.active = Some(crate::state::ConfirmKind::RebootToStock);
     assert!(!is_pure_black_frame(&f));
     // Inactive confirm (confirm_active == None) does not keep screen lit
-    f.confirm_active = None;
+    f.confirm.active = None;
     assert!(is_pure_black_frame(&f));
 
     // #55: First-boot USB notice has alpha 0.90*wake_text (== 0.0 when wake==0), so cold-boot
     // Frame 0 still keeps its <=150 ms zero-shader pure-black fast path on Boot #1!
-    f.first_boot_notice_visible = true;
+    f.confirm.first_boot_notice_visible = true;
     assert!(is_pure_black_frame(&f));
-    f.first_boot_notice_visible = false;
+    f.confirm.first_boot_notice_visible = false;
 
     // #55: Active Step-3 lifecycle op screen MUST bypass pure-black fast path so progress/failed draws!
     f.lifecycle_op_visible = crate::state::LifecycleOpState::InProgress {
@@ -399,19 +392,23 @@ fn issue_43_worst_case_shared_vbo_crossfade_maps_and_confirm_zero_alloc() {
         ribbons.push_map_polyline(&poly, 4.0, None, [0.35, 0.48, 0.62, 1.0], true);
     }
     let mut vol_f = KodoFrameState {
-        vol_phase: crate::state::VolHudPhase::Shown,
-        vol_anim_t: 1.0,
-        vol_alpha: 1.0,
-        vol_norm: 0.75,
-        vol_remembered_norm: 0.75,
-        vol_energy: 0.8,
-        vol_wave_pulse: 0.6,
+        volume: crate::state::VolumeFrameState {
+            phase: crate::state::VolHudPhase::Shown,
+            anim_t: 1.0,
+            alpha: 1.0,
+            norm: 0.75,
+            remembered_norm: 0.75,
+            energy: 0.8,
+            wave_pulse: 0.6,
+            ..crate::state::VolumeFrameState::default()
+        },
         ..KodoFrameState::default()
     };
-    let vol_m = crate::renderer::geometry::concept7_motion(vol_f.vol_phase, vol_f.vol_anim_t, 1.0);
+    let vol_m =
+        crate::renderer::geometry::concept7_motion(vol_f.volume.phase, vol_f.volume.anim_t, 1.0);
     ribbons.push_volume_crescent(&vol_f, &vol_m);
     ribbons.push_volume_stream_icon(&vol_f, &vol_m);
-    vol_f.vol_pearl_w = 1.0;
+    vol_f.volume.pearl_w = 1.0;
     ribbons.push_volume_crescent(&vol_f, &vol_m);
     ribbons.push_volume_stream_icon(&vol_f, &vol_m);
     ribbons.push_tapered_h_beam(crate::renderer::geometry::BeamSpec {
@@ -446,8 +443,7 @@ fn issue_43_worst_case_shared_vbo_crossfade_maps_and_confirm_zero_alloc() {
             text.push_truncated(
                 &label,
                 220.0,
-                200.0 + ox,
-                200.0 + oy,
+                [200.0 + ox, 200.0 + oy],
                 FontWeight::Regular,
                 18.0,
                 TextAlign::Center,
@@ -457,8 +453,7 @@ fn issue_43_worst_case_shared_vbo_crossfade_maps_and_confirm_zero_alloc() {
         text.push_truncated(
             &label,
             220.0,
-            200.0,
-            200.0,
+            [200.0, 200.0],
             FontWeight::Regular,
             18.0,
             TextAlign::Center,
@@ -734,7 +729,7 @@ fn drive4_kawase_skips_when_carplay_black_or_static_on_home() {
     }
     renderer.reset_carplay_to_black();
     assert!(
-        engine.frame().cp_bg_vis > 0.5,
+        engine.frame().carplay.bg_vis > 0.5,
         "precondition: Home Stop 0 with carplay_live must request CarPlay bokeh underlay"
     );
 

@@ -126,7 +126,7 @@ impl SupervisorCtx {
                 "GREENLIGHT_BOOT_REVEAL: mode={} paired={} cp_live={} dmabuf=false",
                 reveal_mode.as_str(),
                 engine.paired_devices().len(),
-                engine.frame().carplay_live,
+                engine.frame().carplay.live,
             );
         }
         if engine.is_cold_boot_reveal_armed() && !power_sync.initial_should_sleep() {

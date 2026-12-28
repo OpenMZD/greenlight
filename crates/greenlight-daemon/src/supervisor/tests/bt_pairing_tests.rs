@@ -133,8 +133,8 @@ fn open_pairing_from_device_horizon(
         .handle_input(KodoInput::KeyPress(HardKey::Right), 1.2);
     h.engine
         .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.3);
-    assert!(h.engine.frame().pairing_horizon_open);
-    assert!(h.engine.frame().pairing_active);
+    assert!(h.engine.frame().pairing.horizon.is_pairing_open());
+    assert!(h.engine.frame().pairing.session.is_active());
     let _ = h.engine.drain_actions().count();
 
     h.pairing.on_start_pairing(initial_phones, h.t0);
@@ -182,15 +182,15 @@ fn post_pair_handoff_cancels_bt_flushes_deferred_coex_exits_kodo_and_preserves_p
             .new_phone_paired
     );
     assert!(h.subsys.is_bt_pairing_active());
-    assert!(h.engine.frame().pairing_active);
-    assert!(h.engine.frame().pairing_horizon_open);
+    assert!(h.engine.frame().pairing.session.is_active());
+    assert!(h.engine.frame().pairing.horizon.is_pairing_open());
 
     h.connect_session("Driver iPhone", 2_000);
     h.radio_priority(true, 2_010);
     assert!(h.subsys.is_bt_pairing_active());
     assert!(h.subsys.outbox_hal.is_empty());
-    assert!(h.engine.frame().pairing_active);
-    assert!(h.engine.frame().pairing_horizon_open);
+    assert!(h.engine.frame().pairing.session.is_active());
+    assert!(h.engine.frame().pairing.horizon.is_pairing_open());
     h.subsys.outbox_continuity.clear();
 
     let all_phones = vec![phone_a, phone_prev, phone_b.clone()];
@@ -217,9 +217,9 @@ fn post_pair_handoff_cancels_bt_flushes_deferred_coex_exits_kodo_and_preserves_p
             bt_mac: Some(phone_b.address),
         }]
     );
-    assert!(!h.engine.frame().pairing_active);
-    assert!(!h.engine.frame().pairing_horizon_open);
-    assert!(!h.engine.frame().device_horizon_open);
+    assert!(!h.engine.frame().pairing.session.is_active());
+    assert!(!h.engine.frame().pairing.horizon.is_pairing_open());
+    assert!(!h.engine.frame().pairing.horizon.is_device_horizon_open());
     assert_eq!(h.engine.frame().screen, Screen::Home);
 
     verify_post_bond_coex_shield_and_handoff(&mut h, &all_phones);
@@ -230,8 +230,8 @@ fn verify_post_bond_coex_shield_and_handoff(h: &mut BtHarness, all_phones: &[Blu
         !h.bt_event(true, 94, all_phones, None, 3_100, 3_100)
             .new_phone_paired
     );
-    assert!(!h.engine.frame().pairing_active);
-    assert!(!h.engine.frame().pairing_horizon_open);
+    assert!(!h.engine.frame().pairing.session.is_active());
+    assert!(!h.engine.frame().pairing.horizon.is_pairing_open());
 
     h.radio_priority(true, 3_270);
     assert!(h.subsys.outbox_hal.is_empty());
@@ -262,26 +262,26 @@ fn bt_pairing_sync_preserves_timeout_expiry_and_never_expires_on_manual_stop() {
     h.pairing.on_start_pairing(&[], h.t0);
     h.subsys.on_set_pairing_mode(true);
     h.bt_event(true, 120, &[], None, 100, 100);
-    assert!(h.engine.frame().pairing_active);
-    assert!(!h.engine.frame().pairing_expired);
+    assert!(h.engine.frame().pairing.session.is_active());
+    assert!(!h.engine.frame().pairing.session.is_expired());
 
     h.pairing
         .on_cancel_pairing(false, h.t0 + Duration::from_millis(500));
     h.subsys.on_set_pairing_mode(false);
     h.bt_event(false, 0, &[], None, 600, 600);
-    assert!(!h.engine.frame().pairing_active);
-    assert!(!h.engine.frame().pairing_expired);
+    assert!(!h.engine.frame().pairing.session.is_active());
+    assert!(!h.engine.frame().pairing.session.is_expired());
 
     h.pairing
         .on_start_pairing(&[], h.t0 + Duration::from_secs(2));
     h.subsys.on_set_pairing_mode(true);
     h.bt_event(true, 120, &[], None, 2_100, 2_100);
     h.bt_event(false, 0, &[], None, 122_000, 122_000);
-    assert!(!h.engine.frame().pairing_active);
-    assert!(h.engine.frame().pairing_expired);
+    assert!(!h.engine.frame().pairing.session.is_active());
+    assert!(h.engine.frame().pairing.session.is_expired());
 
     h.bt_event(false, 0, &[], None, 123_000, 123_000);
-    assert!(h.engine.frame().pairing_expired);
+    assert!(h.engine.frame().pairing.session.is_expired());
 
     h.pairing
         .on_start_pairing(&[], h.t0 + Duration::from_secs(130));
@@ -292,8 +292,8 @@ fn bt_pairing_sync_preserves_timeout_expiry_and_never_expires_on_manual_stop() {
         .on_cancel_pairing(true, h.t0 + Duration::from_secs(250));
     h.subsys.on_set_pairing_mode(false);
     h.bt_event(false, 0, &[], None, 251_000, 251_000);
-    assert!(!h.engine.frame().pairing_active);
-    assert!(h.engine.frame().pairing_expired);
+    assert!(!h.engine.frame().pairing.session.is_active());
+    assert!(h.engine.frame().pairing.session.is_expired());
 }
 
 #[test]
@@ -326,13 +326,13 @@ fn walkup4_same_phone_repair_exits_pairing_cancels_bt_flushes_coex_and_arms_hold
         !h.bt_event(false, 0, &existing, None, 3_000, 3_000)
             .new_phone_paired
     );
-    assert!(h.engine.frame().pairing_active);
+    assert!(h.engine.frame().pairing.session.is_active());
 
     assert!(
         !h.bt_event(true, 120, &dropped, None, 3_200, 3_200)
             .new_phone_paired
     );
-    assert!(h.engine.frame().pairing_active);
+    assert!(h.engine.frame().pairing.session.is_active());
 
     h.radio_priority(true, 3_300);
     h.subsys.outbox_hal.clear();
@@ -341,7 +341,7 @@ fn walkup4_same_phone_repair_exits_pairing_cancels_bt_flushes_coex_and_arms_hold
     h.pairing.on_ssp_accepted("02:00:00:00:00:aa");
     let outcome = h.bt_event(true, 95, &repaired, None, 5_000, 5_000);
     assert!(outcome.new_phone_paired);
-    assert!(!h.engine.frame().pairing_active);
+    assert!(!h.engine.frame().pairing.session.is_active());
     assert!(!h.subsys.is_bt_pairing_active());
     assert!(
         h.subsys
@@ -385,7 +385,7 @@ fn walkup4_same_phone_repair_exits_pairing_cancels_bt_flushes_coex_and_arms_hold
         10_200,
         10_200,
     );
-    assert!(!h.engine.frame().pairing_active);
+    assert!(!h.engine.frame().pairing.session.is_active());
     assert!(!h.subsys.is_bt_pairing_active());
 }
 
@@ -461,7 +461,7 @@ fn wave10_pair_new_phone_while_phone_a_live_protects_bt_coex_and_blocks_hijack()
             bt_mac: Some("02:00:00:00:00:5E".into()),
         }]
     );
-    assert_eq!(h.engine.frame().carplay_device_name.as_str(), "iPhone");
+    assert_eq!(h.engine.frame().carplay.device_name.as_str(), "iPhone");
 
     h.radio_priority(true, 49_088);
     assert!(h.subsys.outbox_hal.is_empty());
@@ -550,10 +550,10 @@ fn boot_cached_paired_phone_hydrates_frame0_and_reconciles_on_bt_ready() {
         "Alexander's iPhone"
     );
     assert_eq!(
-        engine.frame().carplay_device_name.as_str(),
+        engine.frame().carplay.device_name.as_str(),
         "Alexander's iPhone"
     );
-    assert_eq!(engine.frame().carplay_status, CarPlayLinkStatus::Connecting);
+    assert_eq!(engine.frame().carplay.status, CarPlayLinkStatus::Connecting);
 
     // Early non-ready or faulted empty BlueZ snapshots preserve Frame-0 hydrated phones.
     assert!(should_preserve_hydrated_bt_cache(
@@ -637,7 +637,7 @@ fn ssp_request_b_during_reverse_does_not_reject_brand_new_pending_ssp_addr() {
         1.1,
     );
     assert_eq!(
-        engine.frame().confirm_active,
+        engine.frame().confirm.active,
         Some(ConfirmKind::CriticalWarning {
             id: WarningId::OilPressure
         })
@@ -668,7 +668,7 @@ fn ssp_request_b_during_reverse_does_not_reject_brand_new_pending_ssp_addr() {
 
     engine.handle_input(KodoInput::ReverseChanged { engaged: false }, 1.4);
     assert!(matches!(
-        engine.frame().confirm_active,
+        engine.frame().confirm.active,
         Some(ConfirmKind::SspPasskey {
             passkey: 222_222,
             device_name,

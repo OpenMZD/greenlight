@@ -30,12 +30,12 @@ impl KodoRenderer {
         let vis = style.vis;
         let text_a = style.text_a;
         let day_boost = style.day_boost;
-        let in_actions = f.vehicle_zone == VehicleZone::Actions;
-        let toggle_focused = in_actions && f.vehicle_action_idx == 0;
-        let reset_focused = in_actions && f.vehicle_action_idx == 1;
+        let in_actions = f.vehicle.zone == VehicleZone::Actions;
+        let toggle_focused = in_actions && f.vehicle.action_idx == 0;
+        let reset_focused = in_actions && f.vehicle.action_idx == 1;
         let reset_blocked = engine.maintenance_action_disabled_badge().is_some();
 
-        let (stage_title, toggle_lbl) = match f.vehicle_eco_chart_view {
+        let (stage_title, toggle_lbl) = match f.vehicle.eco_chart_view {
             EconomyChartView::Skyline15Min => ("Last 15 Min Telemetry", "Recent Drives  ›"),
             EconomyChartView::RecentDrives => ("Recent Drives", "15-Min Skyline  ›"),
         };
@@ -124,7 +124,7 @@ impl KodoRenderer {
         m: &EconomyMetrics,
         style: VehicleStyle,
     ) {
-        let tel = &f.vehicle_tel;
+        let tel = &f.vehicle.tel;
         let vis = style.vis;
         let text_a = style.text_a;
         let day_boost = style.day_boost;
@@ -175,7 +175,7 @@ impl KodoRenderer {
             self.draw_economy_skyline_curve(
                 &mut pts[..n_pts],
                 m.max_val,
-                f.vehicle_ieloop_equipped,
+                f.vehicle.ieloop_equipped,
                 vis,
                 day_boost,
             );
@@ -209,7 +209,7 @@ impl KodoRenderer {
             TextAlign::Left,
             rgba(RGB_SLATE_LIGHT, 0.74 * text_a),
         );
-        if f.vehicle_ieloop_equipped {
+        if f.vehicle.ieloop_equipped {
             let leg = "i-ELOOP harvest crests";
             let leg_w = self.text.measure_width(leg, FontWeight::Regular, 20.0);
             let dot_x = 400.0 - (leg_w * 0.5) - 10.0;
@@ -358,7 +358,7 @@ impl KodoRenderer {
     ) {
         let vis = style.vis;
         let text_a = style.text_a;
-        let prior = f.vehicle_tel.recent_drives.as_slice();
+        let prior = f.vehicle.tel.recent_drives.as_slice();
         let prior_show = prior.len().min(5);
         let prior_start = prior.len().saturating_sub(prior_show);
         let mut vals = [0.0f32; 6];

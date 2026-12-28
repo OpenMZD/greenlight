@@ -118,7 +118,7 @@ impl SupervisorCtx {
             KodoAction::UsbSetPlaying(play) => {
                 if let Some(ref mut ap) = self.usb_audio.player {
                     if play {
-                        ap.play_index(self.engine.frame().usb_idx);
+                        ap.play_index(self.engine.frame().audio.usb_idx);
                     } else {
                         ap.pause();
                     }
@@ -359,9 +359,9 @@ impl SupervisorCtx {
 
     fn flush_post_step_outboxes(&mut self, clock: FrameClock) {
         let ef_vol = self.engine.frame();
-        let hud_hold = ef_vol.vol_phase != VolHudPhase::Hidden;
+        let hud_hold = ef_vol.volume.phase != VolHudPhase::Hidden;
         let nav_hud_hold = hud_hold
-            && (ef_vol.vol_stream == KodoAudioStream::Nav
+            && (ef_vol.volume.stream == KodoAudioStream::Nav
                 || self.engine.latched_vol_stream() == Some(KodoAudioStream::Nav));
         if hud_hold != self.display_cache.last_hud_hold {
             self.display_cache.last_hud_hold = hud_hold;

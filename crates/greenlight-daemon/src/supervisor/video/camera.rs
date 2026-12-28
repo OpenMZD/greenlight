@@ -270,7 +270,7 @@ impl VideoPresentationPipeline {
             .as_ref()
             .is_some_and(|h| h.has_captured_reverse_exit_blur());
         let keep_cam_for_exit_blur = !cam_visible
-            && engine.frame().reverse_exit_phase != ReverseExitPhase::Idle
+            && engine.frame().reverse.exit_phase != ReverseExitPhase::Idle
             && !exit_blur_captured;
         if !cam_visible && !keep_cam_for_exit_blur {
             if let Some(ref mut host) = self.host {

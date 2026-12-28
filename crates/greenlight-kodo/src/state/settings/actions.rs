@@ -1,0 +1,322 @@
+//! Settings row activation, silent persistence hydration, and OEM/local row mutators.
+
+use mzd_protocol::VehicleSettingValue;
+
+use super::super::data::{SettingRowId, vehicle_setting_cycle_to_value};
+use super::super::{
+    ConfirmKind, KodoAction, KodoEngine, KodoSettingValue, LifecycleOpKind, Screen, SettingKind,
+    SettingRow, SettingsRowAction,
+};
+use super::SettingsRowTarget;
+
+impl KodoEngine {
+    pub(crate) fn activate_settings_action(&mut self, action: SettingsRowAction) {
+        match action {
+            SettingsRowAction::OpenVehicleGroup(group) => {
+                self.open_vehicle_settings_group(group);
+            }
+            SettingsRowAction::PairNewIphone => {
+                // Unified full-screen Pairing Horizon (blooms in-place on the exact same Curved Horizon,
+                // returning cleanly to Settings -> Phones on Stop/Back!)
+                self.start_pairing_horizon(Screen::Settings, false);
+            }
+            SettingsRowAction::ConnectPairedDevice(idx) => {
+                if self.is_device_carplay_connecting(idx) {
+                    self.cancel_connecting_device();
+                } else {
+                    self.initiate_connect_device(idx, true);
+                }
+            }
+            SettingsRowAction::UsbKey => {
+                let Some(usb) = self.lifecycle.usb_key else {
+                    return;
+                };
+                if let Some(reason) = self.effective_interlock_block(LifecycleOpKind::UsbUpdate) {
+                    self.set_status_notice_for(reason.notice_text(LifecycleOpKind::UsbUpdate), 3.0);
+                    return;
+                }
+                self.open_confirm(ConfirmKind::UsbUpdateConfirm {
+                    kind: usb.kind,
+                    version: usb.version,
+                });
+            }
+            SettingsRowAction::BootOptions => {
+                if let Some(reason) = self.effective_interlock_block(LifecycleOpKind::BootOptions) {
+                    self.set_status_notice_for(
+                        reason.notice_text(LifecycleOpKind::BootOptions),
+                        3.0,
+                    );
+                    return;
+                }
+                // Hand off directly to standalone `mzd-boot`'s interactive menu (Stock Mazda
+                // Connect, Restore Factory, USB boot — zero double-confirm inside Greenlight and
+                // zero transient ~200-500 ms "Opening Boot Options…" flash before LVDS blanks).
+                self.push_action(KodoAction::RequestEnterBootMenu);
+            }
+            SettingsRowAction::RebootToStock => {
+                if let Some(reason) = self.effective_interlock_block(LifecycleOpKind::RebootToStock)
+                {
+                    self.set_status_notice_for(
+                        reason.notice_text(LifecycleOpKind::RebootToStock),
+                        3.0,
+                    );
+                    return;
+                }
+                self.open_confirm(ConfirmKind::RebootToStock);
+            }
+            SettingsRowAction::ClearPairings => {
+                self.open_confirm(ConfirmKind::ClearPairings);
+            }
+        }
+    }
+
+    pub fn set_setting_cycle_silent(&mut self, cat_idx: usize, row_idx: usize, new_idx: usize) {
+        let target_row = if let Some(id) = SettingRowId::from_canonical(cat_idx, row_idx) {
+            self.find_setting_row_mut(id)
+        } else {
+            self.settings
+                .get_mut(cat_idx)
+                .and_then(|c| c.rows.get_mut(row_idx))
+        };
+        if let Some(SettingRow {
+            kind: SettingKind::Cycle { options, idx },
+            ..
+        }) = target_row
+            && new_idx < options.len()
+        {
+            *idx = new_idx;
+            self.sync_frame_immediate();
+        }
+    }
+
+    pub fn set_setting_toggle_silent(&mut self, cat_idx: usize, row_idx: usize, new_on: bool) {
+        let target_row = if let Some(id) = SettingRowId::from_canonical(cat_idx, row_idx) {
+            self.find_setting_row_mut(id)
+        } else {
+            self.settings
+                .get_mut(cat_idx)
+                .and_then(|c| c.rows.get_mut(row_idx))
+        };
+        if let Some(SettingRow {
+            kind: SettingKind::Toggle { on },
+            ..
+        }) = target_row
+        {
+            *on = new_on;
+            self.sync_frame_immediate();
+        }
+    }
+
+    /// Silently synchronize a Slider setting row without emitting `KodoAction::SettingChanged`
+    /// or `KodoAction::SetNightTrim` (used for boot hydration from `greenlight-persist`).
+    pub fn set_setting_slider_silent(&mut self, cat_idx: usize, row_idx: usize, new_val: i32) {
+        let target_row = if let Some(id) = SettingRowId::from_canonical(cat_idx, row_idx) {
+            self.find_setting_row_mut(id)
+        } else {
+            self.settings
+                .get_mut(cat_idx)
+                .and_then(|c| c.rows.get_mut(row_idx))
+        };
+        if let Some(SettingRow {
+            kind: SettingKind::Slider { val, min, max, .. },
+            ..
+        }) = target_row
+        {
+            *val = new_val.clamp(*min, *max);
+            self.sync_frame_immediate();
+        }
+    }
+
+    pub(crate) fn vehicle_setting_block_notice(badge: &'static str) -> &'static str {
+        match badge {
+            "Ignition Required" => "Switch Ignition to ON to change vehicle settings",
+            "Park Required" => "Shift to Park to change vehicle settings",
+            other => other,
+        }
+    }
+
+    pub(crate) fn set_row_toggle_in(
+        &mut self,
+        target: SettingsRowTarget,
+        row_idx: usize,
+        new_on: bool,
+    ) {
+        if let Some(row) = self.rows_for_target(target).get(row_idx)
+            && let Some(badge) = self.setting_row_disabled_badge(row.id)
+        {
+            self.set_status_notice_for(Self::vehicle_setting_block_notice(badge), 3.0);
+            return;
+        }
+        let mut changed_id: Option<SettingRowId> = None;
+        if let Some(SettingRow {
+            id,
+            kind: SettingKind::Toggle { on },
+            ..
+        }) = self.rows_for_target_mut(target).get_mut(row_idx)
+            && *on != new_on
+        {
+            *on = new_on;
+            changed_id = Some(*id);
+        }
+        if let Some(row_id) = changed_id {
+            let fallback_cat = match target {
+                SettingsRowTarget::Category(c) => c,
+                SettingsRowTarget::VehicleGroup(_) => self.set_cat_idx,
+            };
+            match row_id {
+                SettingRowId::AudioEq(param) => {
+                    let v = i8::from(new_on);
+                    self.vehicle_state.set_eq_value(param, v);
+                    self.push_action(KodoAction::SetAudioEq { param, value: v });
+                }
+                SettingRowId::VehicleSetting(key) => {
+                    let v = KodoSettingValue::Bool(new_on);
+                    self.vehicle_state.set_bcm_value(key, &v.to_hal());
+                    self.push_action(KodoAction::SetVehicleSetting { key, value: v });
+                }
+                _ => {
+                    let (canon_cat, canon_row) =
+                        row_id.to_canonical().unwrap_or((fallback_cat, row_idx));
+                    self.push_action(KodoAction::SettingChanged {
+                        cat_idx: canon_cat,
+                        row_idx: canon_row,
+                        value: i32::from(new_on),
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_setting_slider(&mut self, cat_idx: usize, row_idx: usize, new_val: i32) {
+        self.set_row_slider_in(SettingsRowTarget::Category(cat_idx), row_idx, new_val);
+    }
+
+    pub(crate) fn set_row_slider_in(
+        &mut self,
+        target: SettingsRowTarget,
+        row_idx: usize,
+        new_val: i32,
+    ) {
+        if let Some(row) = self.rows_for_target(target).get(row_idx)
+            && let Some(badge) = self.setting_row_disabled_badge(row.id)
+        {
+            self.set_status_notice_for(Self::vehicle_setting_block_notice(badge), 3.0);
+            return;
+        }
+        let mut changed_id: Option<SettingRowId> = None;
+        let mut clamped = new_val;
+        if let Some(SettingRow {
+            id,
+            kind: SettingKind::Slider { val, min, max, .. },
+            ..
+        }) = self.rows_for_target_mut(target).get_mut(row_idx)
+        {
+            clamped = new_val.clamp(*min, *max);
+            if *val != clamped {
+                *val = clamped;
+                changed_id = Some(*id);
+            }
+        }
+        if let Some(row_id) = changed_id {
+            let fallback_cat = match target {
+                SettingsRowTarget::Category(c) => c,
+                SettingsRowTarget::VehicleGroup(_) => self.set_cat_idx,
+            };
+            match row_id {
+                SettingRowId::AudioEq(param) => {
+                    let v = param.clamp(clamped as i8);
+                    self.vehicle_state.set_eq_value(param, v);
+                    self.push_action(KodoAction::SetAudioEq { param, value: v });
+                }
+                SettingRowId::VehicleSetting(key) => {
+                    let v = KodoSettingValue::Int(clamped);
+                    self.vehicle_state.set_bcm_value(key, &v.to_hal());
+                    self.push_action(KodoAction::SetVehicleSetting { key, value: v });
+                }
+                SettingRowId::VehicleHudBrightnessPercent => {
+                    let pct = clamped.clamp(0, 100) as u8;
+                    self.vehicle_state.hud_brightness_percent = pct;
+                    self.push_action(KodoAction::SetHudBrightness { percent: pct });
+                }
+                _ => {
+                    let (canon_cat, canon_row) =
+                        row_id.to_canonical().unwrap_or((fallback_cat, row_idx));
+                    self.push_action(KodoAction::SettingChanged {
+                        cat_idx: canon_cat,
+                        row_idx: canon_row,
+                        value: clamped,
+                    });
+                    if row_id == SettingRowId::DisplayNightTrim {
+                        self.push_action(KodoAction::SetNightTrim(clamped as i8));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_setting_cycle(&mut self, cat_idx: usize, row_idx: usize, new_idx: usize) {
+        self.set_row_cycle_in(SettingsRowTarget::Category(cat_idx), row_idx, new_idx);
+    }
+
+    pub(crate) fn set_row_cycle_in(
+        &mut self,
+        target: SettingsRowTarget,
+        row_idx: usize,
+        new_idx: usize,
+    ) {
+        if let Some(row) = self.rows_for_target(target).get(row_idx)
+            && let Some(badge) = self.setting_row_disabled_badge(row.id)
+        {
+            self.set_status_notice_for(Self::vehicle_setting_block_notice(badge), 3.0);
+            return;
+        }
+        let prev_day = self.effective_day_mode();
+        let mut changed_id: Option<SettingRowId> = None;
+        if let Some(SettingRow {
+            id,
+            kind: SettingKind::Cycle { options, idx },
+            ..
+        }) = self.rows_for_target_mut(target).get_mut(row_idx)
+            && new_idx < options.len()
+            && *idx != new_idx
+        {
+            *idx = new_idx;
+            changed_id = Some(*id);
+        }
+        if let Some(row_id) = changed_id {
+            let fallback_cat = match target {
+                SettingsRowTarget::Category(c) => c,
+                SettingsRowTarget::VehicleGroup(_) => self.set_cat_idx,
+            };
+            match row_id {
+                SettingRowId::VehicleSetting(key) => {
+                    if let Some(hal_val) = vehicle_setting_cycle_to_value(key, new_idx) {
+                        self.vehicle_state.set_bcm_value(key, &hal_val);
+                        let v = match hal_val {
+                            VehicleSettingValue::Bool(b) => KodoSettingValue::Bool(b),
+                            VehicleSettingValue::Int(n) => KodoSettingValue::Int(n),
+                        };
+                        self.push_action(KodoAction::SetVehicleSetting { key, value: v });
+                    }
+                }
+                _ => {
+                    let (canon_cat, canon_row) =
+                        row_id.to_canonical().unwrap_or((fallback_cat, row_idx));
+                    self.push_action(KodoAction::SettingChanged {
+                        cat_idx: canon_cat,
+                        row_idx: canon_row,
+                        value: new_idx as i32,
+                    });
+                    if row_id == SettingRowId::DisplayIllumination {
+                        let new_day = self.effective_day_mode();
+                        if new_day != prev_day {
+                            self.push_action(KodoAction::SetDayMode(new_day));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

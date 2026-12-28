@@ -460,7 +460,7 @@ impl CarPlayFocusController {
                 entering_until_ms: now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS),
             };
             Self::set_local_mode_screen_owner(modes, Entity::Controller);
-            if screen == Screen::CarPlay && engine.frame().carplay_video_ready {
+            if screen == Screen::CarPlay && engine.frame().carplay.video_ready {
                 self.pending_foreground_since_ms = None;
                 engine.clear_pending_carplay_foreground();
             } else {
@@ -550,7 +550,7 @@ impl CarPlayFocusController {
         };
         let timed_out = clock.now_ms.saturating_sub(armed_ms) >= PENDING_CARPLAY_VIDEO_TIMEOUT_MS;
         let waiting_on_dark_cp_idr =
-            engine.frame().screen == Screen::CarPlay && !engine.frame().carplay_video_ready;
+            engine.frame().screen == Screen::CarPlay && !engine.frame().carplay.video_ready;
         let kodo_disarmed = !engine.is_pending_carplay_foreground() && !waiting_on_dark_cp_idr;
         if !(timed_out || kodo_disarmed) {
             return;

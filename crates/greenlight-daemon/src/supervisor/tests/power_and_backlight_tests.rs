@@ -1181,9 +1181,9 @@ fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
     let (rev_wake_opt, _) = rev_sync.on_power_event(true, false, false, PowerPhase::Running, snap);
     assert_eq!(rev_wake_opt, Some(true));
     rev_subsys.set_audio_output_ready(rev_sync.is_power_awake());
-    assert!(
-        rev_subsys.maybe_recover_carplay_after_cancelled_quiesce(rev_engine.frame().pairing_active)
-    );
+    assert!(rev_subsys.maybe_recover_carplay_after_cancelled_quiesce(
+        rev_engine.frame().pairing.session.is_active()
+    ));
     assert!(
         rev_subsys
             .outbox_continuity

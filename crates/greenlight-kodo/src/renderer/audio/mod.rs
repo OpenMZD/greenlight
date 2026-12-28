@@ -18,9 +18,9 @@ impl KodoRenderer {
     ) {
         let mvp = f.pose_fm.to_mvp_800x480();
         let plane_alpha = ui_vis * smoothstep(0.50, 0.90, f.screen_w[2]);
-        let is_usb = f.audio_source == AudioSource::Usb;
-        let is_fine = !is_usb && f.fm_mode == FmMode::FineTune;
-        let fm_only = 1.0 - f.usb_w;
+        let is_usb = f.audio.source == AudioSource::Usb;
+        let is_fine = !is_usb && f.audio.fm_mode == FmMode::FineTune;
+        let fm_only = 1.0 - f.audio.usb_w;
         let usb_empty = is_usb && engine.usb_tracks().is_empty();
 
         self.ribbons.clear();
@@ -35,7 +35,7 @@ impl KodoRenderer {
 
         if is_usb {
             let tracks = engine.usb_tracks();
-            if let Some(trk) = tracks.get(f.usb_idx) {
+            if let Some(trk) = tracks.get(f.audio.usb_idx) {
                 self.draw_usb_now_playing(f, trk, plane_alpha);
                 self.draw_usb_track_strip(f, tracks, plane_alpha);
             } else {
@@ -62,9 +62,9 @@ impl KodoRenderer {
         let live_amp = if usb_empty {
             0.14
         } else {
-            f.fm_energy * (0.86 + 0.34 * f.audio_rms)
+            f.audio.fm_energy * (0.86 + 0.34 * f.audio.audio_rms)
         };
-        let fine_tint = (f.fm_fine_w * fm_only).clamp(0.0, 1.0);
+        let fine_tint = (f.audio.fm_fine_w * fm_only).clamp(0.0, 1.0);
         let fm_rgb = if usb_empty {
             [0.64, 0.78, 0.96]
         } else {
@@ -76,7 +76,11 @@ impl KodoRenderer {
         };
         self.ribbons.push_woven_silk_wave(SilkWaveStyle {
             base_y: 266.0,
-            focus_x: if usb_empty { 400.0 } else { f.fm_needle_x },
+            focus_x: if usb_empty {
+                400.0
+            } else {
+                f.audio.fm_needle_x
+            },
             amp_scale: live_amp,
             t_sec: f.time_s,
             base_rgb: fm_rgb,
@@ -87,7 +91,7 @@ impl KodoRenderer {
         // 2. Vertical optical needle + aura (suppressed on empty USB drive)
         if !usb_empty {
             self.ribbons.push_gaussian_aura(
-                f.fm_needle_x,
+                f.audio.fm_needle_x,
                 266.0,
                 80.0,
                 52.0,
@@ -95,32 +99,32 @@ impl KodoRenderer {
                     (f.col_a[0] + 0.24).min(1.0),
                     (f.col_a[1] + 0.24).min(1.0),
                     (f.col_a[2] + 0.24).min(1.0),
-                    (0.14 + 0.14 * f.fm_fine_w) * fm_vis * day_boost,
+                    (0.14 + 0.14 * f.audio.fm_fine_w) * fm_vis * day_boost,
                 ],
             );
             self.ribbons.push_gradient_rect(
-                f.fm_needle_x - 1.2,
+                f.audio.fm_needle_x - 1.2,
                 204.0,
-                f.fm_needle_x + 1.2,
+                f.audio.fm_needle_x + 1.2,
                 266.0,
                 [fm_rgb[0], fm_rgb[1], fm_rgb[2], 0.0],
                 [
                     fm_rgb[0],
                     fm_rgb[1],
                     fm_rgb[2],
-                    (0.78 + 0.22 * f.fm_fine_w) * fm_vis * day_boost,
+                    (0.78 + 0.22 * f.audio.fm_fine_w) * fm_vis * day_boost,
                 ],
             );
             self.ribbons.push_gradient_rect(
-                f.fm_needle_x - 1.2,
+                f.audio.fm_needle_x - 1.2,
                 266.0,
-                f.fm_needle_x + 1.2,
+                f.audio.fm_needle_x + 1.2,
                 328.0,
                 [
                     fm_rgb[0],
                     fm_rgb[1],
                     fm_rgb[2],
-                    (0.78 + 0.22 * f.fm_fine_w) * fm_vis * day_boost,
+                    (0.78 + 0.22 * f.audio.fm_fine_w) * fm_vis * day_boost,
                 ],
                 [fm_rgb[0], fm_rgb[1], fm_rgb[2], 0.0],
             );

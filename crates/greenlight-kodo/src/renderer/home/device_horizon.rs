@@ -33,11 +33,12 @@ impl KodoRenderer {
         }
         let devices = engine.paired_devices();
         let rise_y =
-            (1.0 - ease_out_quart_01(ch.dive) - (f.dive_s - ch.dive).clamp(-0.08, 0.08)) * 96.0;
+            (1.0 - ease_out_quart_01(ch.dive) - (f.pairing.dive_s - ch.dive).clamp(-0.08, 0.08))
+                * 96.0;
         let total_stops = devices.len() + 1; // [paired phones..., Pair Phone]
 
         for idx in 0..total_stops {
-            let dist = idx as f32 - f.dev_pos_s;
+            let dist = idx as f32 - f.pairing.dev_pos_s;
             let abs_d = dist.abs();
             if abs_d > 1.75 {
                 continue;
@@ -99,8 +100,7 @@ impl KodoRenderer {
             self.text.push_truncated(
                 title,
                 max_w,
-                x,
-                y,
+                [x, y],
                 title_w,
                 title_sz,
                 TextAlign::Center,
@@ -112,7 +112,7 @@ impl KodoRenderer {
 
         // Bottom device stop capsule dots (y = 434, pitch = 26)
         for idx in 0..total_stops {
-            let df = (1.0 - (idx as f32 - f.dev_pos_s).abs()).max(0.0);
+            let df = (1.0 - (idx as f32 - f.pairing.dev_pos_s).abs()).max(0.0);
             let w = DEVICE_DOT_HEIGHT + df * 15.8;
             self.ribbons.push_capsule_dot(
                 device_dot_x(idx, total_stops),
@@ -132,7 +132,7 @@ impl KodoRenderer {
         carousel_a: f32,
     ) {
         let devices = engine.paired_devices();
-        let foc_idx = f.dev_idx.min(devices.len());
+        let foc_idx = f.pairing.dev_idx.min(devices.len());
         if foc_idx >= devices.len() {
             self.text.push_text(
                 "Wireless CarPlay",
@@ -164,7 +164,7 @@ impl KodoRenderer {
                     TextAlign::Center,
                     rgba(RGB_MINT_GLOW, carousel_a),
                 );
-                if f.just_paired_hint {
+                if f.pairing.just_paired_hint {
                     self.text.push_text(
                         "You can lock your iPhone now",
                         SCREEN_CENTER_X,
@@ -175,7 +175,11 @@ impl KodoRenderer {
                         rgba(RGB_TEXT_HINT, 0.86 * carousel_a),
                     );
                 }
-                let cancel_y = if f.just_paired_hint { 392.0 } else { 362.0 };
+                let cancel_y = if f.pairing.just_paired_hint {
+                    392.0
+                } else {
+                    362.0
+                };
                 self.text.push_text(
                     "Cancel",
                     SCREEN_CENTER_X,
@@ -212,7 +216,7 @@ impl KodoRenderer {
             return;
         }
         let lift_y = (1.0 - ease_out_cubic_01(pair_vis)) * 12.0;
-        let em_rgb = if f.pairing_active {
+        let em_rgb = if f.pairing.session.is_active() {
             RGB_ICE_CYAN
         } else {
             [0.745, 0.800, 0.870]
@@ -221,7 +225,7 @@ impl KodoRenderer {
             center: (SCREEN_CENTER_X, 142.0 + lift_y),
             scale: 1.26,
             t_sec: f.time_s,
-            active: f.pairing_active,
+            active: f.pairing.session.is_active(),
             rgb: em_rgb,
             alpha: pair_vis * day_boost,
         });
@@ -234,7 +238,7 @@ impl KodoRenderer {
             TextAlign::Center,
             rgba(RGB_WHITE, pair_vis),
         );
-        if !f.pairing_expired {
+        if !f.pairing.session.is_expired() {
             self.text.push_text(
                 "On phone: Settings  ›  Bluetooth",
                 SCREEN_CENTER_X,
@@ -245,25 +249,24 @@ impl KodoRenderer {
                 rgba(RGB_TEXT_BODY, 0.94 * pair_vis),
             );
             self.str_buf.clear();
-            let bt_name = if f.bt_adapter_name.is_empty() {
+            let bt_name = if f.pairing.adapter_name.is_empty() {
                 "Mazda Greenlight"
             } else {
-                f.bt_adapter_name.as_str()
+                f.pairing.adapter_name.as_str()
             };
             let _ = write!(self.str_buf, "Select \"{bt_name}\"");
             self.text.push_truncated(
                 self.str_buf.as_str(),
                 720.0,
-                SCREEN_CENTER_X,
-                352.0 + lift_y,
+                [SCREEN_CENTER_X, 352.0 + lift_y],
                 FontWeight::Medium,
                 FONT_BODY_LG,
                 TextAlign::Center,
                 rgba(RGB_ICE_CYAN, pair_vis),
             );
         }
-        if f.pairing_active {
-            let rem = crate::state::format_mm_ss(f.pairing_remaining_s.ceil());
+        if f.pairing.session.is_active() {
+            let rem = crate::state::format_mm_ss(f.pairing.session.remaining_s().ceil());
             self.text.push_text(
                 rem.as_str(),
                 370.0,
@@ -300,7 +303,7 @@ impl KodoRenderer {
                 color: [0.94, 0.97, 1.0, 0.82 * pair_vis * day_boost],
                 steps: 24,
             });
-        } else if f.pairing_expired {
+        } else if f.pairing.session.is_expired() {
             self.text.push_text(
                 "Pairing timed out",
                 SCREEN_CENTER_X,

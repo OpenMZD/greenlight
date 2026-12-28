@@ -81,10 +81,10 @@ impl HomeChoreography {
             0.0
         };
         let text_alpha = plane_text_gate * stage4_sub;
-        let dive = f.dive_s.clamp(0.0, 1.0);
+        let dive = f.pairing.dive_s.clamp(0.0, 1.0);
         let dive_e = ease_out_cubic_01(dive);
-        let dive_travel = dive_e + (f.dive_s - dive).clamp(-0.08, 0.08);
-        let pair_m = f.pairing_morph_s.clamp(0.0, 1.0);
+        let dive_travel = dive_e + (f.pairing.dive_s - dive).clamp(-0.08, 0.08);
+        let pair_m = f.pairing.morph_s.clamp(0.0, 1.0);
         let home_fade = 1.0 - smoothstep(0.0, 0.75, dive);
         let glyph_a = home_fade * plane_text_gate * stage2_glyph;
         let hero_a = home_fade * plane_text_gate * stage3_hero;
@@ -208,10 +208,10 @@ impl KodoRenderer {
         }
 
         let devices = engine.paired_devices();
-        let any_connected = f.carplay_live;
-        let any_connecting = !f.carplay_live
+        let any_connected = f.carplay.live;
+        let any_connecting = !f.carplay.live
             && ((0..devices.len()).any(|i| engine.is_device_carplay_connecting(i))
-                || f.carplay_status == CarPlayLinkStatus::Connecting);
+                || f.carplay.status == CarPlayLinkStatus::Connecting);
 
         let horiz_rgb = if ch.pair_m > 0.35 {
             [0.490, 0.827, 0.988] // #7DD3FC sapphire-ice Pairing Horizon
@@ -221,8 +221,8 @@ impl KodoRenderer {
             [0.847, 0.910, 0.980] // cool silver idle Horizon
         };
         let prog_frac = if ch.pair_m > 0.15 {
-            Some(if f.pairing_active {
-                (f.pairing_remaining_s / PAIRING_WINDOW_SECS).clamp(0.0, 1.0)
+            Some(if f.pairing.session.is_active() {
+                (f.pairing.session.remaining_s() / PAIRING_WINDOW_SECS).clamp(0.0, 1.0)
             } else {
                 0.0
             })
@@ -273,7 +273,7 @@ impl KodoRenderer {
             return;
         }
         if f.bg_weights[HOME_STOP_CARPLAY] > 0.03 {
-            let connecting_breath = if f.carplay_status == CarPlayLinkStatus::Connecting {
+            let connecting_breath = if f.carplay.status == CarPlayLinkStatus::Connecting {
                 0.92 + 0.16 * (f.time_s * 2.1).sin()
             } else {
                 1.0
@@ -291,7 +291,7 @@ impl KodoRenderer {
                 (f.col_a[1] + 0.36).min(1.0),
                 (f.col_a[2] + 0.36).min(1.0),
             ];
-            let amp = (0.56 + 0.16 * f.audio_rms) * f.bg_weights[HOME_STOP_FM];
+            let amp = (0.56 + 0.16 * f.audio.audio_rms) * f.bg_weights[HOME_STOP_FM];
             self.ribbons.push_woven_silk_wave(SilkWaveStyle {
                 base_y: 266.0,
                 focus_x: 400.0,

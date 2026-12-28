@@ -21,12 +21,12 @@ pub(super) const DEMAND_RENDER_MISS_US: u64 = 16_667;
 /// True when `ef` is actively animating ANY screen transition (`CarPlay <-> Native`,
 /// `Home <-> Settings / FM / Maps / Standby`, Reverse exit) or Home/Settings scroll.
 pub(super) fn frame_in_transition(ef: &KodoFrameState, prev_set_scroll: (f32, f32, f32)) -> bool {
-    let cp_or_rev = (ef.cp_w > 0.001 && ef.cp_w < 0.999)
-        || (ef.cp_unblur > 0.001 && ef.cp_unblur < 0.999)
-        || ef.cp_enter_from.is_some()
-        || ef.reverse_exit_phase != ReverseExitPhase::Idle
+    let cp_or_rev = (ef.carplay.w > 0.001 && ef.carplay.w < 0.999)
+        || (ef.carplay.unblur > 0.001 && ef.carplay.unblur < 0.999)
+        || ef.carplay.enter_from.is_some()
+        || ef.reverse.exit_phase != ReverseExitPhase::Idle
         || matches!(
-            ef.boot_veil_phase,
+            ef.boot_veil.phase,
             BootVeilPhase::ExitingToCarPlay | BootVeilPhase::ExitingToHome
         );
     let native_screen = ef.cam_vel.abs() > 0.01
@@ -74,20 +74,20 @@ pub(super) fn is_demand_carplay_eligible(
     {
         return false;
     }
-    let vol_visible = ef.vol_phase != VolHudPhase::Hidden || ef.vol_alpha > 0.015;
-    let modal_active = ef.confirm_active.is_some()
-        || ef.confirm_visual.is_some()
-        || ef.confirm_w > 0.005
+    let vol_visible = ef.volume.phase != VolHudPhase::Hidden || ef.volume.alpha > 0.015;
+    let modal_active = ef.confirm.active.is_some()
+        || ef.confirm.visual.is_some()
+        || ef.confirm.w > 0.005
         || !matches!(ef.lifecycle_op_visible, LifecycleOpState::Idle);
     ef.screen == Screen::CarPlay
         && ef.awake
         && ef.wake >= 0.999
-        && ef.cp_w >= 0.999
-        && ef.cp_unblur >= 0.999
-        && ef.cp_enter_from.is_none()
+        && ef.carplay.w >= 0.999
+        && ef.carplay.unblur >= 0.999
+        && ef.carplay.enter_from.is_none()
         && !ef.boot_veil_visible()
-        && ef.reverse_exit_phase == ReverseExitPhase::Idle
-        && ef.rev_w <= 0.001
+        && ef.reverse.exit_phase == ReverseExitPhase::Idle
+        && ef.reverse.w <= 0.001
         && !vol_visible
         && !modal_active
 }

@@ -166,7 +166,7 @@ impl KodoRenderer {
             || (plan.direct_cp_unblur() && !plan.entering_cp_dissolve())
         {
             if f.boot_veil_visible() {
-                self.draw_boot_veil_layer(engine, f, f.boot_veil_alpha, f.boot_veil_scale);
+                self.draw_boot_veil_layer(engine, f, f.boot_veil.alpha, f.boot_veil.scale);
             }
             if plan.vol_visible && f.wake_text > 0.015 {
                 self.draw_volume_layer(f, false);
@@ -179,9 +179,9 @@ impl KodoRenderer {
 
     fn ensure_fast_boot_shaders(&mut self, f: &KodoFrameState) {
         let in_rev_now = f.screen == Screen::Reverse
-            || f.rev_w > 0.001
-            || f.reverse_exit_phase != ReverseExitPhase::Idle;
-        if f.boot_veil_phase == crate::state::BootVeilPhase::Active && !in_rev_now {
+            || f.reverse.w > 0.001
+            || f.reverse.exit_phase != ReverseExitPhase::Idle;
+        if f.boot_veil.phase == crate::state::BootVeilPhase::Active && !in_rev_now {
             if self.textures.crest_normal.is_uninit()
                 || self.programs.crest_veil.is_uninit()
                 || self.programs.ribbon.is_uninit()
@@ -211,7 +211,8 @@ impl KodoRenderer {
         in_reverse_screen: bool,
         motion: FrameMotion,
     ) -> SceneFramePlan {
-        let vol_visible = f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015;
+        let vol_visible =
+            f.volume.phase != crate::state::VolHudPhase::Hidden || f.volume.alpha > 0.015;
         if !vol_visible {
             self.vol_frost.invalidate();
         }
@@ -226,12 +227,12 @@ impl KodoRenderer {
         self.step_carplay_blur_capture(f, &plan, blur_action);
 
         let in_rev_now = f.screen == Screen::Reverse
-            || f.rev_w > 0.001
-            || f.reverse_exit_phase != ReverseExitPhase::Idle;
+            || f.reverse.w > 0.001
+            || f.reverse.exit_phase != ReverseExitPhase::Idle;
         self.skip_bg_cp_bind = !in_rev_now
             && f.screen != Screen::CarPlay
-            && f.cp_w <= 0.001
-            && f.cp_unblur <= 0.001
+            && f.carplay.w <= 0.001
+            && f.carplay.unblur <= 0.001
             && !plan.direct_cp_unblur()
             && !plan.kawase_capture_fast_blit()
             && self.cp_blur.valid
@@ -247,9 +248,9 @@ impl KodoRenderer {
         vol_visible: bool,
     ) -> (SceneFramePlan, CarPlayBlurAction, MistStepContext) {
         let reverse_unblur_cp =
-            !in_reverse_screen && f.reverse_exit_phase == ReverseExitPhase::UnblurringCarPlay;
+            !in_reverse_screen && f.reverse.exit_phase == ReverseExitPhase::UnblurringCarPlay;
         let reverse_dissolve_native =
-            !in_reverse_screen && f.reverse_exit_phase == ReverseExitPhase::DissolvingToNative;
+            !in_reverse_screen && f.reverse.exit_phase == ReverseExitPhase::DissolvingToNative;
 
         let mist_vis = if f.awake {
             crate::state::ease_out_cubic_01(f.wake_reveal_u / 0.50)
@@ -260,17 +261,17 @@ impl KodoRenderer {
         let has_live_cp = self.has_live_carplay_surface();
         let eff_cp_bg_vis = self.effective_cp_bg_vis(f);
         let cp_underlay_vis = if has_live_cp {
-            f.cp_w.max(eff_cp_bg_vis * f.wake)
+            f.carplay.w.max(eff_cp_bg_vis * f.wake)
         } else {
             0.0
         };
         let cp_underlay_now = cp_underlay_vis > 0.015;
 
         let modal_w = if !in_reverse_screen
-            && f.rev_w <= 0.001
-            && (f.confirm_active.is_some() || f.confirm_visual.is_some())
+            && f.reverse.w <= 0.001
+            && (f.confirm.active.is_some() || f.confirm.visual.is_some())
         {
-            f.confirm_w.clamp(0.0, 1.0)
+            f.confirm.w.clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -293,34 +294,36 @@ impl KodoRenderer {
             && !reverse_dissolve_native;
         let direct_crisp_cp = (f.screen == Screen::CarPlay
             || (in_reverse_screen && f.prev_screen == Screen::CarPlay))
-            && f.cp_unblur >= 0.999
+            && f.carplay.unblur >= 0.999
             && has_sharp_cp
             && !modal_active
             && !reverse_unblur_cp;
         let direct_cp_unblur = !in_reverse_screen
             && f.screen == Screen::CarPlay
-            && f.reverse_exit_phase == ReverseExitPhase::Idle
+            && f.reverse.exit_phase == ReverseExitPhase::Idle
             && has_sharp_cp
             && !modal_active
-            && f.cp_unblur > 0.001
-            && f.cp_unblur < 0.999;
+            && f.carplay.unblur > 0.001
+            && f.carplay.unblur < 0.999;
 
         let entering_cp_dissolve = !in_reverse_screen
             && f.screen == Screen::CarPlay
-            && f.reverse_exit_phase == ReverseExitPhase::Idle
-            && f.cp_enter_from.is_some()
-            && f.cp_enter_plane_alpha > 0.005
-            && !(direct_cp_unblur && f.cp_enter_from == Some(Screen::Maps) && f.map.pack_loaded);
-        let animating_cp_transition = (f.cp_w > 0.001 && f.cp_w < 0.999)
+            && f.reverse.exit_phase == ReverseExitPhase::Idle
+            && f.carplay.enter_from.is_some()
+            && f.carplay.enter_plane_alpha > 0.005
+            && !(direct_cp_unblur
+                && f.carplay.enter_from == Some(Screen::Maps)
+                && f.map.pack_loaded);
+        let animating_cp_transition = (f.carplay.w > 0.001 && f.carplay.w < 0.999)
             || entering_cp_dissolve
-            || (f.screen == Screen::CarPlay && f.cp_unblur < 0.999);
+            || (f.screen == Screen::CarPlay && f.carplay.unblur < 0.999);
         let need_cp_blur = has_sharp_cp
             && !self.rev_blur.holds_reverse
             && !reverse_unblur_cp
             && !reverse_dissolve_native
             && !direct_cp_unblur
             && cp_underlay_now
-            && (f.cp_unblur < 0.99 || modal_blur_cp);
+            && (f.carplay.unblur < 0.99 || modal_blur_cp);
         let blur_action = if need_cp_blur {
             self.select_carplay_blur_action(
                 f,
@@ -346,10 +349,10 @@ impl KodoRenderer {
 
         let cp_bokeh_covers_home = self.is_cp_bokeh_covering_home(f, has_live_cp, eff_cp_bg_vis);
 
-        let veil_exiting_home = f.boot_veil_phase == crate::state::BootVeilPhase::ExitingToHome
-            && f.boot_veil_alpha > 0.002;
+        let veil_exiting_home = f.boot_veil.phase == crate::state::BootVeilPhase::ExitingToHome
+            && f.boot_veil.alpha > 0.002;
         let veil_home_reveal = if veil_exiting_home {
-            (1.0 - f.boot_veil_alpha).clamp(0.0, 1.0)
+            (1.0 - f.boot_veil.alpha).clamp(0.0, 1.0)
         } else {
             1.0
         };
@@ -411,11 +414,11 @@ impl KodoRenderer {
             && self.cp_blur.valid
             && !self.rev_blur.holds_reverse
             && (eff_cp_bg_vis >= 0.99
-                || (f.cp_w > 0.001
-                    && f.carplay_live
+                || (f.carplay.w > 0.001
+                    && f.carplay.live
                     && f.home_idx == crate::state::HOME_STOP_CARPLAY
-                    && !f.device_horizon_open
-                    && !f.pairing_horizon_open))
+                    && !f.pairing.horizon.is_device_horizon_open()
+                    && !f.pairing.horizon.is_pairing_open()))
     }
 
     fn select_carplay_blur_action(
@@ -426,7 +429,7 @@ impl KodoRenderer {
         animating_cp_transition: bool,
         vol_visible: bool,
     ) -> CarPlayBlurAction {
-        let vib_gain = if f.cp_unblur < 0.99 || modal_blur_cp {
+        let vib_gain = if f.carplay.unblur < 0.99 || modal_blur_cp {
             0.78 + (0.68 - 0.78) * f.day_w
         } else {
             0.0
@@ -443,7 +446,7 @@ impl KodoRenderer {
         }
         let sat_boost = if modal_blur_cp { 1.16 } else { 1.22 };
         let modal_active = modal_w > 0.005;
-        let pipeline_k1_frame0 = ((!modal_active && f.cp_w > 0.65)
+        let pipeline_k1_frame0 = ((!modal_active && f.carplay.w > 0.65)
             || (modal_blur_cp && modal_w < 0.50))
             && self.textures.external_carplay.is_some();
         if pipeline_k1_frame0 {
@@ -461,8 +464,8 @@ impl KodoRenderer {
         if self.mist_state.fade < 1.0 {
             self.mist_state.fade = (self.mist_state.fade + (1.0 / 18.0)).min(1.0);
         }
-        let veil_exiting_home = f.boot_veil_phase == crate::state::BootVeilPhase::ExitingToHome
-            && f.boot_veil_alpha > 0.002;
+        let veil_exiting_home = f.boot_veil.phase == crate::state::BootVeilPhase::ExitingToHome
+            && f.boot_veil.alpha > 0.002;
         let pending_k2_stage =
             matches!(self.cp_blur.stage, CarPlayBlurStage::Stage1PendingK2 { .. });
         let day_w_changed = (f.day_w - self.mist_state.last_day_w).abs() > 0.005;
@@ -479,14 +482,14 @@ impl KodoRenderer {
         self.mist_state.last_veil_exiting = veil_exiting_home;
 
         let freeze_cp_mist = ctx.animating_cp_transition
-            && (f.screen == Screen::CarPlay || (f.cp_w >= 0.85 && !mist_screen_changed));
+            && (f.screen == Screen::CarPlay || (f.carplay.w >= 0.85 && !mist_screen_changed));
         let freeze_mist = freeze_cp_mist
             || motion.modal_animating
             || pending_k2_stage
             || (ctx.cp_bokeh_covers_home && !day_w_changed && f.wake >= 0.999);
         let mist_motion_30hz = motion.active_scroll
             || motion.native_motion_active
-            || (f.screen != Screen::CarPlay && f.cp_w > 0.001 && f.cp_w < 0.85);
+            || (f.screen != Screen::CarPlay && f.carplay.w > 0.001 && f.carplay.w < 0.85);
         let next_skip = if mist_motion_30hz { 1 } else { 2 };
 
         if mist_force_now && !(self.mist_state.valid && freeze_mist) {
@@ -563,7 +566,7 @@ impl KodoRenderer {
             CarPlayBlurAction::NotNeeded => {
                 if plan.vol_visible
                     && plan.has_sharp_cp
-                    && f.cp_w > 0.5
+                    && f.carplay.w > 0.5
                     && !plan.reverse_unblur_cp()
                     && !plan.direct_cp_unblur()
                 {

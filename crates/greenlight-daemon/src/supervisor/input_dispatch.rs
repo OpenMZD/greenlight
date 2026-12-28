@@ -47,7 +47,7 @@ pub(super) fn compute_in_live_carplay_state(
 ) -> bool {
     let rev_hw = engine.hw_reverse_engaged();
     let modal_overlay_active = !rev_hw
-        && (engine.frame().confirm_active.is_some()
+        && (engine.frame().confirm.active.is_some()
             || !matches!(engine.frame().lifecycle_op_visible, LifecycleOpState::Idle));
     !rev_hw
         && !modal_overlay_active

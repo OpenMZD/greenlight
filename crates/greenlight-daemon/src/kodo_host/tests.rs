@@ -30,7 +30,7 @@ fn apply_daemon_view_maps_bench_e2e_views_onto_kodo() {
 
     apply_radio_mode_to_kodo(&mut eng, true, 0.5);
     assert_eq!(eng.frame().screen, Screen::Fm);
-    assert_eq!(eng.frame().audio_source, AudioSource::Fm);
+    assert_eq!(eng.frame().audio.source, AudioSource::Fm);
 }
 
 #[test]
@@ -64,11 +64,11 @@ fn apply_daemon_view_never_hangs_during_hw_reverse_and_guards_settings_zone() {
 #[test]
 fn kodo_engine_new_live_clears_all_demo_defaults() {
     let eng = KodoEngine::new_live();
-    assert!(!eng.frame().carplay_live);
-    assert_eq!(eng.frame().cp_bg_vis, 0.0);
-    assert_eq!(eng.frame().steer_deg, 0.0);
-    assert!(!eng.frame().usb_playing);
-    assert_eq!(eng.frame().outside_temp_f, None);
+    assert!(!eng.frame().carplay.live);
+    assert_eq!(eng.frame().carplay.bg_vis, 0.0);
+    assert_eq!(eng.frame().reverse.steer_deg, 0.0);
+    assert!(!eng.frame().audio.usb_playing);
+    assert_eq!(eng.frame().clock.outside_temp_f, None);
 }
 
 #[test]

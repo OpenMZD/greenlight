@@ -419,7 +419,7 @@ impl BtPairingSync {
         let eff_expired = !eff_discoverable
             && !new_phone_paired
             && !self.explicit_cancel
-            && (timed_out_now || engine.frame().pairing_expired);
+            && (timed_out_now || engine.frame().pairing.session.is_expired());
         apply_bt_event_to_kodo(
             engine,
             ev.adapter_name,

@@ -230,7 +230,7 @@ fn walkup3_connect_session_cancel_and_two_phone_hot_swap_fifo_order() {
         "2-phone hot-swap teardown must preserve Phone B connecting state in Kodo"
     );
     assert_eq!(
-        eng.frame().carplay_device_name.as_str(),
+        eng.frame().carplay.device_name.as_str(),
         "Phone B",
         "2-phone hot-swap teardown must surface Phone B as active connecting target on Home"
     );

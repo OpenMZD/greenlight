@@ -107,8 +107,7 @@ impl KodoRenderer {
             self.text.push_truncated(
                 row.label_str(),
                 410.0,
-                ROW_MARGIN_LEFT_X,
-                y,
+                [ROW_MARGIN_LEFT_X, y],
                 lw,
                 lsz,
                 TextAlign::Left,
@@ -161,8 +160,7 @@ impl KodoRenderer {
                     self.text.push_truncated(
                         val.as_str(),
                         320.0,
-                        ROW_VALUE_RIGHT_X,
-                        y,
+                        [ROW_VALUE_RIGHT_X, y],
                         FontWeight::Regular,
                         FONT_CAPTION,
                         TextAlign::Right,

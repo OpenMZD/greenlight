@@ -7,13 +7,15 @@ use crate::state::KodoEngine;
 
 #[test]
 fn drive3_reverse_renderer_fade_scrim_and_warmup_suppression() {
+    use crate::state::{ReverseCameraReadiness, ReverseFrameState};
     // 1. Warm-up grace (<= 1.5 s): pure obsidian, NO "Camera Signal Unavailable" banner!
     let warmup_f = KodoFrameState {
-        rev_w: 1.0,
-        camera_signal_live: false,
-        camera_warming_up: true,
-        reverse_video_alpha: 0.0,
-        reverse_signal_unavailable: false,
+        reverse: ReverseFrameState {
+            w: 1.0,
+            camera: ReverseCameraReadiness::WarmingUp { hold_black: false },
+            video_alpha: 0.0,
+            ..ReverseFrameState::default()
+        },
         ..KodoFrameState::default()
     };
     assert_eq!(
@@ -23,11 +25,12 @@ fn drive3_reverse_renderer_fade_scrim_and_warmup_suppression() {
 
     // 2. Locked but alpha == 0.0 (t = 0 ms frame before first fade step): still pure obsidian (no flash!)
     let lock_t0 = KodoFrameState {
-        rev_w: 1.0,
-        camera_signal_live: true,
-        camera_warming_up: false,
-        reverse_video_alpha: 0.0,
-        reverse_signal_unavailable: false,
+        reverse: ReverseFrameState {
+            w: 1.0,
+            camera: ReverseCameraReadiness::Live,
+            video_alpha: 0.0,
+            ..ReverseFrameState::default()
+        },
         ..KodoFrameState::default()
     };
     assert_eq!(
@@ -37,11 +40,12 @@ fn drive3_reverse_renderer_fade_scrim_and_warmup_suppression() {
 
     // 3. Mid-fade (0.0 < alpha < 1.0): live video blended via (1 - alpha) obsidian veil
     let mid_fade = KodoFrameState {
-        rev_w: 1.0,
-        camera_signal_live: true,
-        camera_warming_up: false,
-        reverse_video_alpha: 0.65,
-        reverse_signal_unavailable: false,
+        reverse: ReverseFrameState {
+            w: 1.0,
+            camera: ReverseCameraReadiness::Live,
+            video_alpha: 0.65,
+            ..ReverseFrameState::default()
+        },
         ..KodoFrameState::default()
     };
     assert_eq!(
@@ -51,11 +55,12 @@ fn drive3_reverse_renderer_fade_scrim_and_warmup_suppression() {
 
     // 4. Settled locked (alpha == 1.0): live video with zero extra veil
     let settled = KodoFrameState {
-        rev_w: 1.0,
-        camera_signal_live: true,
-        camera_warming_up: false,
-        reverse_video_alpha: 1.0,
-        reverse_signal_unavailable: false,
+        reverse: ReverseFrameState {
+            w: 1.0,
+            camera: ReverseCameraReadiness::Live,
+            video_alpha: 1.0,
+            ..ReverseFrameState::default()
+        },
         ..KodoFrameState::default()
     };
     assert_eq!(
@@ -65,11 +70,12 @@ fn drive3_reverse_renderer_fade_scrim_and_warmup_suppression() {
 
     // 5. Fail-safe unavailable (> 1.5 s timeout or capture absent): pure black + calm direct warning
     let unavail = KodoFrameState {
-        rev_w: 1.0,
-        camera_signal_live: false,
-        camera_warming_up: false,
-        reverse_video_alpha: 0.0,
-        reverse_signal_unavailable: true,
+        reverse: ReverseFrameState {
+            w: 1.0,
+            camera: ReverseCameraReadiness::Unavailable,
+            video_alpha: 0.0,
+            ..ReverseFrameState::default()
+        },
         ..KodoFrameState::default()
     };
     assert_eq!(
@@ -103,8 +109,8 @@ fn drive8_reverse_single_pass_entry_settled_exit_and_failsafe() {
     engine.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
     now += dt as f64;
     engine.step(dt, now);
-    assert!(engine.frame().camera_warming_up);
-    assert_eq!(engine.frame().reverse_video_alpha, 0.0);
+    assert!(engine.frame().reverse.camera.is_warming_up());
+    assert_eq!(engine.frame().reverse.video_alpha, 0.0);
     renderer.render_frame(&engine, 0);
     let warmup_stats = renderer.last_stats();
     assert_eq!(warmup_stats.fullscreen_passes, 1);
@@ -149,7 +155,7 @@ fn drive8_reverse_single_pass_entry_settled_exit_and_failsafe() {
         now += dt as f64;
         engine.step(dt, now);
     }
-    assert!(engine.frame().reverse_video_alpha >= 0.999);
+    assert!(engine.frame().reverse.video_alpha >= 0.999);
     renderer.render_frame(&engine, 0);
     let settled_stats = renderer.last_stats();
     assert_eq!(settled_stats.ribbon_verts, 0);
@@ -168,7 +174,7 @@ fn drive8_reverse_single_pass_entry_settled_exit_and_failsafe() {
     );
     now += dt as f64;
     engine.step(dt, now);
-    assert!(engine.frame().reverse_signal_unavailable);
+    assert!(engine.frame().reverse.camera.is_unavailable());
     renderer.render_frame(&engine, 0);
     let unavail_stats = renderer.last_stats();
     assert_eq!(unavail_stats.ribbon_verts, 0);
@@ -225,7 +231,7 @@ fn v1_silicon_p0_cold_reverse_boot_compiles_only_composite_zero_home_mist_kawase
         0.016,
     );
     engine.step(1.0 / 60.0, 0.032);
-    assert_eq!(engine.frame().reverse_video_alpha, 1.0);
+    assert_eq!(engine.frame().reverse.video_alpha, 1.0);
     renderer.render_frame(&engine, 0);
     assert_eq!(
         renderer.compiled_shader_count(),
@@ -260,15 +266,15 @@ fn verify_reverse_exit_to_home_no_flash(h: &mut Gc2000TestHarness) {
     let entry_f0 = h.renderer.last_stats();
     assert!(entry_f0.kawase_ran && !entry_f0.mist_ran);
     h.step_render(16);
-    assert!(h.engine.frame().reverse_video_alpha >= 0.999);
+    assert!(h.engine.frame().reverse.video_alpha >= 0.999);
 
     h.engine
         .handle_input(KodoInput::ReverseChanged { engaged: false }, h.now);
     let mut saw_dissolve_tail_d_le_001 = false;
     for _ in 0..40 {
         h.step_only(1);
-        let phase = h.engine.frame().reverse_exit_phase;
-        let prog = h.engine.frame().reverse_exit_progress;
+        let phase = h.engine.frame().reverse.exit_phase;
+        let prog = h.engine.frame().reverse.exit_progress;
         h.renderer.render_frame(&h.engine, 0);
         let st = h.renderer.last_stats();
         assert!(!st.probe.flashed_reverse_blur_in_composite);
@@ -281,7 +287,7 @@ fn verify_reverse_exit_to_home_no_flash(h: &mut Gc2000TestHarness) {
         }
     }
     assert!(saw_dissolve_tail_d_le_001);
-    assert_eq!(h.engine.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+    assert_eq!(h.engine.frame().reverse.exit_phase, ReverseExitPhase::Idle);
     assert!(!h.renderer.rev_blur.holds_reverse);
 }
 
@@ -314,7 +320,7 @@ fn verify_reverse_exit_to_carplay_mid_detach_no_flash(h: &mut Gc2000TestHarness)
         .handle_input(KodoInput::ReverseChanged { engaged: false }, h.now);
     h.step_render(12);
     assert_eq!(
-        h.engine.frame().reverse_exit_phase,
+        h.engine.frame().reverse.exit_phase,
         ReverseExitPhase::HoldingCarPlay
     );
     assert!(h.renderer.rev_blur.holds_reverse);
@@ -325,10 +331,10 @@ fn verify_reverse_exit_to_carplay_mid_detach_no_flash(h: &mut Gc2000TestHarness)
         .handle_input(KodoInput::CarPlayVideoReady(true), h.now);
     h.step_render(8);
     assert_eq!(
-        h.engine.frame().reverse_exit_phase,
+        h.engine.frame().reverse.exit_phase,
         ReverseExitPhase::UnblurringCarPlay
     );
-    assert!(h.engine.frame().reverse_exit_progress > 0.5);
+    assert!(h.engine.frame().reverse.exit_progress > 0.5);
 
     h.renderer
         .snapshot_carplay_blur_before_detach(h.engine.frame().day_w);
@@ -361,7 +367,7 @@ fn verify_reverse_exit_to_carplay_mid_detach_no_flash(h: &mut Gc2000TestHarness)
                 .flashed_reverse_blur_in_composite
         );
     }
-    assert_eq!(h.engine.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+    assert_eq!(h.engine.frame().reverse.exit_phase, ReverseExitPhase::Idle);
     assert!(!h.renderer.rev_blur.holds_reverse);
 }
 
@@ -407,12 +413,12 @@ fn assert_single_phase_reverse_exit(
 
     h.engine
         .handle_input(KodoInput::ReverseChanged { engaged: false }, h.now);
-    assert_eq!(h.engine.frame().reverse_exit_phase, expected_phase);
+    assert_eq!(h.engine.frame().reverse.exit_phase, expected_phase);
     let mut kawase_runs = 0u32;
     let mut phase_frames = 0u32;
     for _ in 0..20 {
         h.step_only(1);
-        let phase = h.engine.frame().reverse_exit_phase;
+        let phase = h.engine.frame().reverse.exit_phase;
         h.renderer.render_frame(&h.engine, 0);
         let st = h.renderer.last_stats();
         assert!(!st.probe.flashed_reverse_blur_in_composite);
@@ -425,7 +431,7 @@ fn assert_single_phase_reverse_exit(
         }
     }
     assert_eq!(kawase_runs, 1);
-    assert_eq!(h.engine.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+    assert_eq!(h.engine.frame().reverse.exit_phase, ReverseExitPhase::Idle);
     assert!(!h.renderer.has_captured_reverse_exit_blur());
     assert!(!h.renderer.rev_blur.holds_reverse);
     phase_frames
@@ -440,7 +446,7 @@ fn wave20c_single_phase_reverse_exit_zero_zoom_out_and_frame0_paired_home() {
     h.engine
         .set_paired_devices(&[PairedDeviceUi::new("Navigator's iPhone", false, false)]);
     assert_eq!(
-        h.engine.frame().carplay_status,
+        h.engine.frame().carplay.status,
         CarPlayLinkStatus::Connecting
     );
     h.step_only(40);
@@ -468,7 +474,7 @@ fn wave20c_single_phase_reverse_exit_zero_zoom_out_and_frame0_paired_home() {
     h.engine
         .handle_input(KodoInput::ReverseChanged { engaged: true }, h.now);
     h.step_render(16);
-    assert!(h.engine.frame().reverse_video_alpha >= 0.999);
+    assert!(h.engine.frame().reverse.video_alpha >= 0.999);
     assert!(!h.renderer.has_captured_reverse_exit_blur());
     let cp_exit_frames =
         assert_single_phase_reverse_exit(&mut h, ReverseExitPhase::UnblurringCarPlay);
@@ -499,10 +505,10 @@ fn verify_boot_veil_carplay_two_stage_exit(h: &mut Gc2000TestHarness) {
         let st = h.renderer.last_stats();
         assert_eq!(st.active_ui_planes, 0);
         assert_eq!(st.fullscreen_blended_passes, 0);
-        if h.engine.frame().boot_veil_phase == BootVeilPhase::ExitingToCarPlay {
+        if h.engine.frame().boot_veil.phase == BootVeilPhase::ExitingToCarPlay {
             saw_stage_a_crest_only |= st.probe.boot_veil_drawn;
             assert!(!st.probe.composite_unblur_branch);
-        } else if h.engine.frame().cp_unblur < 0.999 {
+        } else if h.engine.frame().carplay.unblur < 0.999 {
             saw_stage_b_unblur_only = true;
             assert!(!st.probe.boot_veil_drawn);
             assert!(st.probe.composite_unblur_branch);
@@ -647,7 +653,7 @@ fn wave23b_prewake_direct_carplay_renders_zero_home_frames_and_lifts_from_obsidi
         );
         assert!(!st.probe.boot_veil_drawn);
         assert_eq!(st.fullscreen_blended_passes, 0);
-        if engine.frame().cp_unblur < 0.999 {
+        if engine.frame().carplay.unblur < 0.999 {
             saw_obsidian_unblur = true;
             assert!(
                 (st.probe.unblur_fade_from_dark - 1.0).abs() < 1e-4,
@@ -656,8 +662,8 @@ fn wave23b_prewake_direct_carplay_renders_zero_home_frames_and_lifts_from_obsidi
         }
     }
     assert!(saw_obsidian_unblur);
-    assert!(engine.frame().cp_unblur >= 0.999);
-    assert!(engine.frame().cp_w >= 0.999);
+    assert!(engine.frame().carplay.unblur >= 0.999);
+    assert!(engine.frame().carplay.w >= 0.999);
 }
 
 #[test]
@@ -699,7 +705,7 @@ fn wave25_cold_reverse_warms_when_settled_stale_blur_gates_dpfg_and_dark_idr_zer
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, now);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
     assert_eq!(
-        eng.frame().reverse_exit_phase,
+        eng.frame().reverse.exit_phase,
         ReverseExitPhase::UnblurringCarPlay
     );
     now += dt as f64;
@@ -712,7 +718,7 @@ fn wave25_cold_reverse_warms_when_settled_stale_blur_gates_dpfg_and_dark_idr_zer
         now += dt as f64;
         eng.step(dt, now);
     }
-    assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+    assert_eq!(eng.frame().reverse.exit_phase, ReverseExitPhase::Idle);
     assert!(
         renderer.has_stale_reverse_blur(),
         "stale Reverse blur flag MUST stay true until 1 GLES2 Idle frame clears fbo_blur_b!"

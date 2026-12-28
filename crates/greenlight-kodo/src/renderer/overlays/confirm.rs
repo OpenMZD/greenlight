@@ -96,10 +96,10 @@ impl KodoRenderer {
     /// zero extra full-screen blended pass on Vivante GC2000). Preempted unconditionally at 0 ms
     /// by FMVSS 111 Reverse.
     pub(in crate::renderer) fn draw_confirm_overlay(&mut self, f: &KodoFrameState, day_boost: f32) {
-        let Some(kind) = f.confirm_active.or(f.confirm_visual) else {
+        let Some(kind) = f.confirm.active.or(f.confirm.visual) else {
             return;
         };
-        let aw = f.confirm_w.clamp(0.0, 1.0);
+        let aw = f.confirm.w.clamp(0.0, 1.0);
         if aw <= 0.01 {
             return;
         }
@@ -132,9 +132,9 @@ impl KodoRenderer {
         div_t: f32,
         day_boost: f32,
     ) {
-        let focus_y = f.confirm_focus_y;
-        let speed = (f.confirm_focus_vel.abs() / 900.0).min(1.0);
-        let danger_t = f.confirm_danger.clamp(0.0, 1.0);
+        let focus_y = f.confirm.focus_y;
+        let speed = (f.confirm.focus_vel.abs() / 900.0).min(1.0);
+        let danger_t = f.confirm.danger.clamp(0.0, 1.0);
 
         // 1. Full-canvas unclipped Kodo Luminous Beam (>= 30 px clear of x=412 divider)
         if light_t > 0.005 {
@@ -241,8 +241,7 @@ impl KodoRenderer {
                 self.text.push_truncated(
                     "Removes saved phones",
                     CONFIRM_B3_LEFT_MAX_W,
-                    CONFIRM_B3_LEFT_X,
-                    CONFIRM_B3_META_Y,
+                    [CONFIRM_B3_LEFT_X, CONFIRM_B3_META_Y],
                     FontWeight::Regular,
                     FONT_CAPTION,
                     TextAlign::Left,
@@ -269,8 +268,7 @@ impl KodoRenderer {
                 self.text.push_truncated(
                     sub,
                     sub_max_w,
-                    CONFIRM_B3_LEFT_X,
-                    CONFIRM_B3_META_Y,
+                    [CONFIRM_B3_LEFT_X, CONFIRM_B3_META_Y],
                     FontWeight::Regular,
                     sub_px,
                     TextAlign::Left,
@@ -285,8 +283,7 @@ impl KodoRenderer {
                 self.text.push_truncated(
                     formatted.as_str(),
                     CONFIRM_B3_LEFT_MAX_W,
-                    CONFIRM_B3_LEFT_X,
-                    CONFIRM_B3_TITLE_Y - 6.0,
+                    [CONFIRM_B3_LEFT_X, CONFIRM_B3_TITLE_Y - 6.0],
                     FontWeight::Semibold,
                     56.0,
                     TextAlign::Left,
@@ -301,8 +298,7 @@ impl KodoRenderer {
                 self.text.push_truncated(
                     self.str_buf.as_str(),
                     CONFIRM_B3_LEFT_MAX_W,
-                    CONFIRM_B3_LEFT_X,
-                    CONFIRM_B3_META_Y + 8.0,
+                    [CONFIRM_B3_LEFT_X, CONFIRM_B3_META_Y + 8.0],
                     FontWeight::Regular,
                     FONT_CAPTION,
                     TextAlign::Left,
@@ -349,11 +345,12 @@ impl KodoRenderer {
                 self.push_confirm_title(title, a);
                 self.text.push_wrapped(
                     detail,
-                    CONFIRM_B3_LEFT_MAX_W + 16.0,
-                    2,
-                    28.0,
-                    CONFIRM_B3_LEFT_X,
-                    CONFIRM_B3_META_Y,
+                    crate::msdf::TextWrap {
+                        max_w: CONFIRM_B3_LEFT_MAX_W + 16.0,
+                        max_lines: 2,
+                        line_height: 28.0,
+                    },
+                    [CONFIRM_B3_LEFT_X, CONFIRM_B3_META_Y],
                     FontWeight::Regular,
                     FONT_MICRO,
                     TextAlign::Left,
@@ -372,8 +369,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             title,
             CONFIRM_B3_LEFT_MAX_W,
-            CONFIRM_B3_LEFT_X,
-            CONFIRM_B3_TITLE_Y,
+            [CONFIRM_B3_LEFT_X, CONFIRM_B3_TITLE_Y],
             FontWeight::Medium,
             title_px,
             TextAlign::Left,
@@ -386,8 +382,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             self.str_buf.as_str(),
             CONFIRM_B3_LEFT_MAX_W,
-            CONFIRM_B3_LEFT_X,
-            CONFIRM_B3_META_Y,
+            [CONFIRM_B3_LEFT_X, CONFIRM_B3_META_Y],
             FontWeight::Regular,
             FONT_CAPTION,
             TextAlign::Left,
@@ -423,8 +418,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             spec.eyebrow,
             276.0,
-            110.0,
-            153.0,
+            [110.0, 153.0],
             FontWeight::Semibold,
             18.0,
             TextAlign::Left,
@@ -442,8 +436,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             spec.title,
             left_max_w,
-            CONFIRM_B3_LEFT_X,
-            206.0,
+            [CONFIRM_B3_LEFT_X, 206.0],
             FontWeight::Semibold,
             title_px,
             TextAlign::Left,
@@ -451,11 +444,12 @@ impl KodoRenderer {
         );
         self.text.push_wrapped(
             spec.action,
-            left_max_w,
-            2,
-            30.0,
-            CONFIRM_B3_LEFT_X,
-            250.0,
+            crate::msdf::TextWrap {
+                max_w: left_max_w,
+                max_lines: 2,
+                line_height: 30.0,
+            },
+            [CONFIRM_B3_LEFT_X, 250.0],
             FontWeight::Regular,
             FONT_MICRO,
             TextAlign::Left,
@@ -464,8 +458,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             "Saved in Maintenance › Warnings",
             left_max_w,
-            CONFIRM_B3_LEFT_X,
-            330.0,
+            [CONFIRM_B3_LEFT_X, 330.0],
             FontWeight::Regular,
             18.0,
             TextAlign::Left,
@@ -475,7 +468,7 @@ impl KodoRenderer {
 
     fn draw_confirm_actions(&mut self, f: &KodoFrameState, kind: ConfirmKind, a: f32) {
         let action_count = kind.action_count();
-        let focus_y = f.confirm_focus_y;
+        let focus_y = f.confirm.focus_y;
         let labels = confirm_action_labels(kind, f.lifecycle.live_usb_try);
 
         // Continuous Gaussian proximity morph (`25 -> 29 px`, `0.62 -> 1.0` alpha, zero X-shift)
@@ -509,8 +502,7 @@ impl KodoRenderer {
             self.text.push_truncated(
                 label,
                 CONFIRM_B3_ACTION_MAX_W,
-                CONFIRM_B3_ACTION_TEXT_X,
-                y,
+                [CONFIRM_B3_ACTION_TEXT_X, y],
                 weight,
                 sz,
                 TextAlign::Left,

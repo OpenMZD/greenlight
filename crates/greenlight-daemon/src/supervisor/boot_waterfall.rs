@@ -35,14 +35,14 @@ impl BootRevealMode {
 pub(super) fn classify_boot_reveal_mode(ef: &KodoFrameState, rev_hw: bool) -> BootRevealMode {
     if rev_hw || ef.screen == Screen::Reverse {
         BootRevealMode::Reverse
-    } else if ef.confirm_active.is_some()
+    } else if ef.confirm.active.is_some()
         || !matches!(ef.lifecycle_op_visible, LifecycleOpState::Idle)
-        || ef.pairing_active
+        || ef.pairing.session.is_active()
     {
         BootRevealMode::Modal
     } else if ef.screen == Screen::CarPlay {
         BootRevealMode::PrewakeDirectCarPlay
-    } else if ef.boot_veil_phase == greenlight_kodo::state::BootVeilPhase::Active {
+    } else if ef.boot_veil.phase == greenlight_kodo::state::BootVeilPhase::Active {
         BootRevealMode::BootVeil
     } else {
         BootRevealMode::HomeZeroPhone
@@ -66,8 +66,8 @@ pub(super) fn should_start_deferred_boot_subsystems_for_frame(
     rev_hw: bool,
     reveal_elapsed: Duration,
 ) -> bool {
-    if ef.boot_veil_phase == greenlight_kodo::state::BootVeilPhase::Active && ef.awake && !rev_hw {
-        return ef.boot_veil_elapsed_s >= greenlight_kodo::state::BOOT_VEIL_REVEAL_FADE_SECS
+    if ef.boot_veil.phase == greenlight_kodo::state::BootVeilPhase::Active && ef.awake && !rev_hw {
+        return ef.boot_veil.elapsed_s >= greenlight_kodo::state::BOOT_VEIL_REVEAL_FADE_SECS
             || reveal_elapsed >= Duration::from_millis(280);
     }
     should_start_deferred_boot_subsystems(ef.wake, ef.awake, rev_hw, reveal_elapsed)

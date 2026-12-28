@@ -179,7 +179,7 @@ impl KodoRenderer {
         let has_sharp_cp = self.has_sharp_carplay_surface();
         let modal_scrim_w = spec.transition[0].clamp(0.0, 1.0);
         let unblurring_from_rev = spec.unblurring_cp
-            && f.reverse_exit_phase == crate::state::ReverseExitPhase::UnblurringCarPlay;
+            && f.reverse.exit_phase == crate::state::ReverseExitPhase::UnblurringCarPlay;
         let fade_from_dark = if spec.unblurring_cp && !unblurring_from_rev {
             spec.unblur_fade_from_dark.clamp(0.0, 1.0)
         } else {
@@ -192,15 +192,15 @@ impl KodoRenderer {
         }
 
         let optical_cp_w = if unblurring_from_rev {
-            f.reverse_exit_progress.clamp(0.0, 1.0)
+            f.reverse.exit_progress.clamp(0.0, 1.0)
         } else if f.screen == crate::state::Screen::CarPlay
             || (f.screen == crate::state::Screen::Reverse
-                && f.camera_warming_up
+                && f.reverse.camera.is_warming_up()
                 && f.prev_screen == crate::state::Screen::CarPlay)
         {
-            f.cp_unblur.clamp(0.0, 1.0) * (1.0 - modal_scrim_w)
+            f.carplay.unblur.clamp(0.0, 1.0) * (1.0 - modal_scrim_w)
         } else {
-            f.cp_w.clamp(0.0, 1.0) * (1.0 - modal_scrim_w)
+            f.carplay.w.clamp(0.0, 1.0) * (1.0 - modal_scrim_w)
         };
 
         // Guard against full-screen backup-cam flash during `UnblurringCarPlay` mid-flight re-lock.
@@ -221,7 +221,7 @@ impl KodoRenderer {
                 && f.wake >= 0.999
                 && (f.screen == crate::state::Screen::CarPlay
                     || (f.screen == crate::state::Screen::Reverse
-                        && f.camera_warming_up
+                        && f.reverse.camera.is_warming_up()
                         && f.prev_screen == crate::state::Screen::CarPlay)));
         if self.try_draw_direct_ext_carplay(spec.target_fbo, direct_ext_eligible) {
             return;
@@ -251,15 +251,17 @@ impl KodoRenderer {
         } else {
             0.0
         };
-        let force_cp_bg = f.screen == crate::state::Screen::CarPlay && f.cp_enter_from.is_none();
+        let force_cp_bg =
+            f.screen == crate::state::Screen::CarPlay && f.carplay.enter_from.is_none();
         let effective_cp_bg_vis = if spec.unblurring_cp {
             1.0
         } else if has_sharp_cp && (self.cp_blur.valid || force_cp_bg) {
             self.effective_cp_bg_vis(f)
                 .max(if force_cp_bg { 1.0 } else { 0.0 })
         } else if self.cp_blur.retained {
-            f.cp_bg_vis
-                .max(f.cp_w)
+            f.carplay
+                .bg_vis
+                .max(f.carplay.w)
                 .max(if force_cp_bg { 1.0 } else { 0.0 })
         } else {
             0.0

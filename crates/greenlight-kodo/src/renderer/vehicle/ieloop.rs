@@ -32,7 +32,7 @@ pub(super) struct IeloopVisual {
 
 impl IeloopVisual {
     fn from_frame(f: &KodoFrameState) -> Self {
-        let tel = &f.vehicle_tel;
+        let tel = &f.vehicle.tel;
         let elec_state = tel.electrical_state();
         let is_regen = elec_state == IeloopElectricalState::Regenerating;
         let is_supply = elec_state == IeloopElectricalState::CapacitorSupply;
@@ -40,18 +40,18 @@ impl IeloopVisual {
         let is_cold = tel.is_cold_soak_snowflake();
         let is_chg12v = elec_state == IeloopElectricalState::Direct12V(Direct12vSub::Charging12V);
 
-        let cap_frac = f.vehicle_cap_s.clamp(0.0, 1.0);
+        let cap_frac = f.vehicle.cap_s.clamp(0.0, 1.0);
         let regen_i = if is_regen {
             1.0
         } else {
-            f.vehicle_regen_glow.clamp(0.0, 1.0)
+            f.vehicle.regen_glow.clamp(0.0, 1.0)
         };
         let supply_i = if is_supply {
             1.0
         } else if is_regen && cap_frac > 0.05 {
             0.65
         } else {
-            f.vehicle_supply_glow.clamp(0.0, 1.0)
+            f.vehicle.supply_glow.clamp(0.0, 1.0)
         };
         let bypass_i = if is_direct { 1.0 } else { 0.0 };
         let bypass_rgb = if is_chg12v {
@@ -127,7 +127,7 @@ impl KodoRenderer {
         v: &IeloopVisual,
         style: VehicleStyle,
     ) -> (f32, f32) {
-        let tel = &f.vehicle_tel;
+        let tel = &f.vehicle.tel;
         let vis = style.vis;
         let day_boost = style.day_boost;
 
@@ -284,7 +284,7 @@ impl KodoRenderer {
     }
 
     fn draw_ieloop_telemetry_columns(&mut self, f: &KodoFrameState, v: &IeloopVisual, text_a: f32) {
-        let tel = &f.vehicle_tel;
+        let tel = &f.vehicle.tel;
         let cap_v_opt = tel.stability.display_cap_v().or_else(|| tel.cap_volts());
         let bus_v_opt = tel.stability.display_bus_v().or_else(|| tel.bus_volts());
         let load_w_opt = tel

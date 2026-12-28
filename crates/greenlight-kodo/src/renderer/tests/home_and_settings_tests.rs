@@ -36,7 +36,7 @@ fn drive8_device_action_overlay_cancel_and_confirm_renderer_parity() {
 
     // 2. Mazda physical Down-Bump dives smoothly into Spatial Device Horizon (ZERO modals!)
     engine.handle_input(KodoInput::KeyPress(HardKey::Down), now);
-    assert!(engine.frame().device_horizon_open);
+    assert!(engine.frame().pairing.horizon.is_device_horizon_open());
     for _ in 0..45 {
         now += dt as f64;
         engine.step(dt, now);
@@ -49,7 +49,7 @@ fn drive8_device_action_overlay_cancel_and_confirm_renderer_parity() {
     // Rotate to "Pair Phone" stop -> Push blooms In-Place Pairing right on exact same Horizon!
     engine.handle_input(KodoInput::CommanderRotate(1), now);
     engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
-    assert!(engine.frame().pairing_horizon_open);
+    assert!(engine.frame().pairing.horizon.is_pairing_open());
     for _ in 0..45 {
         now += dt as f64;
         engine.step(dt, now);
@@ -61,10 +61,10 @@ fn drive8_device_action_overlay_cancel_and_confirm_renderer_parity() {
 
     // Stop Pairing -> Back to Device Horizon -> Up-Bump back to Home
     engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
-    assert!(!engine.frame().pairing_horizon_open);
-    assert!(engine.frame().device_horizon_open);
+    assert!(!engine.frame().pairing.horizon.is_pairing_open());
+    assert!(engine.frame().pairing.horizon.is_device_horizon_open());
     engine.handle_input(KodoInput::KeyPress(HardKey::Up), now);
-    assert!(!engine.frame().device_horizon_open);
+    assert!(!engine.frame().pairing.horizon.is_device_horizon_open());
 
     // 3. Settings -> Phones inline expansion (Disconnect left <-> warm-amber Forget right, 0 modals!)
     engine.handle_input(KodoInput::GoScreen(Screen::Settings), now);
@@ -110,15 +110,18 @@ fn drive8_volume_v2_macro_crescent_geometry_taper_and_zero_dashes() {
 
     let m = concept7_motion(VolHudPhase::Shown, 1.0, 1.0);
     let mut f = KodoFrameState {
-        vol_phase: VolHudPhase::Shown,
-        vol_anim_t: 1.0,
-        vol_alpha: 1.0,
-        vol_stream: AudioStream::Music,
-        vol_norm: 0.22, // realistic cruising volume (22% linear -> ~36% tapered)
-        vol_remembered_norm: 0.22,
-        vol_pearl_w: 1.0, // Daylight Pearl (100% flat, zero halo, zero quarter dashes)
-        vol_mute_s: 0.0,
-        vol_muted: false,
+        volume: crate::state::VolumeFrameState {
+            phase: VolHudPhase::Shown,
+            anim_t: 1.0,
+            alpha: 1.0,
+            stream: AudioStream::Music,
+            norm: 0.22, // realistic cruising volume (22% linear -> ~36% tapered)
+            remembered_norm: 0.22,
+            pearl_w: 1.0, // Daylight Pearl (100% flat, zero halo, zero quarter dashes)
+            mute_s: 0.0,
+            muted: false,
+            ..crate::state::VolumeFrameState::default()
+        },
         ..KodoFrameState::default()
     };
 
@@ -146,7 +149,7 @@ fn drive8_volume_v2_macro_crescent_geometry_taper_and_zero_dashes() {
     );
 
     // Night Smoked emits outer 36px halo + starlight bloom (more verts than 100% flat Pearl!)
-    f.vol_pearl_w = 0.0;
+    f.volume.pearl_w = 0.0;
     let mut night_arc = RibbonBatcher::new(16_384);
     night_arc.push_volume_crescent(&f, &m);
     assert!(
@@ -166,7 +169,7 @@ fn drive8_volume_v2_macro_crescent_geometry_taper_and_zero_dashes() {
     let _ = VOL_ARC_CX;
 
     // 56px floating icon centered around (674, 240) cleanly clear of both x<=550 and x>=728 arc
-    f.vol_pearl_w = 1.0;
+    f.volume.pearl_w = 1.0;
     let mut icon = RibbonBatcher::new(8_192);
     icon.push_volume_stream_icon(&f, &m);
     let i_verts = icon.vertices();
@@ -288,8 +291,8 @@ fn bt_pairing_emblem_hides_wireless_waves_when_expired() {
         home_eng.step(DT_60HZ, now);
     }
     home_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
-    assert!(home_eng.frame().pairing_horizon_open);
-    assert!(home_eng.frame().pairing_active);
+    assert!(home_eng.frame().pairing.horizon.is_pairing_open());
+    assert!(home_eng.frame().pairing.session.is_active());
     for _ in 0..90 {
         now += DT_60HZ as f64;
         home_eng.step(DT_60HZ, now);
@@ -301,7 +304,10 @@ fn bt_pairing_emblem_hides_wireless_waves_when_expired() {
     let home_active_no_prog = renderer.last_stats();
 
     home_eng.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
-    assert!(!home_eng.frame().pairing_active && home_eng.frame().pairing_expired);
+    assert!(
+        !home_eng.frame().pairing.session.is_active()
+            && home_eng.frame().pairing.session.is_expired()
+    );
     renderer.render_frame(&home_eng, 0);
     let home_expired = renderer.last_stats();
     assert_eq!(
@@ -311,7 +317,10 @@ fn bt_pairing_emblem_hides_wireless_waves_when_expired() {
     assert!(home_expired.ribbon_verts > 0 && home_expired.text_verts > 0);
 
     home_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
-    assert!(home_eng.frame().pairing_active && !home_eng.frame().pairing_expired);
+    assert!(
+        home_eng.frame().pairing.session.is_active()
+            && !home_eng.frame().pairing.session.is_expired()
+    );
     renderer.render_frame(&home_eng, 0);
     let home_resumed = renderer.last_stats();
     assert!(home_resumed.ribbon_verts >= home_expired.ribbon_verts + expected_four_wave_arcs_verts);
@@ -331,14 +340,20 @@ fn bt_pairing_emblem_hides_wireless_waves_when_expired() {
     }
     step_until_pairing_waves_visible(&mut standby_eng, &mut s_now);
     assert_eq!(standby_eng.frame().screen, Screen::CarPlayStandby);
-    assert_eq!(standby_eng.frame().standby_mode, StandbyMode::Pairing);
+    assert_eq!(
+        standby_eng.frame().pairing.standby_mode,
+        StandbyMode::Pairing
+    );
 
     standby_eng.set_pairing_state(true, 0.0, false, "Mazda Greenlight");
     renderer.render_frame(&standby_eng, 0);
     let standby_active_no_prog = renderer.last_stats();
 
     standby_eng.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
-    assert!(!standby_eng.frame().pairing_active && standby_eng.frame().pairing_expired);
+    assert!(
+        !standby_eng.frame().pairing.session.is_active()
+            && standby_eng.frame().pairing.session.is_expired()
+    );
     renderer.render_frame(&standby_eng, 0);
     let standby_expired = renderer.last_stats();
     assert_eq!(
@@ -372,8 +387,8 @@ fn walkup3_stop_pairing_never_flashes_discoverability_paused_while_timeout_does(
             now += dt as f64;
             eng.step(dt, now);
         }
-        assert!(eng.frame().pairing_horizon_open);
-        assert!(eng.frame().pairing_active);
+        assert!(eng.frame().pairing.horizon.is_pairing_open());
+        assert!(eng.frame().pairing.session.is_active());
         (eng, now)
     };
 
@@ -386,7 +401,7 @@ fn walkup3_stop_pairing_never_flashes_discoverability_paused_while_timeout_does(
 
     let (mut eng_expired, _) = make_settled_pairing_home();
     eng_expired.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
-    assert!(eng_expired.frame().pairing_expired);
+    assert!(eng_expired.frame().pairing.session.is_expired());
     renderer.render_frame(&eng_expired, 0);
     let expired_stats = renderer.last_stats();
     assert!(
@@ -402,9 +417,9 @@ fn walkup3_stop_pairing_never_flashes_discoverability_paused_while_timeout_does(
     // the countdown + `"Stop"` CTA relative to `active_stats`, and never jumps to `expired_stats`).
     let (mut eng_stop, mut now) = make_settled_pairing_home();
     eng_stop.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
-    assert!(!eng_stop.frame().pairing_active);
-    assert!(!eng_stop.frame().pairing_expired);
-    assert!(!eng_stop.frame().pairing_horizon_open);
+    assert!(!eng_stop.frame().pairing.session.is_active());
+    assert!(!eng_stop.frame().pairing.session.is_expired());
+    assert!(!eng_stop.frame().pairing.horizon.is_pairing_open());
 
     // Frame 0 right after Stop (pairing_morph_s is still ~0.99 -> full pairing layer visible,
     // underlying Home still faded out):
@@ -423,12 +438,12 @@ fn walkup3_stop_pairing_never_flashes_discoverability_paused_while_timeout_does(
         now += dt as f64;
         eng_stop.step(dt, now);
         assert!(
-            !eng_stop.frame().pairing_expired,
+            !eng_stop.frame().pairing.session.is_expired(),
             "Stop fade-out must never flip pairing_expired=true"
         );
         renderer.render_frame(&eng_stop, 0);
         let st = renderer.last_stats();
-        if eng_stop.frame().dive_s >= 0.75 {
+        if eng_stop.frame().pairing.dive_s >= 0.75 {
             assert_eq!(
                 st.text_verts, stop_f0.text_verts,
                 "Stop fade-out frame must never flash expired copy or layout jump (st={} vs stop_f0={})",
@@ -501,7 +516,7 @@ fn walkup3_bt_acl_shows_connecting_with_wifi_hint_and_connected_strictly_on_carp
     // 1. Raw BlueZ ACL up (`connected=true`) while `!carplay_live` (pre-CarPlay iPhone popup phase):
     //    MUST show Connecting (NOT Connected!), and render the calm Wi-Fi handoff hint!
     eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", true, false)]);
-    assert!(!eng.frame().carplay_live);
+    assert!(!eng.frame().carplay.live);
     assert!(
         !eng.is_device_carplay_connected(0),
         "raw BT ACL without carplay_live must NEVER report Connected"
@@ -543,7 +558,7 @@ fn walkup3_bt_acl_shows_connecting_with_wifi_hint_and_connected_strictly_on_carp
     );
     eng.handle_input(KodoInput::CarPlayConnected(true), now);
     eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", false, false)]);
-    assert!(eng.frame().carplay_live);
+    assert!(eng.frame().carplay.live);
     assert!(
         eng.is_device_carplay_connected(0),
         "live CarPlay must remain Connected even after iOS DISABLE_BLUETOOTH drops BT ACL"
@@ -682,7 +697,7 @@ fn wave8_home_live_state_only_subtitles_and_clean_connecting_copy() {
     assert_eq!(eng.frame().screen, Screen::Home);
     eng.handle_input(KodoInput::KeyPress(crate::state::HardKey::Down), now); // Open Device Horizon
     step_settle(&mut eng, &mut now);
-    assert!(eng.frame().device_horizon_open);
+    assert!(eng.frame().pairing.horizon.is_device_horizon_open());
     renderer.render_frame(&eng, 0);
     let dh_conn_verts = renderer.last_stats().text_verts;
     // "CarPlay"(7) + "Alex"(4) + "Jordan"(6) + "Starting CarPlay…"(16) + "Cancel"(6) + "Pair New"(7)
@@ -886,14 +901,14 @@ fn wave12_just_paired_lock_hint_renders_only_one_shot_and_suppresses_home_chevro
     renderer.render_frame(&eng, 0);
     let normal_text_verts = renderer.last_stats().text_verts;
     let normal_ribbon_verts = renderer.last_stats().ribbon_verts;
-    assert!(!eng.frame().just_paired_hint);
+    assert!(!eng.frame().pairing.just_paired_hint);
 
     // 2. Brand-new paired phone (`on_new_bt_device_paired_named`):
     //    "You can lock your iPhone now" (23 non-space glyphs = 138 verts) appears AND down-chevron
     //    is suppressed (`ribbon_verts < normal_ribbon_verts`) to guarantee zero overlap at y=384!
     eng.on_new_bt_device_paired_named(Some("iPhone SE"));
     step_settle(&mut eng, &mut now);
-    assert!(eng.frame().just_paired_hint);
+    assert!(eng.frame().pairing.just_paired_hint);
     renderer.render_frame(&eng, 0);
     let hint_text_verts = renderer.last_stats().text_verts;
     let hint_ribbon_verts = renderer.last_stats().ribbon_verts;
@@ -910,7 +925,7 @@ fn wave12_just_paired_lock_hint_renders_only_one_shot_and_suppresses_home_chevro
     // 3. Inside Device Horizon (`HardKey::Down`), hint also renders cleanly (+23 glyphs) above Cancel!
     eng.handle_input(KodoInput::KeyPress(HardKey::Down), now);
     step_settle(&mut eng, &mut now);
-    assert!(eng.frame().device_horizon_open);
+    assert!(eng.frame().pairing.horizon.is_device_horizon_open());
     renderer.render_frame(&eng, 0);
     let dev_hint_verts = renderer.last_stats().text_verts;
 
@@ -925,7 +940,7 @@ fn wave12_just_paired_lock_hint_renders_only_one_shot_and_suppresses_home_chevro
         PairedDeviceUi::new("iPhone SE", false, true),
     ]);
     step_settle(&mut eng, &mut now);
-    assert!(!eng.frame().just_paired_hint);
+    assert!(!eng.frame().pairing.just_paired_hint);
     renderer.render_frame(&eng, 0);
     let dev_plain_verts = renderer.last_stats().text_verts;
     assert_eq!(
@@ -1061,7 +1076,7 @@ fn wave14_device_horizon_long_name_zero_overlap_and_settings_offscreen_focus_cul
     eng.handle_input(KodoInput::GoScreen(Screen::Settings), now);
     now += dt as f64;
     eng.step(dt, now);
-    assert!(eng.frame().cp_w >= 0.85);
+    assert!(eng.frame().carplay.w >= 0.85);
     renderer.render_frame(&eng, 0);
     assert!(
         renderer.last_stats().mist_ran,

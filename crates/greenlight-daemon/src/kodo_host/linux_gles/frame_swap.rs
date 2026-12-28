@@ -245,26 +245,26 @@ impl KodoGlesHost {
         }
         let frame = engine.frame();
         if !self.carplay.deferred_evicts_empty()
-            && frame.cp_w <= 0.001
-            && frame.cp_unblur <= 0.001
-            && frame.cp_enter_from.is_none()
+            && frame.carplay.w <= 0.001
+            && frame.carplay.unblur <= 0.001
+            && frame.carplay.enter_from.is_none()
         {
             self.carplay.flush_deferred_evicts();
         }
 
-        let settled_home_idle = frame.wake >= 0.999 && frame.cp_w <= 0.001;
-        let settled_stealth_dark = !frame.awake && frame.wake <= 0.001 && frame.cp_w <= 0.001;
+        let settled_home_idle = frame.wake >= 0.999 && frame.carplay.w <= 0.001;
+        let settled_stealth_dark = !frame.awake && frame.wake <= 0.001 && frame.carplay.w <= 0.001;
         let settled_direct_cp = frame.screen == Screen::CarPlay
-            && frame.cp_unblur >= 0.999
+            && frame.carplay.unblur >= 0.999
             && self.carplay.has_bound_frame()
             && self.frames_swapped >= 4;
         let settled_reverse_idle = rev_hw
             && frame.screen == Screen::Reverse
             && frame.awake
             && frame.wake >= 0.999
-            && frame.reverse_exit_phase == ReverseExitPhase::Idle
-            && ((frame.camera_signal_live && frame.reverse_video_alpha >= 0.999)
-                || frame.reverse_signal_unavailable)
+            && frame.reverse.exit_phase == ReverseExitPhase::Idle
+            && ((frame.reverse.camera.is_live() && frame.reverse.video_alpha >= 0.999)
+                || frame.reverse.camera.is_unavailable())
             && self.frames_swapped >= 30
             && self.frames_swapped.is_multiple_of(2);
 

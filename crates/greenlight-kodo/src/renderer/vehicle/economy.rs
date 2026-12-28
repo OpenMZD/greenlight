@@ -25,8 +25,8 @@ pub(super) struct EconomyMetrics {
 
 impl EconomyMetrics {
     fn from_frame(f: &KodoFrameState) -> Self {
-        let tel = &f.vehicle_tel;
-        let unit = f.vehicle_fuel_unit;
+        let tel = &f.vehicle.tel;
+        let unit = f.vehicle.fuel_unit;
         let avg_opt = tel
             .cluster_avg_in_unit(unit)
             .or_else(|| tel.trip_avg_in_unit(unit));
@@ -89,7 +89,7 @@ impl KodoRenderer {
         self.draw_economy_instant_ribbon(&m, style);
         self.draw_economy_stage_header(engine, f, style);
 
-        match f.vehicle_eco_chart_view {
+        match f.vehicle.eco_chart_view {
             EconomyChartView::Skyline15Min => self.draw_economy_skyline(f, &m, style),
             EconomyChartView::RecentDrives => self.draw_economy_recent_drives(f, &m, style),
         }
@@ -101,7 +101,7 @@ impl KodoRenderer {
         m: &EconomyMetrics,
         style: VehicleStyle,
     ) {
-        let tel = &f.vehicle_tel;
+        let tel = &f.vehicle.tel;
         let vis = style.vis;
         let text_a = style.text_a;
 
@@ -137,10 +137,10 @@ impl KodoRenderer {
         // Honest Range · Trip A subtitle
         self.str_buf.clear();
         let range_opt = tel.estimated_range_km();
-        let dist_unit = if f.vehicle_imperial { "mi" } else { "km" };
+        let dist_unit = if f.vehicle.imperial { "mi" } else { "km" };
         match (range_opt, m.trip_a_opt) {
             (Some(r_km), Some(ta)) => {
-                let r_disp = if f.vehicle_imperial {
+                let r_disp = if f.vehicle.imperial {
                     (r_km / KM_PER_MILE).round() as u32
                 } else {
                     r_km.round() as u32
@@ -151,7 +151,7 @@ impl KodoRenderer {
                 );
             }
             (Some(r_km), None) => {
-                let r_disp = if f.vehicle_imperial {
+                let r_disp = if f.vehicle.imperial {
                     (r_km / KM_PER_MILE).round() as u32
                 } else {
                     r_km.round() as u32
@@ -163,7 +163,7 @@ impl KodoRenderer {
             }
             (None, None) => {
                 if let Some(km) = tel.trip_distance_km() {
-                    let d = if f.vehicle_imperial {
+                    let d = if f.vehicle.imperial {
                         km / KM_PER_MILE
                     } else {
                         km
@@ -177,8 +177,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             self.str_buf.as_str(),
             306.0,
-            58.0,
-            222.0,
+            [58.0, 222.0],
             FontWeight::Regular,
             20.0,
             TextAlign::Left,

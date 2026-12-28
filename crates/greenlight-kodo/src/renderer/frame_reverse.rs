@@ -22,14 +22,14 @@ pub(super) enum ReverseVisualMode {
 
 #[inline]
 pub(super) fn reverse_visual_mode(f: &KodoFrameState) -> ReverseVisualMode {
-    if f.camera_signal_live {
-        let alpha = f.reverse_video_alpha.clamp(0.0, 1.0);
+    if f.reverse.camera.is_live() {
+        let alpha = f.reverse.video_alpha.clamp(0.0, 1.0);
         if alpha > 0.001 {
             ReverseVisualMode::LiveVideo { alpha }
         } else {
             ReverseVisualMode::WarmingUpBlack
         }
-    } else if f.reverse_signal_unavailable || !f.camera_warming_up {
+    } else if f.reverse.camera.is_unavailable() || !f.reverse.camera.is_warming_up() {
         ReverseVisualMode::SignalUnavailable
     } else {
         ReverseVisualMode::WarmingUpBlack
@@ -49,7 +49,7 @@ impl KodoRenderer {
         if !in_reverse_screen {
             self.rev_blur.entry_captured = false;
         }
-        if f.reverse_exit_phase == ReverseExitPhase::Idle {
+        if f.reverse.exit_phase == ReverseExitPhase::Idle {
             self.rev_blur.exit_captured = false;
             if self.rev_blur.holds_reverse {
                 // Reverse exit finished: clear `fbo_blur_b` VRAM (`80x48`, `< 0.02 ms`) so zero
@@ -72,9 +72,11 @@ impl KodoRenderer {
                     return true;
                 }
                 ReverseVisualMode::WarmingUpBlack => {
-                    if f.cold_reverse_boot || f.reverse_hold_black_during_warmup {
+                    if f.reverse.cold_boot || f.reverse.camera.hold_black_during_warmup() {
                         self.clear_target_rgb(target_fbo, 0.0, 0.0, 0.0);
-                        if f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015 {
+                        if f.volume.phase != crate::state::VolHudPhase::Hidden
+                            || f.volume.alpha > 0.015
+                        {
                             self.draw_volume_layer(f, false);
                         }
                         return true;
@@ -86,7 +88,7 @@ impl KodoRenderer {
 
         // Single-phase seamless Reverse Exit: capture 1-shot Reverse snapshot once on Frame 0.
         if !in_reverse_screen
-            && f.reverse_exit_phase != ReverseExitPhase::Idle
+            && f.reverse.exit_phase != ReverseExitPhase::Idle
             && !self.rev_blur.exit_captured
         {
             self.rev_blur.exit_captured = true;
@@ -100,13 +102,13 @@ impl KodoRenderer {
         }
 
         // Reverse Exit `HoldingCarPlay`: hold calm `1.00x` Reverse snapshot until first IDR binds.
-        if !in_reverse_screen && f.reverse_exit_phase == ReverseExitPhase::HoldingCarPlay {
+        if !in_reverse_screen && f.reverse.exit_phase == ReverseExitPhase::HoldingCarPlay {
             #[cfg(test)]
             {
                 self.last_stats.probe.reverse_exit_zoom = Some(1.0);
             }
             self.draw_reverse_single_pass(target_fbo, 1.0, 1.0, 0.0);
-            if f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015 {
+            if f.volume.phase != crate::state::VolHudPhase::Hidden || f.volume.alpha > 0.015 {
                 self.draw_volume_layer(f, true);
             }
             return true;
@@ -116,7 +118,7 @@ impl KodoRenderer {
     }
 
     fn render_reverse_live_video(&mut self, f: &KodoFrameState, target_fbo: GLuint, alpha: f32) {
-        let vol_on = f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015;
+        let vol_on = f.volume.phase != crate::state::VolHudPhase::Hidden || f.volume.alpha > 0.015;
         if alpha < 0.999 {
             let frame0_ext_cp_kawase = self.capture_reverse_entry_blur_if_needed(f, target_fbo);
             let blur_mix = if frame0_ext_cp_kawase {
@@ -162,7 +164,7 @@ impl KodoRenderer {
         }
         self.rev_blur.entry_captured = true;
         let outgoing_matches_cp_blur = f.prev_screen == Screen::CarPlay
-            || (f.prev_screen == Screen::Home && f.carplay_live && f.cp_bg_vis >= 0.5);
+            || (f.prev_screen == Screen::Home && f.carplay.live && f.carplay.bg_vis >= 0.5);
         let already_has_blur = outgoing_matches_cp_blur
             && !self.cp_blur.dirty
             && (self.cp_blur.valid || self.cp_blur.retained)
@@ -180,7 +182,7 @@ impl KodoRenderer {
             frame0_ext_cp_kawase = is_ext;
             self.run_kawase_2pass(src_tex, is_ext, self.textures.carplay, 1.10, 0.0);
             self.last_stats.kawase_ran = true;
-        } else if f.boot_veil_phase == crate::state::BootVeilPhase::Active {
+        } else if f.boot_veil.phase == crate::state::BootVeilPhase::Active {
             self.clear_blur_b_to_black(target_fbo);
         } else if self.is_mist_composite_ready() {
             if !self.mist_state.valid {
@@ -228,7 +230,7 @@ impl KodoRenderer {
             rgba(RGB_TEXT_SUB, 0.90),
         );
         self.flush_text(&ORTHO_800X480, false);
-        if f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015 {
+        if f.volume.phase != crate::state::VolHudPhase::Hidden || f.volume.alpha > 0.015 {
             self.draw_volume_layer(f, false);
         }
     }
@@ -249,7 +251,7 @@ impl KodoRenderer {
             self.clear_target_rgb(target_fbo, 0.0, 0.0, 0.0);
             let day_boost = 1.0 + 0.25 * f.day_w;
             self.draw_lifecycle_op_overlay(f, day_boost);
-            if (f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015)
+            if (f.volume.phase != crate::state::VolHudPhase::Hidden || f.volume.alpha > 0.015)
                 && f.wake_text > 0.015
             {
                 self.draw_volume_layer(f, false);
@@ -262,20 +264,20 @@ impl KodoRenderer {
 
         // PASS 8d: Sculpted Mazda Crest Boot Veil (`Active` or Stage A `ExitingToCarPlay`)
         let boot_veil_obsidian_frame = matches!(
-            f.boot_veil_phase,
+            f.boot_veil.phase,
             crate::state::BootVeilPhase::Active | crate::state::BootVeilPhase::ExitingToCarPlay
-        ) && f.confirm_active.is_none()
-            && f.confirm_visual.is_none()
+        ) && f.confirm.active.is_none()
+            && f.confirm.visual.is_none()
             && (!in_reverse_screen
                 || (matches!(rev_mode, Some(ReverseVisualMode::WarmingUpBlack))
-                    && !f.cold_reverse_boot
-                    && !f.reverse_hold_black_during_warmup));
+                    && !f.reverse.cold_boot
+                    && !f.reverse.camera.hold_black_during_warmup()));
         if boot_veil_obsidian_frame {
             let rev_dissolve_to_veil = !in_reverse_screen
-                && f.boot_veil_phase == crate::state::BootVeilPhase::Active
-                && f.reverse_exit_phase == ReverseExitPhase::DissolvingToNative;
+                && f.boot_veil.phase == crate::state::BootVeilPhase::Active
+                && f.reverse.exit_phase == ReverseExitPhase::DissolvingToNative;
             let (veil_a, veil_sc) = if rev_dissolve_to_veil {
-                let rev_d = (1.0 - f.reverse_exit_progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                let rev_d = (1.0 - f.reverse.exit_progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
                 #[cfg(test)]
                 {
                     self.last_stats.probe.reverse_exit_zoom = Some(1.0);
@@ -284,13 +286,13 @@ impl KodoRenderer {
                 ((1.0 - rev_d).clamp(0.0, 1.0), 1.0)
             } else {
                 self.clear_target_rgb(target_fbo, 0.0, 0.0, 0.0);
-                (f.boot_veil_alpha, f.boot_veil_scale)
+                (f.boot_veil.alpha, f.boot_veil.scale)
             };
             self.draw_boot_veil_layer(engine, f, veil_a, veil_sc);
-            if f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015 {
+            if f.volume.phase != crate::state::VolHudPhase::Hidden || f.volume.alpha > 0.015 {
                 self.draw_volume_layer(f, false);
             }
-            if !in_reverse_screen && f.night_scrim_alpha > 0.002 && f.rev_w <= 0.001 {
+            if !in_reverse_screen && f.night_scrim_alpha > 0.002 && f.reverse.w <= 0.001 {
                 self.draw_night_scrim(f.night_scrim_alpha, true);
             }
             return true;
@@ -299,14 +301,14 @@ impl KodoRenderer {
         // Holding pure `#000000` obsidian while waiting for first live CarPlay IDR
         let waiting_dark_cp_idr = !in_reverse_screen
             && f.screen == Screen::CarPlay
-            && f.cp_enter_from_boot_veil
-            && !f.carplay_video_ready
-            && f.confirm_active.is_none()
-            && f.confirm_visual.is_none()
-            && f.reverse_exit_phase == ReverseExitPhase::Idle;
+            && f.carplay.enter_from_boot_veil
+            && !f.carplay.video_ready
+            && f.confirm.active.is_none()
+            && f.confirm.visual.is_none()
+            && f.reverse.exit_phase == ReverseExitPhase::Idle;
         if waiting_dark_cp_idr {
             self.clear_target_rgb(target_fbo, 0.0, 0.0, 0.0);
-            if f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015 {
+            if f.volume.phase != crate::state::VolHudPhase::Hidden || f.volume.alpha > 0.015 {
                 self.draw_volume_layer(f, false);
             }
             return true;

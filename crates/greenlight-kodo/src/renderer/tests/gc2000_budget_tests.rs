@@ -153,7 +153,7 @@ fn verify_carplay_reverse_roundtrip(h: &mut Gc2000TestHarness) {
         entry_kawase <= 1,
         "Reverse 200 ms entry crossfade MUST run <= 1 Kawase snapshot total, ran {entry_kawase}"
     );
-    assert!(h.engine.frame().reverse_video_alpha >= 0.999);
+    assert!(h.engine.frame().reverse.video_alpha >= 0.999);
     h.renderer.render_frame(&h.engine, 0);
     assert_gc2000_frame_budget("settled:Reverse_LiveVideo", h.renderer.last_stats());
 
@@ -162,7 +162,7 @@ fn verify_carplay_reverse_roundtrip(h: &mut Gc2000TestHarness) {
         .handle_input(KodoInput::ReverseChanged { engaged: false }, h.now);
     let mut rev_exit_cp_kawase = 0u32;
     assert_eq!(
-        h.engine.frame().reverse_exit_phase,
+        h.engine.frame().reverse.exit_phase,
         ReverseExitPhase::HoldingCarPlay
     );
     for frame_i in 0..24 {
@@ -190,7 +190,7 @@ fn verify_carplay_reverse_roundtrip(h: &mut Gc2000TestHarness) {
         rev_exit_cp_kawase, 1,
         "Reverse->CarPlay MUST run exactly 1 Kawase snapshot"
     );
-    assert_eq!(h.engine.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+    assert_eq!(h.engine.frame().reverse.exit_phase, ReverseExitPhase::Idle);
 }
 
 fn verify_carplay_home_and_settings_transitions(h: &mut Gc2000TestHarness) {
@@ -267,13 +267,13 @@ fn verify_carplay_home_and_settings_transitions(h: &mut Gc2000TestHarness) {
             assert!(st.probe.effective_cp_bg_vis <= 0.001);
             assert!(st.used_blit_2d() && !st.backdrop_composited);
         } else if frame_i >= 10
-            && h.engine.frame().cp_unblur >= crate::state::CARPLAY_ENTER_DISSOLVE_END
+            && h.engine.frame().carplay.unblur >= crate::state::CARPLAY_ENTER_DISSOLVE_END
         {
             assert!(!st.mist_ran && st.active_ui_planes == 0 && st.draw_calls <= 1);
-            if h.engine.frame().cp_unblur < 0.999 {
+            if h.engine.frame().carplay.unblur < 0.999 {
                 assert!(st.probe.unblur_fade_from_dark >= 0.99);
             }
-        } else if frame_i >= 10 && h.engine.frame().cp_unblur > 0.001 {
+        } else if frame_i >= 10 && h.engine.frame().carplay.unblur > 0.001 {
             assert!(
                 !st.mist_ran
                     && st.kawase_passes == 0
@@ -411,7 +411,7 @@ fn verify_home_carplay_reverse_and_sleep(h: &mut Gc2000TestHarness) {
     let mut rev_exit_home_kawase = 0u32;
     for frame_i in 0..24 {
         h.step_only(1);
-        let phase = h.engine.frame().reverse_exit_phase;
+        let phase = h.engine.frame().reverse.exit_phase;
         h.renderer.render_frame(&h.engine, 0);
         let st = h.renderer.last_stats();
         assert_gc2000_frame_budget("transition:Reverse_Exit_to_Home", st);
@@ -423,7 +423,7 @@ fn verify_home_carplay_reverse_and_sleep(h: &mut Gc2000TestHarness) {
         }
     }
     assert_eq!(rev_exit_home_kawase, 1);
-    assert_eq!(h.engine.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+    assert_eq!(h.engine.frame().reverse.exit_phase, ReverseExitPhase::Idle);
 
     // H. ACC-OFF horizon exhale (220 ms)
     h.engine
@@ -532,7 +532,7 @@ fn verify_volume_hud_video_and_native_budgets(h: &mut Gc2000TestHarness) {
         assert!(st.probe.blended_ribbon_px <= 125_000);
     }
     h.step_only(160);
-    assert_eq!(h.engine.frame().vol_phase, VolHudPhase::Hidden);
+    assert_eq!(h.engine.frame().volume.phase, VolHudPhase::Hidden);
 }
 
 fn verify_settings_inline_and_volume_budgets(h: &mut Gc2000TestHarness) {
@@ -580,7 +580,7 @@ fn verify_settings_inline_and_volume_budgets(h: &mut Gc2000TestHarness) {
         assert!(st.probe.blended_ribbon_px <= 155_000);
     }
     h.step_only(160);
-    assert_eq!(h.engine.frame().vol_phase, VolHudPhase::Hidden);
+    assert_eq!(h.engine.frame().volume.phase, VolHudPhase::Hidden);
 }
 
 fn verify_hotscreen_frozen_bokeh_and_daylight_volume(h: &mut Gc2000TestHarness) {
@@ -657,14 +657,14 @@ fn verify_hotscreen_frozen_bokeh_and_daylight_volume(h: &mut Gc2000TestHarness) 
         h.now,
     );
     h.step_render(5);
-    assert!(h.engine.frame().vol_pearl_w > 0.90);
+    assert!(h.engine.frame().volume.pearl_w > 0.90);
     h.engine
         .handle_input(KodoInput::GoScreen(Screen::Home), h.now);
     for _ in 0..45 {
         h.step_render(1);
         let st = h.renderer.last_stats();
         assert_gc2000_frame_budget("daylight:carplay_pearl_to_home_vol_hud", st);
-        if h.engine.frame().cp_w <= 0.5 {
+        if h.engine.frame().carplay.w <= 0.5 {
             assert!(!st.vol_veil_ran());
             assert!(!st.kawase_ran);
             assert!(st.probe.blended_ribbon_px <= 125_000);

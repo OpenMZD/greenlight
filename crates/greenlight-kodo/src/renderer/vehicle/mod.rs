@@ -187,10 +187,10 @@ impl KodoRenderer {
             }
             _ => {
                 let active_tab =
-                    if !f.vehicle_ieloop_equipped && f.vehicle_tab == VehicleTab::IEloop {
+                    if !f.vehicle.ieloop_equipped && f.vehicle.tab == VehicleTab::IEloop {
                         VehicleTab::Economy
                     } else {
-                        f.vehicle_tab
+                        f.vehicle.tab
                     };
 
                 match active_tab {

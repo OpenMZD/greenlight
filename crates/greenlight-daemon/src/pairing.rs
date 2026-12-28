@@ -248,13 +248,22 @@ mod tests {
     #[test]
     fn bt_event_ignores_empty_or_blank_adapter_name_and_preserves_default() {
         let mut engine = KodoEngine::new_live();
-        assert_eq!(engine.frame().bt_adapter_name.as_str(), "Mazda Greenlight");
+        assert_eq!(
+            engine.frame().pairing.adapter_name.as_str(),
+            "Mazda Greenlight"
+        );
 
         apply_bt_event_to_kodo(&mut engine, "", true, 120, false, &[], None, 1.0);
-        assert_eq!(engine.frame().bt_adapter_name.as_str(), "Mazda Greenlight");
+        assert_eq!(
+            engine.frame().pairing.adapter_name.as_str(),
+            "Mazda Greenlight"
+        );
 
         apply_bt_event_to_kodo(&mut engine, "   \t\n ", true, 115, false, &[], None, 2.0);
-        assert_eq!(engine.frame().bt_adapter_name.as_str(), "Mazda Greenlight");
+        assert_eq!(
+            engine.frame().pairing.adapter_name.as_str(),
+            "Mazda Greenlight"
+        );
 
         apply_bt_event_to_kodo(
             &mut engine,
@@ -266,7 +275,10 @@ mod tests {
             None,
             3.0,
         );
-        assert_eq!(engine.frame().bt_adapter_name.as_str(), "Mazda Greenlight");
+        assert_eq!(
+            engine.frame().pairing.adapter_name.as_str(),
+            "Mazda Greenlight"
+        );
 
         // Real timeout expiry must set `pairing_expired = true` without being wiped.
         apply_bt_event_to_kodo(
@@ -279,7 +291,7 @@ mod tests {
             None,
             4.0,
         );
-        assert!(!engine.frame().pairing_active);
-        assert!(engine.frame().pairing_expired);
+        assert!(!engine.frame().pairing.session.is_active());
+        assert!(engine.frame().pairing.session.is_expired());
     }
 }

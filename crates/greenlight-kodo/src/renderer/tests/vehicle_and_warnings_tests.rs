@@ -199,7 +199,7 @@ fn wave29_vehicle_app_all_tabs_zero_gl_errors_zero_vbo_grow_and_settings_badges(
     h.engine
         .handle_input(KodoInput::EnergyEconomyUpdated(eco_regen), h.now);
     h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
-    assert_eq!(h.engine.frame().vehicle_tab, VehicleTab::Economy);
+    assert_eq!(h.engine.frame().vehicle.tab, VehicleTab::Economy);
     check_vehicle_frames(&mut h, "Vehicle/Economy", 15, true);
 
     // 3. Maintenance tab + inline drill-down + ConfirmKind::MaintenanceReset
@@ -212,18 +212,18 @@ fn wave29_vehicle_app_all_tabs_zero_gl_errors_zero_vbo_grow_and_settings_badges(
         h.now,
     );
     h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
-    assert_eq!(h.engine.frame().vehicle_tab, VehicleTab::Maintenance);
+    assert_eq!(h.engine.frame().vehicle.tab, VehicleTab::Maintenance);
     h.engine
         .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
     check_vehicle_frames(&mut h, "Vehicle/Maintenance", 12, true);
     h.engine
         .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
-    assert!(h.engine.frame().vehicle_maint_editing);
+    assert!(h.engine.frame().vehicle.maint_editing);
     check_vehicle_frames(&mut h, "Vehicle/Maintenance DrillDown", 8, true);
     h.engine.handle_input(KodoInput::CommanderRotate(5), h.now);
     h.engine
         .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
-    assert!(h.engine.frame().confirm_active.is_some());
+    assert!(h.engine.frame().confirm.active.is_some());
     check_vehicle_frames(&mut h, "Vehicle/Maintenance Confirm", 12, true);
     h.engine
         .handle_input(KodoInput::KeyPress(HardKey::Back), h.now);
@@ -499,7 +499,7 @@ fn wave30_vehicle_v3_all_4_ieloop_states_skyline_recent_drives_and_drilldown_zer
 
     // Economy Skyline + Metric L/100km DFCO + Recent Drives toggle
     h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
-    assert_eq!(h.engine.frame().vehicle_tab, VehicleTab::Economy);
+    assert_eq!(h.engine.frame().vehicle.tab, VehicleTab::Economy);
     check_vehicle_frames(&mut h, "W30/Economy Skyline", 12, false);
     h.engine.handle_input(
         KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
@@ -531,7 +531,7 @@ fn wave30_vehicle_v3_all_4_ieloop_states_skyline_recent_drives_and_drilldown_zer
         h.now,
     );
     h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
-    assert_eq!(h.engine.frame().vehicle_tab, VehicleTab::Maintenance);
+    assert_eq!(h.engine.frame().vehicle.tab, VehicleTab::Maintenance);
     h.engine
         .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
     check_vehicle_frames(&mut h, "W30/Maint Summary Oil", 8, false);
@@ -775,7 +775,7 @@ fn warnings_ui_all_states_render_zero_vbo_grow_and_pass3_carplay_modal() {
         now,
     );
     assert_eq!(
-        eng.frame().confirm_active,
+        eng.frame().confirm.active,
         Some(ConfirmKind::CriticalWarning {
             id: WarningId::OilPressure
         })
@@ -784,7 +784,7 @@ fn warnings_ui_all_states_render_zero_vbo_grow_and_pass3_carplay_modal() {
 
     // 4. Hit OK -> Warnings List (3 active) -> Detail (OilPressure) -> Maintenance (3 active)
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
-    assert_eq!(eng.frame().confirm_active, None);
+    assert_eq!(eng.frame().confirm.active, None);
     check(&mut eng, &mut now, "Warnings/List3Active");
 
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
@@ -840,7 +840,7 @@ fn warnings_ui_all_states_render_zero_vbo_grow_and_pass3_carplay_modal() {
         now,
     );
     assert_eq!(
-        eng.frame().confirm_active,
+        eng.frame().confirm.active,
         Some(ConfirmKind::CriticalWarning {
             id: WarningId::OilPressure
         })

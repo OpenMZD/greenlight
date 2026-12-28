@@ -399,7 +399,7 @@ impl SupervisorCtx {
         if band != RadioBand::Fm {
             return;
         }
-        let prev_freq = (self.engine.frame().tuned_freq * 1000.0).round() as u32;
+        let prev_freq = (self.engine.frame().audio.tuned_freq * 1000.0).round() as u32;
         if prev_freq != freq_khz {
             self.engine.set_tuned_freq_silent(freq_khz);
             self.engine.clear_live_rds();
@@ -426,9 +426,9 @@ impl SupervisorCtx {
             first_boot_notice,
             interlock_block,
         );
-        if self.motion.last_speed_kph_x10 > ui.speed_kph_x10 {
-            ui.speed_kph_x10 = self.motion.last_speed_kph_x10;
-            ui.vehicle_parked = false;
+        if self.motion.last_speed_kph_x10 > ui.safety.speed_kph_x10 {
+            ui.safety.speed_kph_x10 = self.motion.last_speed_kph_x10;
+            ui.safety.parked = false;
         }
         self.engine
             .handle_input(KodoInput::SystemLifecycleUpdated(ui), elapsed_s);
@@ -466,8 +466,9 @@ impl SupervisorCtx {
         self.subsys
             .set_audio_output_ready(self.power_sync.is_power_awake());
         if wake_opt == Some(true) {
-            self.subsys
-                .maybe_recover_carplay_after_cancelled_quiesce(self.engine.frame().pairing_active);
+            self.subsys.maybe_recover_carplay_after_cancelled_quiesce(
+                self.engine.frame().pairing.session.is_active(),
+            );
         }
         if let Some(awake) = wake_opt {
             self.apply_wake_sleep_now(awake, snap, clock);

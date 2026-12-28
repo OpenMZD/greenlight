@@ -21,8 +21,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             trk.title.as_str(),
             560.0,
-            34.0,
-            118.0,
+            [34.0, 118.0],
             FontWeight::Medium,
             48.0,
             TextAlign::Left,
@@ -45,8 +44,7 @@ impl KodoRenderer {
             self.text.push_truncated(
                 self.str_buf.as_str(),
                 680.0,
-                34.0,
-                166.0,
+                [34.0, 166.0],
                 FontWeight::Regular,
                 26.0,
                 TextAlign::Left,
@@ -58,7 +56,7 @@ impl KodoRenderer {
                 ],
             );
         }
-        let play_col = if f.usb_playing {
+        let play_col = if f.audio.usb_playing {
             rgba(RGB_MINT_GLOW, plane_alpha)
         } else {
             [
@@ -69,7 +67,11 @@ impl KodoRenderer {
             ]
         };
         self.text.push_text(
-            if f.usb_playing { "Playing" } else { "Paused" },
+            if f.audio.usb_playing {
+                "Playing"
+            } else {
+                "Paused"
+            },
             EDGE_MARGIN_RIGHT_X,
             122.0,
             FontWeight::Medium,
@@ -84,7 +86,7 @@ impl KodoRenderer {
             0.906,
             day_mix(0.76, 0.90, f.day_w) * plane_alpha,
         ];
-        format_mm_ss(&mut self.str_buf, f.usb_pos_s);
+        format_mm_ss(&mut self.str_buf, f.audio.usb_pos_s);
         self.text.push_text(
             self.str_buf.as_str(),
             AUDIO_WAVE_X0,
@@ -114,7 +116,7 @@ impl KodoRenderer {
     ) {
         for (i, t_item) in tracks.iter().take(4).enumerate() {
             let cx = usb_track_center_x(i);
-            let is_cur = i == f.usb_idx;
+            let is_cur = i == f.audio.usb_idx;
             let (tw, tsz, tc) = if is_cur {
                 (
                     FontWeight::Medium,
@@ -136,8 +138,7 @@ impl KodoRenderer {
             self.text.push_truncated(
                 t_item.title.as_str(),
                 174.0,
-                cx,
-                386.0,
+                [cx, 386.0],
                 tw,
                 tsz,
                 TextAlign::Center,
@@ -162,8 +163,7 @@ impl KodoRenderer {
                 self.text.push_truncated(
                     t_item.artist.as_str(),
                     174.0,
-                    cx,
-                    420.0,
+                    [cx, 420.0],
                     FontWeight::Regular,
                     FONT_MICRO,
                     TextAlign::Center,
@@ -174,7 +174,7 @@ impl KodoRenderer {
     }
 
     pub(super) fn draw_usb_empty_state(&mut self, f: &KodoFrameState, plane_alpha: f32) {
-        let (headline, hint) = match f.usb_drive_state {
+        let (headline, hint) = match f.audio.usb_drive_state {
             UsbDriveState::Unplugged => (
                 "No USB Drive Connected",
                 "Insert USB drive with FLAC, MP3, or WAV",

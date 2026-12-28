@@ -503,8 +503,8 @@ fn wave16b_demand_carplay_eligibility_exits_on_every_overlay_transition_reverse_
     }
     let base = eng.frame().clone();
     assert_eq!(base.screen, Screen::CarPlay);
-    assert!(base.cp_unblur >= 0.999);
-    assert!(base.cp_w >= 0.999);
+    assert!(base.carplay.unblur >= 0.999);
+    assert!(base.carplay.w >= 0.999);
 
     let host_ok = DemandHostReadiness {
         host_ready: true,
@@ -585,17 +585,17 @@ fn wave16b_demand_carplay_eligibility_exits_on_every_overlay_transition_reverse_
     for f in [
         {
             let mut x = base.clone();
-            x.cp_unblur = 0.75;
+            x.carplay.unblur = 0.75;
             x
         },
         {
             let mut x = base.clone();
-            x.cp_w = 0.80;
+            x.carplay.w = 0.80;
             x
         },
         {
             let mut x = base.clone();
-            x.cp_enter_from = Some(Screen::Settings);
+            x.carplay.enter_from = Some(Screen::Settings);
             x
         },
         {
@@ -610,27 +610,27 @@ fn wave16b_demand_carplay_eligibility_exits_on_every_overlay_transition_reverse_
         },
         {
             let mut x = base.clone();
-            x.reverse_exit_phase = ReverseExitPhase::UnblurringCarPlay;
+            x.reverse.exit_phase = ReverseExitPhase::UnblurringCarPlay;
             x
         },
         {
             let mut x = base.clone();
-            x.rev_w = 0.05;
+            x.reverse.w = 0.05;
             x
         },
         {
             let mut x = base.clone();
-            x.vol_phase = VolHudPhase::Shown;
+            x.volume.phase = VolHudPhase::Shown;
             x
         },
         {
             let mut x = base.clone();
-            x.vol_alpha = 0.1;
+            x.volume.alpha = 0.1;
             x
         },
         {
             let mut x = base.clone();
-            x.confirm_w = 0.2;
+            x.confirm.w = 0.2;
             x
         },
         {
@@ -811,8 +811,11 @@ fn wave19c_direct_overlay_eligibility_gates_scrim_overlays_reverse_and_host_read
         screen: Screen::CarPlay,
         awake: true,
         wake: 1.0,
-        cp_w: 1.0,
-        cp_unblur: 1.0,
+        carplay: greenlight_kodo::state::CarPlayFrameState {
+            w: 1.0,
+            unblur: 1.0,
+            ..Default::default()
+        },
         night_scrim_alpha: 0.0,
         ..Default::default()
     };
@@ -827,7 +830,7 @@ fn wave19c_direct_overlay_eligibility_gates_scrim_overlays_reverse_and_host_read
     assert!(!is_direct_overlay_carplay_eligible(demand_ok, true, &ef));
 
     ef.night_scrim_alpha = 0.0;
-    ef.vol_phase = VolHudPhase::Shown;
+    ef.volume.phase = VolHudPhase::Shown;
     let demand_vol = settled_demand_eligible(&ef);
     assert!(!demand_vol);
     assert!(!is_direct_overlay_carplay_eligible(demand_vol, true, &ef));

@@ -203,7 +203,7 @@ impl HalBridge {
         let warn_sig = (
             engine.frame().warnings.active_mask,
             matches!(
-                engine.frame().confirm_active,
+                engine.frame().confirm.active,
                 Some(ConfirmKind::CriticalWarning { .. })
             ),
         );

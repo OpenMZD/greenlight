@@ -25,7 +25,8 @@ impl KodoRenderer {
         } else {
             f.wake_text.clamp(0.0, 1.0)
         };
-        let m = concept7_motion(f.vol_phase, f.vol_anim_t, f.vol_alpha).scale_alpha(wake_mul);
+        let m =
+            concept7_motion(f.volume.phase, f.volume.anim_t, f.volume.alpha).scale_alpha(wake_mul);
         if !m.any_visible() {
             return;
         }
@@ -36,7 +37,7 @@ impl KodoRenderer {
         //    replaced by a zero-texture obsidian cushion batched into the ribbon draw call.
         let use_frosted_veil = use_video_blur;
         let pearl_w = if use_video_blur {
-            f.vol_pearl_w.clamp(0.0, 1.0)
+            f.volume.pearl_w.clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -55,9 +56,9 @@ impl KodoRenderer {
             } else {
                 self.textures.carplay
             };
-            let live_vis = 1.0 - f.vol_mute_s.clamp(0.0, 1.0);
-            let vis_norm = perceptual_volume_taper(f.vol_norm);
-            let surge = f.vol_energy.clamp(0.0, 1.0);
+            let live_vis = 1.0 - f.volume.mute_s.clamp(0.0, 1.0);
+            let vis_norm = perceptual_volume_taper(f.volume.norm);
+            let surge = f.volume.energy.clamp(0.0, 1.0);
             let tip_alpha = if live_vis > 0.02 && vis_norm > 0.02 {
                 (0.050 + 0.035 * surge) * live_vis * (1.0 - pearl_w) * m.veil_a
             } else {
@@ -68,7 +69,7 @@ impl KodoRenderer {
             let (sa, ca) = a_cur.sin_cos();
             let tip_x = VOL_ARC_CX + m.arc_x + ca * VOL_ARC_RADIUS;
             let tip_y = VOL_ARC_CY + sa * VOL_ARC_RADIUS;
-            let accent = concept7_night_accent(f.vol_stream);
+            let accent = concept7_night_accent(f.volume.stream);
             let gl = &self.gl;
             unsafe {
                 (gl.enable)(GL_SCISSOR_TEST);

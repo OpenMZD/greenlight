@@ -41,7 +41,7 @@ impl KodoRenderer {
             let smooth_f = focus_f * focus_f * (3.0 - 2.0 * focus_f);
             let label = if i == HOME_STOP_CARPLAY {
                 "CarPlay"
-            } else if i == HOME_STOP_FM && f.audio_source == AudioSource::Usb {
+            } else if i == HOME_STOP_FM && f.audio.source == AudioSource::Usb {
                 "USB Audio"
             } else if i < items.len() {
                 items[i].name
@@ -66,7 +66,7 @@ impl KodoRenderer {
                     rgba(RGB_WHITE, a),
                 );
                 // Upward chevron right above "CarPlay" breadcrumb when in Spatial Device Horizon
-                if ch.dive > 0.45 && !f.pairing_horizon_open {
+                if ch.dive > 0.45 && !f.pairing.horizon.is_pairing_open() {
                     let up_a = smoothstep(0.45, 1.0, ch.dive) * 0.66 * ch.text_alpha;
                     self.ribbons.push_small_chevron_v(
                         (SCREEN_CENTER_X, HORIZON_BREADCRUMB_CHEVRON_Y),
@@ -95,7 +95,8 @@ impl KodoRenderer {
             let stop_fade = 1.0 - smoothstep(1.04, 1.36, abs_d);
             let bezel_fade = smoothstep(56.0, 136.0, x) * smoothstep(744.0, 664.0, x);
             // Yield right-flanking Home stops cleanly behind Volume HUD's 56px icon & 20px crescent
-            let vol_yield = 1.0 - smoothstep(515.0, 620.0, x) * f.vol_alpha.clamp(0.0, 1.0) * 0.96;
+            let vol_yield =
+                1.0 - smoothstep(515.0, 620.0, x) * f.volume.alpha.clamp(0.0, 1.0) * 0.96;
             let edge_fade = stop_fade * bezel_fade * vol_yield;
             let op = ((inactive_floor + smooth_f * (1.0 - inactive_floor)) * edge_fade).max(0.0)
                 * item_a;
@@ -106,14 +107,12 @@ impl KodoRenderer {
             };
             self.text.push_text_scaled(
                 label,
-                x,
-                y,
+                [x, y],
                 weight,
                 font_size,
                 TextAlign::Center,
                 [1.0, 1.0, 1.0, op],
-                sx,
-                sy,
+                [sx, sy],
             );
         }
     }
@@ -155,12 +154,12 @@ impl KodoRenderer {
         sub_lift: f32,
     ) {
         let devices = engine.paired_devices();
-        if f.carplay_status == CarPlayLinkStatus::Fault {
+        if f.carplay.status == CarPlayLinkStatus::Fault {
             let main_str = "CarPlay Unavailable";
-            let cause = if f.carplay_fault_reason.is_empty() {
+            let cause = if f.carplay.fault_reason.is_empty() {
                 "Wi-Fi / MFi Fault"
             } else {
-                f.carplay_fault_reason.as_str()
+                f.carplay.fault_reason.as_str()
             };
             let main_w = self
                 .text
@@ -184,8 +183,7 @@ impl KodoRenderer {
             self.text.push_truncated(
                 cause,
                 700.0,
-                SCREEN_CENTER_X,
-                356.0 + sub_lift,
+                [SCREEN_CENTER_X, 356.0 + sub_lift],
                 FontWeight::Regular,
                 FONT_MICRO,
                 TextAlign::Center,
@@ -208,17 +206,16 @@ impl KodoRenderer {
             self.text.push_truncated(
                 p_dev.name.as_str(),
                 700.0,
-                SCREEN_CENTER_X,
-                320.0 + sub_lift,
+                [SCREEN_CENTER_X, 320.0 + sub_lift],
                 FontWeight::Medium,
                 FONT_ROW_TITLE,
                 TextAlign::Center,
                 rgba(RGB_WHITE, 0.94 * home_sub_a),
             );
-            let is_cp_connected = engine.is_device_carplay_connected(p_idx) || f.carplay_live;
+            let is_cp_connected = engine.is_device_carplay_connected(p_idx) || f.carplay.live;
             let is_cp_connecting = !is_cp_connected
                 && (engine.is_device_carplay_connecting(p_idx)
-                    || f.carplay_status == CarPlayLinkStatus::Connecting);
+                    || f.carplay.status == CarPlayLinkStatus::Connecting);
             let (st_txt, st_w, st_col) = if is_cp_connected {
                 (
                     "Connected",
@@ -252,7 +249,7 @@ impl KodoRenderer {
                 TextAlign::Center,
                 st_col,
             );
-            let show_lock_hint = is_cp_connecting && f.just_paired_hint;
+            let show_lock_hint = is_cp_connecting && f.pairing.just_paired_hint;
             if show_lock_hint {
                 self.text.push_text(
                     "You can lock your iPhone now",
@@ -263,7 +260,7 @@ impl KodoRenderer {
                     TextAlign::Center,
                     rgba(RGB_TEXT_HINT, 0.86 * home_sub_a),
                 );
-            } else if f.can_down_bump_devices {
+            } else if f.pairing.can_down_bump_devices {
                 let bob = (f.time_s * 2.2).sin() * 1.4;
                 self.ribbons.push_small_chevron_v(
                     (SCREEN_CENTER_X, HOME_DOWN_CHEVRON_Y + bob + sub_lift),
@@ -285,9 +282,9 @@ impl KodoRenderer {
     ) {
         let mut main_str = StackStr::<96>::new();
         let mut sub_str = StackStr::<96>::new();
-        if f.audio_source == AudioSource::Usb {
+        if f.audio.source == AudioSource::Usb {
             let tracks = engine.usb_tracks();
-            if let Some(trk) = tracks.get(f.usb_idx) {
+            if let Some(trk) = tracks.get(f.audio.usb_idx) {
                 if trk.artist.is_empty() {
                     let _ = write!(main_str, "{}", trk.title.as_str());
                 } else {
@@ -301,12 +298,16 @@ impl KodoRenderer {
                     } else {
                         trk.fmt.as_str()
                     },
-                    if f.usb_playing { "Playing" } else { "Paused" }
+                    if f.audio.usb_playing {
+                        "Playing"
+                    } else {
+                        "Paused"
+                    }
                 );
             }
         } else {
             let live_rds = engine.live_rds().filter(|r| {
-                ((r.freq_khz as f32 / 1000.0) - f.tuned_freq).abs() < 0.06
+                ((r.freq_khz as f32 / 1000.0) - f.audio.tuned_freq).abs() < 0.06
                     && (!r.ps.as_str().is_empty() || !r.rt.as_str().is_empty())
             });
             if let Some(rds) = live_rds {
@@ -315,7 +316,7 @@ impl KodoRenderer {
                 } else {
                     rds.ps.as_str()
                 };
-                let _ = write!(main_str, "{:.1} · {ps}", f.tuned_freq);
+                let _ = write!(main_str, "{:.1} · {ps}", f.audio.tuned_freq);
                 if !rds.rt.as_str().is_empty() {
                     let rt_short = rds
                         .rt
@@ -329,15 +330,14 @@ impl KodoRenderer {
                     let _ = write!(sub_str, "{}", rds.pty.as_str());
                 }
             } else {
-                let _ = write!(main_str, "{:.1} MHz", f.tuned_freq);
+                let _ = write!(main_str, "{:.1} MHz", f.audio.tuned_freq);
             }
         }
         if !main_str.as_str().is_empty() {
             self.text.push_truncated(
                 main_str.as_str(),
                 700.0,
-                400.0,
-                326.0 + sub_lift,
+                [400.0, 326.0 + sub_lift],
                 FontWeight::Medium,
                 28.0,
                 TextAlign::Center,
@@ -348,8 +348,7 @@ impl KodoRenderer {
             self.text.push_truncated(
                 sub_str.as_str(),
                 700.0,
-                400.0,
-                362.0 + sub_lift,
+                [400.0, 362.0 + sub_lift],
                 FontWeight::Regular,
                 22.0,
                 TextAlign::Center,
@@ -378,8 +377,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             main_str.as_str(),
             700.0,
-            400.0,
-            326.0 + sub_lift,
+            [400.0, 326.0 + sub_lift],
             FontWeight::Medium,
             28.0,
             TextAlign::Center,
@@ -388,8 +386,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             sub_str.as_str(),
             700.0,
-            400.0,
-            362.0 + sub_lift,
+            [400.0, 362.0 + sub_lift],
             FontWeight::Regular,
             22.0,
             TextAlign::Center,
@@ -404,16 +401,17 @@ impl KodoRenderer {
 
     fn draw_home_vehicle_status(&mut self, f: &KodoFrameState, home_sub_a: f32, sub_lift: f32) {
         let mut main_str = StackStr::<96>::new();
-        let avg = f.vehicle_tel.cluster_avg_in_unit(f.vehicle_fuel_unit);
-        let cap_pct = if f.vehicle_ieloop_equipped {
-            f.vehicle_tel
+        let avg = f.vehicle.tel.cluster_avg_in_unit(f.vehicle.fuel_unit);
+        let cap_pct = if f.vehicle.ieloop_equipped {
+            f.vehicle
+                .tel
                 .stability
                 .display_cap_pct()
-                .or_else(|| f.vehicle_tel.cap_soc_pct())
+                .or_else(|| f.vehicle.tel.cap_soc_pct())
         } else {
             None
         };
-        let unit = f.vehicle_fuel_unit.label();
+        let unit = f.vehicle.fuel_unit.label();
         match (avg, cap_pct) {
             (Some(a), Some(c)) => {
                 let _ = write!(main_str, "{a:.1} {unit}  ·  i-ELOOP {c}%");
@@ -432,8 +430,7 @@ impl KodoRenderer {
             self.text.push_truncated(
                 main_str.as_str(),
                 700.0,
-                SCREEN_CENTER_X,
-                326.0 + sub_lift,
+                [SCREEN_CENTER_X, 326.0 + sub_lift],
                 FontWeight::Medium,
                 26.0,
                 TextAlign::Center,

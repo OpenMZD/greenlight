@@ -374,8 +374,7 @@ impl KodoRenderer {
                     self.text.push_truncated(
                         text,
                         230.0,
-                        lx + ox,
-                        ly + oy,
+                        [lx + ox, ly + oy],
                         FontWeight::Regular,
                         20.0,
                         TextAlign::Center,
@@ -385,8 +384,7 @@ impl KodoRenderer {
                 self.text.push_truncated(
                     text,
                     230.0,
-                    lx,
-                    ly,
+                    [lx, ly],
                     FontWeight::Regular,
                     20.0,
                     TextAlign::Center,

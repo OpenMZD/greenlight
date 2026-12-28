@@ -129,9 +129,9 @@ impl VideoPresentationPipeline {
                         let day_w = if last_night { 0.0 } else { 1.0 };
                         let ef = ext.engine.frame();
                         let defer_egl_destroy = ef.screen == Screen::CarPlay
-                            || ef.cp_w > 0.001
-                            || ef.cp_unblur > 0.001
-                            || ef.cp_enter_from.is_some();
+                            || ef.carplay.w > 0.001
+                            || ef.carplay.unblur > 0.001
+                            || ef.carplay.enter_from.is_some();
                         let _ = host.clear_dmabufs_preserving_blur(
                             self.video_ipc.as_ref(),
                             day_w,

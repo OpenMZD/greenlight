@@ -30,11 +30,11 @@ impl KodoRenderer {
             let ny = RibbonBatcher::silk_wave_y(
                 actual_x,
                 HINGE_HOME_Y,
-                f.fm_needle_x,
+                f.audio.fm_needle_x,
                 live_amp,
                 f.time_s,
             );
-            let boost = (-(f.fm_needle_x - actual_x).abs() * 0.12).exp();
+            let boost = (-(f.audio.fm_needle_x - actual_x).abs() * 0.12).exp();
             let a_base = fm_only * fm_vis * day_boost * 0.92;
             self.ribbons.push_radial_glow(
                 actual_x,
@@ -58,10 +58,10 @@ impl KodoRenderer {
         }
 
         // Active preset floor focus beam + soft glow
-        let p_vis = (1.0 - f.fm_fine_w) * fm_only * fm_vis;
+        let p_vis = (1.0 - f.audio.fm_fine_w) * fm_only * fm_vis;
         if p_vis > 0.01 {
             self.ribbons.push_gaussian_aura(
-                f.fm_preset_x,
+                f.audio.fm_preset_x,
                 398.0,
                 68.0,
                 40.0,
@@ -73,7 +73,7 @@ impl KodoRenderer {
                 ],
             );
             self.ribbons.push_tapered_h_beam(BeamSpec {
-                center: (f.fm_preset_x, 438.0),
+                center: (f.audio.fm_preset_x, 438.0),
                 span_radius: 54.0,
                 taper_power: 1.5,
                 half_w: 4.4,
@@ -92,7 +92,7 @@ impl KodoRenderer {
         plane_alpha: f32,
     ) {
         self.str_buf.clear();
-        let _ = write!(self.str_buf, "{:.1}", f.tuned_freq);
+        let _ = write!(self.str_buf, "{:.1}", f.audio.tuned_freq);
         let freq_w = self
             .text
             .measure_width(self.str_buf.as_str(), FontWeight::Medium, 76.0);
@@ -116,7 +116,7 @@ impl KodoRenderer {
         );
 
         let live_rds = engine.live_rds().filter(|r| {
-            ((r.freq_khz as f32 / 1000.0) - f.tuned_freq).abs() < 0.06
+            ((r.freq_khz as f32 / 1000.0) - f.audio.tuned_freq).abs() < 0.06
                 && (!r.ps.as_str().is_empty()
                     || !r.pty.as_str().is_empty()
                     || !r.rt.as_str().is_empty())
@@ -172,11 +172,12 @@ impl KodoRenderer {
         if !rt.is_empty() {
             self.text.push_wrapped(
                 rt,
-                440.0,
-                2,
-                31.0,
-                EDGE_MARGIN_RIGHT_X,
-                152.0,
+                crate::msdf::TextWrap {
+                    max_w: 440.0,
+                    max_lines: 2,
+                    line_height: 31.0,
+                },
+                [EDGE_MARGIN_RIGHT_X, 152.0],
                 FontWeight::Regular,
                 FONT_BODY_LG,
                 TextAlign::Right,
@@ -195,7 +196,7 @@ impl KodoRenderer {
         // Frequency scale numerals (88, 92, 96, 100, 104, 108)
         for freq_tick in [88u32, 92, 96, 100, 104, 108] {
             let x = freq_to_x(freq_tick as f32);
-            let near = (x - f.fm_needle_x).abs() < 44.0;
+            let near = (x - f.audio.fm_needle_x).abs() < 44.0;
             let col = if near {
                 rgba(RGB_WHITE, plane_alpha)
             } else {
@@ -218,7 +219,7 @@ impl KodoRenderer {
             let fine_col = rgba(RGB_MINT_BRIGHT, plane_alpha);
             self.text.push_text(
                 "‹",
-                f.fm_needle_x - 30.0,
+                f.audio.fm_needle_x - 30.0,
                 HINGE_HOME_Y,
                 FontWeight::Regular,
                 FONT_ACTION,
@@ -227,7 +228,7 @@ impl KodoRenderer {
             );
             self.text.push_text(
                 "›",
-                f.fm_needle_x + 30.0,
+                f.audio.fm_needle_x + 30.0,
                 HINGE_HOME_Y,
                 FontWeight::Regular,
                 FONT_ACTION,
@@ -244,7 +245,7 @@ impl KodoRenderer {
         };
         for (i, p) in engine.fm_presets().iter().enumerate() {
             let cx = preset_center_x(i);
-            let is_foc = !is_fine && i == f.preset_idx;
+            let is_foc = !is_fine && i == f.audio.preset_idx;
             let a = plane_alpha * preset_dim;
             self.str_buf.clear();
             let _ = write!(self.str_buf, "{:.1}", p.freq);

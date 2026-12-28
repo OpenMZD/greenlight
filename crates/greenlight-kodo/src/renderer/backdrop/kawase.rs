@@ -27,10 +27,10 @@ impl KodoRenderer {
         let Some(mist) = self.ensure_mist() else {
             return;
         };
-        let veil_home_reveal = if f.boot_veil_phase == crate::state::BootVeilPhase::ExitingToHome
-            && f.boot_veil_alpha > 0.002
+        let veil_home_reveal = if f.boot_veil.phase == crate::state::BootVeilPhase::ExitingToHome
+            && f.boot_veil.alpha > 0.002
         {
-            (1.0 - f.boot_veil_alpha).clamp(0.0, 1.0)
+            (1.0 - f.boot_veil.alpha).clamp(0.0, 1.0)
         } else {
             1.0
         };

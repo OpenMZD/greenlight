@@ -111,9 +111,9 @@ impl InputHarness {
 }
 
 fn compute_modal_aware_live(eng: &KodoEngine) -> bool {
-    let modal = eng.frame().confirm_active.is_some()
+    let modal = eng.frame().confirm.active.is_some()
         || !matches!(eng.frame().lifecycle_op_visible, LifecycleOpState::Idle);
-    !modal && eng.frame().screen == Screen::CarPlay && eng.frame().carplay_live
+    !modal && eng.frame().screen == Screen::CarPlay && eng.frame().carplay.live
 }
 
 fn drain_hid_dgrams(rx: &UnixDatagram) -> Vec<String> {
@@ -367,7 +367,7 @@ fn critical_warning_modal_over_live_carplay_intercepts_input_ok_and_details_clea
     h.engine
         .handle_input(KodoInput::VehicleWarningsUpdated(oil_ev), 1.1);
     assert_eq!(
-        h.engine.frame().confirm_active,
+        h.engine.frame().confirm.active,
         Some(ConfirmKind::CriticalWarning {
             id: WarningId::OilPressure
         })
@@ -381,7 +381,7 @@ fn critical_warning_modal_over_live_carplay_intercepts_input_ok_and_details_clea
         1_200,
         1.2,
     );
-    assert_eq!(h.engine.frame().confirm_active, None);
+    assert_eq!(h.engine.frame().confirm.active, None);
     assert_eq!(h.engine.frame().screen, Screen::CarPlay);
     assert!(h.in_live_carplay);
 
@@ -397,14 +397,14 @@ fn critical_warning_modal_over_live_carplay_intercepts_input_ok_and_details_clea
         1_500,
         1.5,
     );
-    assert_eq!(h.engine.frame().confirm_focus_idx, 1);
+    assert_eq!(h.engine.frame().confirm.focus_idx, 1);
 
     h.dispatch_event(
         MzdInputEvent::button(1_600, MzdCarKey::CommanderPush, true, 3),
         1_600,
         1.6,
     );
-    assert_eq!(h.engine.frame().confirm_active, None);
+    assert_eq!(h.engine.frame().confirm.active, None);
     assert_eq!(h.engine.frame().screen, Screen::Vehicle);
     assert_eq!(
         h.engine.nav_route(),
@@ -464,7 +464,7 @@ fn critical_warning_modal_intercepts_favorites_and_cancels_inflight_home_hold() 
             1.2,
         );
         assert_eq!(
-            h.engine.frame().confirm_active,
+            h.engine.frame().confirm.active,
             Some(ConfirmKind::CriticalWarning {
                 id: WarningId::BrakeFluidLow
             })
@@ -477,7 +477,7 @@ fn critical_warning_modal_intercepts_favorites_and_cancels_inflight_home_hold() 
             1_400,
             1.4,
         );
-        assert_eq!(h.engine.frame().confirm_active, None);
+        assert_eq!(h.engine.frame().confirm.active, None);
         assert_eq!(h.engine.frame().screen, Screen::CarPlay);
         assert_eq!(h.subsys.modes.screen_owner(), Entity::Controller);
         assert!(h.in_live_carplay);
@@ -494,7 +494,7 @@ fn critical_warning_modal_intercepts_favorites_and_cancels_inflight_home_hold() 
     h.engine
         .handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.6);
     assert_eq!(
-        h.engine.frame().confirm_active,
+        h.engine.frame().confirm.active,
         Some(ConfirmKind::CriticalWarning {
             id: WarningId::OilPressure
         })
@@ -505,7 +505,7 @@ fn critical_warning_modal_intercepts_favorites_and_cancels_inflight_home_hold() 
     h.subsys.tick(2_300, &mut h.engine, 2.3);
     assert_eq!(h.engine.frame().screen, Screen::CarPlay);
     assert_eq!(
-        h.engine.frame().confirm_active,
+        h.engine.frame().confirm.active,
         Some(ConfirmKind::CriticalWarning {
             id: WarningId::OilPressure
         })
@@ -517,7 +517,7 @@ fn critical_warning_modal_intercepts_favorites_and_cancels_inflight_home_hold() 
     assert_eq!(h.engine.frame().screen, Screen::CarPlay);
     assert_eq!(h.subsys.modes.screen_owner(), Entity::Controller);
     assert_eq!(
-        h.engine.frame().confirm_active,
+        h.engine.frame().confirm.active,
         Some(ConfirmKind::CriticalWarning {
             id: WarningId::OilPressure
         })
@@ -564,7 +564,7 @@ fn carplay_active_finger_drag_never_fabricates_touch_down_on_critical_warning_mo
     h.sync_hid(live);
     assert!(!h.in_live_carplay);
     assert_eq!(
-        h.engine.frame().confirm_active,
+        h.engine.frame().confirm.active,
         Some(ConfirmKind::CriticalWarning {
             id: WarningId::OilPressure
         })
@@ -583,7 +583,7 @@ fn carplay_active_finger_drag_never_fabricates_touch_down_on_critical_warning_mo
     }
     assert!(!h.input.native_touch_down());
     assert_eq!(
-        h.engine.frame().confirm_active,
+        h.engine.frame().confirm.active,
         Some(ConfirmKind::CriticalWarning {
             id: WarningId::OilPressure
         })
@@ -601,7 +601,7 @@ fn carplay_active_finger_drag_never_fabricates_touch_down_on_critical_warning_mo
     }
     assert!(!h.input.native_touch_down());
     assert_eq!(
-        h.engine.frame().confirm_active,
+        h.engine.frame().confirm.active,
         Some(ConfirmKind::CriticalWarning {
             id: WarningId::OilPressure
         })
@@ -617,7 +617,7 @@ fn carplay_active_finger_drag_never_fabricates_touch_down_on_critical_warning_mo
             f64::from(ts_ms) * 1e-3,
         );
     }
-    assert_eq!(h.engine.frame().confirm_active, None);
+    assert_eq!(h.engine.frame().confirm.active, None);
     assert_eq!(h.engine.frame().screen, Screen::CarPlay);
     assert!(h.in_live_carplay);
     drop(h);

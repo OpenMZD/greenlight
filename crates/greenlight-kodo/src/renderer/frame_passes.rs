@@ -26,7 +26,7 @@ impl KodoRenderer {
             }
             [0.0, 1.0, 0.0, 0.0]
         } else if plan.direct_cp_unblur() {
-            if f.cp_enter_from_boot_veil {
+            if f.carplay.enter_from_boot_veil {
                 [0.0, 1.12, 1.0, 0.0]
             } else if self.cp_blur.valid && !self.rev_blur.holds_reverse {
                 [0.0, 1.18, 0.48, 0.0]
@@ -34,7 +34,7 @@ impl KodoRenderer {
                 [0.0, 1.04, 1.0, 0.0]
             }
         } else if plan.reverse_dissolve_native() {
-            let d = (1.0 - f.reverse_exit_progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let d = (1.0 - f.reverse.exit_progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
             #[cfg(test)]
             {
                 self.last_stats.probe.reverse_exit_zoom = Some(1.0);
@@ -49,8 +49,8 @@ impl KodoRenderer {
         };
         let unblurring_cp = plan.reverse_unblur_cp() || plan.direct_cp_unblur();
 
-        let unblur_fade_from_dark = if plan.direct_cp_unblur() && f.cp_enter_from.is_some() {
-            (1.0 - f.cp_enter_start_bg_vis).clamp(0.0, 1.0)
+        let unblur_fade_from_dark = if plan.direct_cp_unblur() && f.carplay.enter_from.is_some() {
+            (1.0 - f.carplay.enter_start_bg_vis).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -113,15 +113,15 @@ impl KodoRenderer {
 
         let confirm_att = (1.0 - plan.modal_w).clamp(0.0, 1.0);
         let native_reveal = if plan.reverse_dissolve_native() {
-            f.reverse_exit_progress.clamp(0.0, 1.0)
+            f.reverse.exit_progress.clamp(0.0, 1.0)
         } else {
             1.0
         };
         let entering_cp_dissolve = plan.entering_cp_dissolve();
         let cp_att = if entering_cp_dissolve {
-            f.cp_enter_plane_alpha.clamp(0.0, 1.0)
+            f.carplay.enter_plane_alpha.clamp(0.0, 1.0)
         } else {
-            (1.0 - f.cp_w) * (1.0 - f.cp_unblur.clamp(0.0, 1.0))
+            (1.0 - f.carplay.w) * (1.0 - f.carplay.unblur.clamp(0.0, 1.0))
         };
         let plane_gate = if self.last_stats.sampled_ext_carplay_composite() && !entering_cp_dissolve
         {
@@ -135,13 +135,13 @@ impl KodoRenderer {
             f.wake_text
                 * confirm_att
                 * native_reveal
-                * f.cp_enter_plane_alpha.clamp(0.0, 1.0)
+                * f.carplay.enter_plane_alpha.clamp(0.0, 1.0)
                 * plan.veil_home_reveal
         } else {
             f.wake_text
                 * confirm_att
                 * native_reveal
-                * (1.0 - f.cp_unblur.clamp(0.0, 1.0))
+                * (1.0 - f.carplay.unblur.clamp(0.0, 1.0))
                 * plan.veil_home_reveal
         };
         let day_boost = 1.0 + 0.25 * f.day_w;
@@ -190,24 +190,24 @@ impl KodoRenderer {
         self.draw_top_bar(engine, f, top_bar_vis);
         self.draw_bottom_status_notice(f, plan.in_reverse_screen, plan.modal_w);
         if !plan.in_reverse_screen && f.boot_veil_visible() {
-            self.draw_boot_veil_layer(engine, f, f.boot_veil_alpha, f.boot_veil_scale);
+            self.draw_boot_veil_layer(engine, f, f.boot_veil.alpha, f.boot_veil.scale);
         }
         if plan.vol_visible && (plan.in_reverse_screen || f.wake_text > 0.015) {
             let use_blur = !plan.in_reverse_screen
-                && f.rev_w <= 0.001
-                && f.cp_w > 0.5
+                && f.reverse.w <= 0.001
+                && f.carplay.w > 0.5
                 && plan.has_sharp_cp
                 && self.vol_frost.valid;
             self.draw_volume_layer(f, use_blur);
         }
         if !plan.in_reverse_screen
-            && f.rev_w <= 0.001
-            && f.confirm_w > 0.01
-            && (f.confirm_active.is_some() || f.confirm_visual.is_some())
+            && f.reverse.w <= 0.001
+            && f.confirm.w > 0.01
+            && (f.confirm.active.is_some() || f.confirm.visual.is_some())
         {
             self.draw_confirm_overlay(f, day_boost);
         }
-        if !plan.in_reverse_screen && f.night_scrim_alpha > 0.002 && f.rev_w <= 0.001 {
+        if !plan.in_reverse_screen && f.night_scrim_alpha > 0.002 && f.reverse.w <= 0.001 {
             self.draw_night_scrim(f.night_scrim_alpha, true);
         }
     }
@@ -215,7 +215,7 @@ impl KodoRenderer {
     fn draw_bottom_status_notice(&mut self, f: &KodoFrameState, in_reverse: bool, modal_w: f32) {
         let bottom_notice = if !f.status_notice.is_empty() {
             Some(f.status_notice.as_str())
-        } else if f.first_boot_notice_visible {
+        } else if f.confirm.first_boot_notice_visible {
             Some(FIRST_BOOT_USB_NOTICE)
         } else {
             None
@@ -223,10 +223,10 @@ impl KodoRenderer {
         if let Some(notice) = bottom_notice
             && !in_reverse
             && f.wake_text > 0.015
-            && f.vol_alpha < 0.05
+            && f.volume.alpha < 0.05
             && modal_w < 0.05
-            && f.cp_w < 0.5
-            && f.rev_w <= 0.001
+            && f.carplay.w < 0.5
+            && f.reverse.w <= 0.001
         {
             self.ribbons.clear();
             self.text.clear();
@@ -245,8 +245,7 @@ impl KodoRenderer {
             self.text.push_truncated(
                 notice,
                 720.0,
-                400.0,
-                454.0,
+                [400.0, 454.0],
                 FontWeight::Regular,
                 22.0,
                 TextAlign::Center,

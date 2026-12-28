@@ -47,12 +47,12 @@ impl CrescentContext {
         let a_top = PI + VOL_ARC_HALF_ANGLE;
         let sweep = a_top - a_bot;
         let pearl_w = pearl_w.clamp(0.0, 1.0);
-        let m_prog = f.vol_mute_s.clamp(0.0, 1.0);
-        let vis_norm = perceptual_volume_taper(f.vol_norm);
-        let vis_mem_norm = perceptual_volume_taper(f.vol_remembered_norm);
+        let m_prog = f.volume.mute_s.clamp(0.0, 1.0);
+        let vis_norm = perceptual_volume_taper(f.volume.norm);
+        let vis_mem_norm = perceptual_volume_taper(f.volume.remembered_norm);
         let a_cur = a_bot + vis_norm * sweep;
         let a_mem = a_bot + vis_mem_norm * sweep;
-        let a_anchor = if f.vol_muted && vis_mem_norm > 0.005 {
+        let a_anchor = if f.volume.muted && vis_mem_norm > 0.005 {
             a_mem
         } else {
             a_cur
@@ -70,14 +70,14 @@ impl CrescentContext {
             live_vis: 1.0 - m_prog,
             vis_norm,
             vis_mem_norm,
-            surge: f.vol_energy.clamp(0.0, 1.0),
+            surge: f.volume.energy.clamp(0.0, 1.0),
             a_cur,
             a_mem,
             a_anchor,
-            n_hex: concept7_night_hex(f.vol_stream),
-            n_acc: concept7_night_accent(f.vol_stream),
-            p_hex: concept7_pearl_hex(f.vol_stream),
-            p_rgb: concept7_pearl_rgb(f.vol_stream),
+            n_hex: concept7_night_hex(f.volume.stream),
+            n_acc: concept7_night_accent(f.volume.stream),
+            p_hex: concept7_pearl_hex(f.volume.stream),
+            p_rgb: concept7_pearl_rgb(f.volume.stream),
         }
     }
 }
@@ -97,9 +97,9 @@ impl RibbonBatcher {
         let a_top = PI + VOL_ARC_HALF_ANGLE;
         let sweep = a_top - a_bot;
 
-        let vis_norm = perceptual_volume_taper(f.vol_norm);
-        let vis_mem_norm = perceptual_volume_taper(f.vol_remembered_norm);
-        let a_anchor = if f.vol_muted && vis_mem_norm > 0.005 {
+        let vis_norm = perceptual_volume_taper(f.volume.norm);
+        let vis_mem_norm = perceptual_volume_taper(f.volume.remembered_norm);
+        let a_anchor = if f.volume.muted && vis_mem_norm > 0.005 {
             a_bot + vis_mem_norm * sweep
         } else {
             a_bot + vis_norm * sweep
@@ -140,7 +140,7 @@ impl RibbonBatcher {
     /// taper `v^0.68`, Auto Daylight Pearl <-> Night Smoked materials).
     #[cfg(test)]
     pub fn push_volume_crescent(&mut self, f: &KodoFrameState, m: &Concept7Motion) {
-        self.push_volume_crescent_with_pearl(f, m, f.vol_pearl_w);
+        self.push_volume_crescent_with_pearl(f, m, f.volume.pearl_w);
     }
 
     pub fn push_volume_crescent_with_pearl(

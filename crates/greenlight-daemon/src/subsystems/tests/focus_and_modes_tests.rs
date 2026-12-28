@@ -98,7 +98,7 @@ fn greenlight_73_explicit_back_out_blocks_status_replay_and_reconnect_steal() {
         3.0,
     );
     assert!(!subsys.modes.carplay_connected());
-    assert!(!engine.frame().carplay_live);
+    assert!(!engine.frame().carplay.live);
     assert_eq!(engine.frame().screen, Screen::Fm);
     assert!(subsys.is_carplay_backgrounded());
 
@@ -123,7 +123,7 @@ fn greenlight_73_explicit_back_out_blocks_status_replay_and_reconnect_steal() {
         3.55,
     );
     assert!(subsys.modes.carplay_connected());
-    assert!(engine.frame().carplay_live);
+    assert!(engine.frame().carplay.live);
     assert_eq!(engine.frame().screen, Screen::Fm);
     assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
     assert!(subsys.is_carplay_backgrounded());
@@ -273,7 +273,7 @@ fn greenlight_73_physical_home_favorites_oem_return_and_explicit_disconnect_all_
         3.5,
     );
     assert_eq!(engine.frame().screen, Screen::Home);
-    assert!(engine.frame().carplay_live);
+    assert!(engine.frame().carplay.live);
 
     // (b) Favorites toggle re-enters CarPlay, then toggles back out cleanly
     subsys.handle_button(CarKey::Favorites, true, 4_000, &mut engine, 4.0);
@@ -350,7 +350,7 @@ fn greenlight_73_physical_home_favorites_oem_return_and_explicit_disconnect_all_
         9.5,
     );
     assert_eq!(engine.frame().screen, Screen::Settings);
-    assert!(engine.frame().carplay_live);
+    assert!(engine.frame().carplay.live);
     assert!(
         !subsys
             .outbox_directives
@@ -683,7 +683,7 @@ fn greenlight_73_active_session_resumes_on_drop_and_pre_connect_native_screen_st
     );
     assert_eq!(engine2.frame().screen, Screen::Settings);
     assert!(subsys2.modes.carplay_connected());
-    assert!(engine2.frame().carplay_live);
+    assert!(engine2.frame().carplay.live);
     assert!(subsys2.is_carplay_backgrounded());
     assert!(
         !subsys2
@@ -868,7 +868,7 @@ fn greenlight_73_p1_2_fresh_boot_home_knob_device_horizon_and_sleep_never_hijack
     );
     assert_eq!(engine.frame().screen, Screen::Home);
     assert_eq!(engine.frame().home_idx, 1);
-    assert!(engine.frame().carplay_live);
+    assert!(engine.frame().carplay.live);
     assert!(subsys.is_carplay_backgrounded());
     assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
     assert!(
@@ -887,7 +887,7 @@ fn greenlight_73_p1_2_fresh_boot_home_knob_device_horizon_and_sleep_never_hijack
         PairedDeviceUi::new("Passenger iPhone", false, false),
     ]);
     engine2.handle_input(KodoInput::KeyPress(HardKey::Down), 0.5);
-    assert!(engine2.frame().device_horizon_open);
+    assert!(engine2.frame().pairing.horizon.is_device_horizon_open());
     assert!(!engine2.frame().boot_auto_launch_armed);
 
     subsys2.on_continuity_event(
@@ -901,8 +901,8 @@ fn greenlight_73_p1_2_fresh_boot_home_knob_device_horizon_and_sleep_never_hijack
         1.0,
     );
     assert_eq!(engine2.frame().screen, Screen::Home);
-    assert!(engine2.frame().device_horizon_open);
-    assert!(engine2.frame().carplay_live);
+    assert!(engine2.frame().pairing.horizon.is_device_horizon_open());
+    assert!(engine2.frame().carplay.live);
     assert!(
         !subsys2
             .outbox_directives
@@ -928,7 +928,7 @@ fn greenlight_73_p1_2_fresh_boot_home_knob_device_horizon_and_sleep_never_hijack
     );
     assert_eq!(engine3.frame().screen, Screen::Home);
     assert!(!engine3.frame().awake);
-    assert!(engine3.frame().carplay_live);
+    assert!(engine3.frame().carplay.live);
     assert!(
         !subsys3
             .outbox_directives
@@ -1127,7 +1127,7 @@ fn wave12_pending_carplay_foreground_holds_native_until_idr_and_routes_buttons()
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::CarPlayVideoReady(true), 1.7);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
-    assert_eq!(eng.frame().cp_enter_from, Some(Screen::Settings));
+    assert_eq!(eng.frame().carplay.enter_from, Some(Screen::Settings));
     assert_eq!(eng.drain_actions().count(), 0);
     assert!(subsys.on_video_stream_live(true, 1_700, &mut eng, 1.7));
     assert!(!subsys.is_pending_carplay_foreground());
@@ -1281,7 +1281,7 @@ fn wave12_pending_carplay_foreground_race_triggers_and_cold_idr_abort() {
     assert!(subsys6.is_pending_carplay_foreground());
     let bundle = greenlight_kodo::state::UsbOsBundleUi::new("Greenlight", "2.1.0", "fp-p1-1", true);
     eng6.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), 1.1);
-    assert!(eng6.frame().confirm_active.is_some());
+    assert!(eng6.frame().confirm.active.is_some());
     eng6.handle_input(KodoInput::CarPlayVideoReady(true), 1.2);
     assert!(!subsys6.on_video_stream_live(true, 1_200, &mut eng6, 1.2));
     assert_eq!(eng6.frame().screen, Screen::Home);

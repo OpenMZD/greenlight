@@ -65,13 +65,13 @@ use crate::state::{KodoFrameState, LifecycleOpState, Screen};
 pub(super) fn is_pure_black_frame(f: &KodoFrameState) -> bool {
     f.screen != Screen::Reverse
         && !f.boot_veil_visible()
-        && f.rev_w <= 0.001
-        && f.reverse_exit_phase == crate::state::ReverseExitPhase::Idle
+        && f.reverse.w <= 0.001
+        && f.reverse.exit_phase == crate::state::ReverseExitPhase::Idle
         && f.wake <= 0.001
-        && (f.cp_w <= 0.001 || !f.awake)
-        && f.vol_phase == crate::state::VolHudPhase::Hidden
-        && f.vol_alpha <= 0.015
-        && (f.confirm_w <= 0.01 || (f.confirm_active.is_none() && f.confirm_visual.is_none()))
+        && (f.carplay.w <= 0.001 || !f.awake)
+        && f.volume.phase == crate::state::VolHudPhase::Hidden
+        && f.volume.alpha <= 0.015
+        && (f.confirm.w <= 0.01 || (f.confirm.active.is_none() && f.confirm.visual.is_none()))
         && matches!(f.lifecycle_op_visible, LifecycleOpState::Idle)
 }
 
@@ -304,7 +304,7 @@ impl KodoRenderer {
     #[inline]
     pub(super) fn effective_cp_bg_vis(&self, f: &KodoFrameState) -> f32 {
         if self.has_live_carplay_surface() {
-            f.cp_bg_vis
+            f.carplay.bg_vis
         } else {
             0.0
         }

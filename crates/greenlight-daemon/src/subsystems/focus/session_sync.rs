@@ -267,16 +267,16 @@ impl CarPlayFocusController {
         let kodo_allows_foreground = frame.awake
             && !rev_hw
             && !ctx.bt_pairing_active
-            && !frame.pairing_active
-            && frame.confirm_active.is_none()
+            && !frame.pairing.session.is_active()
+            && frame.confirm.active.is_none()
             && matches!(frame.lifecycle_op_visible, LifecycleOpState::Idle);
         let can_resume_dropped_active = intent.resume_on_reconnect
             && frame.screen == Screen::Home
             && frame.home_idx == HOME_STOP_CARPLAY
-            && !frame.device_horizon_open;
+            && !frame.pairing.horizon.is_device_horizon_open();
         let can_foreground_new_or_explicit = !ctx.target_mismatch
             && (ctx.distinct_device || intent.explicit_connect_requested)
-            && !frame.device_horizon_open;
+            && !frame.pairing.horizon.is_device_horizon_open();
         let should_foreground = !intent.was_backgrounded
             && !ctx.target_mismatch
             && kodo_allows_foreground
@@ -290,8 +290,8 @@ impl CarPlayFocusController {
             && !ctx.target_mismatch
             && !rev_hw
             && !ctx.bt_pairing_active
-            && !frame.pairing_active
-            && frame.confirm_active.is_none()
+            && !frame.pairing.session.is_active()
+            && frame.confirm.active.is_none()
             && matches!(frame.lifecycle_op_visible, LifecycleOpState::Idle);
 
         if should_foreground {
@@ -299,7 +299,7 @@ impl CarPlayFocusController {
                 entering_until_ms: ctx.clock.now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS),
             };
             Self::set_local_mode_screen_owner(modes, Entity::Controller);
-            if frame.carplay_video_ready {
+            if frame.carplay.video_ready {
                 self.pending_foreground_since_ms = None;
                 engine.clear_pending_carplay_foreground();
                 engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), ctx.clock.now_s);
@@ -367,7 +367,7 @@ impl CarPlayFocusController {
                         && (!self.focus.is_backgrounded() || self.focus.is_borrowed_by_controller())
                     {
                         if self.pending_foreground_since_ms.is_some()
-                            && !engine.frame().carplay_video_ready
+                            && !engine.frame().carplay.video_ready
                         {
                             out.push_continuity(ContinuityCommand::RequestKeyframe);
                         } else {

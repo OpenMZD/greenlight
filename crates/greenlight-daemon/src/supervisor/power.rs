@@ -68,11 +68,11 @@ impl BacklightScaleSync {
         !in_rev
             && ef.awake
             && matches!(
-                ef.boot_veil_phase,
+                ef.boot_veil.phase,
                 greenlight_kodo::state::BootVeilPhase::Active
                     | greenlight_kodo::state::BootVeilPhase::ExitingToCarPlay
             )
-            && ef.confirm_active.is_none()
+            && ef.confirm.active.is_none()
             && matches!(ef.lifecycle_op_visible, LifecycleOpState::Idle)
     }
 
@@ -80,9 +80,9 @@ impl BacklightScaleSync {
         !in_rev
             && ef.awake
             && matches!(ef.screen, Screen::CarPlay)
-            && ef.cp_enter_from_boot_veil
-            && !ef.carplay_video_ready
-            && ef.confirm_active.is_none()
+            && ef.carplay.enter_from_boot_veil
+            && !ef.carplay.video_ready
+            && ef.confirm.active.is_none()
             && matches!(ef.lifecycle_op_visible, LifecycleOpState::Idle)
     }
 
@@ -281,7 +281,9 @@ pub(super) fn apply_power_wake_sleep(
     );
     if input.awake {
         subsys.set_audio_output_ready(true);
-        subsys.maybe_recover_carplay_after_cancelled_quiesce(engine.frame().pairing_active);
+        subsys.maybe_recover_carplay_after_cancelled_quiesce(
+            engine.frame().pairing.session.is_active(),
+        );
     }
     if input.awake && !was_awake {
         subsys.on_wake_from_sleep(input.clock.now_ms, engine, input.clock.elapsed_s);
@@ -294,7 +296,7 @@ pub(super) fn apply_power_wake_sleep(
                 "GREENLIGHT_BOOT_REVEAL: mode={} paired={} cp_live={} dmabuf={}",
                 mode.as_str(),
                 engine.paired_devices().len(),
-                engine.frame().carplay_live,
+                engine.frame().carplay.live,
                 input.dmabuf_live,
             );
         }

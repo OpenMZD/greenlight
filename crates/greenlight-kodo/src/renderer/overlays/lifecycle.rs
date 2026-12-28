@@ -152,8 +152,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             sub,
             720.0,
-            SCREEN_CENTER_X,
-            312.0,
+            [SCREEN_CENTER_X, 312.0],
             FontWeight::Regular,
             FONT_CAPTION,
             TextAlign::Center,
@@ -269,8 +268,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             sub,
             720.0,
-            SCREEN_CENTER_X,
-            312.0,
+            [SCREEN_CENTER_X, 312.0],
             FontWeight::Regular,
             FONT_CAPTION,
             TextAlign::Center,

@@ -32,7 +32,7 @@ impl RibbonBatcher {
     /// - Night-only subtle drop shadow; Daylight Pearl has ZERO drop shadow (razor-crisp flat vector!).
     #[cfg(test)]
     pub fn push_volume_stream_icon(&mut self, f: &KodoFrameState, m: &Concept7Motion) {
-        self.push_volume_stream_icon_with_pearl(f, m, f.vol_pearl_w);
+        self.push_volume_stream_icon_with_pearl(f, m, f.volume.pearl_w);
     }
 
     pub fn push_volume_stream_icon_with_pearl(
@@ -50,13 +50,13 @@ impl RibbonBatcher {
         let lw = 2.0 * s;
         let pearl_w = pearl_w.clamp(0.0, 1.0);
         let night_w = 1.0 - pearl_w;
-        let m_prog = f.vol_mute_s.clamp(0.0, 1.0);
-        let vis_norm = perceptual_volume_taper(f.vol_norm);
-        let dp = f.vol_wave_pulse.clamp(-1.0, 1.0);
+        let m_prog = f.volume.mute_s.clamp(0.0, 1.0);
+        let vis_norm = perceptual_volume_taper(f.volume.norm);
+        let dp = f.volume.wave_pulse.clamp(-1.0, 1.0);
 
         let active_rgb = lerp_rgb(
-            concept7_night_hex(f.vol_stream),
-            concept7_pearl_hex(f.vol_stream),
+            concept7_night_hex(f.volume.stream),
+            concept7_pearl_hex(f.volume.stream),
             pearl_w,
         );
         let muted_rgb = lerp_rgb(COLOR_SLATE_MUTE_NIGHT, COLOR_SLATE_MUTE_DAY, pearl_w);
@@ -72,7 +72,7 @@ impl RibbonBatcher {
                 [0.0, 0.0, 0.0, sh_a],
             );
             self.push_stream_icon_pass(StreamIconPass {
-                stream: f.vol_stream,
+                stream: f.volume.stream,
                 center: (cx, cy + 1.5),
                 scale: s,
                 lw: lw + 2.4,
@@ -86,7 +86,7 @@ impl RibbonBatcher {
         }
 
         self.push_stream_icon_pass(StreamIconPass {
-            stream: f.vol_stream,
+            stream: f.volume.stream,
             center: (cx, cy),
             scale: s,
             lw,
@@ -98,7 +98,7 @@ impl RibbonBatcher {
             dp,
         });
 
-        if f.vol_stream != AudioStream::Music && f.music_muted {
+        if f.volume.stream != AudioStream::Music && f.volume.music_muted {
             let badge_y = cy + 44.0 * m.icon_scale;
             let s_mini = (22.0 / 24.0) * m.icon_scale;
             let lw_mini = 2.0 * s_mini;

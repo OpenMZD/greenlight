@@ -1,0 +1,126 @@
+//! Vehicle App v3.0 zero-allocation telemetry models, `0x0153` electrical state classifier,
+//! zero-rounding Schmitt-deadband stability filter, 15-minute Economy Skyline ring, Recent Drives
+//! history ring, and Mazda3 Maintenance schedules + cluster sync planner.
+
+mod economy;
+mod maintenance;
+mod stability;
+mod telemetry;
+
+pub use economy::{EconomySkylineRing, RecentDriveEntry, RecentDrivesRing, SkylineBucket};
+pub use maintenance::{
+    KodoMaintenanceSchedules, MaintenanceClusterSyncPlan, MaintenanceEditRowKind,
+    MaintenanceHealth, MaintenanceScheduleSlot, MaintenanceServiceEval, MaintenanceServiceId,
+    encode_mazda_maint_period_days,
+};
+pub use stability::{DisplayStabilityFilter, StabilizedChannel, StabilizerConfig};
+pub use telemetry::KodoVehicleTelemetry;
+
+/// Conversion factor: `1 statute mile = 1.609344 km`.
+pub const KM_PER_MILE: f32 = 1.609_344;
+/// Exact conversion constant between US MPG and L/100km (`235.214583`).
+pub const US_MPG_L100_FACTOR: f32 = 235.214_58;
+/// Exact conversion constant between UK (Imperial) MPG and L/100km (`282.480936`).
+pub const UK_MPG_L100_FACTOR: f32 = 282.480_93;
+
+/// Fixed-capacity 15-minute Economy Skyline ring length.
+pub const SKYLINE_BUCKET_COUNT: usize = 15;
+/// Fixed-capacity Recent Drives history ring length.
+pub const RECENT_DRIVES_MAX: usize = 6;
+/// Number of Mazda3 Maintenance services tracked (`Oil`, `Tires`, `Scheduled`).
+pub const MAINT_SERVICE_COUNT: usize = 3;
+
+/// Sub-state when the Mazda i-ELOOP Direct-Connect Bypass Relay (`0x0153`) routes alternator
+/// power directly to the 12 V cabin bus around the EDLC capacitor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Direct12vSub {
+    /// Normal warm direct-12 V operation (capacitor empty/resting, bypass relay closed).
+    #[default]
+    Normal,
+    /// DC-DC converter offline / cold-soak standby (`DcdcCtlStrt == 0` or forced termination).
+    DcDcStandby,
+    /// Alternator/DC-DC holding 12 V battery recovery voltage cap (`DcdcSocChrgOver_U_Rq == 17`).
+    Charging12V,
+}
+
+/// Authoritative 4-state i-ELOOP electrical topology derived from `0x0153` (`CAN 0x20A`) +
+/// `0x0147`/`0x0149`/`0x0112`/`0x015B`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IeloopElectricalState {
+    /// Active deceleration regeneration (`ALT -> Cap` charging at up to 25 V).
+    Regenerating,
+    /// EDLC capacitor actively powering cabin 12 V loads via DC-DC (`Cap -> Cabin`, bypass open).
+    CapacitorSupply,
+    /// Alternator powering cabin 12 V bus directly via closed bypass relay (`ALT -> Cabin` arc).
+    Direct12V(Direct12vSub),
+    /// Ignition OFF/ACC or engine stopped (`0 RPM` / unobserved telemetry).
+    #[default]
+    EngineOff,
+}
+
+/// Fuel economy display unit honoring BCM `DistanceUnitMiles` + `0x0124` `fuel_unit_cfg`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FuelEconomyUnit {
+    #[default]
+    MpgUs,
+    LPer100Km,
+    KmPerL,
+    MpgUk,
+}
+
+impl FuelEconomyUnit {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MpgUs | Self::MpgUk => "MPG",
+            Self::LPer100Km => "L/100km",
+            Self::KmPerL => "km/L",
+        }
+    }
+
+    #[inline]
+    pub const fn ribbon_max(self) -> f32 {
+        match self {
+            Self::MpgUs | Self::MpgUk => 60.0,
+            Self::LPer100Km => 20.0,
+            Self::KmPerL => 25.0,
+        }
+    }
+
+    #[inline]
+    pub const fn ticks(self) -> [&'static str; 3] {
+        match self {
+            Self::MpgUs | Self::MpgUk => ["0", "30", "60+"],
+            Self::LPer100Km => ["0", "10", "20+"],
+            Self::KmPerL => ["0", "12", "25+"],
+        }
+    }
+
+    /// True when larger numbers mean better efficiency (`MPG` / `km/L`), false for `L/100km`.
+    #[inline]
+    pub const fn higher_is_better(self) -> bool {
+        !matches!(self, Self::LPer100Km)
+    }
+
+    /// Convert canonical `L/100km` to this display unit (returns `None` for invalid/zero rates).
+    #[inline]
+    pub fn from_l_per_100km(self, l_per_100km: f32) -> Option<f32> {
+        if !l_per_100km.is_finite() || l_per_100km <= 0.01 {
+            return None;
+        }
+        Some(match self {
+            Self::MpgUs => US_MPG_L100_FACTOR / l_per_100km,
+            Self::MpgUk => UK_MPG_L100_FACTOR / l_per_100km,
+            Self::KmPerL => 100.0 / l_per_100km,
+            Self::LPer100Km => l_per_100km,
+        })
+    }
+}
+
+/// Active lower-stage view inside the `Economy` tab (`15-Min Skyline` vs `Recent Drives`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EconomyChartView {
+    #[default]
+    Skyline15Min,
+    RecentDrives,
+}

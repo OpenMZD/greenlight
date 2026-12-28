@@ -36,7 +36,7 @@ impl KodoRenderer {
         let vis = style.vis;
         let text_a = style.text_a;
         let day_boost = style.day_boost;
-        let tel = &f.vehicle_tel;
+        let tel = &f.vehicle.tel;
         let svc = focus_eval.id;
         let pal = maint_palette(focus_eval.health);
 
@@ -45,7 +45,7 @@ impl KodoRenderer {
         let mut status_tag = "";
         format_maint_eval(
             focus_eval,
-            f.vehicle_imperial,
+            f.vehicle.imperial,
             &mut big_buf,
             &mut sub_buf,
             &mut status_tag,
@@ -79,14 +79,14 @@ impl KodoRenderer {
                 y: 174.0,
                 focused: true,
                 time_s: f.time_s,
-                reset_wave: f.vehicle_maint_reset_wave,
+                reset_wave: f.vehicle.maint_reset_wave,
             },
             vis,
             day_boost,
         );
 
         let (rows, row_count) = tel.maint_schedules.edit_rows(svc);
-        let edit_idx = f.vehicle_maint_edit_row.min(row_count.saturating_sub(1));
+        let edit_idx = f.vehicle.maint_edit_row.min(row_count.saturating_sub(1));
         let disabled_badge = engine.maintenance_action_disabled_badge();
 
         for (er, &kind) in rows.iter().enumerate().take(row_count) {
@@ -170,7 +170,7 @@ impl KodoRenderer {
         ctx: &EditRowCtx<'_>,
         vis: f32,
     ) {
-        let tel = &f.vehicle_tel;
+        let tel = &f.vehicle.tel;
         let svc = ctx.focus_eval.id;
         let slot = tel.maint_schedules.slot(svc);
         let ry = ctx.ry;
@@ -297,21 +297,21 @@ impl KodoRenderer {
         vis: f32,
     ) {
         let (min_u, max_u, step_u) =
-            KodoMaintenanceSchedules::distance_slider_bounds(svc, f.vehicle_imperial);
-        let cur_disp = if f.vehicle_imperial {
+            KodoMaintenanceSchedules::distance_slider_bounds(svc, f.vehicle.imperial);
+        let cur_disp = if f.vehicle.imperial {
             ((interval_km as f32 / KM_PER_MILE) / step_u as f32).round() as u32 * step_u
         } else {
             ((interval_km as f32) / step_u as f32).round() as u32 * step_u
         }
         .clamp(min_u, max_u);
         let norm = ((cur_disp - min_u) as f32) / ((max_u - min_u).max(1) as f32);
-        self.draw_maint_slider_track(ctx.ry, norm, ctx.rfoc && f.vehicle_maint_adjusting, vis);
+        self.draw_maint_slider_track(ctx.ry, norm, ctx.rfoc && f.vehicle.maint_adjusting, vis);
         self.str_buf.clear();
         write_commas(&mut self.str_buf, cur_disp);
         let _ = write!(
             self.str_buf,
             " {}",
-            if f.vehicle_imperial { "mi" } else { "km" }
+            if f.vehicle.imperial { "mi" } else { "km" }
         );
         self.text.push_text(
             self.str_buf.as_str(),
@@ -334,7 +334,7 @@ impl KodoRenderer {
         let (min_m, max_m, _) = KodoMaintenanceSchedules::time_slider_bounds();
         let cur_m = interval_months.clamp(min_m, max_m);
         let norm = f32::from(cur_m - min_m) / f32::from((max_m - min_m).max(1));
-        self.draw_maint_slider_track(ctx.ry, norm, ctx.rfoc && f.vehicle_maint_adjusting, vis);
+        self.draw_maint_slider_track(ctx.ry, norm, ctx.rfoc && f.vehicle.maint_adjusting, vis);
         self.str_buf.clear();
         let _ = write!(self.str_buf, "{cur_m} mo");
         self.text.push_text(

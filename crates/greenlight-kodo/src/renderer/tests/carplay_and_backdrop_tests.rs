@@ -53,7 +53,7 @@ fn drive7_retained_carplay_blur_exhale_and_issue60_zero_alloc() {
         engine.step(dt, now);
     }
     assert_eq!(engine.frame().screen, Screen::Home);
-    assert!(engine.frame().pairing_horizon_open);
+    assert!(engine.frame().pairing.horizon.is_pairing_open());
     renderer.render_frame(&engine, 0);
     assert!(renderer.last_stats().ribbon_verts > 0 && renderer.last_stats().text_verts > 0);
 
@@ -246,7 +246,7 @@ fn drive10_cold_boot_reveal_gates_warm_next_deferred_and_nav_music_muted_badge()
         now += dt as f64;
         engine.step(dt, now);
     }
-    assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
+    assert_eq!(engine.frame().volume.phase, VolHudPhase::Hidden);
     renderer.render_frame(&engine, 0);
     while renderer.warm_next_deferred() {}
     assert!(renderer.is_all_warmed());
@@ -256,21 +256,24 @@ fn drive10_cold_boot_reveal_gates_warm_next_deferred_and_nav_music_muted_badge()
     let m = concept7_motion(VolHudPhase::Shown, 1.0, 1.0);
     let mut nav_f = KodoFrameState {
         screen: Screen::Home,
-        vol_phase: VolHudPhase::Shown,
-        vol_anim_t: 1.0,
-        vol_alpha: 1.0,
-        vol_stream: AudioStream::Nav,
-        vol_norm: 0.65,
-        vol_remembered_norm: 0.65,
-        vol_muted: false,
-        music_muted: false,
+        volume: crate::state::VolumeFrameState {
+            phase: VolHudPhase::Shown,
+            anim_t: 1.0,
+            alpha: 1.0,
+            stream: AudioStream::Nav,
+            norm: 0.65,
+            remembered_norm: 0.65,
+            muted: false,
+            music_muted: false,
+            ..crate::state::VolumeFrameState::default()
+        },
         ..KodoFrameState::default()
     };
     let mut nav_unmuted = RibbonBatcher::new(8_192);
     nav_unmuted.push_volume_stream_icon(&nav_f, &m);
     let unmuted_count = nav_unmuted.vertices().len();
 
-    nav_f.music_muted = true;
+    nav_f.volume.music_muted = true;
     let mut nav_muted_music = RibbonBatcher::new(8_192);
     nav_muted_music.push_volume_stream_icon(&nav_f, &m);
     let muted_verts = nav_muted_music.vertices();
@@ -418,7 +421,7 @@ fn b3_usb_modal_over_live_ext_carplay_runs_single_kawase_and_zero_blended_fullsc
         engine.step(dt, now);
     }
     assert_eq!(engine.frame().screen, Screen::CarPlay);
-    assert!(engine.frame().cp_unblur >= 0.999);
+    assert!(engine.frame().carplay.unblur >= 0.999);
     renderer.render_frame(&engine, 0);
     let crisp = renderer.last_stats();
     assert_eq!(crisp.fullscreen_passes, 1);
@@ -645,7 +648,7 @@ fn verify_pipelined_carplay_exit_and_reenter(h: &mut Gc2000TestHarness) {
         .handle_input(KodoInput::GoScreen(Screen::CarPlay), h.now);
     h.step_render(40);
     assert_eq!(h.engine.frame().screen, Screen::CarPlay);
-    assert!(h.engine.frame().cp_unblur >= 0.999);
+    assert!(h.engine.frame().carplay.unblur >= 0.999);
 
     h.engine
         .handle_input(KodoInput::GoScreen(Screen::Home), h.now);
@@ -683,7 +686,7 @@ fn verify_pipelined_carplay_exit_and_reenter(h: &mut Gc2000TestHarness) {
     for _ in 0..25 {
         h.step_render(1);
         let st = h.renderer.last_stats();
-        let p = h.engine.frame().cp_unblur;
+        let p = h.engine.frame().carplay.unblur;
         if p > 0.001 && p < 0.999 {
             assert!(st.sampled_ext_carplay_composite());
             assert_eq!((st.fullscreen_passes, st.fullscreen_blended_passes), (1, 0));
@@ -797,7 +800,7 @@ fn verify_carplay_dark_reveal_from_origin(h: &mut Gc2000TestHarness, origin: cra
     }
     h.engine
         .handle_input(KodoInput::GoScreen(Screen::CarPlay), h.now);
-    assert_eq!(h.engine.frame().cp_enter_start_bg_vis, 0.0);
+    assert_eq!(h.engine.frame().carplay.enter_start_bg_vis, 0.0);
     for _ in 0..10 {
         h.step_render(1);
         let st = h.renderer.last_stats();
@@ -870,7 +873,7 @@ fn wave10_settings_cp_dark_reveal_and_blit2d_cached_fbo_backdrop() {
     h.step_render(45);
     h.engine
         .handle_input(KodoInput::GoScreen(Screen::CarPlay), h.now);
-    assert_eq!(h.engine.frame().cp_enter_start_bg_vis, 0.0);
+    assert_eq!(h.engine.frame().carplay.enter_start_bg_vis, 0.0);
     for _ in 0..6 {
         h.step_render(1);
         let st = h.renderer.last_stats();
@@ -1008,7 +1011,8 @@ fn wave11_mist_frozen_during_native_transitions_and_settings_micro_animations() 
     let (mut dive_frames, mut dive_mist) = (0usize, 0usize);
     for _ in 0..25 {
         h.step_only(1);
-        let diving = h.engine.frame().dive_s > 0.005 && h.engine.frame().dive_s < 0.995;
+        let diving =
+            h.engine.frame().pairing.dive_s > 0.005 && h.engine.frame().pairing.dive_s < 0.995;
         h.renderer.render_frame(&h.engine, 0);
         if diving {
             dive_frames += 1;
@@ -1231,7 +1235,7 @@ fn wave12_nv12_prewarm_gated_on_deferred_warm_allowed_and_carplay_exit_mist_unfr
     let mut saw_mid_exit_mist = false;
     for frame_i in 0..24 {
         h.step_only(1);
-        let cp_w = h.engine.frame().cp_w;
+        let cp_w = h.engine.frame().carplay.w;
         h.renderer.render_frame(&h.engine, 0);
         let st = h.renderer.last_stats();
         if frame_i == 0 {
@@ -1278,7 +1282,7 @@ fn wave12_nv12_prewarm_gated_on_deferred_warm_allowed_and_carplay_exit_mist_unfr
     );
     h.now += DT_60HZ as f64;
     h.engine.step(DT_60HZ, h.now);
-    assert!(h.engine.frame().dive_s < -0.005);
+    assert!(h.engine.frame().pairing.dive_s < -0.005);
     h.renderer.render_frame(&h.engine, 0);
     assert!(!h.renderer.is_deferred_warm_allowed());
     h.engine.handle_input(

@@ -27,7 +27,7 @@ impl KodoRenderer {
         wheel_y_front: f32,
         style: VehicleStyle,
     ) {
-        let tel = &f.vehicle_tel;
+        let tel = &f.vehicle.tel;
         let vis = style.vis;
         let day_boost = style.day_boost;
         let (alt_x, alt_y, alt_r) = (278.0f32, 236.0f32, 28.0f32);
@@ -207,10 +207,11 @@ impl KodoRenderer {
         let is_cold = v.is_cold;
         let cap_frac = v.cap_frac;
         let cap_pct_opt = f
-            .vehicle_tel
+            .vehicle
+            .tel
             .stability
             .display_cap_pct()
-            .or_else(|| f.vehicle_tel.cap_soc_pct());
+            .or_else(|| f.vehicle.tel.cap_soc_pct());
 
         let cap_rgb = if is_regen {
             RGB_SKY_CYAN

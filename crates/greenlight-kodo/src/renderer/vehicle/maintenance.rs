@@ -112,15 +112,15 @@ impl KodoRenderer {
         f: &KodoFrameState,
         style: VehicleStyle,
     ) {
-        let tel = &f.vehicle_tel;
+        let tel = &f.vehicle.tel;
         let evals = [
             tel.evaluate_maint_service(MaintenanceServiceId::Oil),
             tel.evaluate_maint_service(MaintenanceServiceId::Tires),
             tel.evaluate_maint_service(MaintenanceServiceId::Scheduled),
         ];
-        let focus_idx = f.vehicle_maint_focus_row.min(VEHICLE_MAINT_WARNINGS_ROW);
+        let focus_idx = f.vehicle.maint_focus_row.min(VEHICLE_MAINT_WARNINGS_ROW);
         let focus_eval = &evals[focus_idx.min(2)];
-        let warnings_focus = (!f.vehicle_maint_editing && focus_idx == VEHICLE_MAINT_WARNINGS_ROW)
+        let warnings_focus = (!f.vehicle.maint_editing && focus_idx == VEHICLE_MAINT_WARNINGS_ROW)
             .then(|| {
                 let warn_rgb = f
                     .warnings
@@ -138,7 +138,7 @@ impl KodoRenderer {
                 eval: focus_eval,
                 warnings_focus,
                 time_s: f.time_s,
-                reset_wave: f.vehicle_maint_reset_wave,
+                reset_wave: f.vehicle.maint_reset_wave,
             },
             style.vis,
             style.day_boost,
@@ -171,7 +171,7 @@ impl KodoRenderer {
             steps: 20,
         });
 
-        if !f.vehicle_maint_editing {
+        if !f.vehicle.maint_editing {
             self.draw_maint_summary_rows(f, &evals, focus_idx, style);
         } else {
             self.draw_maint_inline_editor(engine, f, focus_eval, style);
@@ -188,7 +188,7 @@ impl KodoRenderer {
         let vis = style.vis;
         let text_a = style.text_a;
         let day_boost = style.day_boost;
-        let in_actions = f.vehicle_zone == VehicleZone::Actions;
+        let in_actions = f.vehicle.zone == VehicleZone::Actions;
         let mut big_buf = StackStr::<24>::new();
         let mut sub_buf = StackStr::<48>::new();
         let mut status_tag = "";
@@ -199,7 +199,7 @@ impl KodoRenderer {
             let pal = maint_palette(ev.health);
             format_maint_eval(
                 ev,
-                f.vehicle_imperial,
+                f.vehicle.imperial,
                 &mut big_buf,
                 &mut sub_buf,
                 &mut status_tag,
@@ -266,8 +266,7 @@ impl KodoRenderer {
             self.text.push_truncated(
                 sub_buf.as_str(),
                 286.0,
-                368.0,
-                y + 14.0,
+                [368.0, y + 14.0],
                 FontWeight::Regular,
                 19.0,
                 TextAlign::Left,
@@ -305,7 +304,7 @@ impl KodoRenderer {
                     y: y + 33.0,
                     focused: foc,
                     time_s: f.time_s,
-                    reset_wave: if foc { f.vehicle_maint_reset_wave } else { 0.0 },
+                    reset_wave: if foc { f.vehicle.maint_reset_wave } else { 0.0 },
                 },
                 vis,
                 day_boost,
@@ -468,8 +467,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             sub_buf.as_str(),
             max_sub_w,
-            368.0,
-            wy + 15.0,
+            [368.0, wy + 15.0],
             FontWeight::Regular,
             19.0,
             TextAlign::Left,
@@ -539,8 +537,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             "No active vehicle warnings",
             if w_foc { 294.0 } else { 378.0 },
-            368.0,
-            wy + 15.0,
+            [368.0, wy + 15.0],
             FontWeight::Regular,
             19.0,
             TextAlign::Left,

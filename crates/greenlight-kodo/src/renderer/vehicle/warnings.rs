@@ -231,8 +231,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             spec.title,
             504.0,
-            114.0,
-            cy + row.title_dy,
+            [114.0, cy + row.title_dy],
             if foc {
                 FontWeight::Semibold
             } else {
@@ -256,8 +255,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             spec.action,
             512.0,
-            114.0,
-            cy + row.action_dy,
+            [114.0, cy + row.action_dy],
             FontWeight::Regular,
             19.5,
             TextAlign::Left,
@@ -401,8 +399,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             spec.title,
             620.0,
-            132.0,
-            148.0,
+            [132.0, 148.0],
             FontWeight::Semibold,
             28.0,
             TextAlign::Left,
@@ -413,8 +410,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             spec.action,
             672.0,
-            76.0,
-            212.0,
+            [76.0, 212.0],
             FontWeight::Semibold,
             24.0,
             TextAlign::Left,
@@ -435,11 +431,12 @@ impl KodoRenderer {
         // Clean-room owner guidance copy wrapped cleanly within 4 lines (zero heap allocation)
         self.text.push_wrapped(
             spec.guidance,
-            668.0,
-            4,
-            31.0,
-            76.0,
-            282.0,
+            crate::msdf::TextWrap {
+                max_w: 668.0,
+                max_lines: 4,
+                line_height: 31.0,
+            },
+            [76.0, 282.0],
             FontWeight::Regular,
             22.0,
             TextAlign::Left,
@@ -450,8 +447,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             spec.subsystem,
             440.0,
-            76.0,
-            438.0,
+            [76.0, 438.0],
             FontWeight::Regular,
             18.0,
             TextAlign::Left,

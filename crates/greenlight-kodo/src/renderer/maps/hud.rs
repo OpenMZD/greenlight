@@ -165,8 +165,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             dest,
             340.0,
-            133.0,
-            127.0,
+            [133.0, 127.0],
             FontWeight::Regular,
             23.0,
             TextAlign::Left,
@@ -175,8 +174,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             dest,
             340.0,
-            132.0,
-            126.0,
+            [132.0, 126.0],
             FontWeight::Regular,
             23.0,
             TextAlign::Left,
@@ -225,8 +223,7 @@ impl KodoRenderer {
             self.text.push_truncated(
                 m.road_name.as_str(),
                 340.0,
-                133.0,
-                127.0,
+                [133.0, 127.0],
                 FontWeight::Regular,
                 23.0,
                 TextAlign::Left,
@@ -235,8 +232,7 @@ impl KodoRenderer {
             self.text.push_truncated(
                 m.road_name.as_str(),
                 340.0,
-                132.0,
-                126.0,
+                [132.0, 126.0],
                 FontWeight::Regular,
                 23.0,
                 TextAlign::Left,

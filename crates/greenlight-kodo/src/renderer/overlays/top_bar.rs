@@ -28,7 +28,7 @@ impl KodoRenderer {
         f: &KodoFrameState,
         wake_text: f32,
     ) {
-        let vis = wake_text * (1.0 - f.cp_w);
+        let vis = wake_text * (1.0 - f.carplay.w);
         if vis < 0.02 {
             return;
         }
@@ -48,7 +48,7 @@ impl KodoRenderer {
         let clock_rendered_w = self.draw_top_bar_clock(f, hw, vis);
 
         // 2. Home top-bar elements (CarPlay dot + Wi-Fi + local date/ambient temperature)
-        let home_top_a = hw * (1.0 - smoothstep(0.0, 0.55, f.dive_s));
+        let home_top_a = hw * (1.0 - smoothstep(0.0, 0.55, f.pairing.dive_s));
         if home_top_a > 0.02 {
             self.draw_top_bar_home_status(f, clock_rendered_w, vis * home_top_a);
         }
@@ -61,7 +61,7 @@ impl KodoRenderer {
         }
 
         // 3b. Top-right CarPlay dot/Wi-Fi + optional active call timer (non-standby sub-screens)
-        let sub_wifi_x = if f.clock_valid {
+        let sub_wifi_x = if f.clock.valid {
             (EDGE_MARGIN_RIGHT_X - clock_rendered_w - 28.0).min(SUB_WIFI_MAX_X)
         } else {
             750.0
@@ -83,7 +83,7 @@ impl KodoRenderer {
             && let Some(group) = VehicleSettingsGroup::from_u8(raw)
         {
             let a = vis * sw;
-            let max_w = if f.active_call_secs.is_some() {
+            let max_w = if f.volume.active_call_secs.is_some() {
                 246.0
             } else {
                 (sub_dot_x - FM_TAB_TEXT_X - 20.0).max(240.0)
@@ -91,8 +91,7 @@ impl KodoRenderer {
             self.text.push_truncated(
                 group.title(),
                 max_w,
-                FM_TAB_TEXT_X,
-                TOP_BAR_Y,
+                [FM_TAB_TEXT_X, TOP_BAR_Y],
                 FontWeight::Medium,
                 FONT_BODY_LG,
                 TextAlign::Left,
@@ -115,20 +114,20 @@ impl KodoRenderer {
     }
 
     fn draw_top_bar_clock(&mut self, f: &KodoFrameState, hw: f32, vis: f32) -> f32 {
-        if !f.clock_valid {
+        if !f.clock.valid {
             return 0.0;
         }
         self.str_buf.clear();
-        if f.is_24h {
-            let _ = write!(self.str_buf, "{:02}:{:02}", f.clock_hour_24, f.clock_min);
+        if f.clock.is_24h {
+            let _ = write!(self.str_buf, "{:02}:{:02}", f.clock.hour_24, f.clock.min);
         } else {
-            let hr12 = match f.clock_hour_24 % 12 {
+            let hr12 = match f.clock.hour_24 % 12 {
                 0 => 12,
                 h => h,
             };
-            let _ = write!(self.str_buf, "{}:{:02}", hr12, f.clock_min);
+            let _ = write!(self.str_buf, "{}:{:02}", hr12, f.clock.min);
         }
-        let dive_trim = f.dive_s.clamp(0.0, 1.0) * 2.0 * hw;
+        let dive_trim = f.pairing.dive_s.clamp(0.0, 1.0) * 2.0 * hw;
         let clk_size = (FONT_ACTION + hw * 4.0 - dive_trim).round();
         let clock_rendered_w =
             self.text
@@ -147,7 +146,7 @@ impl KodoRenderer {
 
     fn draw_top_bar_home_status(&mut self, f: &KodoFrameState, clock_rendered_w: f32, a: f32) {
         let breath = 0.5 + 0.5 * (f.time_s * 1.8).sin();
-        if f.carplay_live {
+        if f.carplay.live {
             self.ribbons.push_disc(
                 HOME_STATUS_DOT_X,
                 TOP_BAR_Y,
@@ -160,7 +159,7 @@ impl KodoRenderer {
                 RADIUS_STATUS_DOT,
                 rgba(RGB_EMERALD_DOT, a),
             );
-        } else if f.carplay_status == CarPlayLinkStatus::Connecting {
+        } else if f.carplay.status == CarPlayLinkStatus::Connecting {
             // Gentle breathing mint whisper while awaiting First IDR
             let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
             self.ribbons.push_disc(
@@ -169,7 +168,7 @@ impl KodoRenderer {
                 RADIUS_STATUS_DOT,
                 rgba(RGB_MINT_GLOW, (0.52 + 0.36 * conn_breath) * a),
             );
-        } else if f.carplay_status == CarPlayLinkStatus::Fault {
+        } else if f.carplay.status == CarPlayLinkStatus::Fault {
             self.ribbons
                 .push_disc(HOME_STATUS_DOT_X, TOP_BAR_Y, 5.8, rgba(RGB_AMBER_FOCUS, a));
         } else {
@@ -181,9 +180,9 @@ impl KodoRenderer {
             );
         }
 
-        let wifi_col = if f.carplay_live {
+        let wifi_col = if f.carplay.live {
             rgba(RGB_WIFI_ONLINE, 0.94 * a)
-        } else if f.carplay_status == CarPlayLinkStatus::Connecting {
+        } else if f.carplay.status == CarPlayLinkStatus::Connecting {
             let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
             rgba(RGB_MINT_GLOW, (0.64 + 0.24 * conn_breath) * a)
         } else {
@@ -194,13 +193,17 @@ impl KodoRenderer {
 
         // Real local date (when clock_valid) + CAN ambient temp (when present)
         self.str_buf.clear();
-        let has_date = f.clock_valid && !f.date_label.is_empty();
-        match (has_date, f.outside_temp_f) {
+        let has_date = f.clock.valid && !f.clock.date_label.is_empty();
+        match (has_date, f.clock.outside_temp_f) {
             (true, Some(temp)) => {
-                let _ = write!(self.str_buf, "{}   ·   {temp}°F", f.date_label.as_str());
+                let _ = write!(
+                    self.str_buf,
+                    "{}   ·   {temp}°F",
+                    f.clock.date_label.as_str()
+                );
             }
             (true, None) => {
-                let _ = write!(self.str_buf, "{}", f.date_label.as_str());
+                let _ = write!(self.str_buf, "{}", f.clock.date_label.as_str());
             }
             (false, Some(temp)) => {
                 let _ = write!(self.str_buf, "{temp}°F");
@@ -208,7 +211,7 @@ impl KodoRenderer {
             (false, None) => {}
         }
         if !self.str_buf.as_str().is_empty() {
-            let date_x = if f.clock_valid {
+            let date_x = if f.clock.valid {
                 EDGE_MARGIN_RIGHT_X - clock_rendered_w - 22.0
             } else {
                 EDGE_MARGIN_RIGHT_X
@@ -233,12 +236,12 @@ impl KodoRenderer {
         vw: f32,
         a: f32,
     ) {
-        let dot_col = if f.carplay_live {
+        let dot_col = if f.carplay.live {
             rgba(RGB_EMERALD_DOT, a)
-        } else if f.carplay_status == CarPlayLinkStatus::Connecting {
+        } else if f.carplay.status == CarPlayLinkStatus::Connecting {
             let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
             rgba(RGB_MINT_GLOW, (0.52 + 0.36 * conn_breath) * a)
-        } else if f.carplay_status == CarPlayLinkStatus::Fault {
+        } else if f.carplay.status == CarPlayLinkStatus::Fault {
             rgba(RGB_AMBER_FOCUS, a)
         } else {
             rgba(RGB_DOT_OFFLINE, a)
@@ -246,9 +249,9 @@ impl KodoRenderer {
         self.ribbons
             .push_disc(sub_dot_x, TOP_BAR_Y, RADIUS_SUB_STATUS_DOT, dot_col);
 
-        let wifi_col = if f.carplay_live {
+        let wifi_col = if f.carplay.live {
             rgba(RGB_WIFI_ONLINE, 0.92 * a)
-        } else if f.carplay_status == CarPlayLinkStatus::Connecting {
+        } else if f.carplay.status == CarPlayLinkStatus::Connecting {
             let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
             rgba(RGB_MINT_GLOW, (0.64 + 0.24 * conn_breath) * a)
         } else {
@@ -258,7 +261,7 @@ impl KodoRenderer {
             .push_wifi_icon(sub_wifi_x, TOP_BAR_Y, 1.10, wifi_col);
 
         // Quiet emerald active-call timer centered at (400, 34) when visiting FM/Settings mid-call
-        if let Some(call_secs) = f.active_call_secs
+        if let Some(call_secs) = f.volume.active_call_secs
             && vw < 0.02
         {
             let breath = 0.5 + 0.5 * (f.time_s * 1.8).sin();
@@ -296,7 +299,7 @@ impl KodoRenderer {
         sub_dot_x: f32,
         a: f32,
     ) {
-        let is_usb = f.audio_source == AudioSource::Usb;
+        let is_usb = f.audio.source == AudioSource::Usb;
         let dim_src = day_mix(0.54, 0.72, f.day_w);
         self.text.push_text(
             "FM",
@@ -328,7 +331,7 @@ impl KodoRenderer {
         let badge = if is_usb {
             engine
                 .usb_tracks()
-                .get(f.usb_idx)
+                .get(f.audio.usb_idx)
                 .map(|t| t.fmt.as_str())
                 .filter(|s| !s.is_empty())
         } else if engine.live_rds().is_some() {
@@ -417,8 +420,8 @@ impl KodoRenderer {
     }
 
     fn draw_top_bar_vehicle_tabs(&mut self, f: &KodoFrameState, a: f32, day_boost: f32) {
-        let has_ieloop = f.vehicle_ieloop_equipped;
-        let in_tabs = f.vehicle_zone == VehicleZone::Tabs;
+        let has_ieloop = f.vehicle.ieloop_equipped;
+        let in_tabs = f.vehicle.zone == VehicleZone::Tabs;
         let dim_tab = day_mix(0.62, 0.78, f.day_w);
         let tabs_all: &[VehicleTab] = if has_ieloop {
             &[
@@ -431,7 +434,7 @@ impl KodoRenderer {
         };
         for &tab in tabs_all {
             let tx = vehicle_tab_x_for(tab.index(), has_ieloop);
-            let is_active = f.vehicle_tab == tab;
+            let is_active = f.vehicle.tab == tab;
             let sz = if is_active { 23.0 } else { 22.0 };
             let weight = if is_active {
                 FontWeight::Medium
@@ -473,7 +476,7 @@ impl KodoRenderer {
         // Tapered sky-cyan focus beam gliding cleanly under the active top-bar tab (`y = 54`)
         let beam_a = (if in_tabs { 0.92 } else { 0.56 }) * a * day_boost;
         self.ribbons.push_tapered_h_beam(BeamSpec {
-            center: (f.vehicle_tab_x, VEHICLE_TAB_BEAM_Y),
+            center: (f.vehicle.tab_x, VEHICLE_TAB_BEAM_Y),
             span_radius: 52.0,
             taper_power: 1.45,
             half_w: 5.4,
@@ -487,7 +490,7 @@ impl KodoRenderer {
             steps: 24,
         });
         self.ribbons.push_tapered_h_beam(BeamSpec {
-            center: (f.vehicle_tab_x, VEHICLE_TAB_BEAM_Y),
+            center: (f.vehicle.tab_x, VEHICLE_TAB_BEAM_Y),
             span_radius: 48.0,
             taper_power: 1.35,
             half_w: 3.2,

@@ -120,7 +120,7 @@ fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wi
     assert!(subsys.is_bt_pairing_active());
     assert!(!subsys.modes.carplay_connected());
     assert_eq!(engine.frame().screen, Screen::Home);
-    assert!(engine.frame().pairing_active);
+    assert!(engine.frame().pairing.session.is_active());
     let kodo_actions: Vec<KodoAction> = engine.drain_actions().collect();
     assert!(
         !kodo_actions
@@ -200,7 +200,7 @@ fn usb_os_modal_over_carplay_routes_commander_to_kodo_and_preserves_carplay_audi
     subsys.outbox_directives.clear();
     engine.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), 1.5);
     assert_eq!(engine.frame().screen, Screen::CarPlay);
-    assert!(engine.frame().confirm_active.is_some());
+    assert!(engine.frame().confirm.active.is_some());
     assert!(subsys.outbox_continuity.is_empty());
 
     // Commander Home/Back/Push/Right MUST route directly to Kodo (NOT CarPlay AcHomePulse!).
@@ -755,11 +755,11 @@ fn wave17a_native_fm_and_usb_swc_track_next_prev_routing() {
         ),
     ];
     eng.set_usb_tracks(UsbDriveState::Ready, &tracks);
-    assert_eq!(eng.frame().usb_idx, 0);
+    assert_eq!(eng.frame().audio.usb_idx, 0);
     let _ = eng.drain_actions().count();
 
     subsys.handle_button(CarKey::SwcTrackNext, true, 1_300, &mut eng, 1.3);
-    assert_eq!(eng.frame().usb_idx, 1);
+    assert_eq!(eng.frame().audio.usb_idx, 1);
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
         vec![KodoAction::UsbSelectTrack(1)]
@@ -767,14 +767,14 @@ fn wave17a_native_fm_and_usb_swc_track_next_prev_routing() {
 
     // Wrap backward 1 -> 0 -> 2.
     subsys.handle_button(CarKey::SwcTrackPrev, true, 1_400, &mut eng, 1.4);
-    assert_eq!(eng.frame().usb_idx, 0);
+    assert_eq!(eng.frame().audio.usb_idx, 0);
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
         vec![KodoAction::UsbSelectTrack(0)]
     );
 
     subsys.handle_button(CarKey::SwcTrackPrev, true, 1_500, &mut eng, 1.5);
-    assert_eq!(eng.frame().usb_idx, 2);
+    assert_eq!(eng.frame().audio.usb_idx, 2);
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
         vec![KodoAction::UsbSelectTrack(2)]

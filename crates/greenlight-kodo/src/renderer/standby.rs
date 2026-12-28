@@ -33,7 +33,7 @@ impl KodoRenderer {
         self.ribbons.clear();
         self.text.clear();
 
-        match f.standby_mode {
+        match f.pairing.standby_mode {
             StandbyMode::Pairing => self.draw_standby_pairing(f, standby_vis, alpha, day_boost),
             StandbyMode::DeviceList => {
                 self.draw_standby_device_list(engine, f, standby_vis, alpha, day_boost);
@@ -53,7 +53,7 @@ impl KodoRenderer {
         day_boost: f32,
     ) {
         // Mode 1: 120 s timed Bluetooth discoverability (Bluetooth rune in sapphire ice)
-        let em_rgb = if f.pairing_active {
+        let em_rgb = if f.pairing.session.is_active() {
             RGB_ICE_CYAN
         } else {
             [0.745, 0.800, 0.870]
@@ -62,7 +62,7 @@ impl KodoRenderer {
             center: (SCREEN_CENTER_X, 142.0),
             scale: 1.18,
             t_sec: f.time_s,
-            active: f.pairing_active,
+            active: f.pairing.session.is_active(),
             rgb: em_rgb,
             alpha: standby_vis * day_boost,
         });
@@ -77,8 +77,8 @@ impl KodoRenderer {
         );
 
         // Curved Horizon Line (y=266) with draining 120 s sapphire-ice progress whisper
-        let frac = if f.pairing_active {
-            (f.pairing_remaining_s / PAIRING_WINDOW_SECS).clamp(0.0, 1.0)
+        let frac = if f.pairing.session.is_active() {
+            (f.pairing.session.remaining_s() / PAIRING_WINDOW_SECS).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -92,7 +92,7 @@ impl KodoRenderer {
         );
 
         // Instructions below horizon (hidden when pairing timed out -> <= 3 lines total)
-        if !f.pairing_expired {
+        if !f.pairing.session.is_expired() {
             self.text.push_text(
                 "On phone: Settings  ›  Bluetooth",
                 SCREEN_CENTER_X,
@@ -103,17 +103,16 @@ impl KodoRenderer {
                 rgba(RGB_TEXT_BODY, day_mix(0.92, 0.98, f.day_w) * alpha),
             );
             self.str_buf.clear();
-            let bt_name = if f.bt_adapter_name.is_empty() {
+            let bt_name = if f.pairing.adapter_name.is_empty() {
                 "Mazda Greenlight"
             } else {
-                f.bt_adapter_name.as_str()
+                f.pairing.adapter_name.as_str()
             };
             let _ = write!(self.str_buf, "Select \"{bt_name}\"");
             self.text.push_truncated(
                 self.str_buf.as_str(),
                 720.0,
-                SCREEN_CENTER_X,
-                352.0,
+                [SCREEN_CENTER_X, 352.0],
                 FontWeight::Medium,
                 FONT_BODY_LG,
                 TextAlign::Center,
@@ -122,8 +121,8 @@ impl KodoRenderer {
         }
 
         // Bottom open-space action (zero box, tapered underline, optically centered on x=400)
-        if f.pairing_active {
-            let rem = crate::state::format_mm_ss(f.pairing_remaining_s.ceil());
+        if f.pairing.session.is_active() {
+            let rem = crate::state::format_mm_ss(f.pairing.session.remaining_s().ceil());
             self.text.push_text(
                 rem.as_str(),
                 370.0,
@@ -160,7 +159,7 @@ impl KodoRenderer {
                 color: [0.94, 0.97, 1.0, 0.82 * standby_vis * day_boost],
                 steps: 24,
             });
-        } else if f.pairing_expired {
+        } else if f.pairing.session.is_expired() {
             self.text.push_text(
                 "Pairing timed out",
                 SCREEN_CENTER_X,
@@ -215,7 +214,7 @@ impl KodoRenderer {
             scale: 0.92,
             t_sec: f.time_s,
             active: connecting_dev.is_some()
-                || (!f.carplay_live && f.carplay_status == CarPlayLinkStatus::Connecting),
+                || (!f.carplay.live && f.carplay.status == CarPlayLinkStatus::Connecting),
             rgb: [0.655, 0.953, 0.816],
             alpha: 0.88 * standby_vis * day_boost,
         });
@@ -224,14 +223,14 @@ impl KodoRenderer {
             let _ = write!(self.str_buf, "Connected · {}", conn.name.as_str());
         } else if let Some(dev) = connecting_dev {
             let _ = write!(self.str_buf, "Connecting to {}…", dev.name.as_str());
-        } else if !f.carplay_live
-            && f.carplay_status == CarPlayLinkStatus::Connecting
-            && !f.carplay_device_name.is_empty()
+        } else if !f.carplay.live
+            && f.carplay.status == CarPlayLinkStatus::Connecting
+            && !f.carplay.device_name.is_empty()
         {
             let _ = write!(
                 self.str_buf,
                 "Connecting to {}…",
-                f.carplay_device_name.as_str()
+                f.carplay.device_name.as_str()
             );
         } else {
             let _ = write!(self.str_buf, "CarPlay Standby");
@@ -239,8 +238,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             self.str_buf.as_str(),
             700.0,
-            400.0,
-            148.0,
+            [400.0, 148.0],
             FontWeight::Medium,
             27.0,
             TextAlign::Center,
@@ -257,12 +255,12 @@ impl KodoRenderer {
             day_boost,
         );
 
-        // Focus beam + soft aura smoothly tracking f.standby_row_y
+        // Focus beam + soft aura smoothly tracking f.pairing.standby_row_y
         let total_rows = devices.len() + 1;
         let max_visible = 4usize;
-        let scroll_top = f.standby_row_idx.saturating_sub(max_visible - 1);
+        let scroll_top = f.pairing.standby_row_idx.saturating_sub(max_visible - 1);
         let scroll_px = (scroll_top as f32) * STANDBY_ROW_PITCH;
-        let foc_y = f.standby_row_y - scroll_px;
+        let foc_y = f.pairing.standby_row_y - scroll_px;
         self.ribbons.push_gaussian_aura(
             400.0,
             foc_y,
@@ -308,7 +306,7 @@ impl KodoRenderer {
         alpha: f32,
         day_boost: f32,
     ) {
-        let is_foc = idx == f.standby_row_idx;
+        let is_foc = idx == f.pairing.standby_row_idx;
         let (lw, lsz, lcol) = if is_foc {
             (FontWeight::Medium, 29.0, [1.0, 1.0, 1.0, alpha])
         } else {
@@ -325,8 +323,7 @@ impl KodoRenderer {
             self.text.push_truncated(
                 dev.name.as_str(),
                 name_max_w,
-                64.0,
-                y,
+                [64.0, y],
                 lw,
                 lsz,
                 TextAlign::Left,
@@ -461,16 +458,15 @@ impl KodoRenderer {
             standby_vis,
             day_boost,
         );
-        let cause = if f.carplay_fault_reason.is_empty() {
+        let cause = if f.carplay.fault_reason.is_empty() {
             "Wi-Fi / MFi Fault"
         } else {
-            f.carplay_fault_reason.as_str()
+            f.carplay.fault_reason.as_str()
         };
         self.text.push_truncated(
             cause,
             700.0,
-            400.0,
-            306.0,
+            [400.0, 306.0],
             FontWeight::Regular,
             24.0,
             TextAlign::Center,

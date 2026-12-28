@@ -332,8 +332,8 @@ fn fork_abc_in_process_loopback() {
                     vol_events += 1;
                     engine.handle_input(mzd_volume_ui_to_kodo_input(ui), 1.0 + vol_events as f64);
                     if vol_events == 1 {
-                        assert_eq!(engine.frame().vol_phase, VolHudPhase::Hidden);
-                        assert!(engine.frame().music_muted);
+                        assert_eq!(engine.frame().volume.phase, VolHudPhase::Hidden);
+                        assert!(engine.frame().volume.music_muted);
                     }
                 }
                 _ => {}
@@ -348,9 +348,9 @@ fn fork_abc_in_process_loopback() {
     assert!(mzd.read_state().is_guest_ready());
     assert!(mzd_dir.join(HEALTHY_FILE).is_file());
     // After Nav knob + Music UserMute, Kodo stays latched on Nav and unmutes Music!
-    assert_eq!(engine.frame().vol_stream, KodoAudioStream::Nav);
+    assert_eq!(engine.frame().volume.stream, KodoAudioStream::Nav);
     assert_eq!(engine.latched_vol_stream(), Some(KodoAudioStream::Nav));
-    assert!(!engine.frame().music_muted);
+    assert!(!engine.frame().volume.music_muted);
 
     // Verify Commander rotary event reached `input.sock`
     let mut inputs = Vec::new();
@@ -727,9 +727,9 @@ fn fork_c_live_mzd_vm_loopback() {
     assert!(vol_ui.user_initiated);
     let mut engine = KodoEngine::new_live();
     engine.handle_input(mzd_volume_ui_to_kodo_input(vol_ui), 1.0);
-    assert_ne!(engine.frame().vol_phase, VolHudPhase::Hidden);
+    assert_ne!(engine.frame().volume.phase, VolHudPhase::Hidden);
     assert_eq!(
-        engine.frame().vol_level,
+        engine.frame().volume.level,
         mzd_vol_to_kodo(vol_ui.level, vol_ui.max_level)
     );
 

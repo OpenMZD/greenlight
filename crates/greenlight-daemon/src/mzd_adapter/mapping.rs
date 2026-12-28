@@ -5,8 +5,8 @@
 use greenlight_kodo::state::{
     AUDIO_EQ_UI_ORDER, AudioStream as KodoAudioStream, InterlockBlockReason, KodoInput,
     KodoVehicleState, LifecycleOpState, StorageMode as KodoStorageMode, SystemLifecycleUiState,
-    UsbOsBundleUi, VEHICLE_BCM_COUNT, VEHICLE_BCM_UI_ORDER, audio_eq_param_slot,
-    vehicle_setting_key_slot,
+    UsbOsBundleUi, VEHICLE_BCM_COUNT, VEHICLE_BCM_UI_ORDER, VehicleInterlockState,
+    audio_eq_param_slot, vehicle_setting_key_slot,
 };
 use mzd_protocol::{
     AudioStream as MzdAudioStream, CapabilitySupport, GuestStorageBacking, HalCommand, HalHello,
@@ -204,9 +204,11 @@ pub fn mzd_lifecycle_to_kodo_ui(
         direct_ibc_installed: can_uninstall,
         live_usb_try: snap.is_live_usb(),
         first_boot_usb_notice: first_boot_notice,
-        vehicle_parked,
-        speed_kph_x10: snap.speed_kph_x10,
-        interlock_block: block,
+        safety: VehicleInterlockState {
+            parked: vehicle_parked,
+            speed_kph_x10: snap.speed_kph_x10,
+            block,
+        },
         usb_key: None,
         op_state: LifecycleOpState::Idle,
     }

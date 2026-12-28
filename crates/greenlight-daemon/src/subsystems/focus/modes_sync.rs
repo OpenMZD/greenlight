@@ -246,7 +246,7 @@ impl CarPlayFocusController {
                 entering_until_ms: 0,
             };
             Self::set_local_mode_screen_owner(modes, Entity::Controller);
-            if self.pending_foreground_since_ms.is_some() && !engine.frame().carplay_video_ready {
+            if self.pending_foreground_since_ms.is_some() && !engine.frame().carplay.video_ready {
                 out.push_continuity(ContinuityCommand::RequestKeyframe);
             } else {
                 self.pending_foreground_since_ms = None;

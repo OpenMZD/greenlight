@@ -307,7 +307,7 @@ fn wave23b_stealth_prewake_pending_idr_timeout_and_modal_yield() {
     subsys3.on_wake_from_sleep(6_000, &mut eng3, 6.0);
     assert!(!eng3.is_boot_veil_active());
     assert_eq!(eng3.frame().screen, Screen::CarPlay);
-    assert!(eng3.frame().cp_enter_from_boot_veil);
+    assert!(eng3.frame().carplay.enter_from_boot_veil);
     assert!(subsys3.is_pending_carplay_foreground());
     assert!(
         subsys3
@@ -549,8 +549,8 @@ fn boot_veil_to_carplay_via_subsystems_preserves_exiting_to_carplay_transition()
     assert!(subsys.on_video_stream_live(true, 1_300, &mut eng, 1.3));
     assert_eq!(eng.frame().screen, Screen::CarPlay);
     assert_eq!(eng.boot_veil_phase(), BootVeilPhase::ExitingToCarPlay);
-    assert!(eng.frame().cp_enter_from_boot_veil);
-    assert_eq!(eng.frame().cp_enter_start_bg_vis, 0.0);
+    assert!(eng.frame().carplay.enter_from_boot_veil);
+    assert_eq!(eng.frame().carplay.enter_start_bg_vis, 0.0);
     assert!(!eng.frame().boot_auto_launch_armed);
 
     // Case 2: `carplay_video_ready` is ALREADY true when `SessionState(true)` arrives during
@@ -573,8 +573,8 @@ fn boot_veil_to_carplay_via_subsystems_preserves_exiting_to_carplay_transition()
     );
     assert_eq!(eng2.frame().screen, Screen::CarPlay);
     assert_eq!(eng2.boot_veil_phase(), BootVeilPhase::ExitingToCarPlay);
-    assert!(eng2.frame().cp_enter_from_boot_veil);
-    assert_eq!(eng2.frame().cp_enter_start_bg_vis, 0.0);
+    assert!(eng2.frame().carplay.enter_from_boot_veil);
+    assert_eq!(eng2.frame().carplay.enter_start_bg_vis, 0.0);
     assert!(!eng2.frame().boot_auto_launch_armed);
 }
 
