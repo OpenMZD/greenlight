@@ -118,6 +118,15 @@ jobs:
           "$CPRXD_BIN" --version
           printf 'cprxd_sim_bin=%s\n' "$CPRXD_BIN" >> "$GITHUB_OUTPUT"
 
+      - name: Install Mesa Surfaceless EGL & GLES2 Runtime Libraries (for Real Kodo GLES2 under mzd-vm)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 \
+            libegl-mesa0 \
+            libgles2 \
+            libgl1-mesa-dri
+
       - name: Run Real 3-Process Loopback & hid.sock Boundary Suites (Fail-Closed)
         env:
           MZD_REQUIRE_REAL_3PROC_TEST: "1"
