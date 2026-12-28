@@ -21,6 +21,7 @@ use crate::supervisor::drm_flip::{
     is_direct_overlay_carplay_eligible, wait_for_demand_events,
 };
 use crate::supervisor::hal_dispatch::apply_gnss_maps_action;
+use crate::supervisor::shm_sync::resolve_tick_snapshot_after_reclaim;
 use crate::supervisor::video::camera::resolve_reverse_camera_signal;
 use greenlight_kodo::state::{
     KodoEngine, KodoFrameState, KodoInput, LifecycleOpKind, LifecycleOpState, PairedDeviceUi,
@@ -1108,4 +1109,123 @@ fn reconnect_dmabuf_ipc_slots_drops_old_fds_before_reconnecting_and_preserves_de
     assert!(deferred_video.is_none());
     assert_eq!(cold_camera.as_ref().map(|c| c.label), Some("cold_camera"));
     assert_eq!(*events2.borrow(), vec!["connect:cold_camera"]);
+}
+
+#[test]
+fn post_drm_reclaim_refreshes_snapshot_so_reverse_toggle_during_claim_is_never_reverted() {
+    use crate::subsystems::GuestSubsystems;
+    use greenlight_carplay::{ButtonRouterConfig, ContinuityCommand, ContinuityEvent, Entity};
+
+    let make_snap = |rev: bool, max_vol: u8| -> StateSnapshot {
+        StateSnapshot {
+            flags: if rev { MzdFlags::REVERSE_ACTIVE } else { 0 },
+            max_volume: max_vol,
+            ..Default::default()
+        }
+    };
+
+    // 1. Reverse engages while `claim_drm_master()` blocks: reclaim reconciles `rev=true`, then
+    //    `resolve_tick_snapshot_after_reclaim` MUST return the fresh `rev=true` snapshot so the
+    //    subsequent `sync_reverse_from_snapshot` does not invert Reverse or emit spurious Unborrow.
+    let mut eng = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 0.1);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+        },
+        100,
+        &mut eng,
+        0.1,
+    );
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    subsys.outbox_continuity.clear();
+
+    let pre_reclaim = make_snap(false, 40);
+    let post_reclaim = make_snap(true, 63);
+    let mut state_pair = (&mut subsys, &mut eng);
+    let resolved = resolve_tick_snapshot_after_reclaim(
+        &mut state_pair,
+        pre_reclaim,
+        |(subsys, eng), _| {
+            // Simulate reclaim reconciling Reverse against `post_reclaim`.
+            subsys.sync_reverse_state(post_reclaim.is_reverse(), 300, eng, 0.3);
+            Ok(true)
+        },
+        |_| post_reclaim,
+    )
+    .expect("reclaim should succeed");
+    assert!(resolved.is_reverse());
+    assert_eq!(resolved.max_volume, 63);
+    assert!(eng.hw_reverse_engaged());
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    subsys.outbox_continuity.clear();
+
+    // Post-reclaim tick sync using `resolved` sees no edge and keeps Reverse + CarPlay borrow.
+    if resolved.is_reverse() != eng.hw_reverse_engaged() {
+        subsys.sync_reverse_state(resolved.is_reverse(), 300, &mut eng, 0.3);
+    }
+    assert!(eng.hw_reverse_engaged());
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert!(
+        !subsys
+            .outbox_continuity
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::ChangeModes { .. })),
+        "fresh post-reclaim snapshot must not emit spurious Unborrow"
+    );
+
+    // 2. Opposite edge: Reverse disengages during `claim_drm_master()` -> fresh `rev=false`
+    //    snapshot prevents re-entering Reverse or emitting a duplicate CarPlay Borrow.
+    let pre_rev = make_snap(true, 63);
+    let post_clear = make_snap(false, 63);
+    let mut state_pair = (&mut subsys, &mut eng);
+    let resolved_clear = resolve_tick_snapshot_after_reclaim(
+        &mut state_pair,
+        pre_rev,
+        |(subsys, eng), _| {
+            subsys.sync_reverse_state(post_clear.is_reverse(), 600, eng, 0.6);
+            Ok(true)
+        },
+        |_| post_clear,
+    )
+    .expect("reclaim clear should succeed");
+    assert!(!resolved_clear.is_reverse());
+    assert!(!eng.hw_reverse_engaged());
+    subsys.outbox_continuity.clear();
+    if resolved_clear.is_reverse() != eng.hw_reverse_engaged() {
+        subsys.sync_reverse_state(resolved_clear.is_reverse(), 600, &mut eng, 0.6);
+    }
+    assert!(!eng.hw_reverse_engaged());
+    assert!(
+        !subsys.outbox_continuity.iter().any(|c| matches!(
+            c,
+            ContinuityCommand::ChangeModes { request }
+                if request.screen.is_some_and(|s| s.entity == Entity::Accessory)
+        )),
+        "fresh post-reclaim clear snapshot must not spuriously re-borrow CarPlay"
+    );
+
+    // 3. Normal tick (`Ok(false)`) skips `read_fresh` and returns `initial`; `Err` propagates.
+    let mut dummy = ();
+    let unchanged = resolve_tick_snapshot_after_reclaim(
+        &mut dummy,
+        pre_reclaim,
+        |_, _| Ok(false),
+        |_| panic!("read_fresh must not run when reclaim did not occur"),
+    )
+    .expect("no-reclaim tick should succeed");
+    assert_eq!(unchanged.max_volume, 40);
+    assert!(!unchanged.is_reverse());
+
+    let err = resolve_tick_snapshot_after_reclaim(
+        &mut dummy,
+        pre_reclaim,
+        |_, _| Err("reopen failed".into()),
+        |_| panic!("read_fresh must not run when reclaim returned Err"),
+    )
+    .expect_err("reclaim Err must propagate");
+    assert_eq!(err, "reopen failed");
 }

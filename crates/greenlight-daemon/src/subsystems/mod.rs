@@ -17,7 +17,7 @@ mod hud_nav;
 mod link_video;
 mod location;
 mod oem_icons;
-pub mod reconnect;
+mod reconnect;
 #[cfg(unix)]
 pub mod unix_ipc;
 

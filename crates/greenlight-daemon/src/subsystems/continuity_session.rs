@@ -220,15 +220,12 @@ impl GuestSubsystems {
         let night_enabled = self.night_sync.effective_night_mode();
         let pairing_active = self.is_bt_pairing_active();
         let icon_cmd = self.oem_icons.command_on_continuity_connect();
+        let audio_ready_cmd = self.audio_nav.take_audio_output_ready_on_connect();
         let out = &mut self.outbox_continuity;
         // Preserve exact initial command ordering: SetAudioOutputReady, SetNightMode, SetNavGain,
         // SetNavSplit, SetPairingMode, SetOemIcons.
-        let mut audio_cmds = Vec::with_capacity(3);
-        self.audio_nav
-            .sync_on_continuity_connected(|cmd| audio_cmds.push(cmd));
-        let mut audio_iter = audio_cmds.into_iter();
-        if let Some(first) = audio_iter.next() {
-            push_bounded(out, first, "continuity");
+        if let Some(cmd) = audio_ready_cmd {
+            push_bounded(out, cmd, "continuity");
         }
         push_bounded(
             out,
@@ -237,9 +234,8 @@ impl GuestSubsystems {
             },
             "continuity",
         );
-        for cmd in audio_iter {
-            push_bounded(out, cmd, "continuity");
-        }
+        self.audio_nav
+            .sync_nav_and_split_on_connect(|cmd| push_bounded(out, cmd, "continuity"));
         if pairing_active {
             push_bounded(
                 out,

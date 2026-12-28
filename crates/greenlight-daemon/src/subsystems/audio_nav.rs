@@ -242,18 +242,21 @@ impl AudioNavController {
         self.emit_nav_gain_if_changed(gain_db, continuity_connected)
     }
 
-    /// Synchronize initial audio readiness, Nav gain, and Bose Nav split immediately upon
-    /// connecting (or reconnecting) to `/run/cprxd/control.sock`.
-    pub(super) fn sync_on_continuity_connected(
+    /// Reset audio-readiness dedup cache and emit the initial `SetAudioOutputReady` command sent
+    /// first on `/run/cprxd/control.sock` connect.
+    pub(super) fn take_audio_output_ready_on_connect(&mut self) -> Option<ContinuityCommand> {
+        self.last_sent_audio_output_ready = None;
+        self.emit_audio_output_ready_if_changed(self.audio_output_ready, true)
+    }
+
+    /// Reset Nav gain and Bose Nav split dedup caches and emit the initial `SetNavGain` /
+    /// `SetNavSplit` commands sent after `SetNightMode` on `/run/cprxd/control.sock` connect.
+    pub(super) fn sync_nav_and_split_on_connect(
         &mut self,
         mut push_continuity: impl FnMut(ContinuityCommand),
     ) {
         self.last_sent_nav_gain_db = None;
         self.last_sent_nav_split = None;
-        self.last_sent_audio_output_ready = None;
-        if let Some(cmd) = self.emit_audio_output_ready_if_changed(self.audio_output_ready, true) {
-            push_continuity(cmd);
-        }
         if self.bose_amp_present {
             if let Some(cmd) = self.emit_nav_gain_if_changed(0.0, true) {
                 push_continuity(cmd);

@@ -13,6 +13,22 @@ use mzd_protocol::{HalCommand, MzdFlags, StateSnapshot};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
+/// Refresh the per-tick `StateSnapshot` whenever DRM master reclaim ran (`Ok(true)`), since
+/// `claim_drm_master()` may block up to 250 ms and reconcile Reverse against a fresher post-claim
+/// snapshot before returning.
+pub(super) fn resolve_tick_snapshot_after_reclaim<C>(
+    ctx: &mut C,
+    initial: StateSnapshot,
+    reclaim_fn: impl FnOnce(&mut C, &StateSnapshot) -> Result<bool, String>,
+    read_fresh: impl FnOnce(&mut C) -> StateSnapshot,
+) -> Result<StateSnapshot, String> {
+    if reclaim_fn(ctx, &initial)? {
+        Ok(read_fresh(ctx))
+    } else {
+        Ok(initial)
+    }
+}
+
 impl SupervisorCtx {
     pub(super) fn sync_maint_cluster(&mut self) {
         let motion = self.motion_gate();
@@ -32,11 +48,19 @@ impl SupervisorCtx {
         &mut self,
         clock: FrameClock,
     ) -> Result<StateSnapshot, String> {
-        let snap = self.hal.read_state();
+        let initial = self.hal.read_state();
+        if initial.max_volume > 0 {
+            self.display_cache.last_max_vol = initial.max_volume;
+        }
+        let snap = resolve_tick_snapshot_after_reclaim(
+            self,
+            initial,
+            |ctx, s| ctx.reclaim_drm_master_if_ready(s, clock),
+            |ctx| ctx.hal.read_state(),
+        )?;
         if snap.max_volume > 0 {
             self.display_cache.last_max_vol = snap.max_volume;
         }
-        self.reclaim_drm_master_if_ready(&snap, clock)?;
         self.sync_reverse_from_snapshot(&snap, clock);
         self.sync_shm_fields(&snap, clock);
         Ok(snap)
@@ -105,14 +129,14 @@ impl SupervisorCtx {
         &mut self,
         snap: &StateSnapshot,
         clock: FrameClock,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if !self.video.poll_ready_to_reclaim(snap, clock.now) {
-            return Ok(());
+            return Ok(false);
         }
         if !(self.hal.claim_drm_master(Duration::from_millis(250))
             || !self.hal.read_state().is_drm_failover())
         {
-            return Ok(());
+            return Ok(false);
         }
         let post_snap = self.hal.read_state();
         let rev_after = post_snap.is_reverse() || self.motion.rev_override;
@@ -138,7 +162,7 @@ impl SupervisorCtx {
         gl_log!(
             "MZD_DRM_MASTER_RECLAIMED_AFTER_YIELD: caps=0x{caps:x} in_place={reclaimed_in_place}"
         );
-        Ok(())
+        Ok(true)
     }
 
     fn sync_reverse_from_snapshot(&mut self, snap: &StateSnapshot, clock: FrameClock) {
