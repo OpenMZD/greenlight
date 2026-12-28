@@ -39,6 +39,7 @@ impl SupervisorCtx {
                 self.bt.devices =
                     cached_paired_devices_to_bt(&self.storage.settings().cached_paired_devices);
                 self.bt.hydrating_from_cache = true;
+                self.bt.live_devices_authoritative = false;
                 if !self.boot.acc_on_reveal_emitted && !self.engine.frame().awake {
                     self.engine.arm_boot_veil_for_wake();
                 }
@@ -48,6 +49,7 @@ impl SupervisorCtx {
         self.display_cache.last_max_vol = hello.max_volume.max(1);
         let was_not_guest_ready = !self.hal.is_guest_ready_sent();
         if was_not_guest_ready {
+            self.bt.live_devices_authoritative = false;
             self.vehicle_echo_guard.clear_pending();
             self.hal.clear_ack_tracker();
             self.maint_sync.pending_cmds.clear();

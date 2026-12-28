@@ -243,11 +243,6 @@ impl SupervisorCtx {
         }
         self.subsys
             .set_audio_output_ready(self.power_sync.is_power_awake());
-        if self.power_sync.is_power_awake() {
-            self.subsys.maybe_recover_carplay_after_cancelled_quiesce(
-                self.engine.frame().pairing.session.is_active(),
-            );
-        }
         if !self.engine.frame().awake {
             self.apply_wake_sleep_now(true, snap, clock);
         }

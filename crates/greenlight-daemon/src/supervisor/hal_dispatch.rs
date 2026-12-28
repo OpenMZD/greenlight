@@ -76,6 +76,41 @@ pub(super) fn apply_gnss_maps_action(
     }
 }
 
+/// Incoming Layer-1 `HalEvent::Tuner` fields forwarded to [`apply_hal_tuner_event`].
+#[derive(Clone, Copy)]
+pub(super) struct HalTunerUpdate<'a> {
+    pub(super) band: RadioBand,
+    pub(super) freq_khz: u32,
+    pub(super) station: Option<&'a str>,
+    pub(super) radio_text: Option<&'a str>,
+    pub(super) pty: Option<&'a str>,
+    pub(super) stereo: bool,
+}
+
+/// Apply an incoming `HalEvent::Tuner` update to `KodoEngine`.
+///
+/// Ignores non-FM bands and `freq_khz == 0` (idle/unknown tuner sentinel) so a radio source
+/// without a confirmed station never clamps the Kodo FM dial to 87.7 MHz or wipes RDS.
+pub(super) fn apply_hal_tuner_event(engine: &mut KodoEngine, update: HalTunerUpdate<'_>) {
+    if update.band != RadioBand::Fm || update.freq_khz == 0 {
+        return;
+    }
+    let prev_freq = (engine.frame().audio.tuned_freq * 1000.0).round() as u32;
+    if prev_freq != update.freq_khz {
+        engine.set_tuned_freq_silent(update.freq_khz);
+        engine.clear_live_rds();
+    }
+    if update.station.is_some() || update.radio_text.is_some() || update.pty.is_some() {
+        engine.set_live_rds(
+            update.freq_khz,
+            update.station,
+            update.pty,
+            update.radio_text,
+            update.stereo,
+        );
+    }
+}
+
 impl SupervisorCtx {
     /// Step 5c: Drain binary `/run/mzd/hal.sock` frames (`Hello`, `Event`, `Ack`), then clear
     /// stale ignition/warning state strictly AFTER pre-EOF frames if a disconnect edge occurred.
@@ -95,6 +130,7 @@ impl SupervisorCtx {
             }
         }
         if disconnected_edge {
+            self.bt.live_devices_authoritative = false;
             self.motion.ignition_observed = false;
             self.engine
                 .handle_input(KodoInput::ClearVehicleWarnings, clock.elapsed_s);
@@ -170,13 +206,16 @@ impl SupervisorCtx {
                 pty,
                 stereo,
                 ..
-            } => self.handle_hal_tuner(
-                band,
-                freq_khz,
-                station.as_deref(),
-                radio_text.as_deref(),
-                pty.as_deref(),
-                stereo,
+            } => apply_hal_tuner_event(
+                &mut self.engine,
+                HalTunerUpdate {
+                    band,
+                    freq_khz,
+                    station: station.as_deref(),
+                    radio_text: radio_text.as_deref(),
+                    pty: pty.as_deref(),
+                    stereo,
+                },
             ),
             HalEvent::BtSspRequest {
                 address,
@@ -387,29 +426,6 @@ impl SupervisorCtx {
         }
     }
 
-    fn handle_hal_tuner(
-        &mut self,
-        band: RadioBand,
-        freq_khz: u32,
-        station: Option<&str>,
-        radio_text: Option<&str>,
-        pty: Option<&str>,
-        stereo: bool,
-    ) {
-        if band != RadioBand::Fm {
-            return;
-        }
-        let prev_freq = (self.engine.frame().audio.tuned_freq * 1000.0).round() as u32;
-        if prev_freq != freq_khz {
-            self.engine.set_tuned_freq_silent(freq_khz);
-            self.engine.clear_live_rds();
-        }
-        if station.is_some() || radio_text.is_some() || pty.is_some() {
-            self.engine
-                .set_live_rds(freq_khz, station, pty, radio_text, stereo);
-        }
-    }
-
     fn handle_hal_lifecycle(
         &mut self,
         snap: &StateSnapshot,
@@ -465,11 +481,6 @@ impl SupervisorCtx {
     ) {
         self.subsys
             .set_audio_output_ready(self.power_sync.is_power_awake());
-        if wake_opt == Some(true) {
-            self.subsys.maybe_recover_carplay_after_cancelled_quiesce(
-                self.engine.frame().pairing.session.is_active(),
-            );
-        }
         if let Some(awake) = wake_opt {
             self.apply_wake_sleep_now(awake, snap, clock);
         }
@@ -538,7 +549,9 @@ impl SupervisorCtx {
         {
             self.engine.arm_boot_veil_for_wake();
         }
-        if should_sync_bt_disk_cache(bt_ready, fault, &self.bt.devices) {
+        let authoritative = should_sync_bt_disk_cache(bt_ready, fault, &self.bt.devices);
+        self.bt.live_devices_authoritative = authoritative;
+        if authoritative {
             let prev_primary = self
                 .storage
                 .settings()

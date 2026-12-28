@@ -1,11 +1,12 @@
-//! Top-down BM Mazda3 chassis Bézier sculpture, dashed rotation arcs, and maintenance silk life bar.
+//! Top-down BM Mazda3 chassis Bézier sculpture and dashed rotation arcs.
 
 use std::f32::consts::TAU;
 
+pub(super) use super::life_bar::{MaintLifeBarSpec, push_maint_life_bar};
 use super::{MaintPalette, eval_cubic, eval_quad, maint_palette};
 use crate::renderer::geometry::{ArcGeom, Pt, RibbonBatcher};
 use crate::state::{MaintenanceHealth, MaintenanceServiceEval, MaintenanceServiceId};
-use crate::tokens::{RGB_SLATE_LIGHT, RGB_WHITE, rgba};
+use crate::tokens::{RGB_SLATE_LIGHT, rgba};
 
 /// Dashed quadratic Bézier curve geometry for tire-rotation overlays.
 struct DashedQuadSpec {
@@ -15,16 +16,6 @@ struct DashedQuadSpec {
     dash_px: f32,
     gap_px: f32,
     phase_px: f32,
-}
-
-/// Silk life-bar placement and animation state for Maintenance rows and inline editor.
-pub(super) struct MaintLifeBarSpec {
-    pub(super) x0: f32,
-    pub(super) x1: f32,
-    pub(super) y: f32,
-    pub(super) focused: bool,
-    pub(super) time_s: f32,
-    pub(super) reset_wave: f32,
 }
 
 /// Top-down BM Mazda3 chassis sculpture placement and focus context.
@@ -73,91 +64,6 @@ fn push_dashed_quad(r: &mut RibbonBatcher, spec: &DashedQuadSpec, width: f32, co
         }
         accum += seg_len;
         prev = cur;
-    }
-}
-
-/// Draw the silk life bar with 10-tick graduations, glow, orb, and overdue pulse.
-pub(super) fn push_maint_life_bar(
-    r: &mut RibbonBatcher,
-    eval: &MaintenanceServiceEval,
-    spec: &MaintLifeBarSpec,
-    vis: f32,
-    day_boost: f32,
-) {
-    let (x0, x1, y) = (spec.x0, spec.x1, spec.y);
-    let focused = spec.focused;
-    let reset_wave = spec.reset_wave;
-    let pal = maint_palette(eval.health);
-    let pulse = if eval.health == MaintenanceHealth::Overdue {
-        0.5 + 0.5 * (spec.time_s * 4.6).sin()
-    } else {
-        0.0
-    };
-    // 10 graduations below track
-    for i in 0..=10 {
-        let tx = x0 + (i as f32 / 10.0) * (x1 - x0);
-        let major = i == 0 || i == 5 || i == 10;
-        r.push_segment(
-            (tx, y + 5.0),
-            (tx, y + if major { 10.0 } else { 8.0 }),
-            if major { 1.4 } else { 1.1 },
-            [1.0, 1.0, 1.0, (if major { 0.30 } else { 0.19 }) * vis],
-            false,
-        );
-    }
-    // Base silk rail
-    r.push_segment(
-        (x0, y),
-        (x1, y),
-        if focused { 3.0 } else { 2.2 },
-        [1.0, 1.0, 1.0, 0.14 * vis],
-        true,
-    );
-    if !eval.enabled {
-        return;
-    }
-    if eval.health == MaintenanceHealth::Overdue {
-        let g_col = rgba(pal.main, ((0.14 + 0.14 * pulse) * vis * day_boost).min(1.0));
-        r.begin_path(x0, y, g_col);
-        r.path_line_to(x1, y, g_col);
-        r.stroke_path_glow(7.5, 0.28, false);
-        r.push_segment(
-            (x0, y),
-            (x1, y),
-            if focused { 3.2 } else { 2.4 },
-            rgba(pal.main, ((0.78 + 0.22 * pulse) * vis).min(1.0)),
-            true,
-        );
-    } else if eval.life_frac > 0.005 {
-        let fx = x0 + eval.life_frac.max(0.02) * (x1 - x0);
-        let glow_a = (if focused { 0.22 } else { 0.12 }) * vis * day_boost;
-        let g_col = rgba(pal.main, glow_a.min(1.0));
-        r.begin_path(x0, y, g_col);
-        r.path_line_to(fx, y, g_col);
-        r.stroke_path_glow(8.5 + reset_wave * 5.0, 0.26, false);
-
-        let core_a = (if focused { 1.0 } else { 0.80 }) * vis;
-        r.push_segment_grad(
-            (x0, y),
-            (fx, y),
-            if focused { 3.4 } else { 2.5 },
-            rgba(pal.main, (0.42 * core_a).min(1.0)),
-            rgba(pal.main, core_a.min(1.0)),
-        );
-        r.push_disc(
-            x0,
-            y,
-            if focused { 1.7 } else { 1.25 },
-            rgba(pal.main, (0.42 * core_a).min(1.0)),
-        );
-        r.push_radial_glow(
-            fx,
-            y,
-            12.0 + reset_wave * 8.0,
-            0.22,
-            rgba(pal.main, (0.60 * vis * day_boost).min(1.0)),
-        );
-        r.push_disc(fx, y, if focused { 4.2 } else { 3.2 }, rgba(RGB_WHITE, vis));
     }
 }
 
@@ -475,35 +381,9 @@ fn push_chassis_service_overlays(
         r.stroke_path(if oil_focus { 1.7 } else { 1.1 }, false, true);
     }
 
-    // 7. Engine bay inline-4 core + animated pulse ring on Oil Change focus
+    // 7. Open-end wrench and offset oil droplet for Oil Change service focus
     if oil_focus {
-        let eng_a = ((0.85 + 0.15 * st.pulse) * vis).min(1.0);
-        r.push_rounded_rect_stroke(
-            (tx(-22.0), ty(-126.0)),
-            (tx(22.0), ty(-84.0)),
-            8.0 * sc,
-            2.0,
-            rgba(st.pal.main, eng_a),
-        );
-        for &rx in &[-12.0f32, -4.0, 4.0, 12.0] {
-            r.push_disc(tx(rx), ty(-105.0), 3.2 * sc, rgba(st.pal.tip, eng_a));
-        }
-        let rr = 34.0 + (spec.time_s * 20.0).rem_euclid(28.0);
-        let ra = (1.0 - (rr - 34.0) / 28.0).max(0.0) * 0.42 * vis;
-        if ra > 0.01 {
-            r.push_arc_stroke(
-                ArcGeom {
-                    center: (tx(0.0), ty(-105.0)),
-                    radius: rr * sc,
-                    start_ang: 0.0,
-                    end_ang: TAU,
-                },
-                1.4,
-                rgba(st.pal.main, ra),
-                24,
-                false,
-            );
-        }
+        push_oil_service_emblem(r, spec, st, vis);
     }
 
     // 8. 4 Wheels + animated dashed curved rotation arcs on Tire Rotation focus
@@ -580,6 +460,109 @@ fn push_chassis_service_overlays(
                 (tx(42.0), ty(-66.0)),
             ],
             tip_col,
+        );
+    }
+}
+
+/// Open-end wrench and offset droplet inside the engine bay to distinguish Oil Change service
+/// from a low oil pressure warning.
+fn push_oil_service_emblem(
+    r: &mut RibbonBatcher,
+    spec: &ChassisArtSpec<'_>,
+    st: &ChassisFocusState,
+    vis: f32,
+) {
+    let (cx, cy) = spec.center;
+    let sc = spec.scale;
+    let tx = |x: f32| cx + x * sc;
+    let ty = |y: f32| cy + y * sc;
+    let y = |v: f32| ty(v - 105.0);
+    let eng_a = ((0.85 + 0.15 * st.pulse) * vis).min(1.0);
+    let edge = rgba(st.pal.main, eng_a);
+    let light = rgba(st.pal.tip, eng_a);
+
+    let wrench = [
+        (11.9_f32, -16.3_f32),
+        (6.4, -10.8),
+        (7.7, -5.7),
+        (12.8, -4.4),
+        (18.3, -9.9),
+    ];
+    r.begin_path(tx(18.3), y(-9.9), edge);
+    r.path_cubic_to(
+        (tx(21.3), y(-1.5)),
+        (tx(14.1), y(5.2)),
+        (tx(6.7), y(3.2)),
+        12,
+        edge,
+    );
+    r.path_line_to(tx(-9.5), y(19.4), edge);
+    r.path_cubic_to(
+        (tx(-14.1), y(24.0)),
+        (tx(-21.0), y(17.1)),
+        (tx(-16.4), y(12.5)),
+        10,
+        edge,
+    );
+    r.path_line_to(tx(-0.2), y(-3.7), edge);
+    r.path_cubic_to(
+        (tx(-2.1), y(-11.1)),
+        (tx(3.8), y(-18.1)),
+        (tx(11.9), y(-16.3)),
+        12,
+        edge,
+    );
+    r.stroke_path(2.6, false, true);
+    for p in wrench.windows(2) {
+        r.push_segment(
+            (tx(p[0].0), y(p[0].1)),
+            (tx(p[1].0), y(p[1].1)),
+            2.6,
+            edge,
+            true,
+        );
+    }
+    r.push_disc(tx(-12.9), y(16.0), 1.25, light);
+
+    let dx = |v: f32| tx(-12.3 + v);
+    r.begin_path(dx(0.0), y(-22.0), light);
+    r.path_cubic_to(
+        (dx(1.8), y(-18.0)),
+        (dx(6.7), y(-13.1)),
+        (dx(6.7), y(-9.6)),
+        8,
+        light,
+    );
+    r.path_cubic_to(
+        (dx(6.7), y(-0.6)),
+        (dx(-6.7), y(-0.6)),
+        (dx(-6.7), y(-9.6)),
+        14,
+        light,
+    );
+    r.path_cubic_to(
+        (dx(-6.7), y(-13.1)),
+        (dx(-1.8), y(-18.0)),
+        (dx(0.0), y(-22.0)),
+        8,
+        light,
+    );
+    r.stroke_path(2.35, false, true);
+
+    let rr = 34.0 + (spec.time_s * 20.0).rem_euclid(28.0);
+    let ra = (1.0 - (rr - 34.0) / 28.0).max(0.0) * 0.42 * vis;
+    if ra > 0.01 {
+        r.push_arc_stroke(
+            ArcGeom {
+                center: (tx(0.0), ty(-105.0)),
+                radius: rr * sc,
+                start_ang: 0.0,
+                end_ang: TAU,
+            },
+            1.4,
+            rgba(st.pal.main, ra),
+            24,
+            false,
         );
     }
 }

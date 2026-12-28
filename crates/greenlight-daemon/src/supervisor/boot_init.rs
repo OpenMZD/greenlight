@@ -179,6 +179,7 @@ impl SupervisorCtx {
             bt: BtRuntimeState {
                 devices: bt_devices,
                 hydrating_from_cache,
+                live_devices_authoritative: false,
                 pairing: BtPairingSync::default(),
                 pending_ssp_addr: None,
                 active_connect_mac: None,

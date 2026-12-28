@@ -847,3 +847,79 @@ fn warnings_ui_all_states_render_zero_vbo_grow_and_pass3_carplay_modal() {
     );
     check(&mut eng, &mut now, "Warnings/CriticalModalOverCarPlay");
 }
+
+#[test]
+fn glow_plug_warning_uses_dedicated_icon_and_renders_with_oil_and_washer_zero_vbo_grow() {
+    use crate::state::{
+        HardKey, KodoInput, NavRoute, Screen, VehicleTab, WarningIconKind, WarningId,
+    };
+    use mzd_protocol::{
+        BODY_VALID_LIGHTS_WIPERS, BodyLightingWipersEvent, VehicleWarningsEvent, WARN_GLOWPLUG,
+        WARN_OIL_PRESSURE, WARN_SRC_0102, WARN_SRC_0157,
+    };
+
+    assert_eq!(WarningId::GlowPlug.spec().icon, WarningIconKind::GlowPlug);
+    assert_eq!(WarningId::OilPressure.spec().icon, WarningIconKind::Oil);
+    assert_eq!(
+        WarningId::WasherFluidLow.spec().icon,
+        WarningIconKind::Washer
+    );
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = Gc2000TestHarness::new();
+    h.warm_all();
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
+    h.engine.select_vehicle_tab(VehicleTab::Maintenance);
+    // Row 0 = Oil Change (renders refreshed diagonal wrench + droplet oil service emblem).
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    check_vehicle_frames(&mut h, "maint:oil_service_emblem", 12, true);
+
+    // Inject Oil + GlowPlug + WasherFluidLow warnings and inspect List + GlowPlug/Washer Detail.
+    h.engine.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0102,
+            warning_bits_lo: WARN_OIL_PRESSURE | WARN_GLOWPLUG,
+            ..Default::default()
+        }),
+        h.now,
+    );
+    h.engine.handle_input(
+        KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_LIGHTS_WIPERS,
+            washer_fluid_level: 1,
+            ..Default::default()
+        }),
+        h.now,
+    );
+    // Dismiss Critical OilPressure modal, navigate to Warnings list -> GlowPlug & Washer details.
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    h.engine.handle_input(KodoInput::CommanderRotate(3), h.now);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    assert_eq!(h.engine.nav_route(), NavRoute::VehicleWarningsList);
+    check_vehicle_frames(&mut h, "warnings:list_oil_glowplug_washer", 8, true);
+
+    // Row 1 = WasherFluidLow (Info), Row 2 = GlowPlug (Info, higher catalog ordinal).
+    h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    assert_eq!(
+        h.engine.nav_route(),
+        NavRoute::VehicleWarningDetail(WarningId::WasherFluidLow)
+    );
+    check_vehicle_frames(&mut h, "warnings:detail_washer", 8, true);
+
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::Back), h.now);
+    h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    assert_eq!(
+        h.engine.nav_route(),
+        NavRoute::VehicleWarningDetail(WarningId::GlowPlug)
+    );
+    check_vehicle_frames(&mut h, "warnings:detail_glowplug", 8, true);
+}

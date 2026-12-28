@@ -72,6 +72,7 @@ impl BtHarness {
                 connected: true,
                 device_name: Some(name.into()),
                 wireless: true,
+                bt_mac: None,
             },
             now_ms,
             &mut self.engine,

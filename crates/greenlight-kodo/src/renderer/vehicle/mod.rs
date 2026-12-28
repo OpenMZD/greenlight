@@ -18,6 +18,7 @@ mod economy_chart;
 mod ieloop;
 mod ieloop_nodes;
 mod ieloop_streams;
+mod life_bar;
 mod maintenance;
 mod maintenance_editor;
 mod side_profile;

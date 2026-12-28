@@ -2,10 +2,10 @@
 //! Unit tests for display power wake/sleep sync, starter-crank ride-through, cancelled-quiesce
 //! CarPlay recovery, hardware LVDS PWM backlight choreography, and HAL reconnect handshake.
 
-use super::{make_clock, settled_demand_eligible};
+use super::{make_bt_device, make_clock, settled_demand_eligible};
 use crate::mzd_adapter::MzdGuestClient;
-use crate::subsystems::GuestSubsystems;
 use crate::subsystems::unix_ipc::ContinuityIpcBridge;
+use crate::subsystems::{CANCELLED_QUIESCE_AP_SETTLE_MS, GuestSubsystems};
 use crate::supervisor::boot_waterfall::{
     BootRevealMode, BootWaterfall, ColdBootEngineConfig, classify_boot_reveal_mode,
     prepare_cold_boot_engine,
@@ -20,7 +20,8 @@ use crate::supervisor::vehicle_echo::{
 };
 use crate::supervisor::video::camera::resolve_reverse_camera_signal;
 use greenlight_carplay::{
-    ButtonRouterConfig, ContinuityCommand, ContinuityEvent, ContinuityMessage, ContinuityUnixConn,
+    ButtonRouterConfig, CallDirection, CallStatus, CarPlayCallState, ContinuityCommand,
+    ContinuityEvent, ContinuityMessage, ContinuityUnixConn,
 };
 use greenlight_kodo::state::{
     AudioStream as KodoAudioStream, BootVeilPhase, KodoEngine, KodoInput, PairedDeviceUi, Screen,
@@ -697,6 +698,7 @@ fn setup_prewake_carplay_session(
             connected: true,
             device_name: Some("Alexander’s iPhone".into()),
             wireless: true,
+            bt_mac: None,
         },
         5_800,
         &mut eng,
@@ -1156,11 +1158,13 @@ fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
     rev_subsys.on_shutdown_carplay_disconnect_sent(true);
     rev_subsys.outbox_continuity.clear();
 
+    // In-flight SessionState(true) during Reverse quiesce (!audio_output_ready) must NOT disarm.
     rev_subsys.on_continuity_event(
         ContinuityEvent::SessionState {
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            bt_mac: None,
         },
         10_110,
         &mut rev_engine,
@@ -1171,6 +1175,7 @@ fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
             connected: false,
             device_name: None,
             wireless: true,
+            bt_mac: None,
         },
         10_150,
         &mut rev_engine,
@@ -1178,11 +1183,36 @@ fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
     );
     rev_subsys.outbox_continuity.clear();
 
+    // ACC wakes while Reverse is still engaged: settles for 1_000 ms AND defers until Reverse ends.
     let (rev_wake_opt, _) = rev_sync.on_power_event(true, false, false, PowerPhase::Running, snap);
     assert_eq!(rev_wake_opt, Some(true));
     rev_subsys.set_audio_output_ready(rev_sync.is_power_awake());
-    assert!(rev_subsys.maybe_recover_carplay_after_cancelled_quiesce(
-        rev_engine.frame().pairing.session.is_active()
+    assert!(!rev_subsys.tick_cancelled_quiesce_recovery(
+        10_200,
+        rev_sync.is_power_awake(),
+        &rev_engine,
+        None,
+    ));
+    assert!(!rev_subsys.tick_cancelled_quiesce_recovery(
+        10_200 + CANCELLED_QUIESCE_AP_SETTLE_MS,
+        rev_sync.is_power_awake(),
+        &rev_engine,
+        None,
+    ));
+    assert!(
+        !rev_subsys
+            .outbox_continuity
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::ConnectSession { .. }))
+    );
+
+    // Shifting out of Reverse fires recovery immediately on the next tick.
+    rev_subsys.sync_reverse_state(false, 11_300, &mut rev_engine, 11.3);
+    assert!(rev_subsys.tick_cancelled_quiesce_recovery(
+        11_300,
+        rev_sync.is_power_awake(),
+        &rev_engine,
+        None,
     ));
     assert!(
         rev_subsys
@@ -1205,6 +1235,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            bt_mac: None,
         },
         1_000,
         &mut engine,
@@ -1231,6 +1262,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            bt_mac: None,
         },
         2_010,
         &mut engine,
@@ -1241,6 +1273,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
             connected: false,
             device_name: None,
             wireless: true,
+            bt_mac: None,
         },
         2_050,
         &mut engine,
@@ -1248,6 +1281,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
     );
     subsys.outbox_continuity.clear();
 
+    // ACC wakes: SetAudioOutputReady(true) emits immediately; ConnectSession waits AP_SETTLE_MS.
     snap.seq = 2;
     let (wake_opt, _) = power_sync.on_power_event(true, false, false, PowerPhase::Running, &snap);
     assert_eq!(wake_opt, Some(true));
@@ -1258,6 +1292,24 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
         &mut engine,
         &mut subsys,
     );
+    assert!(!subsys.tick_cancelled_quiesce_recovery(
+        3_000,
+        power_sync.is_power_awake(),
+        &engine,
+        None,
+    ));
+    assert!(!subsys.tick_cancelled_quiesce_recovery(
+        3_000 + CANCELLED_QUIESCE_AP_SETTLE_MS - 1,
+        power_sync.is_power_awake(),
+        &engine,
+        None,
+    ));
+    assert!(subsys.tick_cancelled_quiesce_recovery(
+        3_000 + CANCELLED_QUIESCE_AP_SETTLE_MS,
+        power_sync.is_power_awake(),
+        &engine,
+        None,
+    ));
     let ready_pos = subsys
         .outbox_continuity
         .iter()
@@ -1267,7 +1319,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
         .outbox_continuity
         .iter()
         .position(|c| matches!(c, ContinuityCommand::ConnectSession { bt_mac: None }))
-        .expect("expected ConnectSession(bt_mac=None) on cancelled quiesce wake");
+        .expect("expected ConnectSession(bt_mac=None) after AP settle");
     assert!(ready_pos < connect_pos);
     assert_eq!(
         subsys
@@ -1278,29 +1330,67 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
         1
     );
 
+    // One-shot: subsequent ticks emit nothing.
     subsys.outbox_continuity.clear();
-    assert!(!subsys.maybe_recover_carplay_after_cancelled_quiesce(false));
+    assert!(!subsys.tick_cancelled_quiesce_recovery(
+        5_000,
+        power_sync.is_power_awake(),
+        &engine,
+        None,
+    ));
     assert!(subsys.outbox_continuity.is_empty());
 
-    subsys.on_disconnect_carplay_session(None, false, false, 4_000, &mut engine, 4.0);
+    verify_user_disconnect_and_prewake_quiesce(
+        &snap,
+        &wf,
+        &mut acc_emitted,
+        &mut power_sync,
+        &mut engine,
+        &mut subsys,
+    );
+    verify_reverse_shutdown_cancelled_quiesce(&snap);
+}
+
+fn verify_user_disconnect_and_prewake_quiesce(
+    snap: &StateSnapshot,
+    wf: &BootWaterfall,
+    acc_emitted: &mut bool,
+    power_sync: &mut DisplayPowerSync,
+    engine: &mut KodoEngine,
+    subsys: &mut GuestSubsystems,
+) {
+    // Explicit user disconnect before ShutdownRequested suppresses cancelled-quiesce recovery.
+    subsys.on_disconnect_carplay_session(None, false, false, 5_100, engine, 5.1);
     subsys.outbox_continuity.clear();
     power_sync.on_shutdown_requested();
     subsys.set_audio_output_ready(false);
-    engine.handle_input(KodoInput::WakeSleep { awake: false }, 5.0);
+    engine.handle_input(KodoInput::WakeSleep { awake: false }, 5.5);
     subsys.on_shutdown_carplay_disconnect_sent(true);
     subsys.outbox_continuity.clear();
 
     assert_eq!(
-        power_sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+        power_sync.on_power_event(true, false, false, PowerPhase::Running, snap),
         (Some(true), false)
     );
     apply_power_wake_sleep(
-        wake_input(false, 6_000, 6.0, &snap, 80),
-        &mut acc_emitted,
-        &wf,
-        &mut engine,
-        &mut subsys,
+        wake_input(false, 6_000, 6.0, snap, 80),
+        acc_emitted,
+        wf,
+        engine,
+        subsys,
     );
+    assert!(!subsys.tick_cancelled_quiesce_recovery(
+        6_000,
+        power_sync.is_power_awake(),
+        engine,
+        None,
+    ));
+    assert!(!subsys.tick_cancelled_quiesce_recovery(
+        7_500,
+        power_sync.is_power_awake(),
+        engine,
+        None,
+    ));
     assert!(
         !subsys
             .outbox_continuity
@@ -1308,53 +1398,161 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
             .any(|c| matches!(c, ContinuityCommand::ConnectSession { .. }))
     );
 
-    subsys.on_connect_carplay_session(
-        crate::subsystems::ConnectCarPlayRequest {
-            target_bt_mac: Some("AA:BB:CC:DD:EE:FF".into()),
-            target_device_name: Some("Driver iPhone".into()),
-            active_bt_mac_to_preempt: None,
-            force_local_teardown: false,
-        },
-        7_000,
-        &mut engine,
-        7.0,
-    );
-    subsys.outbox_continuity.clear();
-    power_sync.on_shutdown_requested();
-    engine.handle_input(KodoInput::WakeSleep { awake: false }, 8.0);
-    subsys.on_shutdown_carplay_disconnect_sent(true);
-    assert!(!subsys.maybe_recover_carplay_after_cancelled_quiesce(true));
-    assert!(subsys.outbox_continuity.is_empty());
-
-    subsys.on_shutdown_carplay_disconnect_sent(true);
-    assert!(subsys.maybe_recover_carplay_after_cancelled_quiesce(false));
-    assert!(
-        subsys
-            .outbox_continuity
-            .iter()
-            .any(|c| matches!(c, ContinuityCommand::ConnectSession { bt_mac: None }))
-    );
-
+    // Door-open stealth pre-wake never emits spurious ConnectSession on ACC ON.
     let mut prewake_subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
     let mut prewake_engine = KodoEngine::new_live();
     prewake_engine.handle_input(KodoInput::WakeSleep { awake: false }, 0.0);
     prewake_subsys.on_continuity_connected();
     prewake_subsys.outbox_continuity.clear();
     apply_power_wake_sleep(
-        wake_input(false, 1_500, 1.5, &snap, 80),
-        &mut acc_emitted,
-        &wf,
+        wake_input(false, 1_500, 1.5, snap, 80),
+        acc_emitted,
+        wf,
         &mut prewake_engine,
         &mut prewake_subsys,
     );
+    assert!(!prewake_subsys.tick_cancelled_quiesce_recovery(3_000, true, &prewake_engine, None));
     assert!(
         !prewake_subsys
             .outbox_continuity
             .iter()
             .any(|c| matches!(c, ContinuityCommand::ConnectSession { .. }))
     );
+}
 
-    verify_reverse_shutdown_cancelled_quiesce(&snap);
+#[test]
+fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_or_pairing() {
+    let mac = "AA:BB:CC:DD:EE:FF";
+    let paired = [make_bt_device(mac, "Driver iPhone", false, false)];
+    let mut engine = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.on_continuity_connected();
+
+    // 1. Live wireless session carries bt_mac -> ShutdownRequested captures it -> wake waits
+    //    AP_SETTLE_MS + live non-cached BT snapshot -> emits targeted ConnectSession(Some(mac)).
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac.into()),
+        },
+        1_000,
+        &mut engine,
+        1.0,
+    );
+    subsys.set_audio_output_ready(false);
+    subsys.on_shutdown_carplay_disconnect_sent(true);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: true,
+            bt_mac: None,
+        },
+        1_050,
+        &mut engine,
+        1.05,
+    );
+    subsys.outbox_continuity.clear();
+
+    // Active call and Kodo pairing both defer recovery without disarming.
+    subsys.set_audio_output_ready(true);
+    subsys.on_continuity_event(
+        ContinuityEvent::CallState {
+            call: CarPlayCallState {
+                status: CallStatus::Active,
+                call_uuid: None,
+                direction: Some(CallDirection::Incoming),
+                display_name: Some("Caller".into()),
+                started_mono_ms: Some(1_100),
+                muted: false,
+            },
+        },
+        1_100,
+        &mut engine,
+        1.1,
+    );
+    assert!(!subsys.tick_cancelled_quiesce_recovery(2_000, true, &engine, Some(&paired)));
+    assert!(!subsys.tick_cancelled_quiesce_recovery(3_100, true, &engine, Some(&paired)));
+    // End active call, start Kodo pairing screen -> still deferred.
+    subsys.on_continuity_event(
+        ContinuityEvent::CallState {
+            call: CarPlayCallState {
+                status: CallStatus::Idle,
+                call_uuid: None,
+                display_name: None,
+                started_mono_ms: None,
+                direction: None,
+                muted: false,
+            },
+        },
+        3_200,
+        &mut engine,
+        3.2,
+    );
+    engine.set_pairing_state(true, 120.0, false, "Mazda");
+    assert!(!subsys.tick_cancelled_quiesce_recovery(3_300, true, &engine, Some(&paired)));
+    engine.set_pairing_state(false, 0.0, false, "Mazda");
+
+    // Still hydrating from cache (`None`) waits without disarming; live snapshot emits target MAC.
+    assert!(!subsys.tick_cancelled_quiesce_recovery(3_400, true, &engine, None));
+    assert!(subsys.tick_cancelled_quiesce_recovery(3_500, true, &engine, Some(&paired)));
+    assert!(subsys.outbox_continuity.iter().any(|c| matches!(
+        c,
+        ContinuityCommand::ConnectSession { bt_mac: Some(m) } if m == mac
+    )));
+
+    // 2. Forgotten device: live BT list no longer contains captured bt_mac -> suppressed cleanly.
+    subsys.outbox_continuity.clear();
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac.into()),
+        },
+        4_000,
+        &mut engine,
+        4.0,
+    );
+    subsys.set_audio_output_ready(false);
+    subsys.on_shutdown_carplay_disconnect_sent(true);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: true,
+            bt_mac: None,
+        },
+        4_050,
+        &mut engine,
+        4.05,
+    );
+    subsys.outbox_continuity.clear();
+    subsys.set_audio_output_ready(true);
+    assert!(!subsys.tick_cancelled_quiesce_recovery(5_000, true, &engine, Some(&[])));
+    assert!(!subsys.tick_cancelled_quiesce_recovery(6_100, true, &engine, Some(&[])));
+    assert!(
+        !subsys
+            .outbox_continuity
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::ConnectSession { .. }))
+    );
+
+    // 3. LowVoltage / idle shutdown without wireless bt_mac falls back to ConnectSession(None).
+    subsys.set_audio_output_ready(false);
+    subsys.on_shutdown_carplay_disconnect_sent(true);
+    subsys.outbox_continuity.clear();
+    subsys.set_audio_output_ready(true);
+    assert!(!subsys.tick_cancelled_quiesce_recovery(7_000, true, &engine, None));
+    assert!(subsys.tick_cancelled_quiesce_recovery(8_000, true, &engine, None));
+    assert!(
+        subsys
+            .outbox_continuity
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::ConnectSession { bt_mac: None }))
+    );
 }
 
 #[test]

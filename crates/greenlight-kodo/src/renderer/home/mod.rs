@@ -9,8 +9,9 @@ use super::KodoRenderer;
 use crate::layout::{HOME_BEAD_PITCH, HOME_BEAD_START_X, HOME_BEAD_Y, home_bead_x};
 use crate::renderer::geometry::{HomeHorizonStyle, SilkWaveStyle, smoothstep};
 use crate::state::{
-    CarPlayLinkStatus, HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
-    HOME_STOP_VEHICLE, KodoEngine, KodoFrameState, PAIRING_WINDOW_SECS, ease_out_cubic_01,
+    AudioSource, CarPlayLinkStatus, HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS,
+    HOME_STOP_SETTINGS, HOME_STOP_VEHICLE, KodoEngine, KodoFrameState, PAIRING_WINDOW_SECS,
+    ease_out_cubic_01,
 };
 use crate::tokens::{HINGE_HOME_Y, SCREEN_CENTER_X, rgba};
 
@@ -154,15 +155,26 @@ impl KodoRenderer {
         // 2. Stop-specific organic light sculptures
         self.draw_home_sculptures(f, &ch, home_vis, day_boost);
 
-        // 3. 48-point twin-contour morphing focal glyph at (400, 144)
+        // 3. Stage 2 lifts the active Home emblem into place.
         if ch.glyph_a > 0.015 {
-            self.ribbons.push_morphing_glyph(
-                (&f.glyph_a, &f.glyph_b),
-                (400.0, 144.0 + ch.glyph_wake_lift - ch.dive_travel * 32.0),
-                f.home_scroll,
-                ch.glyph_a,
-                f.time_s,
-            );
+            let cy = 144.0 + ch.glyph_wake_lift - ch.dive_travel * 32.0;
+            // The ring, radio waves and compass share one continuous pair of arcs.
+            if f.audio.source == AudioSource::Fm && f.home_scroll < HOME_STOP_MAPS as f32 {
+                self.ribbons.push_radio_transition(
+                    (SCREEN_CENTER_X, cy),
+                    f.home_scroll.max(0.0),
+                    f.time_s,
+                    ch.glyph_a,
+                );
+            } else {
+                self.ribbons.push_morphing_glyph(
+                    (&f.glyph_a, &f.glyph_b),
+                    (SCREEN_CENTER_X, cy),
+                    f.home_scroll,
+                    ch.glyph_a,
+                    f.time_s,
+                );
+            }
         }
 
         // 4. Layer A: Home arc destinations

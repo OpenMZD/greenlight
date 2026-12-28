@@ -694,3 +694,113 @@ fn verify_hotscreen_frozen_bokeh_and_daylight_volume(h: &mut Gc2000TestHarness) 
         assert!(st.probe.blended_ribbon_px <= 125_000);
     }
 }
+
+#[test]
+fn home_fm_scroll_and_maps_roundabout_maneuvers_stay_within_gc2000_budget() {
+    use crate::state::{AudioSource, MapGuidanceUiState, StackStr};
+    use greenlight_maps::HudManeuver;
+
+    let mut h = Gc2000TestHarness::new();
+    h.warm_all();
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Home), h.now);
+    h.step_render(20);
+
+    // 1. Sweep Home stops 0..=4 across both AudioSource::Fm (push_radio_transition on 0.0..2.0)
+    //    and AudioSource::Usb (standard morphing glyph) verifying zero VBO grow & full GC2000 budget.
+    for (src, tag) in [(AudioSource::Fm, "home_fm"), (AudioSource::Usb, "home_usb")] {
+        h.engine.handle_input(KodoInput::SetAudioSource(src), h.now);
+        for _ in 0..4 {
+            h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+            for _ in 0..16 {
+                h.step_render(1);
+                let st = h.renderer.last_stats();
+                assert_gc2000_frame_budget(tag, st);
+                assert_eq!(st.vbo_grow_count, 0, "[{tag}] unexpected VBO grow");
+            }
+        }
+        for _ in 0..4 {
+            h.engine.handle_input(KodoInput::CommanderRotate(-1), h.now);
+            for _ in 0..16 {
+                h.step_render(1);
+                let st = h.renderer.last_stats();
+                assert_gc2000_frame_budget(tag, st);
+                assert_eq!(st.vbo_grow_count, 0, "[{tag}] unexpected VBO grow");
+            }
+        }
+    }
+
+    // 2. Render every refreshed Maps maneuver including RoundaboutExit(0|1|12|255) and OffRoute.
+    h.engine.handle_input(
+        KodoInput::MapPackChanged {
+            loaded: true,
+            region: StackStr::from_str_trunc("Great Lakes"),
+            center_lat: 43.0747,
+            center_lon: -89.3841,
+        },
+        h.now,
+    );
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Maps), h.now);
+    h.step_render(20);
+    let maneuvers = [
+        HudManeuver::Straight,
+        HudManeuver::KeepLeft,
+        HudManeuver::KeepRight,
+        HudManeuver::SlightLeft,
+        HudManeuver::SlightRight,
+        HudManeuver::Left,
+        HudManeuver::Right,
+        HudManeuver::SharpLeft,
+        HudManeuver::SharpRight,
+        HudManeuver::MergeLeft,
+        HudManeuver::MergeRight,
+        HudManeuver::UTurnLeft,
+        HudManeuver::UTurnRight,
+        HudManeuver::RoundaboutExit(0),
+        HudManeuver::RoundaboutExit(1),
+        HudManeuver::RoundaboutExit(12),
+        HudManeuver::RoundaboutExit(255),
+        HudManeuver::Arrive,
+        HudManeuver::OffRoute,
+    ];
+    let mut roundabout_0_text_verts = 0usize;
+    let mut roundabout_1_text_verts = 0usize;
+    let mut roundabout_12_text_verts = 0usize;
+    let mut roundabout_255_text_verts = 0usize;
+    for maneuver in maneuvers {
+        let state = if matches!(maneuver, HudManeuver::OffRoute) {
+            MapGuidanceUiState::OffRoute
+        } else {
+            MapGuidanceUiState::Navigating
+        };
+        h.engine.handle_input(
+            KodoInput::MapGuidanceUpdated {
+                state,
+                maneuver,
+                distance_to_maneuver_m: 240,
+                remaining_distance_m: 1_800,
+                eta_seconds: 180,
+                road_name: StackStr::from_str_trunc("Main St"),
+                destination_name: StackStr::from_str_trunc("Destination"),
+            },
+            h.now,
+        );
+        h.step_render(4);
+        let st = h.renderer.last_stats();
+        assert_gc2000_frame_budget("maps:refreshed_maneuver", st);
+        assert_eq!(st.vbo_grow_count, 0);
+        assert!(st.ribbon_verts > 0);
+        match maneuver {
+            HudManeuver::RoundaboutExit(0) => roundabout_0_text_verts = st.text_verts,
+            HudManeuver::RoundaboutExit(1) => roundabout_1_text_verts = st.text_verts,
+            HudManeuver::RoundaboutExit(12) => roundabout_12_text_verts = st.text_verts,
+            HudManeuver::RoundaboutExit(255) => roundabout_255_text_verts = st.text_verts,
+            _ => {}
+        }
+    }
+    // RoundaboutExit(exit > 0) draws both obsidian drop shadow + foreground exit digits.
+    assert!(roundabout_1_text_verts > roundabout_0_text_verts);
+    assert!(roundabout_12_text_verts > roundabout_1_text_verts);
+    assert!(roundabout_255_text_verts > roundabout_12_text_verts);
+}

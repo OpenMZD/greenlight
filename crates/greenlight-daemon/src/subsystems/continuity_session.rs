@@ -6,11 +6,19 @@
 use super::buttons::DaemonDirective;
 use super::explicit_target::{ConnectCarPlayRequest, TargetMatch};
 use super::focus::{FocusClock, FocusOutboxes, SessionConnectContext};
+use super::reconnect::is_valid_bt_mac;
 use super::{GuestSubsystems, push_bounded};
 use crate::clock_sync::{PhoneTimeObservation, PhoneTimeUpdate};
 use greenlight_carplay::{CallStatus, ContinuityCommand, ContinuityEvent};
 use greenlight_kodo::state::{KodoEngine, KodoInput, StackStr};
 use mzd_protocol::{AudioStream as MzdAudioStream, BluetoothDevice, HalCommand};
+
+struct SessionStateInput {
+    connected: bool,
+    device_name: Option<String>,
+    wireless: bool,
+    bt_mac: Option<String>,
+}
 
 impl GuestSubsystems {
     /// Transition cleanly out of active Bluetooth discoverability after a newly bonded (or
@@ -101,20 +109,9 @@ impl GuestSubsystems {
     }
 
     pub fn on_shutdown_carplay_disconnect_sent(&mut self, sent_disconnect: bool) {
+        let target_bt_mac = self.active_wireless_bt_mac.clone();
         self.reconnect_policy
-            .on_shutdown_disconnect_sent(sent_disconnect);
-    }
-
-    pub fn maybe_recover_carplay_after_cancelled_quiesce(&mut self, pairing_active: bool) -> bool {
-        if !self
-            .reconnect_policy
-            .take_cancelled_quiesce_recovery(pairing_active)
-        {
-            return false;
-        }
-        gl_log!("CARPLAY_CANCELLED_QUIESCE_RECOVER: sending ConnectSession(bt_mac=None)");
-        self.push_continuity(ContinuityCommand::ConnectSession { bt_mac: None });
-        true
+            .on_shutdown_disconnect_sent(sent_disconnect, target_bt_mac);
     }
 
     pub fn on_disconnect_carplay_session(
@@ -252,6 +249,8 @@ impl GuestSubsystems {
     /// CarPlay session state and immediately restore balanced Wi-Fi/BT radio coexistence in `mzdd`.
     pub fn on_continuity_disconnected(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
         self.link.mark_disconnected();
+        self.active_wireless_bt_mac = None;
+        self.reconnect_policy.on_continuity_disconnected();
         self.audio_nav.on_continuity_disconnected();
         self.pairing_coex.on_continuity_disconnected();
         self.explicit_target.clear_target();
@@ -277,6 +276,7 @@ impl GuestSubsystems {
         now_s: f64,
     ) {
         self.video_watchdog.suppress_stale();
+        self.active_wireless_bt_mac = None;
         self.link.clear_session_local();
         self.on_carplay_connected(false, now_ms, engine, now_s);
     }
@@ -334,6 +334,7 @@ impl GuestSubsystems {
             )
         };
         if disconnected_edge {
+            self.active_wireless_bt_mac = None;
             self.night_sync.on_carplay_disconnected();
             self.location.clear_streaming();
             self.focus.reset_on_carplay_disconnect();
@@ -365,8 +366,19 @@ impl GuestSubsystems {
             ContinuityEvent::SessionState {
                 connected,
                 device_name,
-                ..
-            } => self.handle_session_state(connected, device_name, now_ms, engine, now_s),
+                wireless,
+                bt_mac,
+            } => self.handle_session_state(
+                SessionStateInput {
+                    connected,
+                    device_name,
+                    wireless,
+                    bt_mac,
+                },
+                now_ms,
+                engine,
+                now_s,
+            ),
             ContinuityEvent::ModesChanged { snapshot } => {
                 if let Some(cmd) = self.audio_nav.on_speech_changed(snapshot.speech.is_some()) {
                     self.push_hal(cmd);
@@ -473,13 +485,13 @@ impl GuestSubsystems {
 
     fn handle_session_state(
         &mut self,
-        connected: bool,
-        device_name: Option<String>,
+        state: SessionStateInput,
         now_ms: u64,
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
-        if connected && self.is_bt_pairing_active() {
+        if state.connected && self.is_bt_pairing_active() {
+            self.active_wireless_bt_mac = None;
             self.link.on_session_state(false);
             self.video_watchdog.suppress_stale();
             self.push_continuity(ContinuityCommand::SetPairingMode { active: true });
@@ -490,16 +502,24 @@ impl GuestSubsystems {
             self.push_phone_time(PhoneTimeUpdate::Disconnected);
             return;
         }
-        self.link.on_session_state(connected);
+        self.link.on_session_state(state.connected);
         let mut distinct_device = false;
         let mut target_mismatch = false;
-        if connected {
-            self.reconnect_policy
-                .on_session_connected(engine.frame().awake && self.is_audio_output_ready());
+        if state.connected {
+            let valid_wireless_mac = state
+                .wireless
+                .then_some(state.bt_mac)
+                .flatten()
+                .filter(|m| is_valid_bt_mac(m));
+            self.active_wireless_bt_mac.clone_from(&valid_wireless_mac);
+            self.reconnect_policy.on_session_connected(
+                engine.frame().awake && self.is_audio_output_ready(),
+                valid_wireless_mac.as_deref(),
+            );
             self.video_watchdog.clear_suppression();
             let eval = self
                 .explicit_target
-                .evaluate_and_record_incoming(device_name.as_deref(), now_ms);
+                .evaluate_and_record_incoming(state.device_name.as_deref(), now_ms);
             distinct_device = eval.distinct_device;
             match eval.target_match {
                 TargetMatch::WrongPhone => {
@@ -515,22 +535,24 @@ impl GuestSubsystems {
                     }
                 }
             }
+        } else {
+            self.active_wireless_bt_mac = None;
         }
-        if let Some(name) = device_name {
+        if let Some(name) = state.device_name {
             engine.handle_input(
                 KodoInput::CarPlayDeviceName(StackStr::from_str_trunc(&name)),
                 now_s,
             );
         }
         self.on_carplay_connected_inner(
-            connected,
+            state.connected,
             distinct_device,
             target_mismatch,
             now_ms,
             engine,
             now_s,
         );
-        if !connected {
+        if !state.connected {
             if let Some(cmd) = self.hud_nav.clear_if_active("session_disconnect") {
                 self.push_hal(cmd);
             }

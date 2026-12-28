@@ -14,7 +14,9 @@ use crate::media::{self, UsbAudioPlayer};
 use crate::subsystems::{DaemonDirective, GuestSubsystems};
 use greenlight_daemon::multitouch::{TouchTimestampClock, same_ts_touch_batch_len};
 use greenlight_daemon::realtime_input::RealtimeInputBridge;
-use greenlight_kodo::state::{KodoEngine, KodoInput, LifecycleOpState, Screen, TouchEventKind};
+use greenlight_kodo::state::{
+    AudioSource, KodoEngine, KodoInput, LifecycleOpState, Screen, TouchEventKind,
+};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
 use mzd_protocol::{
     CarKey as MzdCarKey, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, InputClient, InputKind,
@@ -387,7 +389,9 @@ impl InputPipeline {
                     }
                 }
                 DaemonDirective::ResumeNativeUsbAudio => {
-                    if let Some(ap) = targets.audio_player.as_deref_mut() {
+                    if targets.engine.frame().audio.source == AudioSource::Usb
+                        && let Some(ap) = targets.audio_player.as_deref_mut()
+                    {
                         ap.on_transient_focus_regained();
                     }
                 }

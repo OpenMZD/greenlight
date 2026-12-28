@@ -12,8 +12,70 @@ use super::{
     PAIRING_HANDOFF_COEX_GUARD_MS, PAIRING_HANDOFF_EARLY_DROP_MIN_MS, PAIRING_HANDOFF_TIMEOUT_MS,
 };
 
+/// Post-wake settle delay (`ms`) before cancelled-quiesce recovery emits `ConnectSession`,
+/// giving `mzdd`'s async `mzd-ap-recover` (~750 ms `hostapd` bring-up) time to finish before
+/// `cprxd` pages the phone over Bluetooth.
+pub const CANCELLED_QUIESCE_AP_SETTLE_MS: u64 = 1_000;
+
+/// Validate canonical 17-character Bluetooth MAC (`XX:XX:XX:XX:XX:XX`).
+///
+/// Rejects malformed receiver metadata so `ConnectSession { bt_mac: Some(..) }` never forwards
+/// an invalid address string to `cprxd`.
+#[inline]
+pub fn is_valid_bt_mac(mac: &str) -> bool {
+    mac.len() == 17
+        && mac.bytes().enumerate().all(|(i, b)| {
+            if i % 3 == 2 {
+                b == b':'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// Power and speaker-output readiness for cancelled-quiesce CarPlay reconnection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryPowerReadiness {
+    /// Display power or ACC speaker audio output is not yet awake; resets the AP settle timer.
+    Sleeping,
+    /// Display power and ACC speaker audio output are both awake; advances the AP settle timer.
+    Awake,
+}
+
+/// Transient operational blockers that defer (without disarming) cancelled-quiesce recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryDeferReason {
+    None,
+    ReverseEngaged,
+    ActiveCall,
+    PairingActive,
+}
+
+/// Inputs for one 60 Hz tick of [`CarPlayReconnectPolicy::poll_cancelled_quiesce_recovery`].
+#[derive(Debug, Clone, Copy)]
+pub struct CancelledQuiescePoll<'a> {
+    pub now_ms: u64,
+    pub power: RecoveryPowerReadiness,
+    pub defer: RecoveryDeferReason,
+    pub carplay_connected: bool,
+    /// Live, non-cached BlueZ paired-device snapshot (`None` while hydrating from disk cache or
+    /// before the first authoritative `HalEvent::Bluetooth` arrives).
+    pub live_bt_devices: Option<&'a [BluetoothDevice]>,
+}
+
+/// Action returned by [`CarPlayReconnectPolicy::poll_cancelled_quiesce_recovery`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelledQuiesceAction {
+    /// Keep waiting (not armed, sleeping, settling, deferred, or waiting for live BT snapshot).
+    Wait,
+    /// Emit `ContinuityCommand::ConnectSession { bt_mac }` and transition policy to `Auto`.
+    Connect { bt_mac: Option<String> },
+    /// Target phone is no longer in the live paired-device list; disarmed to `Auto` without paging.
+    SuppressedForgotten { target_bt_mac: String },
+}
+
 /// Exclusive policy governing automatic vs user-suppressed vs cancelled-quiesce CarPlay reconnection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum CarPlayReconnectPolicy {
     /// Normal automatic CarPlay reconnection managed by `cprxd`.
     #[default]
@@ -22,8 +84,18 @@ pub enum CarPlayReconnectPolicy {
     /// a subsequent cancelled shutdown quiesce must NEVER override explicit user intent.
     UserDisconnected,
     /// `HalEvent::ShutdownRequested` transmitted `DisconnectSession` during quiesce without prior
-    /// explicit user disconnect; next ACC-ON wake emits `ConnectSession { bt_mac: None }` once.
-    PendingCancelledQuiesceRecovery,
+    /// explicit user disconnect; after ACC wakes and `CANCELLED_QUIESCE_AP_SETTLE_MS` elapses
+    /// (outside Reverse, active call, or pairing), emits `ConnectSession` once.
+    PendingCancelledQuiesceRecovery {
+        /// Verified wireless Bluetooth MAC captured from `SessionState` before shutdown, if any.
+        /// When `Some`, verified against live paired devices before paging; when `None`, falls
+        /// back to untargeted `ConnectSession { bt_mac: None }` so `cprxd` is never stranded in
+        /// `UserDisconnected`.
+        target_bt_mac: Option<String>,
+        /// Monotonic timestamp (`ms`) when display power and audio output became awake after
+        /// shutdown quiesce, enforcing the `1_000 ms` `hostapd` AP settle delay.
+        awake_since_ms: Option<u64>,
+    },
     /// Bluetooth pairing window is open (`SetPairingMode { active: true }`); suppresses automatic
     /// reconnects and remembers whether `UserDisconnected` was set before opening pairing.
     PairingWindow { restore_user_disconnected: bool },
@@ -33,16 +105,16 @@ impl CarPlayReconnectPolicy {
     /// Enter Bluetooth pairing mode (`SetPairingMode { active: true }`).
     #[inline]
     pub fn enter_pairing_window(&mut self) {
-        *self = match *self {
+        *self = match self {
             Self::UserDisconnected => Self::PairingWindow {
                 restore_user_disconnected: true,
             },
             Self::PairingWindow {
                 restore_user_disconnected,
             } => Self::PairingWindow {
-                restore_user_disconnected,
+                restore_user_disconnected: *restore_user_disconnected,
             },
-            Self::Auto | Self::PendingCancelledQuiesceRecovery => Self::PairingWindow {
+            Self::Auto | Self::PendingCancelledQuiesceRecovery { .. } => Self::PairingWindow {
                 restore_user_disconnected: false,
             },
         };
@@ -73,9 +145,9 @@ impl CarPlayReconnectPolicy {
     /// `PairingWindow`, where tearing down an existing session prepares the radio for pairing).
     #[inline]
     pub fn on_user_disconnect_session(&mut self) {
-        match *self {
+        match self {
             Self::PairingWindow { .. } => {}
-            Self::Auto | Self::UserDisconnected | Self::PendingCancelledQuiesceRecovery => {
+            Self::Auto | Self::UserDisconnected | Self::PendingCancelledQuiesceRecovery { .. } => {
                 *self = Self::UserDisconnected;
             }
         }
@@ -85,35 +157,108 @@ impl CarPlayReconnectPolicy {
     /// cancelled-quiesce auto-recovery).
     #[inline]
     pub fn on_user_forget_or_cancel(&mut self) {
-        *self = match *self {
+        *self = match self {
             Self::PairingWindow { .. } => Self::PairingWindow {
                 restore_user_disconnected: true,
             },
-            Self::Auto | Self::UserDisconnected | Self::PendingCancelledQuiesceRecovery => {
+            Self::Auto | Self::UserDisconnected | Self::PendingCancelledQuiesceRecovery { .. } => {
                 Self::UserDisconnected
             }
         };
     }
 
-    /// Record whether `HalEvent::ShutdownRequested` transmitted `DisconnectSession` over a live
-    /// Continuity socket. Arms cancelled-quiesce recovery strictly from [`Self::Auto`].
+    /// Handle `/run/cprxd/control.sock` EOF/drop (`cprxd` restart): disarm any pending
+    /// cancelled-quiesce recovery (a freshly restarted `cprxd` is no longer latched in
+    /// `UserDisconnected`), while preserving explicit `UserDisconnected` and `PairingWindow`.
     #[inline]
-    pub fn on_shutdown_disconnect_sent(&mut self, sent_disconnect: bool) {
-        if sent_disconnect && matches!(*self, Self::Auto) {
-            *self = Self::PendingCancelledQuiesceRecovery;
+    pub fn on_continuity_disconnected(&mut self) {
+        if matches!(self, Self::PendingCancelledQuiesceRecovery { .. }) {
+            *self = Self::Auto;
         }
     }
 
-    /// Consume pending cancelled-quiesce recovery on ACC-ON wake. Returns `true` iff
-    /// `ConnectSession { bt_mac: None }` should be emitted to clear `cprxd`'s disconnect latch.
+    /// Record whether `HalEvent::ShutdownRequested` transmitted `DisconnectSession` over a live
+    /// Continuity socket. Arms cancelled-quiesce recovery strictly from [`Self::Auto`] (or resets
+    /// `awake_since_ms` when already armed across a brief ACC flicker).
     #[inline]
-    pub fn take_cancelled_quiesce_recovery(&mut self, kodo_pairing_active: bool) -> bool {
-        match *self {
-            Self::PendingCancelledQuiesceRecovery => {
-                *self = Self::Auto;
-                !kodo_pairing_active
+    pub fn on_shutdown_disconnect_sent(
+        &mut self,
+        sent_disconnect: bool,
+        target_bt_mac: Option<String>,
+    ) {
+        if !sent_disconnect {
+            return;
+        }
+        let valid_mac = target_bt_mac.filter(|m| is_valid_bt_mac(m));
+        match self {
+            Self::Auto => {
+                *self = Self::PendingCancelledQuiesceRecovery {
+                    target_bt_mac: valid_mac,
+                    awake_since_ms: None,
+                };
             }
-            Self::Auto | Self::UserDisconnected | Self::PairingWindow { .. } => false,
+            Self::PendingCancelledQuiesceRecovery {
+                target_bt_mac: existing,
+                awake_since_ms,
+            } => {
+                if valid_mac.is_some() {
+                    *existing = valid_mac;
+                }
+                *awake_since_ms = None;
+            }
+            Self::UserDisconnected | Self::PairingWindow { .. } => {}
+        }
+    }
+
+    /// Advance pending cancelled-quiesce recovery on each 60 Hz supervisor tick.
+    pub fn poll_cancelled_quiesce_recovery(
+        &mut self,
+        poll: CancelledQuiescePoll<'_>,
+    ) -> CancelledQuiesceAction {
+        let Self::PendingCancelledQuiesceRecovery {
+            target_bt_mac,
+            awake_since_ms,
+        } = self
+        else {
+            return CancelledQuiesceAction::Wait;
+        };
+        let is_awake = matches!(poll.power, RecoveryPowerReadiness::Awake);
+        if poll.carplay_connected && is_awake {
+            *self = Self::Auto;
+            return CancelledQuiesceAction::Wait;
+        }
+        if !is_awake {
+            *awake_since_ms = None;
+            return CancelledQuiesceAction::Wait;
+        }
+        let started_ms = *awake_since_ms.get_or_insert(poll.now_ms);
+        if poll.now_ms.saturating_sub(started_ms) < CANCELLED_QUIESCE_AP_SETTLE_MS {
+            return CancelledQuiesceAction::Wait;
+        }
+        if !matches!(poll.defer, RecoveryDeferReason::None) || poll.carplay_connected {
+            return CancelledQuiesceAction::Wait;
+        }
+        match target_bt_mac.as_deref() {
+            Some(mac) => {
+                let Some(devices) = poll.live_bt_devices else {
+                    return CancelledQuiesceAction::Wait;
+                };
+                if devices.iter().any(|d| d.address.eq_ignore_ascii_case(mac)) {
+                    let bt_mac = target_bt_mac.take();
+                    *self = Self::Auto;
+                    CancelledQuiesceAction::Connect { bt_mac }
+                } else {
+                    let forgotten = target_bt_mac.take().unwrap_or_default();
+                    *self = Self::Auto;
+                    CancelledQuiesceAction::SuppressedForgotten {
+                        target_bt_mac: forgotten,
+                    }
+                }
+            }
+            None => {
+                *self = Self::Auto;
+                CancelledQuiesceAction::Connect { bt_mac: None }
+            }
         }
     }
 
@@ -123,15 +268,26 @@ impl CarPlayReconnectPolicy {
     /// disarming `PendingCancelledQuiesceRecovery`, so FMVSS 111 Reverse holding `awake == true`
     /// during `ShutdownRequested` quiesce cannot let an in-flight `SessionState(true)` wipe recovery.
     #[inline]
-    pub fn on_session_connected(&mut self, awake_and_audio_ready: bool) {
-        match *self {
+    pub fn on_session_connected(
+        &mut self,
+        awake_and_audio_ready: bool,
+        wireless_bt_mac: Option<&str>,
+    ) {
+        match self {
             Self::UserDisconnected => {
                 *self = Self::Auto;
             }
-            Self::PendingCancelledQuiesceRecovery if awake_and_audio_ready => {
+            Self::PendingCancelledQuiesceRecovery { .. } if awake_and_audio_ready => {
                 *self = Self::Auto;
             }
-            Self::Auto | Self::PendingCancelledQuiesceRecovery | Self::PairingWindow { .. } => {}
+            Self::PendingCancelledQuiesceRecovery { target_bt_mac, .. } => {
+                if target_bt_mac.is_none()
+                    && let Some(mac) = wireless_bt_mac.filter(|m| is_valid_bt_mac(m))
+                {
+                    *target_bt_mac = Some(mac.to_string());
+                }
+            }
+            Self::Auto | Self::PairingWindow { .. } => {}
         }
     }
 }

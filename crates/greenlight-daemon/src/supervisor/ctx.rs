@@ -56,6 +56,7 @@ pub(super) struct VehicleDisplayCache {
 pub(super) struct BtRuntimeState {
     pub(super) devices: Vec<BluetoothDevice>,
     pub(super) hydrating_from_cache: bool,
+    pub(super) live_devices_authoritative: bool,
     pub(super) pairing: BtPairingSync,
     pub(super) pending_ssp_addr: Option<String>,
     pub(super) active_connect_mac: Option<String>,

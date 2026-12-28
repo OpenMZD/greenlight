@@ -7,6 +7,7 @@ use crate::guest_storage::GuestStorage;
 use crate::mzd_adapter::hal_command_label;
 use crate::subsystems::GuestSubsystems;
 use crate::supervisor::display_backend::guest_ready_caps_for_display;
+use crate::supervisor::hal_dispatch::{HalTunerUpdate, apply_hal_tuner_event};
 use crate::supervisor::input_dispatch::should_skip_l1_input;
 use crate::supervisor::settings_maint::{
     apply_canonical_setting_change, apply_user_maint_action_ack, enter_boot_menu_ack_error_notice,
@@ -28,7 +29,7 @@ use mzd_protocol::{
     AckStatus, AudioEqParam, AudioStream as MzdAudioStream, GUEST_CAP_BOOT_UI,
     GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, HalAck, HalCommand,
     INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, MAINT_ACTION_RESET_OIL_CHANGE,
-    MaintenanceAction, NightModePolicy, VehicleSettingKey as MzdVehicleSettingKey,
+    MaintenanceAction, NightModePolicy, RadioBand, VehicleSettingKey as MzdVehicleSettingKey,
     VehicleSettingValue,
 };
 use std::path::PathBuf;
@@ -758,4 +759,74 @@ fn pending_hal_ack_tracker_bounds_lookup_and_clear() {
 
     tracker.clear();
     assert!(tracker.entries.is_empty());
+}
+
+#[test]
+fn hal_tuner_zero_freq_and_non_fm_never_clamps_dial_or_wipes_rds() {
+    let mut engine = KodoEngine::new_live();
+
+    // Seed a valid FM station with RDS metadata.
+    apply_hal_tuner_event(
+        &mut engine,
+        HalTunerUpdate {
+            band: RadioBand::Fm,
+            freq_khz: 101_500,
+            station: Some("WXYZ"),
+            radio_text: Some("Evening Jazz"),
+            pty: Some("Jazz"),
+            stereo: true,
+        },
+    );
+    assert!((engine.frame().audio.tuned_freq - 101.5).abs() < 0.01);
+    let rds = engine.live_rds().expect("expected seeded live RDS");
+    assert_eq!(rds.ps.as_str(), "WXYZ");
+    assert_eq!(rds.rt.as_str(), "Evening Jazz");
+
+    // Idle/unknown tuner sentinel (`freq_khz == 0`) MUST be ignored (never clamp to 87.7 MHz).
+    apply_hal_tuner_event(
+        &mut engine,
+        HalTunerUpdate {
+            band: RadioBand::Fm,
+            freq_khz: 0,
+            station: None,
+            radio_text: None,
+            pty: None,
+            stereo: false,
+        },
+    );
+    assert!((engine.frame().audio.tuned_freq - 101.5).abs() < 0.01);
+    let rds_after_zero = engine.live_rds().expect("RDS preserved across freq_khz=0");
+    assert_eq!(rds_after_zero.ps.as_str(), "WXYZ");
+
+    // Non-FM band updates MUST also leave FM dial & RDS untouched.
+    apply_hal_tuner_event(
+        &mut engine,
+        HalTunerUpdate {
+            band: RadioBand::Am,
+            freq_khz: 880,
+            station: Some("AM880"),
+            radio_text: None,
+            pty: None,
+            stereo: false,
+        },
+    );
+    assert!((engine.frame().audio.tuned_freq - 101.5).abs() < 0.01);
+    assert_eq!(engine.live_rds().unwrap().ps.as_str(), "WXYZ");
+
+    // Valid new FM frequency updates the dial and refreshes RDS cleanly.
+    apply_hal_tuner_event(
+        &mut engine,
+        HalTunerUpdate {
+            band: RadioBand::Fm,
+            freq_khz: 98_700,
+            station: Some("KODO"),
+            radio_text: Some("Night Drive"),
+            pty: Some("Rock"),
+            stereo: true,
+        },
+    );
+    assert!((engine.frame().audio.tuned_freq - 98.7).abs() < 0.01);
+    let rds_new = engine.live_rds().expect("expected updated live RDS");
+    assert_eq!(rds_new.ps.as_str(), "KODO");
+    assert_eq!(rds_new.rt.as_str(), "Night Drive");
 }

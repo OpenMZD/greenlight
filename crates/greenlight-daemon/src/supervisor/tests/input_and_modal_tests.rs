@@ -6,18 +6,25 @@
 use super::make_clock;
 use crate::carplay_hid::CarPlayHidSender;
 use crate::media::UsbAudioPlayer;
-use crate::subsystems::GuestSubsystems;
+use crate::subsystems::{DaemonDirective, GuestSubsystems};
 use crate::supervisor::input_dispatch::{InputPipeline, InputTargets};
 use greenlight_carplay::{ButtonRouterConfig, ContinuityEvent, Entity, FavoritesMapping};
 use greenlight_kodo::layout::confirm_action_hit_rect;
 use greenlight_kodo::state::{
-    ConfirmKind, KodoAction, KodoEngine, KodoInput, LifecycleOpState, NavRoute, Screen, WarningId,
+    AudioSource, ConfirmKind, KodoAction, KodoEngine, KodoInput, LifecycleOpState, NavRoute,
+    Screen, WarningId,
 };
+use greenlight_media::PcmSourceFactory;
+use greenlight_media::metadata::{AudioFormat, TrackMetadata};
+use greenlight_media::pcm::{PcmSource, StaticPcmSource};
+use greenlight_media::player::PlaybackController;
+use greenlight_media::rms::RmsConfig;
+use greenlight_media::sink::MockAudioSink;
 use greenlight_recorder::FlightEmitter;
 use mzd_protocol::{
-    BODY_VALID_LIGHTS_WIPERS, BodyLightingWipersEvent, CarKey as MzdCarKey, INPUT_SOCK_FILE,
-    InputClient, InputPhase, InputServer, MzdInputEvent, RotaryId, VehicleWarningsEvent,
-    WARN_OIL_PRESSURE, WARN_SRC_0157,
+    AudioStream as MzdAudioStream, BODY_VALID_LIGHTS_WIPERS, BodyLightingWipersEvent,
+    CarKey as MzdCarKey, HalCommand, INPUT_SOCK_FILE, InputClient, InputPhase, InputServer,
+    MzdInputEvent, RotaryId, VehicleWarningsEvent, WARN_OIL_PRESSURE, WARN_SRC_0157,
 };
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
@@ -62,6 +69,7 @@ impl InputHarness {
                 connected: true,
                 device_name: Some("Test iPhone".into()),
                 wireless: true,
+                bt_mac: None,
             },
             1_000,
             &mut engine,
@@ -620,6 +628,145 @@ fn carplay_active_finger_drag_never_fabricates_touch_down_on_critical_warning_mo
     assert_eq!(h.engine.frame().confirm.active, None);
     assert_eq!(h.engine.frame().screen, Screen::CarPlay);
     assert!(h.in_live_carplay);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct TestSineFactory;
+
+impl PcmSourceFactory for TestSineFactory {
+    fn open(&self, track: &TrackMetadata) -> std::io::Result<Box<dyn PcmSource>> {
+        Ok(Box::new(StaticPcmSource::sine(
+            48_000,
+            track.duration_ms.max(2_000),
+            440.0,
+            0.75,
+        )))
+    }
+}
+
+fn wait_until_cond(timeout_ms: u64, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    cond()
+}
+
+#[test]
+fn resume_native_usb_audio_directive_only_resumes_when_source_is_usb() {
+    let dir = short_tmp_dir("usbres");
+    let mut h = InputHarness::new_live_carplay(
+        ButtonRouterConfig::default(),
+        dir.clone(),
+        dir.join("usb-unused.sock"),
+        false,
+    );
+    let ctrl = PlaybackController::new(
+        MockAudioSink::default(),
+        TestSineFactory,
+        RmsConfig::default(),
+    );
+    let player = UsbAudioPlayer::with_controller(ctrl, Duration::from_millis(2));
+    player.load_tracks(vec![TrackMetadata {
+        path: PathBuf::from("/mnt/usb/01_test.wav"),
+        file_name: "01_test.wav".into(),
+        format: AudioFormat::Wav,
+        title: "Test Track".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        track_number: Some(1),
+        year: Some(2026),
+        sample_rate_hz: 48_000,
+        channels: 2,
+        bits_per_sample: 16,
+        bitrate_kbps: Some(1536),
+        duration_ms: 20_000,
+        format_badge: "16-BIT · WAV".into(),
+    }]);
+    player.play_index(0);
+    assert!(wait_until_cond(500, || player.is_playing()));
+    let _ = player.drain_hal_commands();
+    h.audio_player = Some(player);
+
+    // Pause USB via transient focus loss (e.g., incoming call / Siri).
+    h.subsys
+        .push_directive(DaemonDirective::PauseNativeUsbAudio);
+    {
+        let mut targets = InputTargets {
+            ui_rec: &h.ui_rec,
+            subsys: &mut h.subsys,
+            audio_player: h.audio_player.as_mut(),
+            engine: &mut h.engine,
+        };
+        h.input.drain_directives(&mut targets, 2.0);
+    }
+    assert!(wait_until_cond(500, || {
+        h.audio_player
+            .as_ref()
+            .unwrap()
+            .drain_hal_commands()
+            .contains(&HalCommand::SetAudioFocus {
+                stream: MzdAudioStream::Media,
+                active: false,
+            })
+    }));
+    assert!(!h.audio_player.as_ref().unwrap().is_playing());
+
+    // When active source is FM, ResumeNativeUsbAudio MUST be a no-op (never steal FM focus).
+    h.engine
+        .handle_input(KodoInput::SetAudioSource(AudioSource::Fm), 2.1);
+    assert_eq!(h.engine.frame().audio.source, AudioSource::Fm);
+    h.subsys
+        .push_directive(DaemonDirective::ResumeNativeUsbAudio);
+    {
+        let mut targets = InputTargets {
+            ui_rec: &h.ui_rec,
+            subsys: &mut h.subsys,
+            audio_player: h.audio_player.as_mut(),
+            engine: &mut h.engine,
+        };
+        h.input.drain_directives(&mut targets, 2.2);
+    }
+    thread::sleep(Duration::from_millis(30));
+    assert!(!h.audio_player.as_ref().unwrap().is_playing());
+    assert!(
+        h.audio_player
+            .as_ref()
+            .unwrap()
+            .drain_hal_commands()
+            .is_empty()
+    );
+
+    // When active source is USB, ResumeNativeUsbAudio resumes playback & re-requests Media focus.
+    h.engine
+        .handle_input(KodoInput::SetAudioSource(AudioSource::Usb), 2.3);
+    assert_eq!(h.engine.frame().audio.source, AudioSource::Usb);
+    h.subsys
+        .push_directive(DaemonDirective::ResumeNativeUsbAudio);
+    {
+        let mut targets = InputTargets {
+            ui_rec: &h.ui_rec,
+            subsys: &mut h.subsys,
+            audio_player: h.audio_player.as_mut(),
+            engine: &mut h.engine,
+        };
+        h.input.drain_directives(&mut targets, 2.4);
+    }
+    assert!(wait_until_cond(500, || h
+        .audio_player
+        .as_ref()
+        .unwrap()
+        .is_playing()));
+    let resumed_cmds = h.audio_player.as_ref().unwrap().drain_hal_commands();
+    assert!(resumed_cmds.contains(&HalCommand::SetAudioFocus {
+        stream: MzdAudioStream::Media,
+        active: true,
+    }));
+
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
 }

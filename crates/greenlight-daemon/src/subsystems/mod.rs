@@ -42,7 +42,11 @@ pub use oem_icons::{
     CANONICAL_OEM_ICON_DIR, LEGACY_OEM_ICON_DIR, load_oem_icons_with_search,
     materialize_embedded_oem_icons, try_load_oem_icons_in,
 };
-pub use reconnect::{CarPlayReconnectPolicy, PairingCoexState, PairingHandoffState};
+pub use reconnect::{
+    CANCELLED_QUIESCE_AP_SETTLE_MS, CancelledQuiesceAction, CancelledQuiescePoll,
+    CarPlayReconnectPolicy, PairingCoexState, PairingHandoffState, RecoveryDeferReason,
+    RecoveryPowerReadiness, is_valid_bt_mac,
+};
 
 use audio_nav::AudioNavController;
 use buttons::ButtonTimingState;
@@ -59,7 +63,7 @@ use greenlight_carplay::{
     NightModeOverride, NightModeSync, OemIconSet,
 };
 use greenlight_kodo::state::{KodoEngine, KodoInput, Screen};
-use mzd_protocol::{GnssFixObservation, HalCommand, HudGuidanceSource};
+use mzd_protocol::{BluetoothDevice, GnssFixObservation, HalCommand, HudGuidanceSource};
 use std::collections::VecDeque;
 
 /// Post-bond BT coexistence guard (`ms`) keeping `bt_coex_state = 1` so BlueZ post-SSP SDP
@@ -91,6 +95,7 @@ pub struct GuestSubsystems {
     video_watchdog: CarPlayVideoWatchdog,
     pairing_coex: PairingCoexState,
     reconnect_policy: CarPlayReconnectPolicy,
+    active_wireless_bt_mac: Option<String>,
     explicit_target: ExplicitTargetTracker,
     focus: CarPlayFocusController,
     button_timing: ButtonTimingState,
@@ -116,6 +121,7 @@ impl GuestSubsystems {
             video_watchdog: CarPlayVideoWatchdog::default(),
             pairing_coex: PairingCoexState::Idle,
             reconnect_policy: CarPlayReconnectPolicy::Auto,
+            active_wireless_bt_mac: None,
             explicit_target: ExplicitTargetTracker::default(),
             focus: CarPlayFocusController::default(),
             button_timing: ButtonTimingState::default(),
@@ -165,8 +171,64 @@ impl GuestSubsystems {
         self.pairing_coex.is_handoff_active()
     }
 
-    pub const fn reconnect_policy(&self) -> CarPlayReconnectPolicy {
-        self.reconnect_policy
+    pub const fn reconnect_policy(&self) -> &CarPlayReconnectPolicy {
+        &self.reconnect_policy
+    }
+
+    pub fn is_call_active(&self) -> bool {
+        self.audio_nav.is_call_active() || self.modes.phone_call_owner().is_some()
+    }
+
+    /// Advance cancelled-quiesce CarPlay recovery from the 60 Hz supervisor loop strictly after
+    /// dispatching frame `KodoAction`s (so manual Connect/Disconnect/Forget/Pair actions in the
+    /// same frame always supersede automatic recovery).
+    pub fn tick_cancelled_quiesce_recovery(
+        &mut self,
+        now_ms: u64,
+        power_awake: bool,
+        engine: &KodoEngine,
+        live_bt_devices: Option<&[BluetoothDevice]>,
+    ) -> bool {
+        let power = if power_awake && self.is_audio_output_ready() {
+            RecoveryPowerReadiness::Awake
+        } else {
+            RecoveryPowerReadiness::Sleeping
+        };
+        let defer = if engine.hw_reverse_engaged() {
+            RecoveryDeferReason::ReverseEngaged
+        } else if self.is_call_active() {
+            RecoveryDeferReason::ActiveCall
+        } else if engine.frame().pairing.session.is_active() || self.is_bt_pairing_active() {
+            RecoveryDeferReason::PairingActive
+        } else {
+            RecoveryDeferReason::None
+        };
+        let carplay_connected = self.modes.carplay_connected() || self.link.is_session_active();
+        match self
+            .reconnect_policy
+            .poll_cancelled_quiesce_recovery(CancelledQuiescePoll {
+                now_ms,
+                power,
+                defer,
+                carplay_connected,
+                live_bt_devices,
+            }) {
+            CancelledQuiesceAction::Wait => false,
+            CancelledQuiesceAction::Connect { bt_mac } => {
+                gl_log!(
+                    "CARPLAY_CANCELLED_QUIESCE_RECOVER: sending ConnectSession(bt_mac={})",
+                    bt_mac.as_deref().unwrap_or("<none>")
+                );
+                self.push_continuity(ContinuityCommand::ConnectSession { bt_mac });
+                true
+            }
+            CancelledQuiesceAction::SuppressedForgotten { target_bt_mac } => {
+                gl_log!(
+                    "CARPLAY_CANCELLED_QUIESCE_RECOVER_SKIP: forgotten target_bt_mac={target_bt_mac}"
+                );
+                false
+            }
+        }
     }
 
     pub fn pairing_coex_state(&self) -> &PairingCoexState {

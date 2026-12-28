@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Kodo Obsidian interactive sculptural widgets on [`RibbonBatcher`]: 48-point twin-contour
-//! morphing focal glyph, Settings horizon ridge, 3-strand inline living silk slider, tinted
-//! curved horizon progress whisper, and Sculpted Crest Boot Veil spinner.
+//! Kodo Obsidian interactive sculptural widgets on [`RibbonBatcher`]: Settings horizon ridge,
+//! 3-strand inline living silk slider, tinted curved horizon progress whisper, and Sculpted Crest
+//! Boot Veil spinner.
 
 use std::f32::consts::PI;
 
-use super::{ArcGeom, Pt, RibbonBatcher, smoothstep};
-use crate::state::MORPH_N;
+use super::{ArcGeom, RibbonBatcher, smoothstep};
 
 /// Style descriptor for the Settings 3-strand inline living silk slider.
 #[derive(Debug, Clone, Copy)]
@@ -21,84 +20,6 @@ pub struct InlineSliderStyle {
 }
 
 impl RibbonBatcher {
-    /// Home 48-point twin-contour morphing focal glyph at `center` with subtle breathing scale & glow.
-    ///
-    /// During mid-drag morphs (`home_scroll` off an integer stop), crumpled or hairpin-reversing
-    /// segments where a closed contour transitions into an open wave softly feather down so
-    /// mid-morph strokes stay silky without crossover spikes or bright additive knots.
-    pub fn push_morphing_glyph(
-        &mut self,
-        contours: (&[[f32; 2]; MORPH_N + 1], &[[f32; 2]; MORPH_N + 1]),
-        center: Pt,
-        home_scroll: f32,
-        alpha: f32,
-        t_sec: f32,
-    ) {
-        if alpha <= 0.03 {
-            return;
-        }
-        let (glyph_a, glyph_b) = contours;
-        let (cx, cy) = center;
-        let scale = 1.37 * (1.0 + (t_sec * 1.4).sin() * 0.025);
-        let mid_morph = ((home_scroll - home_scroll.round()).abs() * 2.0).clamp(0.0, 1.0);
-
-        let push_contour = |this: &mut Self,
-                            pts: &[[f32; 2]; MORPH_N + 1],
-                            base_alpha: f32,
-                            half_w: f32,
-                            falloff: f32| {
-            this.pts_scratch.clear();
-            let n = pts.len();
-            for i in 0..n {
-                let x = cx + pts[i][0] * scale;
-                let y = cy + pts[i][1] * scale;
-                let mut damp = 1.0f32;
-                if mid_morph > 0.01 {
-                    let (ax, ay) = if i > 0 {
-                        (
-                            (pts[i][0] - pts[i - 1][0]) * scale,
-                            (pts[i][1] - pts[i - 1][1]) * scale,
-                        )
-                    } else {
-                        (
-                            (pts[1][0] - pts[0][0]) * scale,
-                            (pts[1][1] - pts[0][1]) * scale,
-                        )
-                    };
-                    let (bx, by) = if i + 1 < n {
-                        (
-                            (pts[i + 1][0] - pts[i][0]) * scale,
-                            (pts[i + 1][1] - pts[i][1]) * scale,
-                        )
-                    } else {
-                        (ax, ay)
-                    };
-                    let la = (ax * ax + ay * ay).sqrt();
-                    let lb = (bx * bx + by * by).sqrt();
-                    let seg_len = la.min(lb);
-                    let len_w = smoothstep(0.35, 1.55, seg_len);
-                    let dot_t = if la > 1e-4 && lb > 1e-4 {
-                        (ax * bx + ay * by) / (la * lb)
-                    } else {
-                        -1.0
-                    };
-                    let turn_w = smoothstep(-0.25, 0.55, dot_t);
-                    let u = i as f32 / (n - 1) as f32;
-                    let seam_w = smoothstep(0.0, 0.14, u) * smoothstep(1.0, 0.86, u);
-                    let k = (len_w * turn_w * seam_w).clamp(0.0, 1.0);
-                    damp = 1.0 + (k - 1.0) * mid_morph;
-                }
-                this.pts_scratch
-                    .push((x, y, [1.0, 1.0, 1.0, base_alpha * damp]));
-            }
-            this.extrude_scratch(half_w, falloff, false);
-        };
-
-        push_contour(self, glyph_a, alpha * 0.24, 7.8, 0.39);
-        push_contour(self, glyph_a, alpha * 0.94, 2.35, -0.28);
-        push_contour(self, glyph_b, alpha * 0.68, 1.85, -0.30);
-    }
-
     /// Settings 3D Curved Horizon Ridge (`y = 126 + ridgeX^2 * 6`) + active category crest & aura.
     pub fn push_settings_ridge(
         &mut self,

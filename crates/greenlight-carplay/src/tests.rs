@@ -2225,3 +2225,41 @@ fn continuity_time_observation_ndjson_wire_roundtrip_and_teardown() {
     let raw_unknown = r#"{"v":1,"ts_ms":1404,"event":{"type":"time_observation","source":"ntp_magic","valid":true,"observed_mono_ms":1404,"utc_ms":1765315200000}}"#;
     assert!(ContinuityEnvelope::from_ndjson_line(raw_unknown).is_err());
 }
+
+#[test]
+fn continuity_session_state_bt_mac_ndjson_roundtrip_and_backward_compat() {
+    // 1. Wireless session with optional receiver-provided bt_mac round-trips cleanly.
+    let raw_with_mac = r#"{"v":1,"ts_ms":2100,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true,"bt_mac":"AA:BB:CC:DD:EE:FF"}}"#;
+    let parsed_with_mac = ContinuityEnvelope::from_ndjson_line(raw_with_mac).unwrap();
+    let expected_with_mac = ContinuityEnvelope::event(
+        2100,
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: Some("AA:BB:CC:DD:EE:FF".into()),
+        },
+    );
+    assert_eq!(parsed_with_mac, expected_with_mac);
+    assert_eq!(
+        parsed_with_mac.to_ndjson_line().unwrap().trim(),
+        raw_with_mac
+    );
+
+    // 2. Older receivers omitting `bt_mac` parse cleanly with `bt_mac: None` and skip serializing it.
+    let raw_legacy = r#"{"v":1,"ts_ms":2101,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true}}"#;
+    let parsed_legacy = ContinuityEnvelope::from_ndjson_line(raw_legacy).unwrap();
+    let expected_legacy = ContinuityEnvelope::event(
+        2101,
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+        },
+    );
+    assert_eq!(parsed_legacy, expected_legacy);
+    let ser_legacy = parsed_legacy.to_ndjson_line().unwrap();
+    assert_eq!(ser_legacy.trim(), raw_legacy);
+    assert!(!ser_legacy.contains("bt_mac"));
+}

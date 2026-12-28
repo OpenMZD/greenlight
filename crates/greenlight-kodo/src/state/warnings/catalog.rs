@@ -390,7 +390,7 @@ pub const WARNING_CATALOG: [WarningSpec; WARNING_CATALOG_LEN] = [
     WarningSpec {
         id: WarningId::GlowPlug,
         severity: WarningSeverity::Info,
-        icon: WarningIconKind::Engine,
+        icon: WarningIconKind::GlowPlug,
         title: "Glow Plug Preheating",
         action: "Wait briefly for preheating to complete before start.",
         guidance: "Engine glow plugs are warming the combustion chambers for cold starting. Start the engine once the preheat indicator turns off.",

@@ -5,6 +5,7 @@
 //! extruding tight triangle-strip meshes right around every luminous curve (<12% screen fill)
 //! instead of evaluating full-screen fragment SDF loops on the Vivante GC2000.
 
+mod home_emblems;
 mod icons;
 mod kodo_motifs;
 mod kodo_widgets;

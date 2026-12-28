@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unit tests for [`CarPlayReconnectPolicy`] and [`PairingCoexState`].
 
-use super::{CarPlayReconnectPolicy, PairingCoexState};
+use super::{
+    CANCELLED_QUIESCE_AP_SETTLE_MS, CancelledQuiesceAction, CancelledQuiescePoll,
+    CarPlayReconnectPolicy, PairingCoexState, RecoveryDeferReason, RecoveryPowerReadiness,
+    is_valid_bt_mac,
+};
 use crate::subsystems::{
     PAIRING_HANDOFF_COEX_GUARD_MS, PAIRING_HANDOFF_EARLY_DROP_MIN_MS, PAIRING_HANDOFF_TIMEOUT_MS,
 };
@@ -14,6 +18,31 @@ fn bt_dev(addr: &str, connected: bool) -> BluetoothDevice {
         connected,
         connecting: false,
     }
+}
+
+fn awake_poll<'a>(
+    now_ms: u64,
+    defer: RecoveryDeferReason,
+    live_bt_devices: Option<&'a [BluetoothDevice]>,
+) -> CancelledQuiescePoll<'a> {
+    CancelledQuiescePoll {
+        now_ms,
+        power: RecoveryPowerReadiness::Awake,
+        defer,
+        carplay_connected: false,
+        live_bt_devices,
+    }
+}
+
+#[test]
+fn bt_mac_validator_accepts_canonical_and_rejects_malformed() {
+    assert!(is_valid_bt_mac("AA:BB:CC:DD:EE:FF"));
+    assert!(is_valid_bt_mac("01:23:45:67:89:ab"));
+    assert!(!is_valid_bt_mac(""));
+    assert!(!is_valid_bt_mac("AA:BB:CC:DD:EE"));
+    assert!(!is_valid_bt_mac("AA-BB-CC-DD-EE-FF"));
+    assert!(!is_valid_bt_mac("GG:BB:CC:DD:EE:FF"));
+    assert!(!is_valid_bt_mac("AA:BB:CC:DD:EE:FF:00"));
 }
 
 #[test]
@@ -37,48 +66,194 @@ fn reconnect_policy_preserves_user_disconnect_across_pairing_and_guards_reverse_
     assert_eq!(pol, CarPlayReconnectPolicy::UserDisconnected);
 
     // ShutdownRequested while UserDisconnected NEVER arms cancelled-quiesce auto-recovery.
-    pol.on_shutdown_disconnect_sent(true);
+    pol.on_shutdown_disconnect_sent(true, Some("AA:BB:CC:DD:EE:FF".into()));
     assert_eq!(pol, CarPlayReconnectPolicy::UserDisconnected);
-    assert!(!pol.take_cancelled_quiesce_recovery(false));
+    assert_eq!(
+        pol.poll_cancelled_quiesce_recovery(awake_poll(5_000, RecoveryDeferReason::None, None)),
+        CancelledQuiesceAction::Wait
+    );
 
-    // Explicit connect returns to Auto; ShutdownRequested now arms PendingCancelledQuiesceRecovery.
+    // Explicit connect returns to Auto; ShutdownRequested with sent=false leaves Auto intact.
     pol.on_explicit_connect_or_pair();
     assert_eq!(pol, CarPlayReconnectPolicy::Auto);
-    pol.on_shutdown_disconnect_sent(false);
+    pol.on_shutdown_disconnect_sent(false, Some("AA:BB:CC:DD:EE:FF".into()));
     assert_eq!(pol, CarPlayReconnectPolicy::Auto);
-    pol.on_shutdown_disconnect_sent(true);
-    assert_eq!(pol, CarPlayReconnectPolicy::PendingCancelledQuiesceRecovery);
+
+    // ShutdownRequested with no wireless MAC falls back to untargeted ConnectSession(None).
+    pol.on_shutdown_disconnect_sent(true, None);
+    assert_eq!(
+        pol,
+        CarPlayReconnectPolicy::PendingCancelledQuiesceRecovery {
+            target_bt_mac: None,
+            awake_since_ms: None,
+        }
+    );
 
     // In-flight SessionState(true) while FMVSS 111 Reverse holds awake && !audio_output_ready
     // MUST NOT disarm PendingCancelledQuiesceRecovery.
-    pol.on_session_connected(false);
-    assert_eq!(pol, CarPlayReconnectPolicy::PendingCancelledQuiesceRecovery);
+    pol.on_session_connected(false, None);
+    assert!(matches!(
+        pol,
+        CarPlayReconnectPolicy::PendingCancelledQuiesceRecovery {
+            target_bt_mac: None,
+            ..
+        }
+    ));
 
-    // Consumed once on ACC-ON wake when Kodo pairing is inactive.
-    assert!(pol.take_cancelled_quiesce_recovery(false));
-    assert_eq!(pol, CarPlayReconnectPolicy::Auto);
-    assert!(!pol.take_cancelled_quiesce_recovery(false));
-
-    // When Kodo pairing is active at wake, recovery is consumed without emitting ConnectSession.
-    pol.on_shutdown_disconnect_sent(true);
-    assert!(!pol.take_cancelled_quiesce_recovery(true));
+    // Enforces AP_SETTLE_MS (1_000 ms) then emits untargeted ConnectSession(None) once.
+    assert_eq!(
+        pol.poll_cancelled_quiesce_recovery(awake_poll(1_000, RecoveryDeferReason::None, None)),
+        CancelledQuiesceAction::Wait
+    );
+    assert_eq!(
+        pol.poll_cancelled_quiesce_recovery(awake_poll(
+            1_000 + CANCELLED_QUIESCE_AP_SETTLE_MS - 1,
+            RecoveryDeferReason::None,
+            None
+        )),
+        CancelledQuiesceAction::Wait
+    );
+    assert_eq!(
+        pol.poll_cancelled_quiesce_recovery(awake_poll(
+            1_000 + CANCELLED_QUIESCE_AP_SETTLE_MS,
+            RecoveryDeferReason::None,
+            None
+        )),
+        CancelledQuiesceAction::Connect { bt_mac: None }
+    );
     assert_eq!(pol, CarPlayReconnectPolicy::Auto);
 
     // Live awake+audio SessionState(true) disarms PendingCancelledQuiesceRecovery cleanly.
-    pol.on_shutdown_disconnect_sent(true);
-    pol.on_session_connected(true);
+    pol.on_shutdown_disconnect_sent(true, None);
+    pol.on_session_connected(true, None);
     assert_eq!(pol, CarPlayReconnectPolicy::Auto);
 
     // Forget/cancel inside PairingWindow flips restore_user_disconnected = true.
     pol.enter_pairing_window();
-    assert_eq!(
-        pol,
-        CarPlayReconnectPolicy::PairingWindow {
-            restore_user_disconnected: false,
-        }
-    );
     pol.on_user_forget_or_cancel();
     pol.exit_pairing_window();
+    assert_eq!(pol, CarPlayReconnectPolicy::UserDisconnected);
+}
+
+#[test]
+fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_blockers() {
+    let mac = "AA:BB:CC:DD:EE:FF";
+    let devs = [bt_dev("aa:bb:cc:dd:ee:ff", false)];
+
+    // 1. Targeted bt_mac waits for AP settle, waits while live_bt_devices is None (cache),
+    //    defers across Reverse/Call/Pairing, then emits targeted ConnectSession(Some(mac)).
+    let mut pol = CarPlayReconnectPolicy::Auto;
+    pol.on_shutdown_disconnect_sent(true, Some(mac.into()));
+
+    // First wake latches awake_since_ms=2_000; sleep bounce at 2_600 resets settle timer.
+    assert_eq!(
+        pol.poll_cancelled_quiesce_recovery(awake_poll(2_000, RecoveryDeferReason::None, None)),
+        CancelledQuiesceAction::Wait
+    );
+    assert_eq!(
+        pol.poll_cancelled_quiesce_recovery(CancelledQuiescePoll {
+            now_ms: 2_600,
+            power: RecoveryPowerReadiness::Sleeping,
+            defer: RecoveryDeferReason::None,
+            carplay_connected: false,
+            live_bt_devices: Some(&devs),
+        }),
+        CancelledQuiesceAction::Wait
+    );
+    // Second wake at 3_000 requires a full 1_000 ms settle (no emit at 3_999).
+    assert_eq!(
+        pol.poll_cancelled_quiesce_recovery(awake_poll(
+            3_000,
+            RecoveryDeferReason::None,
+            Some(&devs)
+        )),
+        CancelledQuiesceAction::Wait
+    );
+    assert_eq!(
+        pol.poll_cancelled_quiesce_recovery(awake_poll(
+            3_999,
+            RecoveryDeferReason::None,
+            Some(&devs)
+        )),
+        CancelledQuiesceAction::Wait
+    );
+    // Reverse, ActiveCall, and PairingActive all defer without disarming.
+    for reason in [
+        RecoveryDeferReason::ReverseEngaged,
+        RecoveryDeferReason::ActiveCall,
+        RecoveryDeferReason::PairingActive,
+    ] {
+        assert_eq!(
+            pol.poll_cancelled_quiesce_recovery(awake_poll(4_000, reason, Some(&devs))),
+            CancelledQuiesceAction::Wait
+        );
+    }
+    // Cached/non-authoritative BT list (`None`) defers without disarming.
+    assert_eq!(
+        pol.poll_cancelled_quiesce_recovery(awake_poll(4_100, RecoveryDeferReason::None, None)),
+        CancelledQuiesceAction::Wait
+    );
+    // Live BT list confirming `mac` emits targeted ConnectSession once.
+    assert_eq!(
+        pol.poll_cancelled_quiesce_recovery(awake_poll(
+            4_200,
+            RecoveryDeferReason::None,
+            Some(&devs)
+        )),
+        CancelledQuiesceAction::Connect {
+            bt_mac: Some(mac.into()),
+        }
+    );
+    assert_eq!(pol, CarPlayReconnectPolicy::Auto);
+
+    // 2. Forgotten device suppression: live BT list omits target MAC -> disarmed, zero page.
+    let other_devs = [bt_dev("11:22:33:44:55:66", false)];
+    pol.on_shutdown_disconnect_sent(true, Some(mac.into()));
+    assert_eq!(
+        pol.poll_cancelled_quiesce_recovery(awake_poll(
+            5_000,
+            RecoveryDeferReason::None,
+            Some(&other_devs)
+        )),
+        CancelledQuiesceAction::Wait
+    );
+    assert_eq!(
+        pol.poll_cancelled_quiesce_recovery(awake_poll(
+            6_000,
+            RecoveryDeferReason::None,
+            Some(&other_devs)
+        )),
+        CancelledQuiesceAction::SuppressedForgotten {
+            target_bt_mac: mac.into(),
+        }
+    );
+    assert_eq!(pol, CarPlayReconnectPolicy::Auto);
+
+    // 3. Malformed receiver bt_mac falls back safely to untargeted ConnectSession(None).
+    pol.on_shutdown_disconnect_sent(true, Some("not-a-mac".into()));
+    assert_eq!(
+        pol,
+        CarPlayReconnectPolicy::PendingCancelledQuiesceRecovery {
+            target_bt_mac: None,
+            awake_since_ms: None,
+        }
+    );
+    assert_eq!(
+        pol.poll_cancelled_quiesce_recovery(awake_poll(7_000, RecoveryDeferReason::None, None)),
+        CancelledQuiesceAction::Wait
+    );
+    assert_eq!(
+        pol.poll_cancelled_quiesce_recovery(awake_poll(8_000, RecoveryDeferReason::None, None)),
+        CancelledQuiesceAction::Connect { bt_mac: None }
+    );
+
+    // 4. Continuity EOF (`cprxd` restart) disarms PendingCancelledQuiesceRecovery while preserving
+    //    UserDisconnected and PairingWindow.
+    pol.on_shutdown_disconnect_sent(true, Some(mac.into()));
+    pol.on_continuity_disconnected();
+    assert_eq!(pol, CarPlayReconnectPolicy::Auto);
+    pol.on_user_disconnect_session();
+    pol.on_continuity_disconnected();
     assert_eq!(pol, CarPlayReconnectPolicy::UserDisconnected);
 }
 

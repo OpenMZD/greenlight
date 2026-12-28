@@ -58,6 +58,7 @@ impl WarningSeverity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WarningIconKind {
     Oil,
+    GlowPlug,
     Coolant,
     Battery,
     Brake,

@@ -62,6 +62,14 @@ impl SupervisorCtx {
         for act in kodo_actions.drain(..) {
             self.dispatch_kodo_action(act, clock);
         }
+        let live_bt_devices = (!self.bt.hydrating_from_cache && self.bt.live_devices_authoritative)
+            .then_some(self.bt.devices.as_slice());
+        self.subsys.tick_cancelled_quiesce_recovery(
+            clock.now_ms,
+            self.power_sync.is_power_awake(),
+            &self.engine,
+            live_bt_devices,
+        );
         self.flush_post_step_outboxes(clock);
 
         let carplay_live_post = self.subsys.modes.carplay_connected();

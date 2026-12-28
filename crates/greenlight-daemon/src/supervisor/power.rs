@@ -281,9 +281,6 @@ pub(super) fn apply_power_wake_sleep(
     );
     if input.awake {
         subsys.set_audio_output_ready(true);
-        subsys.maybe_recover_carplay_after_cancelled_quiesce(
-            engine.frame().pairing.session.is_active(),
-        );
     }
     if input.awake && !was_awake {
         subsys.on_wake_from_sleep(input.clock.now_ms, engine, input.clock.elapsed_s);
