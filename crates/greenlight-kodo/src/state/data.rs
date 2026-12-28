@@ -709,8 +709,7 @@ pub const fn vehicle_setting_default_i32(key: VehicleSettingKey) -> i32 {
         VehicleSettingKey::KeylessBeepVolume => 2,
         VehicleSettingKey::AutoHeadlightSensitivity => 3,
         VehicleSettingKey::InteriorLightTimeoutSec => 15,
-        VehicleSettingKey::InteriorLightDoorOpenMin => 30,
-        VehicleSettingKey::HeadlightOffTimerSec => 30,
+        VehicleSettingKey::InteriorLightDoorOpenMin | VehicleSettingKey::HeadlightOffTimerSec => 30,
         VehicleSettingKey::AutoRelockTimeSec => 60,
     }
 }
@@ -1003,7 +1002,8 @@ impl KodoVehicleState {
             | VehicleSettingKey::HudAutoBrightness
             | VehicleSettingKey::DrlEnabled
             | VehicleSettingKey::LeavingHomeLight
-            | VehicleSettingKey::AfsEnabled => SettingKind::Toggle { on: raw != 0 },
+            | VehicleSettingKey::AfsEnabled
+            | VehicleSettingKey::Custom => SettingKind::Toggle { on: raw != 0 },
             VehicleSettingKey::HudHeight => SettingKind::Slider {
                 val: raw.clamp(-13, 13),
                 step: 1,
@@ -1115,7 +1115,6 @@ impl KodoVehicleState {
                 options: BCM_TEMP_UNIT_OPTIONS,
                 idx: usize::from(raw != 0),
             },
-            VehicleSettingKey::Custom => SettingKind::Toggle { on: raw != 0 },
         };
         SettingRow {
             id: SettingRowId::VehicleSetting(key),

@@ -1,0 +1,896 @@
+use super::*;
+use mzd_protocol::{
+    AudioEqDescriptor, AudioEqParam, CapabilitySupport, GuestStorageBacking, GuestStorageInfo,
+    HalHello, IgnitionState, VehicleGear, VehicleRegion, VehicleSettingDescriptor,
+    VehicleSettingKey, VehicleSettingValue,
+};
+
+fn eq_desc(param: AudioEqParam, support: CapabilitySupport, live_tx: bool) -> AudioEqDescriptor {
+    let (min, max) = audio_eq_bounds(param);
+    AudioEqDescriptor {
+        param,
+        support,
+        min,
+        max,
+        default: 0,
+        live_tx,
+    }
+}
+
+fn bcm_desc(
+    key: VehicleSettingKey,
+    support: CapabilitySupport,
+    live_tx: bool,
+) -> VehicleSettingDescriptor {
+    VehicleSettingDescriptor {
+        key_id: key,
+        key: key.as_str().to_string(),
+        support,
+        value_kind: u8::from(!key.is_bool()),
+        live_tx,
+    }
+}
+
+fn bcm_default_value(key: VehicleSettingKey) -> VehicleSettingValue {
+    if key.is_bool() {
+        VehicleSettingValue::Bool(vehicle_setting_default_i32(key) != 0)
+    } else {
+        VehicleSettingValue::Int(vehicle_setting_default_i32(key))
+    }
+}
+
+fn make_base_hal_hello() -> HalHello {
+    HalHello {
+        board_id: "mazda-gen1-imx6q".into(),
+        display: [800, 480],
+        has_backup_camera: true,
+        has_carplay: true,
+        has_tuner: true,
+        has_hud: true,
+        hud_support: CapabilitySupport::OptInExperimental,
+        hud_live_tx_enabled: true,
+        bose_amp: true,
+        max_volume: 63,
+        region: VehicleRegion::NorthAmerica,
+        boot1_bytes: 0,
+        verified_eq_mask: 0,
+        verified_bcm_mask: 0,
+        audio_eq: AUDIO_EQ_UI_ORDER
+            .iter()
+            .map(|&p| eq_desc(p, CapabilitySupport::OptInExperimental, true))
+            .collect(),
+        vehicle_settings: VEHICLE_BCM_UI_ORDER
+            .iter()
+            .map(|&k| bcm_desc(k, CapabilitySupport::OptInExperimental, true))
+            .collect(),
+        guest_storage: GuestStorageInfo {
+            path: "/var/lib/mzd/guest/greenlight".into(),
+            backing: GuestStorageBacking::Memory,
+            quota_bytes: 0,
+        },
+    }
+}
+
+fn make_veh_state(keys: &[VehicleSettingKey], hud_verified: bool) -> KodoVehicleState {
+    let hello = HalHello {
+        has_hud: hud_verified,
+        hud_support: if hud_verified {
+            CapabilitySupport::Verified
+        } else {
+            CapabilitySupport::Unsupported
+        },
+        hud_live_tx_enabled: hud_verified,
+        verified_bcm_mask: keys.iter().fold(0u32, |acc, &k| acc | k.mask_bit()),
+        audio_eq: Vec::new(),
+        vehicle_settings: keys
+            .iter()
+            .map(|&k| bcm_desc(k, CapabilitySupport::Verified, true))
+            .collect(),
+        ..make_base_hal_hello()
+    };
+    KodoVehicleState::from_hal_hello(&hello, 70, |_| 0, bcm_default_value)
+}
+
+fn assert_issue31_std_eq_trim(eng: &mut KodoEngine, hello_default: &HalHello, t: f64) {
+    let hello_std_eq = HalHello {
+        bose_amp: false,
+        audio_eq: AUDIO_EQ_UI_ORDER
+            .iter()
+            .map(|&p| {
+                if matches!(p, AudioEqParam::Centerpoint | AudioEqParam::Audiopilot) {
+                    eq_desc(p, CapabilitySupport::Unsupported, false)
+                } else {
+                    eq_desc(p, CapabilitySupport::Verified, true)
+                }
+            })
+            .collect(),
+        ..hello_default.clone()
+    };
+    let st_std_eq = KodoVehicleState::from_hal_hello(
+        &hello_std_eq,
+        60,
+        |p| match p {
+            AudioEqParam::Bass => 3,
+            AudioEqParam::Fade => -4,
+            _ => 0,
+        },
+        bcm_default_value,
+    );
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(st_std_eq), t + 0.02);
+    assert_eq!(eng.settings_cats().len(), 4);
+    let audio_rows_std: Vec<&str> = eng.settings_cats()[0]
+        .rows
+        .iter()
+        .map(|r| r.label_str())
+        .collect();
+    assert_eq!(
+        audio_rows_std,
+        vec![
+            "Bass",
+            "Treble",
+            "Fade",
+            "Balance",
+            "Speed Volume",
+            "Nav Ducking",
+            "Startup Vol Cap",
+        ]
+    );
+    for (param, exp) in [
+        (AudioEqParam::Bass, "+3"),
+        (AudioEqParam::Fade, "R4"),
+        (AudioEqParam::Balance, "Center"),
+        (AudioEqParam::SpeedVolume, "Off"),
+    ] {
+        assert_eq!(
+            format_slider_row(eng.find_setting_row(SettingRowId::AudioEq(param)).unwrap()).as_str(),
+            exp
+        );
+    }
+    assert!(matches!(
+        eng.find_setting_row(SettingRowId::SystemAmplifier).map(|r| r.kind),
+        Some(SettingKind::Info { val }) if val.as_str() == "Standard"
+    ));
+}
+
+fn assert_issue31_full_5tab_trim(eng: &mut KodoEngine, hello_default: HalHello, t: f64) -> usize {
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.04);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Display),
+        t + 0.05,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.06);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.07);
+    assert_eq!(eng.frame().set_cat_idx, 1);
+
+    let hello_full = HalHello {
+        hud_support: CapabilitySupport::Verified,
+        hud_live_tx_enabled: true,
+        audio_eq: AUDIO_EQ_UI_ORDER
+            .iter()
+            .map(|&p| eq_desc(p, CapabilitySupport::Verified, true))
+            .collect(),
+        vehicle_settings: VEHICLE_BCM_UI_ORDER
+            .iter()
+            .map(|&k| bcm_desc(k, CapabilitySupport::Verified, true))
+            .collect(),
+        ..hello_default
+    };
+    let st_full = KodoVehicleState::from_hal_hello(
+        &hello_full,
+        75,
+        |p| match p {
+            AudioEqParam::Bass => 3,
+            AudioEqParam::Treble | AudioEqParam::Centerpoint => 1,
+            AudioEqParam::Fade => 2,
+            AudioEqParam::Balance => -3,
+            AudioEqParam::SpeedVolume => 4,
+            _ => 0,
+        },
+        |k| match k {
+            VehicleSettingKey::HudHeight | VehicleSettingKey::DoorLockMode => {
+                VehicleSettingValue::Int(2)
+            }
+            VehicleSettingKey::HudBrightness => VehicleSettingValue::Int(-4),
+            VehicleSettingKey::WalkAwayLock => VehicleSettingValue::Bool(true),
+            _ => bcm_default_value(k),
+        },
+    );
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(st_full), t + 0.08);
+    let tab_names: Vec<&str> = eng.settings_cats().iter().map(|c| c.name).collect();
+    assert_eq!(
+        tab_names,
+        vec!["Audio", "Vehicle", "Display", "Phones", "System"]
+    );
+    assert_eq!(settings_cat_span(5), 156.0);
+    assert_eq!(eng.frame().set_cat_idx, 2);
+    assert_eq!(
+        eng.settings_cats()[2].rows[eng.frame().set_row_idx].id,
+        SettingRowId::DisplayNightTrim
+    );
+    let audio_rows_bose: Vec<&str> = eng.settings_cats()[0]
+        .rows
+        .iter()
+        .map(|r| r.label_str())
+        .collect();
+    assert_eq!(
+        audio_rows_bose,
+        vec![
+            "Bass",
+            "Treble",
+            "Fade",
+            "Balance",
+            "Centerpoint",
+            "AudioPilot",
+            "Speed Volume",
+            "Nav Ducking",
+            "Startup Vol Cap",
+        ]
+    );
+    assert!(matches!(
+        eng.find_setting_row(SettingRowId::SystemAmplifier).map(|r| r.kind),
+        Some(SettingKind::Info { val }) if val.as_str() == "Bose External"
+    ));
+    let vehicle_rows: Vec<&str> = eng.settings_cats()[1]
+        .rows
+        .iter()
+        .map(|r| r.label_str())
+        .collect();
+    assert_eq!(
+        vehicle_rows,
+        vec![
+            "Active Driving Display",
+            "Safety",
+            "Door Locks",
+            "Lighting",
+            "Turn Signals & Wipers",
+        ]
+    );
+    assert!(eng.is_vehicle_group_mode());
+    let total_grouped: usize = VehicleSettingsGroup::ALL
+        .iter()
+        .map(|&g| eng.vehicle_group_rows(g).len())
+        .sum();
+    assert_eq!(total_grouped, 28);
+    let sys_idx = eng.category_index(SettingCategoryId::System).unwrap();
+    let sys_top: Vec<&str> = eng.settings_cats()[sys_idx]
+        .rows
+        .iter()
+        .take(3)
+        .map(|r| r.label_str())
+        .collect();
+    assert_eq!(
+        sys_top,
+        vec![
+            "Distance Units",
+            "Temperature Units",
+            "Sync Avg Fuel & Trip A",
+        ]
+    );
+    assert_eq!(total_grouped + 3, VEHICLE_BCM_COUNT);
+    for (param, exp) in [
+        (AudioEqParam::Fade, "F2"),
+        (AudioEqParam::Balance, "L3"),
+        (AudioEqParam::SpeedVolume, "4"),
+    ] {
+        assert_eq!(
+            format_slider_row(eng.find_setting_row(SettingRowId::AudioEq(param)).unwrap()).as_str(),
+            exp
+        );
+    }
+    sys_idx
+}
+
+fn assert_issue31_semantic_actions_and_reverse(eng: &mut KodoEngine, sys_idx: usize, mut t: f64) {
+    // 4. Semantic actions + silent hydration + FMVSS 111 0 ms Reverse
+    let _ = eng.drain_actions().count();
+    eng.set_setting_slider(0, 0, 4);
+    eng.set_setting_cycle(0, 7, 2);
+    let walk_away_row = eng
+        .vehicle_group_rows(VehicleSettingsGroup::DoorLocks)
+        .iter()
+        .position(|r| r.id == SettingRowId::VehicleSetting(VehicleSettingKey::WalkAwayLock))
+        .unwrap();
+    let auto_relock_row = eng
+        .vehicle_group_rows(VehicleSettingsGroup::DoorLocks)
+        .iter()
+        .position(|r| r.id == SettingRowId::VehicleSetting(VehicleSettingKey::AutoRelockTimeSec))
+        .unwrap();
+    eng.set_row_toggle_in(
+        super::settings::SettingsRowTarget::VehicleGroup(VehicleSettingsGroup::DoorLocks),
+        walk_away_row,
+        false,
+    );
+    eng.set_row_cycle_in(
+        super::settings::SettingsRowTarget::VehicleGroup(VehicleSettingsGroup::DoorLocks),
+        auto_relock_row,
+        2,
+    );
+    eng.set_setting_cycle(sys_idx, 0, 0);
+    let actions: Vec<KodoAction> = eng.drain_actions().collect();
+    for expected in [
+        KodoAction::SetAudioEq {
+            param: AudioEqParam::Bass,
+            value: 4,
+        },
+        KodoAction::SettingChanged {
+            cat_idx: CAT_AUDIO,
+            row_idx: AUDIO_ROW_NAV_DUCKING,
+            value: 2,
+        },
+        KodoAction::SetVehicleSetting {
+            key: VehicleSettingKey::WalkAwayLock,
+            value: KodoSettingValue::Bool(false),
+        },
+        KodoAction::SetVehicleSetting {
+            key: VehicleSettingKey::AutoRelockTimeSec,
+            value: KodoSettingValue::Int(90),
+        },
+        KodoAction::SetVehicleSetting {
+            key: VehicleSettingKey::DistanceUnitMiles,
+            value: KodoSettingValue::Bool(false),
+        },
+    ] {
+        assert!(actions.contains(&expected), "missing action {expected:?}");
+    }
+
+    eng.set_setting_slider_silent(CAT_DISPLAY, DISPLAY_ROW_NIGHT_TRIM, -2);
+    assert!(matches!(
+        eng.find_setting_row(SettingRowId::DisplayNightTrim)
+            .map(|r| r.kind),
+        Some(SettingKind::Slider { val: -2, .. })
+    ));
+
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Vehicle),
+        t + 0.12,
+    );
+    t = step_frames(eng, 20, 1.0 / 60.0, t + 0.12);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().reverse.w, 1.0);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.02);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert_eq!(eng.frame().set_cat_idx, 1);
+}
+
+#[test]
+fn issue_31_capability_gated_oem_settings_trims_formatting_actions_focus_and_0ms_reverse() {
+    let mut eng = KodoEngine::new_live();
+    let t = step_frames(&mut eng, 60, 1.0 / 60.0, 0.0);
+    let hello_default = make_base_hal_hello();
+    let st_default = KodoVehicleState::from_hal_hello(&hello_default, 75, |_| 0, bcm_default_value);
+    assert!(!st_default.has_any_eq());
+    assert!(!st_default.has_any_vehicle());
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(st_default), t);
+    assert_eq!(eng.settings_cats().len(), 4);
+    assert!(eng.category_index(SettingCategoryId::Vehicle).is_none());
+    assert_eq!(eng.settings_cats()[CAT_AUDIO].rows.len(), 2);
+    assert!(
+        eng.find_setting_row(SettingRowId::SystemAmplifier)
+            .is_none()
+    );
+
+    assert_issue31_std_eq_trim(&mut eng, &hello_default, t);
+    let sys_idx = assert_issue31_full_5tab_trim(&mut eng, hello_default, t);
+    assert_issue31_semantic_actions_and_reverse(&mut eng, sys_idx, t);
+}
+
+fn assert_vehicle_settings_motion_and_ignition_interlocks(eng: &mut KodoEngine) {
+    // 4. Parked + Ignition Run: both HUD & Chassis rows are interactive (0 badges).
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.1);
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        1.1,
+    );
+    for key in [
+        VehicleSettingKey::WalkAwayLock,
+        VehicleSettingKey::HudHeight,
+        VehicleSettingKey::DistanceUnitMiles,
+    ] {
+        assert_eq!(
+            eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(key)),
+            None
+        );
+    }
+
+    // 5. Moving / Drive in Run: Chassis/Locks/Lighting show "Park Required", ADD HUD & Units stay interactive!
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), 1.2);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Vehicle),
+        1.2,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.2);
+    eng.handle_input(
+        KodoInput::CommanderRotate(VehicleSettingsGroup::DoorLocks.index() as i8),
+        1.22,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.24);
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::SettingsGroup(VehicleSettingsGroup::DoorLocks.as_u8())
+    );
+    let dlm_row = eng
+        .active_settings_rows()
+        .iter()
+        .position(|r| r.id == SettingRowId::VehicleSetting(VehicleSettingKey::DoorLockMode))
+        .unwrap();
+    eng.handle_input(KodoInput::CommanderRotate(dlm_row as i8), 1.3);
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 250,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        1.4,
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(
+            VehicleSettingKey::DoorLockMode
+        )),
+        Some("Park Required")
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(VehicleSettingKey::HudHeight)),
+        None
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(
+            VehicleSettingKey::DistanceUnitMiles
+        )),
+        None
+    );
+    let _ = eng.drain_actions();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.5);
+    assert!(
+        eng.drain_actions()
+            .into_iter()
+            .all(|a| !matches!(a, KodoAction::SetVehicleSetting { .. })),
+        "Park Required must block SetVehicleSetting while driving"
+    );
+
+    // 6. Ignition Acc / Off: ALL Settings -> Vehicle rows show "Ignition Required"
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        1.6,
+    );
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Acc), 1.6);
+    for key in [
+        VehicleSettingKey::HudHeight,
+        VehicleSettingKey::DistanceUnitMiles,
+        VehicleSettingKey::WalkAwayLock,
+    ] {
+        assert_eq!(
+            eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(key)),
+            Some("Ignition Required")
+        );
+    }
+}
+
+#[test]
+fn wave29_all_31_vehicle_settings_roundtrip_door_lock_slicing_and_interlocks() {
+    // 1. All 31 VEHICLE_BCM_UI_ORDER keys map to unique 0..31 slots & roundtrip cleanly
+    let mut seen_slots = [false; VEHICLE_BCM_COUNT];
+    let full_state = KodoVehicleState {
+        bcm_verified: [true; VEHICLE_BCM_COUNT],
+        ..Default::default()
+    };
+    for &key in &VEHICLE_BCM_UI_ORDER {
+        let slot = vehicle_setting_key_slot(key).expect("every UI-ordered BCM key must have slot");
+        assert!(slot < VEHICLE_BCM_COUNT);
+        assert!(!seen_slots[slot], "duplicate BCM slot {slot} for {key:?}");
+        seen_slots[slot] = true;
+
+        let row = full_state.build_vehicle_setting_row(key);
+        assert_eq!(row.id, SettingRowId::VehicleSetting(key));
+        assert!(!row.label.as_str().is_empty(), "empty label for {key:?}");
+        if let SettingKind::Cycle { options, .. } = row.kind {
+            assert!(!options.is_empty(), "empty cycle options for {key:?}");
+            for idx in 0..options.len() {
+                let raw = vehicle_setting_cycle_to_value(key, idx)
+                    .expect("cycle index must map to wire value");
+                let mut check_st = full_state;
+                check_st.bcm_values[slot] = match raw {
+                    VehicleSettingValue::Bool(b) => i32::from(b),
+                    VehicleSettingValue::Int(v) => v,
+                };
+                let rebuilt = check_st.build_vehicle_setting_row(key);
+                if let SettingKind::Cycle {
+                    idx: rebuilt_idx, ..
+                } = rebuilt.kind
+                {
+                    assert_eq!(
+                        rebuilt_idx, idx,
+                        "cycle roundtrip mismatch for {key:?} idx={idx} raw={raw:?}"
+                    );
+                } else {
+                    panic!("expected Cycle row for {key:?}");
+                }
+            }
+        }
+    }
+    assert!(
+        seen_slots.iter().all(|&b| b),
+        "all 31 slots must be covered"
+    );
+
+    // 2. Dynamic DoorLockMode slicing: MT (max=2 -> 3 opts), AT5 (max=4 -> 5 opts), AT6 (max=5 -> 6 opts).
+    let dlm_slot = vehicle_setting_key_slot(VehicleSettingKey::DoorLockMode).unwrap();
+    for (max_val, expected_len) in [(2, 3), (4, 5), (5, 6)] {
+        let mut st = full_state;
+        st.bcm_max_values[dlm_slot] = max_val;
+        st.bcm_values[dlm_slot] = 5;
+        let row = st.build_vehicle_setting_row(VehicleSettingKey::DoorLockMode);
+        match row.kind {
+            SettingKind::Cycle { options, idx } => {
+                assert_eq!(options.len(), expected_len, "DoorLockMode max={max_val}");
+                assert!(idx < options.len());
+            }
+            other => panic!("expected Cycle for DoorLockMode, got {other:?}"),
+        }
+    }
+
+    // 3. Rule 05 fail-closed: empty bench hides Settings -> Vehicle tab completely.
+    let mut eng = wake_engine();
+    assert_eq!(eng.category_index(SettingCategoryId::Vehicle), None);
+
+    let veh_state = make_veh_state(&VEHICLE_BCM_UI_ORDER, true);
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(veh_state), 1.0);
+    let veh_cat_idx = eng
+        .category_index(SettingCategoryId::Vehicle)
+        .expect("Vehicle tab must appear");
+    assert_eq!(
+        eng.settings_cats()[veh_cat_idx].rows.len(),
+        VehicleSettingsGroup::COUNT
+    );
+    let grouped_total: usize = VehicleSettingsGroup::ALL
+        .iter()
+        .map(|&g| eng.vehicle_group_rows(g).len())
+        .sum();
+    assert_eq!(grouped_total + SYSTEM_BCM_UI_ORDER.len(), VEHICLE_BCM_COUNT);
+
+    assert_vehicle_settings_motion_and_ignition_interlocks(&mut eng);
+}
+
+fn assert_grouped_settings_touch_and_echo(eng: &mut KodoEngine, all_state: KodoVehicleState) {
+    use crate::layout::{
+        HIT_SETTINGS_RAIL, SETTINGS_LIST_GROUP_SUBPAGE, SETTINGS_LIST_VEHICLE_GROUPS,
+    };
+
+    // 5. Full 31-key trim: touch tap opens group, suppressed rail/Up/Left/Right inside group,
+    //    and live BCM echo updates row without losing focus/Adjust.
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(all_state), 1.3);
+    assert!(eng.is_vehicle_group_mode());
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), 1.32);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Vehicle),
+        1.34,
+    );
+    assert_eq!(eng.settings_list_layout(), SETTINGS_LIST_VEHICLE_GROUPS);
+    assert_eq!(eng.active_settings_rows().len(), 5);
+
+    let locks_y =
+        SETTINGS_LIST_VEHICLE_GROUPS.row_top + 2.0 * SETTINGS_LIST_VEHICLE_GROUPS.row_pitch;
+    tap_at(eng, 300.0, locks_y, 1.40, 1.42);
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::SettingsGroup(VehicleSettingsGroup::DoorLocks.as_u8())
+    );
+    assert_eq!(eng.settings_list_layout(), SETTINGS_LIST_GROUP_SUBPAGE);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+
+    let _ = eng.drain_actions().count();
+    let row0_y = SETTINGS_LIST_GROUP_SUBPAGE.row_top;
+    assert!(HIT_SETTINGS_RAIL.contains(300.0, row0_y));
+    tap_at(eng, 300.0, row0_y, 1.45, 1.47);
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::SettingsGroup(VehicleSettingsGroup::DoorLocks.as_u8())
+    );
+    assert!(eng.drain_actions().any(|a| matches!(
+        a,
+        KodoAction::SetVehicleSetting {
+            key: VehicleSettingKey::WalkAwayLock,
+            value: KodoSettingValue::Bool(true)
+        }
+    )));
+
+    eng.handle_input(KodoInput::KeyPress(HardKey::Up), 1.50);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Left), 1.51);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Right), 1.52);
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::SettingsGroup(VehicleSettingsGroup::DoorLocks.as_u8())
+    );
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+
+    eng.handle_input(KodoInput::CommanderRotate(1), 1.55);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.56);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Adjust);
+    let mut echoed = all_state;
+    echoed.set_bcm_value(
+        VehicleSettingKey::WalkAwayLock,
+        &VehicleSettingValue::Bool(true),
+    );
+    echoed.set_bcm_value(
+        VehicleSettingKey::DistanceUnitMiles,
+        &VehicleSettingValue::Bool(false),
+    );
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(echoed), 1.58);
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::SettingsGroup(VehicleSettingsGroup::DoorLocks.as_u8())
+    );
+    assert_eq!(eng.frame().set_zone, SettingsZone::Adjust);
+    assert_eq!(eng.frame().set_row_idx, 1);
+    assert!(matches!(
+        eng.find_setting_row(SettingRowId::VehicleSetting(
+            VehicleSettingKey::WalkAwayLock
+        ))
+        .map(|r| r.kind),
+        Some(SettingKind::Toggle { on: true })
+    ));
+    assert!(matches!(
+        eng.find_setting_row(SettingRowId::VehicleSetting(
+            VehicleSettingKey::DistanceUnitMiles
+        ))
+        .map(|r| r.kind),
+        Some(SettingKind::Cycle { idx: 0, .. })
+    ));
+}
+
+fn assert_grouped_settings_dynamic_removals_and_back(
+    eng: &mut KodoEngine,
+    all_state: KodoVehicleState,
+    sys_only: KodoVehicleState,
+) {
+    use crate::layout::{HIT_SUB_CARPLAY_STATUS, HIT_TOP_BACK_GROUP_TITLE};
+
+    // Dynamic capability removals #1, #2, #3
+    let without_locks = make_veh_state(
+        &[
+            VehicleSettingKey::HudActive,
+            VehicleSettingKey::HighBeamControl,
+        ],
+        true,
+    );
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(without_locks), 1.60);
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::Settings(SettingCategoryId::Vehicle)
+    );
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(all_state), 1.65);
+    eng.open_vehicle_settings_group(VehicleSettingsGroup::Lighting);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.66);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Adjust);
+    let lighting_only = make_veh_state(VehicleSettingsGroup::Lighting.keys(), false);
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(lighting_only), 1.68);
+    assert!(!eng.is_vehicle_group_mode());
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::Settings(SettingCategoryId::Vehicle)
+    );
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(all_state), 1.70);
+    eng.open_vehicle_settings_group(VehicleSettingsGroup::ActiveDrivingDisplay);
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(sys_only), 1.72);
+    assert!(eng.category_index(SettingCategoryId::Vehicle).is_none());
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::Settings(SettingCategoryId::Audio)
+    );
+    assert_eq!(eng.frame().set_zone, SettingsZone::Rail);
+
+    // Tapping `< <Group Name>` title label + CarPlay toggle roundtrip
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(all_state), 1.75);
+    eng.open_vehicle_settings_group(VehicleSettingsGroup::Lighting);
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::SettingsGroup(VehicleSettingsGroup::Lighting.as_u8())
+    );
+    tap_at(
+        eng,
+        HIT_TOP_BACK_GROUP_TITLE.x0 + 180.0,
+        HIT_TOP_BACK_GROUP_TITLE.center().1,
+        1.78,
+        1.80,
+    );
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::Settings(SettingCategoryId::Vehicle)
+    );
+    assert_eq!(
+        eng.frame().set_row_idx,
+        VehicleSettingsGroup::Lighting.index()
+    );
+
+    eng.handle_input(KodoInput::CarPlayConnected(true), 1.85);
+    eng.open_vehicle_settings_group(VehicleSettingsGroup::Lighting);
+    eng.handle_input(KodoInput::CommanderRotate(8), 1.86);
+    assert_eq!(eng.frame().set_row_idx, 8);
+    let (cx, cy) = HIT_SUB_CARPLAY_STATUS.center();
+    tap_at(eng, cx, cy, 1.88, 1.90);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    eng.handle_input(KodoInput::ToggleReturnFromCarPlay, 1.92);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert!(eng.frame().set_row_idx < eng.active_settings_rows().len());
+}
+
+fn assert_protocol_telemetry_helper_parity(eng: &mut KodoEngine) {
+    use mzd_protocol::{
+        EEM_VALID_CLUSTER_AVG, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_TOTALS,
+        EEM_VALID_IELOOP_WARN, EEM_VALID_UNITS, EnergyEconomyEvent, MAINT_VALID_OIL_DTR_PCT,
+        MaintenanceAction, MaintenanceEvent,
+    };
+
+    let eco = EnergyEconomyEvent {
+        valid_mask: EEM_VALID_CLUSTER_AVG
+            | EEM_VALID_UNITS
+            | EEM_VALID_IELOOP_BARS
+            | EEM_VALID_IELOOP_TOTALS
+            | EEM_VALID_IELOOP_WARN,
+        cluster_avg_fuel_raw: 749,
+        dist_unit_cfg: 1,
+        fuel_unit_cfg: 2,
+        cap_charge_bar_lvl: 5,
+        cap_soc_pct_warn: 82,
+        regen_power_iel_raw: 1_500,
+        elec_load_iel_raw: 340,
+        ..EnergyEconomyEvent::default()
+    };
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(eco), 2.0);
+    let tel = eng.vehicle_telemetry();
+    assert_eq!(tel.cap_charge_bars(), eco.cap_charge_bars());
+    assert_eq!(tel.cap_soc_raw_valid(), eco.cap_soc_pct());
+    assert_eq!(tel.regen_watts(), eco.regen_watts());
+    assert_eq!(tel.elec_load_watts(), eco.elec_load_watts());
+    assert_eq!(
+        tel.cluster_avg_in_unit(FuelEconomyUnit::MpgUs),
+        eco.cluster_avg_fuel_us_mpg_x10()
+            .map(|v| f32::from(v) * 0.1)
+    );
+    assert_eq!(
+        tel.cluster_avg_in_unit(FuelEconomyUnit::KmPerL),
+        eco.cluster_avg_fuel_km_per_l_x10()
+            .map(|v| f32::from(v) * 0.1)
+    );
+    let maint = MaintenanceEvent {
+        valid_mask: MAINT_VALID_OIL_DTR_PCT,
+        oil_deterioration_pct: 64,
+        ..MaintenanceEvent::default()
+    };
+    eng.handle_input(KodoInput::MaintenanceUpdated(maint), 2.02);
+    assert_eq!(eng.vehicle_telemetry().oil_life_pct(), maint.oil_life_pct());
+    assert_eq!(
+        encode_mazda_maint_period_days(Some(45)),
+        MaintenanceAction::encode_scheduled_period_days(Some(45))
+    );
+    assert_eq!(
+        VehicleSettingKey::AutoRelockTimeSec.discrete_values(),
+        Some(&[30, 60, 90][..])
+    );
+}
+
+#[test]
+fn wave32b_oem_grouped_vehicle_settings_system_units_bypass_and_dynamic_resilience() {
+    // 1. Exact 1:1 partition of all 31 typed VehicleSettingKey entries across 5 Vehicle groups (28) + System (3)
+    let mut seen = [false; VEHICLE_BCM_COUNT];
+    let mut total_count = 0usize;
+    for group in VehicleSettingsGroup::ALL {
+        assert_eq!(VehicleSettingsGroup::from_u8(group.as_u8()), Some(group));
+        for &key in group.keys() {
+            assert_eq!(VehicleSettingsGroup::for_key(key), Some(group));
+            let slot = vehicle_setting_key_slot(key).expect("typed key slot");
+            assert!(!seen[slot], "duplicate VehicleSettingsGroup key {key:?}");
+            seen[slot] = true;
+            total_count += 1;
+        }
+    }
+    for &key in &SYSTEM_BCM_UI_ORDER {
+        assert_eq!(VehicleSettingsGroup::for_key(key), None);
+        let slot = vehicle_setting_key_slot(key).expect("system bcm key slot");
+        assert!(!seen[slot], "duplicate SYSTEM_BCM_UI_ORDER key {key:?}");
+        seen[slot] = true;
+        total_count += 1;
+    }
+    assert_eq!(total_count, VEHICLE_BCM_COUNT);
+    assert!(seen.iter().all(|&b| b));
+
+    // 2. System-only regional keys MUST NOT create an empty Vehicle tab
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.0);
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        1.0,
+    );
+    let sys_only = make_veh_state(&SYSTEM_BCM_UI_ORDER, false);
+    assert!(!sys_only.has_any_vehicle());
+    assert!(sys_only.has_any_system_vehicle_units());
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(sys_only), 1.0);
+    assert_eq!(eng.settings_cats().len(), 4);
+    assert!(eng.category_index(SettingCategoryId::Vehicle).is_none());
+    let sys_idx = eng.category_index(SettingCategoryId::System).unwrap();
+    assert_eq!(
+        eng.settings_cats()[sys_idx].rows[0].id,
+        SettingRowId::VehicleSetting(VehicleSettingKey::DistanceUnitMiles)
+    );
+    assert_eq!(
+        eng.settings_cats()[sys_idx].rows[1].id,
+        SettingRowId::VehicleSetting(VehicleSettingKey::TempUnitFahrenheit)
+    );
+    assert_eq!(
+        eng.settings_cats()[sys_idx].rows[2].id,
+        SettingRowId::VehicleSetting(VehicleSettingKey::FuelTripASync)
+    );
+    assert_eq!(
+        eng.settings_cats()[sys_idx].rows[2].label_str(),
+        "Sync Avg Fuel & Trip A"
+    );
+
+    // 3. Smart single-group bypass: only Door Locks live -> 5 tabs, Vehicle shows Door Locks rows directly!
+    let locks_only = make_veh_state(VehicleSettingsGroup::DoorLocks.keys(), false);
+    assert!(locks_only.has_any_vehicle());
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(locks_only), 1.1);
+    assert!(!eng.is_vehicle_group_mode());
+    let v_idx = eng.category_index(SettingCategoryId::Vehicle).unwrap();
+    assert_eq!(
+        eng.settings_cats()[v_idx].rows.len(),
+        VehicleSettingsGroup::DoorLocks.keys().len()
+    );
+    assert_eq!(
+        eng.settings_cats()[v_idx].rows[0].id,
+        SettingRowId::VehicleSetting(VehicleSettingKey::WalkAwayLock)
+    );
+    for group in VehicleSettingsGroup::ALL {
+        assert!(eng.vehicle_group_rows(group).is_empty());
+    }
+
+    // 4. Empty-group auto-hide: 2 non-empty groups (ADD + Door Locks) -> shows ONLY those 2 group rows!
+    let two_groups = make_veh_state(
+        &[
+            VehicleSettingKey::HudHeight,
+            VehicleSettingKey::WalkAwayLock,
+            VehicleSettingKey::DoorLockMode,
+        ],
+        true,
+    );
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(two_groups), 1.2);
+    assert!(eng.is_vehicle_group_mode());
+    let v_idx = eng.category_index(SettingCategoryId::Vehicle).unwrap();
+    let group_ids: Vec<SettingRowId> = eng.settings_cats()[v_idx]
+        .rows
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(
+        group_ids,
+        vec![
+            SettingRowId::VehicleGroup(VehicleSettingsGroup::ActiveDrivingDisplay),
+            SettingRowId::VehicleGroup(VehicleSettingsGroup::DoorLocks),
+        ]
+    );
+    assert_eq!(
+        eng.vehicle_group_rows(VehicleSettingsGroup::ActiveDrivingDisplay)
+            .len(),
+        2
+    );
+
+    let all_state = make_veh_state(&VEHICLE_BCM_UI_ORDER, true);
+    assert_grouped_settings_touch_and_echo(&mut eng, all_state);
+    assert_grouped_settings_dynamic_removals_and_back(&mut eng, all_state, sys_only);
+    assert_protocol_telemetry_helper_parity(&mut eng);
+}

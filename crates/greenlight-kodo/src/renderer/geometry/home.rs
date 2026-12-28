@@ -1,16 +1,15 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Home emblems drawn from the scroll position, including reversible transitions on drag.
 use core::f32::consts::PI;
 
-use super::{RibbonBatcher, smoothstep};
+use super::{ArcGeom, Pt, RibbonBatcher, smoothstep};
 use crate::state::{HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_VEHICLE, MORPH_N};
 
 impl RibbonBatcher {
     fn push_play_mark(&mut self, vertices: [(f32, f32); 3], ink: [f32; 4]) {
         self.push_convex_poly(&vertices, ink);
         for i in 0..3 {
-            let (x0, y0) = vertices[i];
-            let (x1, y1) = vertices[(i + 1) % 3];
-            self.push_segment(x0, y0, x1, y1, 1.42, ink, true);
+            self.push_segment(vertices[i], vertices[(i + 1) % 3], 1.42, ink, true);
         }
     }
 
@@ -33,15 +32,14 @@ impl RibbonBatcher {
             (top, left, light),
             (left, notch, light),
         ] {
-            self.push_segment(u.0, u.1, v.0, v.1, 1.08, col, true);
+            self.push_segment(u, v, 1.08, col, true);
         }
     }
 
     /// One reversible geometry for CarPlay ↔ FM ↔ Maps. The USB wave is a separate source.
     pub(in crate::renderer) fn push_radio_transition(
         &mut self,
-        cx: f32,
-        cy: f32,
+        (cx, cy): Pt,
         pos: f32,
         t: f32,
         alpha: f32,
@@ -77,38 +75,25 @@ impl RibbonBatcher {
                 // At a 21 px radius a 10° segment deviates from the arc by < 0.1 px.
                 // As the carrier splits, draw fewer segments in each shorter arc.
                 let steps = ((half * 36.0 / PI).ceil() as usize).max(3);
-                self.push_arc_glow(
-                    cx,
-                    center,
-                    outer_radius,
-                    side - half,
-                    side + half,
-                    6.6,
-                    0.44,
-                    white(0.21 * vis),
-                    steps,
-                );
-                self.push_arc_stroke(
-                    cx,
-                    center,
-                    outer_radius,
-                    side - half,
-                    side + half,
-                    line,
-                    white(vis * mix(1.0, 0.82)),
-                    steps,
-                    true,
-                );
+                let arc = ArcGeom {
+                    center: (cx, center),
+                    radius: outer_radius,
+                    start_ang: side - half,
+                    end_ang: side + half,
+                };
+                self.push_arc_glow(arc, 6.6, 0.44, white(0.21 * vis), steps);
+                self.push_arc_stroke(arc, line, white(vis * mix(1.0, 0.82)), steps, true);
             }
             if inner > 0.005 {
                 let r = scale * (17.0 - 4.95 * inner);
                 let h = 0.775 * inner;
                 self.push_arc_stroke(
-                    cx,
-                    center,
-                    r,
-                    side - h,
-                    side + h,
+                    ArcGeom {
+                        center: (cx, center),
+                        radius: r,
+                        start_ang: side - h,
+                        end_ang: side + h,
+                    },
                     2.65,
                     white(inner),
                     9,
@@ -141,10 +126,8 @@ impl RibbonBatcher {
             for sign in [-1.0, 1.0] {
                 self.begin_path(cx, center, white(tower));
                 self.path_quad_to(
-                    cx + 2.55 * foot * sign,
-                    center + 13.2 * foot,
-                    cx + 8.9 * foot * sign,
-                    center + 23.4 * foot,
+                    (cx + 2.55 * foot * sign, center + 13.2 * foot),
+                    (cx + 8.9 * foot * sign, center + 23.4 * foot),
                     6,
                     white(tower),
                 );
@@ -154,10 +137,8 @@ impl RibbonBatcher {
             if bridge > 0.01 {
                 self.begin_path(cx - 4.95 * foot, center + 17.6 * foot, white(0.80 * bridge));
                 self.path_quad_to(
-                    cx,
-                    center + 15.2 * foot,
-                    cx + 4.95 * foot,
-                    center + 17.6 * foot,
+                    (cx, center + 15.2 * foot),
+                    (cx + 4.95 * foot, center + 17.6 * foot),
                     8,
                     white(0.80 * bridge),
                 );
@@ -175,13 +156,10 @@ impl RibbonBatcher {
     /// During mid-drag morphs (`home_scroll` off an integer stop), crumpled or hairpin-reversing
     /// segments where a closed contour transitions into an open wave softly feather down so
     /// mid-morph strokes stay silky without crossover spikes or bright additive knots.
-    #[allow(clippy::too_many_arguments)]
     pub fn push_morphing_glyph(
         &mut self,
-        glyph_a: &[[f32; 2]; MORPH_N + 1],
-        glyph_b: &[[f32; 2]; MORPH_N + 1],
-        cx: f32,
-        cy: f32,
+        (glyph_a, glyph_b): (&[[f32; 2]; MORPH_N + 1], &[[f32; 2]; MORPH_N + 1]),
+        (cx, cy): Pt,
         home_scroll: f32,
         alpha: f32,
         t_sec: f32,
@@ -207,48 +185,14 @@ impl RibbonBatcher {
                             half_w: f32,
                             falloff: f32| {
             this.pts_scratch.clear();
-            let n = pts.len();
-            for i in 0..n {
-                let x = cx + pts[i][0] * scale;
-                let y = cy + pts[i][1] * scale;
-                let mut damp = 1.0f32;
-                if mid_morph > 0.01 && !compass_to_car {
-                    // Measure local segment length & turn cosine to softly dissolve hairpin/knot kinks
-                    let (ax, ay) = if i > 0 {
-                        (
-                            (pts[i][0] - pts[i - 1][0]) * scale,
-                            (pts[i][1] - pts[i - 1][1]) * scale,
-                        )
-                    } else {
-                        (
-                            (pts[1][0] - pts[0][0]) * scale,
-                            (pts[1][1] - pts[0][1]) * scale,
-                        )
-                    };
-                    let (bx, by) = if i + 1 < n {
-                        (
-                            (pts[i + 1][0] - pts[i][0]) * scale,
-                            (pts[i + 1][1] - pts[i][1]) * scale,
-                        )
-                    } else {
-                        (ax, ay)
-                    };
-                    let la = (ax * ax + ay * ay).sqrt();
-                    let lb = (bx * bx + by * by).sqrt();
-                    let seg_len = la.min(lb);
-                    let len_w = smoothstep(0.35, 1.55, seg_len);
-                    let dot_t = if la > 1e-4 && lb > 1e-4 {
-                        (ax * bx + ay * by) / (la * lb)
-                    } else {
-                        -1.0
-                    };
-                    let turn_w = smoothstep(-0.25, 0.55, dot_t);
-                    // Feather the open/closing seam near u=0 and u=1 during mid-morph
-                    let u = i as f32 / (n - 1) as f32;
-                    let seam_w = smoothstep(0.0, 0.14, u) * smoothstep(1.0, 0.86, u);
-                    let k = (len_w * turn_w * seam_w).clamp(0.0, 1.0);
-                    damp = 1.0 + (k - 1.0) * mid_morph;
-                }
+            for (i, &[px, py]) in pts.iter().enumerate() {
+                let x = cx + px * scale;
+                let y = cy + py * scale;
+                let damp = if mid_morph > 0.01 && !compass_to_car {
+                    contour_opacity(pts, i, scale, mid_morph)
+                } else {
+                    1.0
+                };
                 this.pts_scratch
                     .push((x, y, [1.0, 1.0, 1.0, base_alpha * damp]));
             }
@@ -301,10 +245,8 @@ impl RibbonBatcher {
             );
             let sill = alpha * 0.83 * smoothstep(0.6, 0.96, phase);
             self.push_segment(
-                cx - 7.7 * scale,
-                cy + 5.25 * scale,
-                cx + 7.7 * scale,
-                cy + 5.25 * scale,
+                (cx - 7.7 * scale, cy + 5.25 * scale),
+                (cx + 7.7 * scale, cy + 5.25 * scale),
                 2.4,
                 [1.0, 1.0, 1.0, sill],
                 false,
@@ -334,11 +276,12 @@ impl RibbonBatcher {
             let ink = [1.0, 1.0, 1.0, alpha * 0.86 * vehicle];
             for x in [-11.55, 11.55] {
                 self.push_arc_stroke(
-                    cx + scale * x,
-                    cy + 5.3 * scale,
-                    3.85 * scale * (0.50 + 0.50 * vehicle),
-                    0.0,
-                    2.0 * PI,
+                    ArcGeom {
+                        center: (cx + scale * x, cy + 5.3 * scale),
+                        radius: 3.85 * scale * (0.50 + 0.50 * vehicle),
+                        start_ang: 0.0,
+                        end_ang: 2.0 * PI,
+                    },
                     2.20,
                     ink,
                     24,
@@ -347,4 +290,43 @@ impl RibbonBatcher {
             }
         }
     }
+}
+
+fn contour_opacity(pts: &[[f32; 2]; MORPH_N + 1], i: usize, scale: f32, mid_morph: f32) -> f32 {
+    let n = pts.len();
+    // Measure local segment length & turn cosine to softly dissolve hairpin/knot kinks
+    let (ax, ay) = if i > 0 {
+        (
+            (pts[i][0] - pts[i - 1][0]) * scale,
+            (pts[i][1] - pts[i - 1][1]) * scale,
+        )
+    } else {
+        (
+            (pts[1][0] - pts[0][0]) * scale,
+            (pts[1][1] - pts[0][1]) * scale,
+        )
+    };
+    let (bx, by) = if i + 1 < n {
+        (
+            (pts[i + 1][0] - pts[i][0]) * scale,
+            (pts[i + 1][1] - pts[i][1]) * scale,
+        )
+    } else {
+        (ax, ay)
+    };
+    let la = (ax * ax + ay * ay).sqrt();
+    let lb = (bx * bx + by * by).sqrt();
+    let seg_len = la.min(lb);
+    let len_w = smoothstep(0.35, 1.55, seg_len);
+    let dot_t = if la > 1e-4 && lb > 1e-4 {
+        (ax * bx + ay * by) / (la * lb)
+    } else {
+        -1.0
+    };
+    let turn_w = smoothstep(-0.25, 0.55, dot_t);
+    // Feather the open/closing seam near u=0 and u=1 during mid-morph
+    let u = i as f32 / (n - 1) as f32;
+    let seam_w = smoothstep(0.0, 0.14, u) * smoothstep(1.0, 0.86, u);
+    let k = (len_w * turn_w * seam_w).clamp(0.0, 1.0);
+    1.0 + (k - 1.0) * mid_morph
 }

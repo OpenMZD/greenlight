@@ -14,7 +14,7 @@ Read [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/architect
 ## Non-Negotiable Safety & Engineering Invariants
 
 1. **Fail Loudly (`fail loud compile time >>>> fail loud runtime >>>> swallowing`):**
-   - Prefer **compile-time** enforcement first (typed state machines and enums such as `CarPlayFocus` and `LazyTakeScreenPhase`, `#[must_use]` on fallible HAL/IPC send helpers and command/effect return types, compile-time `include_bytes!` asset checks) so illegal states and dropped commands are unrepresentable at compile time.
+   - Prefer **compile-time** enforcement first (typed state machines and enums such as `CarPlayFocus` and `PowerDisplayState`, `#[must_use]` on fallible HAL/IPC send helpers and command/effect return types, compile-time `include_bytes!` asset checks) so illegal states and dropped commands are unrepresentable at compile time.
    - Prefer **loud runtime failure** second and **silent swallowing NEVER**:
      - **Zero Silent `let _ =` on HAL / IPC / User Commands:** Never hide failures on `/run/mzd/hal.sock`, `/run/cprxd/{control,hid}.sock`, `/run/mzd/{video,camera}.sock`, `GuestStorage` mutations, or user-triggered actions behind silent `.ok()`, silent `return;`, or `let _ =`.
      - **Track & Surface Every Non-OK `HalAck`:** Dispatch state-changing and user-initiated HAL commands with `want_ack: true` tracked by command ID/name, loudly log every non-OK `HalAck` (`id`, command kind, `AckStatus`, `detail`), and surface concise Kodo status feedback for user-facing failures.

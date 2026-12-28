@@ -3,6 +3,7 @@
 
 #[macro_use]
 pub mod log_ts;
+pub mod camera_shm;
 pub mod carplay_hid;
 pub mod clock_sync;
 pub mod guest_storage;

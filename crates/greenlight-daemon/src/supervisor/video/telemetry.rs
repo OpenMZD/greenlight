@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Per-frame GLES2/DMABUF flip telemetry, async flip settling/watchdog on
+//! [`VideoPresentationPipeline`], and periodic `UI_FPS` reporting.
+
+use super::carplay::TickCarPlayVideo;
+use super::{VideoExternalRefs, VideoPresentationPipeline};
+use crate::kodo_host::linux_gles::{KodoGlesHost, KodoSwapMetrics};
+use crate::log_ts::{
+    CarPlayVideoFpsTracker, FrameCadence, FrameMetricsSample, UiFpsLogTracker, mono_now_ms,
+    mono_now_us,
+};
+use crate::supervisor::boot_waterfall::emit_guest_warmed_once;
+use crate::supervisor::drm_flip::{
+    DEMAND_FLIP_WATCHDOG_TIMEOUT, FlipMode, FlipPacing, FrameSceneSnapshot,
+    classify_gles_missed_vsync,
+};
+use crate::supervisor::screen_label;
+use greenlight_daemon::profiler::BootStage;
+use greenlight_kodo::state::KodoEngine;
+use greenlight_recorder::FlightEvent;
+use std::time::{Duration, Instant};
+
+pub(in crate::supervisor) struct CompletedGlesFrameMeta {
+    pub(in crate::supervisor) flip_t0: Instant,
+    pub(in crate::supervisor) frame_us: u64,
+    pub(in crate::supervisor) scene: FrameSceneSnapshot,
+    pub(in crate::supervisor) bound_dmabuf_idx: Option<u32>,
+    pub(in crate::supervisor) flip_mode: FlipMode,
+    pub(in crate::supervisor) was_idle_parked: bool,
+    pub(in crate::supervisor) present_rx_us: Option<u64>,
+    pub(in crate::supervisor) submit_done_us: Option<u64>,
+}
+
+/// Shared per-frame telemetry, boot-waterfall, and DMABUF presentation counters across synchronous
+/// 60 Hz swaps and non-blocking demand-driven CarPlay flips.
+pub(super) struct FrameTelemetryState {
+    profile_stutters: bool,
+    pub(super) fps_tracker: UiFpsLogTracker,
+    pub(super) cp_vid_tracker: CarPlayVideoFpsTracker,
+    dmabuf_frames_presented: u64,
+    last_overlay_flip: Instant,
+    pub(super) guest_warmed_emitted: bool,
+    backend_tag: &'static str,
+    boot_t: Instant,
+}
+
+impl FrameTelemetryState {
+    pub(super) fn new(profile_stutters: bool, backend_tag: &'static str, boot_t: Instant) -> Self {
+        Self {
+            profile_stutters,
+            fps_tracker: UiFpsLogTracker::new(mono_now_ms()),
+            cp_vid_tracker: CarPlayVideoFpsTracker::new(mono_now_us()),
+            dmabuf_frames_presented: 0,
+            last_overlay_flip: Instant::now(),
+            guest_warmed_emitted: false,
+            backend_tag,
+            boot_t,
+        }
+    }
+
+    pub(super) fn record_completed_gles(
+        &mut self,
+        host: &KodoGlesHost,
+        metrics: KodoSwapMetrics,
+        meta: CompletedGlesFrameMeta,
+        ext: VideoExternalRefs<'_>,
+    ) {
+        let telem = metrics.telem;
+        let demand_driven = meta.flip_mode.is_demand();
+        let direct_overlay = meta.flip_mode.is_direct_overlay();
+        let actual_missed_vsync = classify_gles_missed_vsync(
+            host.is_drm_kms(),
+            metrics.render_us,
+            telem.gpu_wait_us,
+            telem.missed_vsync,
+            FlipPacing::from_flags(demand_driven, meta.was_idle_parked),
+        );
+        if self.profile_stutters
+            && meta.frame_us > 20_000
+            && (!(demand_driven || meta.was_idle_parked) || actual_missed_vsync)
+        {
+            gl_log!(
+                "STUTTER_FRAME: view={:?} frame_us={} render_us={} swap_us={} draws={} rib_v={} txt_v={} mist={} comp={} kawase={} vbo_grow={} demand={}",
+                meta.scene.screen,
+                meta.frame_us,
+                metrics.render_us,
+                metrics.swap_us,
+                metrics.stats.draw_calls,
+                metrics.stats.ribbon_verts,
+                metrics.stats.text_verts,
+                u8::from(metrics.stats.mist_ran),
+                u8::from(metrics.stats.backdrop_composited),
+                metrics.stats.kawase_passes,
+                metrics.stats.vbo_grow_count,
+                u8::from(demand_driven),
+            );
+        }
+        self.fps_tracker.record_frame_sample(FrameMetricsSample {
+            render_us: metrics.render_us,
+            gpu_wait_us: telem.gpu_wait_us,
+            frame_us: meta.frame_us,
+            kawase_ran: metrics.kawase_ran,
+            missed_vsync: actual_missed_vsync,
+            in_transition: meta.scene.in_transition,
+            cadence: if demand_driven {
+                FrameCadence::DemandDriven
+            } else {
+                FrameCadence::Fixed60Hz
+            },
+        });
+        if !self.guest_warmed_emitted && host.is_post_warm_ready() {
+            self.guest_warmed_emitted = true;
+            emit_guest_warmed_once(
+                ext.waterfall,
+                ext.run_dir,
+                self.backend_tag,
+                self.boot_t.elapsed().as_millis(),
+            );
+        }
+        if let Some(buf_idx) = meta.bound_dmabuf_idx {
+            self.dmabuf_frames_presented += 1;
+            if meta.scene.in_live_carplay {
+                let now_us = mono_now_us();
+                if demand_driven {
+                    let rx_to_flip_us = meta
+                        .present_rx_us
+                        .zip(meta.submit_done_us)
+                        .map(|(rx, sub)| sub.saturating_sub(rx));
+                    let rx_to_vsync_us = meta.present_rx_us.map(|rx| now_us.saturating_sub(rx));
+                    self.cp_vid_tracker.record_demand_present(
+                        now_us,
+                        rx_to_flip_us,
+                        rx_to_vsync_us,
+                        direct_overlay,
+                    );
+                } else {
+                    self.cp_vid_tracker.record_present(now_us);
+                }
+            }
+            if !meta.scene.rev_hw {
+                ext.waterfall
+                    .emit_stage(BootStage::FirstIdrOnGlass, Some("dmabuf"));
+            }
+            let gap_us = meta
+                .flip_t0
+                .duration_since(self.last_overlay_flip)
+                .as_micros() as u32;
+            self.last_overlay_flip = Instant::now();
+            ext.ui_rec.emit(FlightEvent::DrmFlip {
+                seq: self.dmabuf_frames_presented as u32,
+                plane: u32::from(direct_overlay),
+                fb: buf_idx,
+                flip_us: telem.gpu_wait_us as u32,
+                gap_us,
+                view: screen_label(meta.scene.screen).into(),
+                live: meta.scene.in_live_carplay,
+                dmabuf: true,
+            });
+        }
+    }
+}
+
+impl VideoPresentationPipeline {
+    pub(in crate::supervisor) fn poll_in_flight(&mut self, ext: VideoExternalRefs<'_>) -> bool {
+        let Some(mut inflight) = self.demand_flip.in_flight.take() else {
+            return false;
+        };
+        let Some(ref mut host) = self.host else {
+            return false;
+        };
+        match host.poll_pending_flip(
+            inflight.pending,
+            ext.engine,
+            self.video_ipc.as_ref(),
+            self.camera_ipc.as_ref(),
+        ) {
+            Ok(Some(metrics)) => {
+                self.demand_flip.on_in_flight_completed();
+                self.telemetry.record_completed_gles(
+                    host,
+                    metrics,
+                    inflight.into_completed_meta(metrics),
+                    ext,
+                );
+                true
+            }
+            Ok(None) => {
+                if !host.is_flip_pending() {
+                    return false;
+                }
+                if inflight.pending.submit_t0.elapsed() >= DEMAND_FLIP_WATCHDOG_TIMEOUT {
+                    match host.wait_pending_flip(
+                        inflight.pending,
+                        Duration::from_millis(5),
+                        ext.engine,
+                        self.video_ipc.as_ref(),
+                        self.camera_ipc.as_ref(),
+                    ) {
+                        Ok(Some(metrics)) => {
+                            self.demand_flip.on_in_flight_completed();
+                            self.telemetry.record_completed_gles(
+                                host,
+                                metrics,
+                                inflight.into_completed_meta(metrics),
+                                ext,
+                            );
+                            return true;
+                        }
+                        Ok(None) => {
+                            if !inflight.timeout_logged {
+                                inflight.timeout_logged = true;
+                                gl_warn!(
+                                    "GREENLIGHT_KODO_DEMAND_FLIP_TIMEOUT: elapsed_ms={}",
+                                    inflight.pending.submit_t0.elapsed().as_millis()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            gl_warn!("GREENLIGHT_KODO_SWAP_ERR: {e}");
+                            if !host.is_flip_pending() {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                self.demand_flip.in_flight = Some(inflight);
+                false
+            }
+            Err(e) => {
+                gl_warn!("GREENLIGHT_KODO_SWAP_ERR: {e}");
+                if host.is_flip_pending() {
+                    self.demand_flip.in_flight = Some(inflight);
+                }
+                false
+            }
+        }
+    }
+
+    pub(in crate::supervisor) fn settle_in_flight_blocking(&mut self, ext: VideoExternalRefs<'_>) {
+        let Some(inflight) = self.demand_flip.in_flight.take() else {
+            return;
+        };
+        let Some(ref mut host) = self.host else {
+            return;
+        };
+        match host.wait_pending_flip(
+            inflight.pending,
+            DEMAND_FLIP_WATCHDOG_TIMEOUT,
+            ext.engine,
+            self.video_ipc.as_ref(),
+            self.camera_ipc.as_ref(),
+        ) {
+            Ok(Some(metrics)) => {
+                self.demand_flip.on_in_flight_completed();
+                self.telemetry.record_completed_gles(
+                    host,
+                    metrics,
+                    inflight.into_completed_meta(metrics),
+                    ext,
+                );
+            }
+            Ok(None) => {
+                if host.is_flip_pending() {
+                    gl_warn!(
+                        "GREENLIGHT_KODO_DEMAND_FLIP_SETTLE_TIMEOUT: elapsed_ms={}",
+                        inflight.pending.submit_t0.elapsed().as_millis()
+                    );
+                    self.demand_flip.in_flight = Some(inflight);
+                }
+            }
+            Err(e) => {
+                gl_warn!("GREENLIGHT_KODO_SWAP_ERR: {e}");
+                if host.is_flip_pending() {
+                    self.demand_flip.in_flight = Some(inflight);
+                }
+            }
+        }
+    }
+
+    pub(super) fn settle_for_video_reset(&mut self, ext: VideoExternalRefs<'_>) {
+        self.settle_in_flight_blocking(ext);
+        self.demand_flip.on_video_reset();
+    }
+
+    pub(super) fn settle_for_drm_yield(&mut self, ext: VideoExternalRefs<'_>) {
+        self.settle_in_flight_blocking(ext);
+        self.demand_flip.on_drm_yield();
+    }
+
+    pub(in crate::supervisor) fn log_fps_if_due(
+        &mut self,
+        engine: &KodoEngine,
+        cp_vid: &TickCarPlayVideo,
+        in_live_carplay: bool,
+    ) {
+        if self.host.is_none() {
+            return;
+        }
+        let Some(rep) = self.telemetry.fps_tracker.evaluate(mono_now_ms()) else {
+            return;
+        };
+        let screen_now = engine.frame().screen;
+        let carplay_live = self.cp_video.last_carplay_live;
+        let cp_vid_suffix = self
+            .telemetry
+            .cp_vid_tracker
+            .take_report(mono_now_us(), in_live_carplay && cp_vid.dmabuf_live)
+            .map(|v| v.format_log_suffix())
+            .unwrap_or_default();
+        if rep.missed_vsync > 0 || rep.anomaly {
+            gl_log!(
+                "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf={} overlay_frames={} kodo_gles2=true render_avg_us={} gpu_avg_us={} kawase_runs={} missed_vsync={} max_frame_ms={:.1} trans_max_ms={:.1}{}{})",
+                rep.fps,
+                screen_now,
+                carplay_live,
+                cp_vid.dmabuf_live,
+                self.telemetry.dmabuf_frames_presented,
+                rep.avg_render_us,
+                rep.avg_gpu_us,
+                rep.kawase_runs,
+                rep.missed_vsync,
+                rep.max_frame_us as f64 / 1000.0,
+                rep.transition_max_us as f64 / 1000.0,
+                if rep.anomaly { " anomaly=1" } else { "" },
+                cp_vid_suffix
+            );
+        } else {
+            gl_log!(
+                "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf={} overlay_frames={} kodo_gles2=true render_avg_us={} gpu_avg_us={} kawase_runs={} missed_vsync={}{})",
+                rep.fps,
+                screen_now,
+                carplay_live,
+                cp_vid.dmabuf_live,
+                self.telemetry.dmabuf_frames_presented,
+                rep.avg_render_us,
+                rep.avg_gpu_us,
+                rep.kawase_runs,
+                rep.missed_vsync,
+                cp_vid_suffix
+            );
+        }
+    }
+}

@@ -19,3 +19,6 @@ path = "src/bin/greenlight-recorder.rs"
 [[bin]]
 name = "greenlight-replay"
 path = "src/bin/greenlight-replay.rs"
+
+[lints]
+workspace = true

@@ -16,7 +16,6 @@ path = "src/bin/glctl.rs"
 mzd-protocol.workspace = true
 mzd-dmabuf-egl.workspace = true
 mzd-display.workspace = true
-greenlight-compositor.workspace = true
 greenlight-kodo.workspace = true
 greenlight-carplay.workspace = true
 greenlight-maps.workspace = true
@@ -27,3 +26,6 @@ serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[lints]
+workspace = true

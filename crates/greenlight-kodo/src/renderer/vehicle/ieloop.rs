@@ -1,0 +1,440 @@
+//! Vehicle Tab 1: i-ELOOP regenerative braking road/car layer and bottom telemetry columns.
+
+use core::fmt::Write;
+use std::f32::consts::PI;
+
+use super::side_profile::{
+    CAR_CX, CAR_FX, CAR_R_RIM, CAR_R_TIRE, CAR_RX, CAR_SCALE, WheelStyle, push_mazda3_wheel,
+    push_mazda3_wireframe,
+};
+use super::{
+    RGB_AMBER_RIB, RGB_AMBER_WARM, RGB_EMERALD, RGB_EMERALD_BRIGHT, RGB_ICE_LIGHT, RGB_MINT_SOFT,
+    RGB_SILVER_BRIGHT, RGB_SILVER_COOL, RGB_SKY_BRIGHT, RGB_SKY_CYAN, RGB_SLATE_DIM,
+    RGB_SLATE_TEXT, ROAD_Y_APEX, VehicleStyle, road_arc_y,
+};
+use crate::msdf::{FontWeight, TextAlign};
+use crate::renderer::KodoRenderer;
+use crate::renderer::geometry::{BeamSpec, StackStr};
+use crate::state::{Direct12vSub, IeloopElectricalState, KM_PER_MILE, KodoFrameState};
+use crate::tokens::{RGB_SLATE_LIGHT, RGB_WHITE, rgba};
+
+/// Derived visual parameters for one i-ELOOP frame.
+pub(super) struct IeloopVisual {
+    pub(super) elec_state: IeloopElectricalState,
+    pub(super) is_cold: bool,
+    pub(super) cap_frac: f32,
+    pub(super) regen_i: f32,
+    pub(super) supply_i: f32,
+    pub(super) bypass_i: f32,
+    pub(super) bypass_rgb: [f32; 3],
+    pub(super) mood_rgb: [f32; 3],
+}
+
+impl IeloopVisual {
+    fn from_frame(f: &KodoFrameState) -> Self {
+        let tel = &f.vehicle.tel;
+        let elec_state = tel.electrical_state();
+        let is_regen = elec_state == IeloopElectricalState::Regenerating;
+        let is_supply = elec_state == IeloopElectricalState::CapacitorSupply;
+        let is_direct = matches!(elec_state, IeloopElectricalState::Direct12V(_));
+        let is_cold = tel.is_cold_soak_snowflake();
+        let is_chg12v = elec_state == IeloopElectricalState::Direct12V(Direct12vSub::Charging12V);
+
+        let cap_frac = f.vehicle.cap_s.clamp(0.0, 1.0);
+        let regen_i = if is_regen {
+            1.0
+        } else {
+            f.vehicle.regen_glow.clamp(0.0, 1.0)
+        };
+        let supply_i = if is_supply {
+            1.0
+        } else if is_regen && cap_frac > 0.05 {
+            0.65
+        } else {
+            f.vehicle.supply_glow.clamp(0.0, 1.0)
+        };
+        let bypass_i = if is_direct { 1.0 } else { 0.0 };
+        let bypass_rgb = if is_chg12v {
+            RGB_AMBER_WARM
+        } else {
+            RGB_SILVER_COOL
+        };
+        let mood_rgb = if is_regen {
+            RGB_SKY_CYAN
+        } else if is_supply {
+            RGB_EMERALD
+        } else if is_direct {
+            if is_chg12v {
+                RGB_AMBER_RIB
+            } else if is_cold {
+                RGB_ICE_LIGHT
+            } else {
+                RGB_SILVER_COOL
+            }
+        } else {
+            RGB_SLATE_DIM
+        };
+
+        Self {
+            elec_state,
+            is_cold,
+            cap_frac,
+            regen_i,
+            supply_i,
+            bypass_i,
+            bypass_rgb,
+            mood_rgb,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_regen(&self) -> bool {
+        self.elec_state == IeloopElectricalState::Regenerating
+    }
+
+    #[inline]
+    pub(super) fn is_supply(&self) -> bool {
+        self.elec_state == IeloopElectricalState::CapacitorSupply
+    }
+
+    #[inline]
+    pub(super) fn is_direct(&self) -> bool {
+        matches!(self.elec_state, IeloopElectricalState::Direct12V(_))
+    }
+
+    #[inline]
+    pub(super) fn is_chg12v(&self) -> bool {
+        self.elec_state == IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+    }
+
+    #[inline]
+    pub(super) fn is_engine_off(&self) -> bool {
+        self.elec_state == IeloopElectricalState::EngineOff
+    }
+}
+
+impl KodoRenderer {
+    pub(super) fn draw_vehicle_ieloop_tab(&mut self, f: &KodoFrameState, style: VehicleStyle) {
+        let v = IeloopVisual::from_frame(f);
+        let (front_x, wheel_y_front) = self.draw_ieloop_road_and_car(f, &v, style);
+        self.draw_ieloop_power_topology(f, &v, front_x, wheel_y_front, style);
+        self.draw_ieloop_telemetry_columns(f, &v, style.text_a);
+    }
+
+    fn draw_ieloop_road_and_car(
+        &mut self,
+        f: &KodoFrameState,
+        v: &IeloopVisual,
+        style: VehicleStyle,
+    ) -> (f32, f32) {
+        let tel = &f.vehicle.tel;
+        let vis = style.vis;
+        let day_boost = style.day_boost;
+
+        // Layer 1: Atmospheric sky + under-horizon aura
+        let sky_a = if v.is_regen() {
+            0.24
+        } else if v.is_supply() {
+            0.19
+        } else if v.is_direct() {
+            0.14
+        } else {
+            0.08
+        };
+        self.ribbons.push_gaussian_aura(
+            406.0,
+            ROAD_Y_APEX - 76.0,
+            240.0,
+            130.0,
+            rgba(v.mood_rgb, (sky_a * vis * day_boost).min(1.0)),
+        );
+        self.ribbons.push_gaussian_aura(
+            400.0,
+            ROAD_Y_APEX + 8.0,
+            195.0,
+            48.0,
+            rgba(v.mood_rgb, (sky_a * 0.48 * vis * day_boost).min(1.0)),
+        );
+
+        // Layer 2: Intact 1.13× BM Mazda3 wireframe + curved Kodo horizon road + spinning wheels
+        let front_x = CAR_CX + CAR_FX * CAR_SCALE;
+        let rear_x = CAR_CX + CAR_RX * CAR_SCALE;
+        let tire_r = CAR_R_TIRE * CAR_SCALE;
+        let rim_r = CAR_R_RIM * CAR_SCALE;
+        let wheel_y_front = road_arc_y(front_x) - tire_r;
+        let wheel_y_rear = road_arc_y(rear_x) - tire_r;
+        let wheel_y_mid = (wheel_y_front + wheel_y_rear) * 0.5;
+
+        push_mazda3_wireframe(
+            &mut self.ribbons,
+            CAR_CX,
+            wheel_y_mid,
+            CAR_SCALE,
+            (if v.is_engine_off() { 0.44 } else { 0.64 }) * vis,
+        );
+
+        // Curved Kodo Horizon Road Line (`x = 16..784`, `ROAD_Y_APEX = 342`, `ROAD_BOW = 10`)
+        let peak_a = if v.is_engine_off() { 0.45 } else { 0.85 };
+        const ROAD_SEGS: usize = 24;
+        for (is_glow, width) in [(true, 6.0f32), (false, 1.8f32)] {
+            for i in 0..=ROAD_SEGS {
+                let u = i as f32 / ROAD_SEGS as f32;
+                let rx = 16.0 + u * 768.0;
+                let ry = road_arc_y(rx);
+                let edge_a = (u * PI).sin().max(0.0).powf(0.85);
+                let a = if is_glow {
+                    edge_a * 0.22 * vis * day_boost
+                } else {
+                    edge_a * peak_a * vis * day_boost
+                };
+                let col = rgba(v.mood_rgb, a.min(1.0));
+                if i == 0 {
+                    self.ribbons.begin_path(rx, ry, col);
+                } else {
+                    self.ribbons.path_line_to(rx, ry, col);
+                }
+            }
+            if is_glow {
+                self.ribbons.stroke_path_glow(width, 0.30, false);
+            } else {
+                self.ribbons.stroke_path(width, false, false);
+            }
+        }
+
+        // Speed-driven road surface ticks
+        let speed_mph = (f32::from(tel.speed_kph_x10) * 0.1) / KM_PER_MILE;
+        if speed_mph > 0.5 {
+            let tick_spacing = 44.0f32;
+            let road_off = tel.road_scroll_px.rem_euclid(tick_spacing);
+            let mut rx = 24.0 + road_off;
+            while rx <= 766.0 {
+                let edge_fade = (((rx - 24.0) / 752.0).clamp(0.0, 1.0) * PI).sin();
+                self.ribbons.push_segment(
+                    (rx, road_arc_y(rx)),
+                    (rx + 11.0, road_arc_y(rx + 11.0)),
+                    2.0,
+                    [
+                        226.0 / 255.0,
+                        240.0 / 255.0,
+                        1.0,
+                        (0.36 * edge_fade * vis).min(1.0),
+                    ],
+                    true,
+                );
+                rx += tick_spacing;
+            }
+        }
+
+        // Tire contact light pools on the horizon road
+        for &(wx, is_front) in &[(front_x, true), (rear_x, false)] {
+            let is_regen_contact = is_front && v.regen_i > 0.2;
+            let c_rgb = if is_regen_contact {
+                RGB_SKY_CYAN
+            } else {
+                [226.0 / 255.0, 240.0 / 255.0, 1.0]
+            };
+            let c_a = if is_regen_contact {
+                0.88
+            } else if v.is_engine_off() {
+                0.24
+            } else {
+                0.42
+            } * vis
+                * day_boost;
+            self.ribbons.push_tapered_h_beam(BeamSpec {
+                center: (wx, road_arc_y(wx)),
+                span_radius: 28.0,
+                taper_power: 1.4,
+                half_w: 3.2,
+                falloff_rate: 1.1,
+                color: rgba(c_rgb, c_a.min(1.0)),
+                steps: 10,
+            });
+        }
+
+        let motion_blur = ((speed_mph - 24.0) / 38.0).clamp(0.0, 1.0);
+        push_mazda3_wheel(
+            &mut self.ribbons,
+            &WheelStyle {
+                center: (front_x, wheel_y_front),
+                tire_r,
+                rim_r,
+                angle: tel.wheel_angle_rad,
+                motion_blur,
+                glow: v.regen_i,
+            },
+            vis,
+            day_boost,
+        );
+        push_mazda3_wheel(
+            &mut self.ribbons,
+            &WheelStyle {
+                center: (rear_x, wheel_y_rear),
+                tire_r,
+                rim_r,
+                angle: tel.wheel_angle_rad,
+                motion_blur,
+                glow: 0.0,
+            },
+            vis,
+            day_boost,
+        );
+
+        (front_x, wheel_y_front)
+    }
+
+    fn draw_ieloop_telemetry_columns(&mut self, f: &KodoFrameState, v: &IeloopVisual, text_a: f32) {
+        let tel = &f.vehicle.tel;
+        let cap_v_opt = tel.stability.display_cap_v().or_else(|| tel.cap_volts());
+        let bus_v_opt = tel.stability.display_bus_v().or_else(|| tel.bus_volts());
+        let load_w_opt = tel
+            .stability
+            .display_load_w()
+            .or_else(|| tel.elec_load_watts());
+        let regen_w_opt = tel
+            .stability
+            .display_regen_w()
+            .or_else(|| tel.regen_watts());
+
+        let mut col1_val = StackStr::<24>::new();
+        let (col1_lbl, col1_col, col1_lbl_col) = match v.elec_state {
+            IeloopElectricalState::Regenerating => {
+                match regen_w_opt {
+                    Some(w) if w >= 1000 => {
+                        let _ = write!(col1_val, "+{:.1} kW", f32::from(w) * 0.001);
+                    }
+                    Some(w) => {
+                        let _ = write!(col1_val, "+{w} W");
+                    }
+                    None => {
+                        let _ = write!(col1_val, "--");
+                    }
+                }
+                (
+                    "Regen Power",
+                    rgba(RGB_SKY_BRIGHT, text_a),
+                    rgba(RGB_ICE_LIGHT, 0.88 * text_a),
+                )
+            }
+            IeloopElectricalState::CapacitorSupply => {
+                match cap_v_opt {
+                    Some(volts) => {
+                        let _ = write!(col1_val, "{volts:.1} V");
+                    }
+                    None => {
+                        let _ = write!(col1_val, "-- V");
+                    }
+                }
+                (
+                    "Cap Voltage",
+                    rgba(RGB_EMERALD_BRIGHT, text_a),
+                    rgba(RGB_MINT_SOFT, 0.88 * text_a),
+                )
+            }
+            IeloopElectricalState::Direct12V(sub) => {
+                match bus_v_opt {
+                    Some(volts) => {
+                        let _ = write!(col1_val, "{volts:.1} V");
+                    }
+                    None => {
+                        let _ = write!(col1_val, "-- V");
+                    }
+                }
+                match sub {
+                    Direct12vSub::DcDcStandby => (
+                        "DC-DC Standby",
+                        [224.0 / 255.0, 242.0 / 255.0, 254.0 / 255.0, text_a],
+                        rgba(RGB_ICE_LIGHT, 0.86 * text_a),
+                    ),
+                    Direct12vSub::Charging12V => (
+                        "Charging 12V",
+                        rgba(RGB_AMBER_WARM, text_a),
+                        rgba(RGB_AMBER_WARM, 0.88 * text_a),
+                    ),
+                    Direct12vSub::Normal => (
+                        "Direct 12V",
+                        rgba(RGB_SILVER_BRIGHT, text_a),
+                        rgba(RGB_SLATE_TEXT, 0.86 * text_a),
+                    ),
+                }
+            }
+            IeloopElectricalState::EngineOff => {
+                match bus_v_opt {
+                    Some(volts) => {
+                        let _ = write!(col1_val, "{volts:.1} V");
+                    }
+                    None => {
+                        let _ = write!(col1_val, "-- V");
+                    }
+                }
+                (
+                    "Engine Off",
+                    rgba(RGB_SLATE_LIGHT, text_a),
+                    rgba(RGB_SLATE_LIGHT, 0.82 * text_a),
+                )
+            }
+        };
+
+        let mut col2_val = StackStr::<24>::new();
+        match load_w_opt {
+            Some(w) => {
+                let _ = write!(col2_val, "{w} W");
+            }
+            None => {
+                let _ = write!(col2_val, "-- W");
+            }
+        }
+
+        let mut col3_val = StackStr::<24>::new();
+        let _ = write!(col3_val, "{:.1} Wh", tel.regen_wh_accum);
+        let col3_col = if tel.regen_wh_accum > 0.05 {
+            rgba(RGB_ICE_LIGHT, text_a)
+        } else {
+            rgba(RGB_SLATE_LIGHT, text_a)
+        };
+
+        let cols = [
+            (
+                148.0f32,
+                col1_val.as_str(),
+                col1_lbl,
+                col1_col,
+                col1_lbl_col,
+            ),
+            (
+                400.0,
+                col2_val.as_str(),
+                "Car Load",
+                rgba(RGB_WHITE, text_a),
+                rgba(RGB_SLATE_TEXT, 0.84 * text_a),
+            ),
+            (
+                652.0,
+                col3_val.as_str(),
+                "Drive Regen",
+                col3_col,
+                rgba(RGB_SLATE_TEXT, 0.84 * text_a),
+            ),
+        ];
+        for (cx, val, lbl, v_col, l_col) in cols {
+            self.text.push_text(
+                val,
+                cx,
+                402.0,
+                FontWeight::Semibold,
+                40.0,
+                TextAlign::Center,
+                v_col,
+            );
+            self.text.push_text(
+                lbl,
+                cx,
+                442.0,
+                FontWeight::Regular,
+                22.0,
+                TextAlign::Center,
+                l_col,
+            );
+        }
+    }
+}

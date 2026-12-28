@@ -247,12 +247,6 @@ impl ContinuityIpcBridge {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn sock_path(&self) -> &Path {
-        &self.sock_path
-    }
-
-    #[allow(dead_code)]
     pub fn is_connected(&self) -> bool {
         self.unix_client.is_some()
     }

@@ -6,7 +6,7 @@ version = 4
 name = "greenlight-carplay"
 version = "2.0.0"
 dependencies = [
- "greenlight-compositor",
+ "greenlight-maps",
  "libc",
  "mzd-protocol",
  "serde",
@@ -14,20 +14,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "greenlight-compositor"
-version = "2.0.0"
-dependencies = [
- "libc",
- "mzd-protocol",
- "serde",
-]
-
-[[package]]
 name = "greenlight-daemon"
 version = "2.0.0"
 dependencies = [
  "greenlight-carplay",
- "greenlight-compositor",
  "greenlight-kodo",
  "greenlight-maps",
  "greenlight-media",
@@ -44,7 +34,6 @@ dependencies = [
 name = "greenlight-kodo"
 version = "2.0.0"
 dependencies = [
- "greenlight-compositor",
  "greenlight-maps",
  "libc",
  "mzd-protocol",
@@ -54,7 +43,6 @@ dependencies = [
 name = "greenlight-maps"
 version = "2.0.0"
 dependencies = [
- "greenlight-compositor",
  "libc",
  "serde",
 ]

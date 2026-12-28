@@ -7,7 +7,6 @@ description = "Greenlight OS Kodo Obsidian v1.3 60 FPS GLES2 UI compositor, phys
 
 [dependencies]
 mzd-protocol.workspace = true
-greenlight-compositor.workspace = true
 greenlight-maps.workspace = true
 
 [dev-dependencies]
@@ -21,3 +20,6 @@ preview = []
 [[example]]
 name = "kodo_preview"
 required-features = ["preview"]
+
+[lints]
+workspace = true

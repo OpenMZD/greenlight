@@ -1,0 +1,783 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Unit tests for physical Commander/SWC button routing, modal preemption, and BT pairing
+//! radio coexistence.
+
+use super::mode_snapshot;
+use crate::subsystems::*;
+use greenlight_carplay::{
+    ButtonRouterConfig, CarPlayHidAction, ContinuityCommand, ContinuityEvent, Entity,
+    ModeStateSnapshot,
+};
+use greenlight_kodo::state::{AudioSource, HardKey, KodoAction, KodoEngine, KodoInput, Screen};
+use mzd_protocol::{CarKey, HalCommand};
+
+#[test]
+fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wifi_coex() {
+    let mut engine = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // 1. Existing paired phone is live in CarPlay (SessionState + live video IDR)
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), 0.9);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+        },
+        1_000,
+        &mut engine,
+        1.0,
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+    subsys.outbox_continuity.clear();
+    subsys.outbox_hal.clear();
+    let _ = engine.drain_actions().count();
+
+    // 2. Enter Pair New Phone: SetPairingMode(true) MUST precede DisconnectSession!
+    subsys.on_set_pairing_mode(true);
+    subsys.on_disconnect_carplay_session(
+        Some("AA:BB:CC:DD:EE:FF".into()),
+        false,
+        true,
+        2_000,
+        &mut engine,
+        2.0,
+    );
+    engine.disarm_boot_auto_launch();
+    engine.set_pairing_state(true, 120.0, false, "Mazda Greenlight");
+    assert!(subsys.is_bt_pairing_active());
+    assert!(!subsys.modes.carplay_connected());
+    assert_eq!(engine.frame().screen, Screen::Home);
+
+    let cmds: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+    assert_eq!(
+        cmds.first(),
+        Some(&ContinuityCommand::SetPairingMode { active: true }),
+        "SetPairingMode(true) must precede DisconnectSession on wire"
+    );
+    assert!(matches!(
+        cmds.get(1),
+        Some(ContinuityCommand::DisconnectSession {
+            clear_bt_last: false,
+            bt_mac: Some(mac),
+        }) if mac == "AA:BB:CC:DD:EE:FF"
+    ));
+    subsys.outbox_hal.clear();
+    let _ = engine.drain_actions().count();
+
+    // 3. Simulate +1.92 s already-paired phone bounce: SessionState, ModesChanged,
+    //    RadioPriority(wifi=true), live video frames, and cprxd Hello reconnect!
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+        },
+        3_920,
+        &mut engine,
+        3.92,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: ModeStateSnapshot {
+                carplay_connected: true,
+                screen_owner: Entity::Controller,
+                screen_permanent_owner: Entity::Controller,
+                screen_borrowed: false,
+                main_audio_owner: Entity::Controller,
+                main_audio_permanent_owner: Entity::Controller,
+                main_audio_borrowed: false,
+                turn_by_turn: None,
+                phone_call: None,
+                speech: None,
+                reverse_active: false,
+            },
+        },
+        3_930,
+        &mut engine,
+        3.93,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::RadioPriority {
+            wifi_priority: true,
+        },
+        3_940,
+        &mut engine,
+        3.94,
+    );
+    assert!(!subsys.on_video_stream_live(true, 3_950, &mut engine, 3.95));
+    subsys.on_continuity_event(
+        ContinuityEvent::Hello {
+            rx_version: "1.0".into(),
+            capabilities: vec!["pairing_control".into()],
+        },
+        4_000,
+        &mut engine,
+        4.0,
+    );
+
+    assert!(subsys.is_bt_pairing_active());
+    assert!(!subsys.modes.carplay_connected());
+    assert_eq!(engine.frame().screen, Screen::Home);
+    assert!(engine.frame().pairing.session.is_active());
+    let kodo_actions: Vec<KodoAction> = engine.drain_actions().collect();
+    assert!(
+        !kodo_actions
+            .iter()
+            .any(|a| matches!(a, KodoAction::CancelBtPairing { .. })),
+        "bouncing CarPlay reconnect must NEVER emit CancelBtPairing: {kodo_actions:?}"
+    );
+    assert!(
+        !subsys.outbox_hal.iter().any(|c| matches!(
+            c,
+            HalCommand::SetRadioCoex {
+                wifi_priority: true
+            }
+        )),
+        "wifi_priority=true must be suppressed while BT pairing is active"
+    );
+    let bounce_cmds: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+    assert!(
+        bounce_cmds.contains(&ContinuityCommand::SetPairingMode { active: true }),
+        "must re-assert SetPairingMode(true) on bounce and Hello"
+    );
+    assert!(
+        bounce_cmds.contains(&ContinuityCommand::DisconnectSession {
+            clear_bt_last: false,
+            bt_mac: None,
+        }),
+        "must disconnect unwanted bouncing CarPlay session during BT pairing"
+    );
+
+    // 4. Close pairing window (e.g. new phone paired) -> new CarPlay session connects cleanly
+    //    and sweeps unbroken into CarPlay once first IDR binds!
+    subsys.on_set_pairing_mode(false);
+    engine.set_pairing_state(false, 0.0, false, "Mazda Greenlight");
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("New iPhone".into()),
+            wireless: true,
+        },
+        6_000,
+        &mut engine,
+        6.0,
+    );
+    assert!(!subsys.is_bt_pairing_active());
+    assert!(subsys.modes.carplay_connected());
+    assert!(subsys.is_pending_carplay_foreground());
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), 6.2);
+    assert!(subsys.on_video_stream_live(true, 6_200, &mut engine, 6.2));
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+}
+
+#[test]
+fn usb_os_modal_over_carplay_routes_commander_to_kodo_and_preserves_carplay_audio() {
+    let mut engine = KodoEngine::new_live();
+    engine.set_system_lifecycle(greenlight_kodo::state::SystemLifecycleUiState::default());
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // Bring up active CarPlay foreground session + audio.
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), 0.9);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+        },
+        1_000,
+        &mut engine,
+        1.0,
+    );
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+    assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+
+    // Insert USB OS bundle while parked on CarPlay -> modal opens WITHOUT stealing CarPlay screen/audio!
+    let bundle =
+        greenlight_kodo::state::UsbOsBundleUi::new("Greenlight", "2.1.0", "fp-cp-usb", true);
+    subsys.outbox_continuity.clear();
+    subsys.outbox_directives.clear();
+    engine.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), 1.5);
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+    assert!(engine.frame().confirm.active.is_some());
+    assert!(subsys.outbox_continuity.is_empty());
+
+    // Commander Home/Back/Push/Right MUST route directly to Kodo (NOT CarPlay AcHomePulse!).
+    subsys.handle_button(CarKey::CommanderRight, true, 1_600, &mut engine, 1.6);
+    subsys.handle_button(CarKey::Home, true, 1_700, &mut engine, 1.7);
+    assert!(
+        subsys
+            .outbox_directives
+            .contains(&DaemonDirective::ForwardToKodo(HardKey::Right))
+    );
+    assert!(
+        subsys
+            .outbox_directives
+            .contains(&DaemonDirective::ForwardToKodo(HardKey::Home))
+    );
+    assert!(
+        !subsys
+            .outbox_directives
+            .iter()
+            .any(|d| matches!(d, DaemonDirective::CarPlayHidHome { .. }))
+    );
+    assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+}
+
+#[test]
+fn pair_coex_1_defers_wifi_priority_during_pairing_and_flushes_on_close() {
+    let mut engine = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // 1. Enter BT pairing -> RadioPriority(true) MUST stay blocked (`PAIR_COEX_1`)!
+    subsys.on_set_pairing_mode(true);
+    subsys.outbox_hal.clear();
+    subsys.outbox_continuity.clear();
+
+    subsys.on_continuity_event(
+        ContinuityEvent::RadioPriority {
+            wifi_priority: true,
+        },
+        1_000,
+        &mut engine,
+        1.0,
+    );
+    assert!(
+        subsys.outbox_hal.is_empty(),
+        "RadioPriority(true) MUST NOT emit SetRadioCoex(true) while BT pairing is active"
+    );
+
+    // 2. If RadioPriority(false) arrives before pairing ends, deferred latch clears cleanly.
+    subsys.on_continuity_event(
+        ContinuityEvent::RadioPriority {
+            wifi_priority: false,
+        },
+        1_100,
+        &mut engine,
+        1.1,
+    );
+    assert_eq!(
+        subsys.outbox_hal.drain(..).collect::<Vec<_>>(),
+        vec![HalCommand::SetRadioCoex {
+            wifi_priority: false,
+        }]
+    );
+    subsys.on_set_pairing_mode(false);
+    assert!(
+        subsys.outbox_hal.is_empty(),
+        "closing pairing after RadioPriority(false) must not spuriously emit wifi_priority=true"
+    );
+
+    // 3. Race case: cprxd WifiCredentialsSent -> RadioPriority(true) arrives right before
+    //    pairing closes -> stays suppressed during pairing, then flushes IMMEDIATELY when
+    //    on_set_pairing_mode(false) runs!
+    subsys.on_set_pairing_mode(true);
+    subsys.outbox_hal.clear();
+    subsys.outbox_continuity.clear();
+    subsys.on_continuity_event(
+        ContinuityEvent::RadioPriority {
+            wifi_priority: true,
+        },
+        2_000,
+        &mut engine,
+        2.0,
+    );
+    assert!(subsys.outbox_hal.is_empty());
+
+    subsys.on_set_pairing_mode(false);
+    assert_eq!(
+        subsys.outbox_hal.drain(..).collect::<Vec<_>>(),
+        vec![HalCommand::SetRadioCoex {
+            wifi_priority: true,
+        }],
+        "closing pairing must immediately flush deferred SetRadioCoex(wifi_priority=true)"
+    );
+    assert_eq!(
+        subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
+        vec![ContinuityCommand::SetPairingMode { active: false }]
+    );
+
+    // 4. Continuity disconnect clears any pending deferred latch.
+    subsys.on_set_pairing_mode(true);
+    subsys.outbox_hal.clear();
+    subsys.on_continuity_event(
+        ContinuityEvent::RadioPriority {
+            wifi_priority: true,
+        },
+        3_000,
+        &mut engine,
+        3.0,
+    );
+    subsys.on_continuity_disconnected(3_100, &mut engine, 3.1);
+    subsys.outbox_hal.clear();
+    subsys.on_set_pairing_mode(false);
+    assert!(subsys.outbox_hal.is_empty());
+}
+
+#[test]
+fn walkup3_hold_home_on_greenlight_home_enters_and_stays_in_carplay_and_hold_returns_home() {
+    let mut engine = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // 1. CarPlay connects live in foreground, then user backs out to Greenlight Home.
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), 0.9);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alex's iPhone".into()),
+            wireless: true,
+        },
+        1_000,
+        &mut engine,
+        1.0,
+    );
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+    assert!(matches!(
+        subsys.carplay_focus(),
+        CarPlayFocus::Foreground { .. }
+    ));
+
+    // Hold Home inside CarPlay for 600 ms -> cleanly exits to Greenlight Home (Backgrounded).
+    subsys.outbox_directives.clear();
+    subsys.handle_button(CarKey::Home, true, 2_000, &mut engine, 2.0);
+    assert!(
+        !subsys
+            .outbox_directives
+            .contains(&DaemonDirective::ForwardToKodo(HardKey::Home)),
+        "Home key-down in CarPlay must not leak ForwardToKodo(Home)"
+    );
+    subsys.tick(2_600, &mut engine, 2.6);
+    assert_eq!(engine.frame().screen, Screen::Home);
+    assert!(matches!(
+        subsys.carplay_focus(),
+        CarPlayFocus::Backgrounded { .. }
+    ));
+    subsys.handle_button(CarKey::Home, false, 2_800, &mut engine, 2.8);
+    assert_eq!(engine.frame().screen, Screen::Home);
+
+    // 2. Walk-Up #3 bug repro: HOLD Home on Greenlight Home with background CarPlay!
+    //    - Key-down at t=4000 MUST NOT leak HardKey::Home to Kodo (which used to jump into
+    //      CarPlay at t=0 so ButtonRouter::tick(600) bounced back to Home!).
+    //    - Tick at t=4600 MUST enter CarPlay smoothly and STAY in CarPlay!
+    //    - Release at t=4900 MUST keep Screen::CarPlay!
+    subsys.outbox_directives.clear();
+    subsys.outbox_continuity.clear();
+    subsys.handle_button(CarKey::Home, true, 4_000, &mut engine, 4.0);
+    assert!(
+        !subsys
+            .outbox_directives
+            .contains(&DaemonDirective::ForwardToKodo(HardKey::Home)),
+        "Home key-down on Greenlight Home must be owned exclusively by ButtonRouter"
+    );
+    assert_eq!(
+        engine.frame().screen,
+        Screen::Home,
+        "Home key-down must wait for hold/release rather than jumping prematurely"
+    );
+
+    subsys.tick(4_600, &mut engine, 4.6);
+    assert_eq!(
+        engine.frame().screen,
+        Screen::CarPlay,
+        "Holding Home on Greenlight Home for 600 ms must focus background CarPlay"
+    );
+    assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+    assert!(matches!(
+        subsys.carplay_focus(),
+        CarPlayFocus::Foreground { entering_until_ms } if entering_until_ms == 4_600 + CARPLAY_FOCUS_GRACE_MS
+    ));
+
+    subsys.handle_button(CarKey::Home, false, 4_900, &mut engine, 4.9);
+    subsys.tick(5_100, &mut engine, 5.1);
+    assert_eq!(
+        engine.frame().screen,
+        Screen::CarPlay,
+        "Releasing Home after 600 ms hold MUST STAY in CarPlay (zero ~1 s bounceback!)"
+    );
+
+    // 3. Stale pre-ACK ModesChanged(Accessory) arriving at +900 ms (within 1500 ms grace)
+    //    MUST NOT bounce CarPlay back to Home!
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Accessory, Entity::Accessory, false),
+        },
+        5_500,
+        &mut engine,
+        5.5,
+    );
+    assert_eq!(
+        engine.frame().screen,
+        Screen::CarPlay,
+        "stale pre-ACK ModesChanged(Accessory) within 1500 ms grace must not bounce back"
+    );
+
+    // 4. ModesChanged confirming permanent Controller clears grace immediately so a subsequent
+    //    Mazda OEM Return icon (Accessory) responds right away!
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Controller, Entity::Controller, false),
+        },
+        5_600,
+        &mut engine,
+        5.6,
+    );
+    assert_eq!(
+        subsys.carplay_focus(),
+        CarPlayFocus::Foreground {
+            entering_until_ms: 0
+        }
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Accessory, Entity::Accessory, false),
+        },
+        5_700,
+        &mut engine,
+        5.7,
+    );
+    assert_eq!(
+        engine.frame().screen,
+        Screen::Home,
+        "OEM Return icon must exit CarPlay immediately once Controller ACK cleared grace"
+    );
+    assert!(matches!(
+        subsys.carplay_focus(),
+        CarPlayFocus::Backgrounded { .. }
+    ));
+}
+
+#[test]
+fn wave8_stateful_long_press_home_and_short_press_home_rules() {
+    use greenlight_kodo::state::{
+        HOME_STOP_CARPLAY, HOME_STOP_MAPS, HOME_STOP_SETTINGS, SettingCategoryId, SettingsZone,
+    };
+
+    let mut eng = KodoEngine::new_live();
+    eng.step(0.5, 0.5);
+    eng.step(0.5, 1.0);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // 1. Boot auto-launch into CarPlay -> long-press Home falls back cleanly to Home Stop 0.
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 0.9);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alex's iPhone".into()),
+            wireless: true,
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+
+    subsys.handle_button(CarKey::Home, true, 2_000, &mut eng, 2.0);
+    subsys.tick(2_650, &mut eng, 2.65);
+    subsys.handle_button(CarKey::Home, false, 2_700, &mut eng, 2.7);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_CARPLAY);
+    assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
+
+    // 2. Navigate deep into Settings -> Display -> Pane -> Row 2, then long-press Home into
+    //    CarPlay and long-press Home back: MUST restore exact Settings subpage/row verbatim!
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), 3.0);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Display),
+        3.01,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), 3.02);
+    eng.handle_input(KodoInput::CommanderRotate(2), 3.03);
+    let saved_cat = eng.frame().set_cat_idx;
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+    assert_eq!(eng.frame().set_row_idx, 2);
+
+    subsys.handle_button(CarKey::Home, true, 4_000, &mut eng, 4.0);
+    subsys.tick(4_650, &mut eng, 4.65);
+    subsys.handle_button(CarKey::Home, false, 4_700, &mut eng, 4.7);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+
+    // Long-press Home inside CarPlay -> returns verbatim to Settings -> Display -> Pane -> Row 2
+    // with ZERO duplicate `KodoAction::ReturnFromCarPlay` and strictly 1 `ChangeModes` command!
+    let _ = eng.drain_actions().count();
+    subsys.outbox_continuity.clear();
+    subsys.handle_button(CarKey::Home, true, 5_000, &mut eng, 5.0);
+    subsys.tick(5_650, &mut eng, 5.65);
+    subsys.handle_button(CarKey::Home, false, 5_700, &mut eng, 5.7);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert_eq!(eng.frame().set_cat_idx, saved_cat);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+    assert_eq!(eng.frame().set_row_idx, 2);
+    assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
+    assert_eq!(
+        eng.drain_actions().count(),
+        0,
+        "ToggleReturnToNative must NOT push duplicate KodoAction::ReturnFromCarPlay"
+    );
+    let change_modes_count = subsys
+        .outbox_continuity
+        .iter()
+        .filter(|c| matches!(c, ContinuityCommand::ChangeModes { .. }))
+        .count();
+    assert_eq!(
+        change_modes_count, 1,
+        "ToggleReturnToNative must emit strictly 1 ChangeModes command (got {change_modes_count})"
+    );
+
+    // 3. Short-press Home from Settings -> Home Stop 3 (Settings).
+    subsys.handle_button(CarKey::Home, true, 6_000, &mut eng, 6.0);
+    subsys.handle_button(CarKey::Home, false, 6_100, &mut eng, 6.1);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_SETTINGS);
+
+    // 4. Short-press Home on Home Stop 3 (Settings) while CarPlay is live -> glides calmly
+    //    to Home Stop 0 WITHOUT entering CarPlay!
+    subsys.handle_button(CarKey::Home, true, 6_500, &mut eng, 6.5);
+    subsys.handle_button(CarKey::Home, false, 6_600, &mut eng, 6.6);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_CARPLAY);
+    assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
+
+    // 5. Short-press Home on Home Stop 0 (or Stop 2 Maps) while CarPlay is live -> jumps
+    //    straight into CarPlay AND claims Controller screen ownership (zero focus fight!).
+    eng.handle_input(KodoInput::CommanderRotate(2), 7.0);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_MAPS);
+    subsys.handle_button(CarKey::Home, true, 7_100, &mut eng, 7.1);
+    subsys.handle_button(CarKey::Home, false, 7_200, &mut eng, 7.2);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(
+        subsys.modes.screen_owner(),
+        Entity::Controller,
+        "short-press Home -> CarPlay must sync Controller screen ownership cleanly"
+    );
+
+    // Long-press Home again returns verbatim to Home Stop 2 (Maps)!
+    subsys.handle_button(CarKey::Home, true, 8_000, &mut eng, 8.0);
+    subsys.tick(8_650, &mut eng, 8.65);
+    subsys.handle_button(CarKey::Home, false, 8_700, &mut eng, 8.7);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_MAPS);
+    assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
+}
+
+#[test]
+fn wave17a_modes_changed_syncs_main_audio_unlocking_carplay_swc_tracks_and_music_button() {
+    let mut eng = KodoEngine::new_live();
+    eng.step(0.5, 0.5);
+    eng.step(0.5, 1.0);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // 1. Connect CarPlay + foreground it.
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(subsys.modes.main_audio_owner(), Entity::Accessory);
+    subsys.outbox_continuity.clear();
+    subsys.outbox_hal.clear();
+
+    // 2. ModesChanged grants mainAudio to Controller -> unlocks SwcTrackNext/Prev + Music NowPlaying!
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: ModeStateSnapshot {
+                carplay_connected: true,
+                screen_owner: Entity::Controller,
+                screen_permanent_owner: Entity::Controller,
+                screen_borrowed: false,
+                main_audio_owner: Entity::Controller,
+                main_audio_permanent_owner: Entity::Controller,
+                main_audio_borrowed: false,
+                turn_by_turn: None,
+                phone_call: None,
+                speech: None,
+                reverse_active: false,
+            },
+        },
+        1_100,
+        &mut eng,
+        1.1,
+    );
+    assert_eq!(subsys.modes.main_audio_owner(), Entity::Controller);
+    assert_eq!(
+        subsys.modes.main_audio_permanent_owner(),
+        Entity::Controller
+    );
+    subsys.outbox_continuity.clear();
+    subsys.outbox_hal.clear();
+
+    subsys.handle_button(CarKey::SwcTrackNext, true, 1_200, &mut eng, 1.2);
+    subsys.handle_button(CarKey::SwcTrackPrev, true, 1_300, &mut eng, 1.3);
+    subsys.handle_button(CarKey::Music, true, 1_400, &mut eng, 1.4);
+    assert_eq!(
+        subsys.outbox_continuity.iter().cloned().collect::<Vec<_>>(),
+        vec![
+            ContinuityCommand::SendHid {
+                action: CarPlayHidAction::NextTrackPulse,
+            },
+            ContinuityCommand::SendHid {
+                action: CarPlayHidAction::PrevTrackPulse,
+            },
+            ContinuityCommand::RequestUi {
+                url: "nowplaying:".to_string(),
+            },
+        ]
+    );
+    assert!(
+        subsys.outbox_hal.is_empty(),
+        "CarPlay-owned mainAudio must not emit native SeekRadio"
+    );
+
+    // 3. During Reverse while CarPlay owns mainAudio, SwcTrackNext must NOT leak native FM SeekRadio!
+    subsys.on_reverse_changed(true, 1_500, &mut eng, 1.5);
+    subsys.outbox_continuity.clear();
+    subsys.outbox_hal.clear();
+    subsys.handle_button(CarKey::SwcTrackNext, true, 1_600, &mut eng, 1.6);
+    assert!(
+        subsys.outbox_hal.is_empty(),
+        "Reverse lockout while CarPlay owns mainAudio must not seek native FM"
+    );
+    subsys.on_reverse_changed(false, 1_700, &mut eng, 1.7);
+
+    // 4. ModesChanged returns mainAudio to Accessory -> SwcTrackNext seeks native FM cleanly!
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Controller, Entity::Controller, false),
+        },
+        1_800,
+        &mut eng,
+        1.8,
+    );
+    assert_eq!(subsys.modes.main_audio_owner(), Entity::Accessory);
+    subsys.outbox_continuity.clear();
+    subsys.outbox_hal.clear();
+    subsys.handle_button(CarKey::SwcTrackNext, true, 1_900, &mut eng, 1.9);
+    assert_eq!(
+        subsys.outbox_hal.iter().cloned().collect::<Vec<_>>(),
+        vec![HalCommand::SeekRadio { up: true }]
+    );
+    assert!(subsys.outbox_continuity.is_empty());
+}
+
+#[test]
+fn wave17a_native_fm_and_usb_swc_track_next_prev_routing() {
+    use greenlight_kodo::state::{UsbDriveState, UsbTrack};
+
+    let mut eng = KodoEngine::new_live();
+    eng.step(0.5, 0.5);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // Verify logged-button allowlist covers steering-wheel & console mode keys without D-pad spam.
+    for key in [
+        CarKey::SwcVoice,
+        CarKey::SwcTrackNext,
+        CarKey::SwcTrackPrev,
+        CarKey::SwcCallAnswer,
+        CarKey::SwcCallHangup,
+        CarKey::Music,
+        CarKey::Nav,
+        CarKey::Home,
+        CarKey::Favorites,
+    ] {
+        assert!(is_logged_hard_button(key), "{key:?} should be logged");
+    }
+    for key in [
+        CarKey::CommanderPush,
+        CarKey::CommanderUp,
+        CarKey::CommanderDown,
+        CarKey::CommanderLeft,
+        CarKey::CommanderRight,
+    ] {
+        assert!(!is_logged_hard_button(key), "{key:?} should not spam logs");
+    }
+
+    // 1. Native FM (CarPlay disconnected): SwcTrackNext/Prev emit SeekRadio up/down.
+    eng.set_audio_source_silent(AudioSource::Fm);
+    subsys.handle_button(CarKey::SwcTrackNext, true, 1_000, &mut eng, 1.0);
+    subsys.handle_button(CarKey::SwcTrackPrev, true, 1_100, &mut eng, 1.1);
+    assert_eq!(
+        subsys.outbox_hal.iter().cloned().collect::<Vec<_>>(),
+        vec![
+            HalCommand::SeekRadio { up: true },
+            HalCommand::SeekRadio { up: false },
+        ]
+    );
+    subsys.outbox_hal.clear();
+
+    // 2. Native USB with empty library: cleanly no-op without panic or HAL seek.
+    eng.set_audio_source_silent(AudioSource::Usb);
+    eng.set_usb_tracks(UsbDriveState::MountedEmpty, &[]);
+    let _ = eng.drain_actions().count();
+    subsys.handle_button(CarKey::SwcTrackNext, true, 1_200, &mut eng, 1.2);
+    assert!(subsys.outbox_hal.is_empty());
+    assert_eq!(eng.drain_actions().count(), 0);
+
+    // 3. Native USB with 3 tracks: SwcTrackNext/Prev wrap cleanly and queue UsbSelectTrack!
+    let tracks = [
+        UsbTrack::new(
+            "Track One",
+            "Artist A",
+            "Album",
+            "FLAC",
+            180.0,
+            0.0,
+            0.5,
+            120.0,
+        ),
+        UsbTrack::new(
+            "Track Two",
+            "Artist B",
+            "Album",
+            "FLAC",
+            210.0,
+            0.0,
+            0.5,
+            120.0,
+        ),
+        UsbTrack::new(
+            "Track Three",
+            "Artist C",
+            "Album",
+            "FLAC",
+            240.0,
+            0.0,
+            0.5,
+            120.0,
+        ),
+    ];
+    eng.set_usb_tracks(UsbDriveState::Ready, &tracks);
+    assert_eq!(eng.frame().audio.usb_idx, 0);
+    let _ = eng.drain_actions().count();
+
+    subsys.handle_button(CarKey::SwcTrackNext, true, 1_300, &mut eng, 1.3);
+    assert_eq!(eng.frame().audio.usb_idx, 1);
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::UsbSelectTrack(1)]
+    );
+
+    // Wrap backward 1 -> 0 -> 2.
+    subsys.handle_button(CarKey::SwcTrackPrev, true, 1_400, &mut eng, 1.4);
+    assert_eq!(eng.frame().audio.usb_idx, 0);
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::UsbSelectTrack(0)]
+    );
+
+    subsys.handle_button(CarKey::SwcTrackPrev, true, 1_500, &mut eng, 1.5);
+    assert_eq!(eng.frame().audio.usb_idx, 2);
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::UsbSelectTrack(2)]
+    );
+    assert!(subsys.outbox_hal.is_empty());
+}
