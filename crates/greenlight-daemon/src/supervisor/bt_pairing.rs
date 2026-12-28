@@ -3,7 +3,7 @@
 
 use super::FrameClock;
 use crate::guest_storage::{CachedPairedDevice, MAX_CACHED_PAIRED_DEVICES};
-use crate::pairing::apply_bt_event_to_kodo;
+use crate::pairing::{BtEventSnapshot, apply_bt_event_to_kodo};
 use crate::subsystems::{GuestSubsystems, normalize_device_name};
 use greenlight_kodo::state::{KodoEngine, PairedDeviceUi};
 use mzd_protocol::{BluetoothDevice, HalCommand};
@@ -422,12 +422,14 @@ impl BtPairingSync {
             && (timed_out_now || engine.frame().pairing.session.is_expired());
         apply_bt_event_to_kodo(
             engine,
-            ev.adapter_name,
-            eff_discoverable,
-            eff_remaining,
-            eff_expired,
-            ev.devices,
-            ev.fault,
+            &BtEventSnapshot {
+                adapter_name: ev.adapter_name,
+                discoverable: eff_discoverable,
+                remaining_s: eff_remaining,
+                expired: eff_expired,
+                devices: ev.devices,
+                fault: ev.fault,
+            },
             clock.elapsed_s,
         );
         if new_phone_paired {

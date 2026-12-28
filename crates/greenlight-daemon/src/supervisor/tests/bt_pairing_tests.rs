@@ -4,7 +4,7 @@
 
 use super::{make_bt_device, make_clock};
 use crate::guest_storage::{CachedPairedDevice, GuestSettings};
-use crate::pairing::{apply_bt_event_to_kodo, apply_bt_ssp_to_kodo};
+use crate::pairing::{BtEventSnapshot, apply_bt_event_to_kodo, apply_bt_ssp_to_kodo};
 use crate::subsystems::GuestSubsystems;
 use crate::supervisor::bt_pairing::{
     BtEventInput, BtPairEventOutcome, BtPairingSync, bt_devices_to_cached, connected_bt_mac,
@@ -162,12 +162,14 @@ fn post_pair_handoff_cancels_bt_flushes_deferred_coex_exits_kodo_and_preserves_p
 
     apply_bt_event_to_kodo(
         &mut h.engine,
-        "Mazda Greenlight",
-        false,
-        0,
-        false,
-        &initial_phones,
-        None,
+        &BtEventSnapshot {
+            adapter_name: "Mazda Greenlight",
+            discoverable: false,
+            remaining_s: 0,
+            expired: false,
+            devices: &initial_phones,
+            fault: None,
+        },
         0.5,
     );
     h.engine

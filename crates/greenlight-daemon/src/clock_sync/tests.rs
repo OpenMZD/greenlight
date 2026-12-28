@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unit tests for clock synchronization.
 
+use super::rtc::days_from_civil;
 use super::*;
+use std::io;
 
 /// Deterministic in-memory sink that never touches host `CLOCK_REALTIME` or `/dev/rtc0`.
 #[derive(Debug, Default)]

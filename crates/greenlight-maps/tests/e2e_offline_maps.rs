@@ -443,8 +443,84 @@ fn lerp_coord(a: GeoCoord, b: GeoCoord, t: f64) -> GeoCoord {
     }
 }
 
+fn drive_step0_and_collect_wakes(
+    engine: &mut GuidanceEngine,
+    route: &RoutePlan,
+    ts: &mut u64,
+) -> Vec<u32> {
+    // Drive along segment 0->3 (John Nolen Dr northbound -> S Blair St) watching 500m / 150m / 40m
+    // Wake-for-Nav triggers fire ONCE each!
+    let mut wake_thresholds_seen = Vec::new();
+    for seg in 0..3 {
+        for sub in 0..25 {
+            let pt = lerp_coord(
+                route.polyline[seg],
+                route.polyline[seg + 1],
+                f64::from(sub) / 25.0,
+            );
+            *ts += 500;
+            let upd = engine
+                .on_gps_fix(GpsFix::new(pt, 15.0, 350.0, 3.0, *ts).unwrap())
+                .unwrap();
+            if upd.current_step_index == 0
+                && let Some(wake) = upd.wake_trigger
+            {
+                assert_eq!(wake.reason, WakeReason::NavigationManeuver);
+                if let NavWakeKind::ApproachThreshold { threshold_m } = wake.kind {
+                    wake_thresholds_seen.push(threshold_m);
+                }
+            }
+        }
+    }
+    wake_thresholds_seen
+}
+
+fn assert_off_route_debounce_and_recovery(
+    engine: &mut GuidanceEngine,
+    route: &RoutePlan,
+    ts: &mut u64,
+) {
+    // Off-route debounce: 2 bad fixes do NOT trigger OffRoute; 3rd triggers OffRoute + Wake!
+    let far_off = GeoCoord::new(43.0748, -89.3700).unwrap(); // ~700 m east of S Blair St
+    for i in 0..3 {
+        *ts += 1_000;
+        let upd = engine
+            .on_gps_fix(GpsFix::new(far_off, 10.0, 90.0, 4.0, *ts).unwrap())
+            .unwrap();
+        if i < 2 {
+            assert_eq!(upd.state, GuidanceState::Navigating);
+        } else {
+            assert_eq!(upd.state, GuidanceState::OffRoute);
+            assert!(matches!(
+                upd.hud_command,
+                Some(HudCommand::SetNavGuidance {
+                    maneuver: HudManeuver::OffRoute,
+                    ..
+                })
+            ));
+            assert_eq!(
+                upd.wake_trigger.as_ref().map(|w| w.kind),
+                Some(NavWakeKind::OffRouteAlert)
+            );
+        }
+    }
+
+    // Returning back onto S Blair St recovers cleanly to Navigating and refreshes HUD
+    *ts += 1_000;
+    let recovered = engine
+        .on_gps_fix(GpsFix::new(route.polyline[4], 10.0, 330.0, 3.0, *ts).unwrap())
+        .unwrap();
+    assert_eq!(recovered.state, GuidanceState::Navigating);
+    assert!(matches!(
+        recovered.hud_command,
+        Some(HudCommand::SetNavGuidance {
+            maneuver: HudManeuver::Left,
+            ..
+        })
+    ));
+}
+
 #[test]
-#[allow(clippy::cognitive_complexity)]
 fn test_turn_by_turn_madison_route_hud_wake_for_nav_off_route_and_arrival() {
     let route = madison_isthmus_sample_route();
     let mut engine = GuidanceEngine::new(GuidanceConfig::default());
@@ -474,31 +550,8 @@ fn test_turn_by_turn_madison_route_hud_wake_for_nav_off_route_and_arrival() {
     };
     assert!(engine.on_gps_fix(bad_fix).is_err());
 
-    // Drive along segment 0->3 (John Nolen Dr northbound -> S Blair St) watching 500m / 150m / 40m
-    // Wake-for-Nav triggers fire ONCE each!
     let mut ts = 1_000u64;
-    let mut wake_thresholds_seen = Vec::new();
-    for seg in 0..3 {
-        for sub in 0..25 {
-            let pt = lerp_coord(
-                route.polyline[seg],
-                route.polyline[seg + 1],
-                f64::from(sub) / 25.0,
-            );
-            ts += 500;
-            let upd = engine
-                .on_gps_fix(GpsFix::new(pt, 15.0, 350.0, 3.0, ts).unwrap())
-                .unwrap();
-            if upd.current_step_index == 0
-                && let Some(wake) = upd.wake_trigger
-            {
-                assert_eq!(wake.reason, WakeReason::NavigationManeuver);
-                if let NavWakeKind::ApproachThreshold { threshold_m } = wake.kind {
-                    wake_thresholds_seen.push(threshold_m);
-                }
-            }
-        }
-    }
+    let wake_thresholds_seen = drive_step0_and_collect_wakes(&mut engine, &route, &mut ts);
     assert_eq!(wake_thresholds_seen, vec![500, 150, 40]);
 
     // Step should now advance cleanly onto Step 1 (Left onto E Washington Ave)
@@ -516,44 +569,7 @@ fn test_turn_by_turn_madison_route_hud_wake_for_nav_off_route_and_arrival() {
     assert_eq!(stale.hud_command, None);
     assert_eq!(stale.wake_trigger, None);
 
-    // Off-route debounce: 2 bad fixes do NOT trigger OffRoute; 3rd triggers OffRoute + Wake!
-    let far_off = GeoCoord::new(43.0748, -89.3700).unwrap(); // ~700 m east of S Blair St
-    for i in 0..3 {
-        ts += 1_000;
-        let upd = engine
-            .on_gps_fix(GpsFix::new(far_off, 10.0, 90.0, 4.0, ts).unwrap())
-            .unwrap();
-        if i < 2 {
-            assert_eq!(upd.state, GuidanceState::Navigating);
-        } else {
-            assert_eq!(upd.state, GuidanceState::OffRoute);
-            assert!(matches!(
-                upd.hud_command,
-                Some(HudCommand::SetNavGuidance {
-                    maneuver: HudManeuver::OffRoute,
-                    ..
-                })
-            ));
-            assert_eq!(
-                upd.wake_trigger.as_ref().map(|w| w.kind),
-                Some(NavWakeKind::OffRouteAlert)
-            );
-        }
-    }
-
-    // Returning back onto S Blair St recovers cleanly to Navigating and refreshes HUD
-    ts += 1_000;
-    let recovered = engine
-        .on_gps_fix(GpsFix::new(route.polyline[4], 10.0, 330.0, 3.0, ts).unwrap())
-        .unwrap();
-    assert_eq!(recovered.state, GuidanceState::Navigating);
-    assert!(matches!(
-        recovered.hud_command,
-        Some(HudCommand::SetNavGuidance {
-            maneuver: HudManeuver::Left,
-            ..
-        })
-    ));
+    assert_off_route_debounce_and_recovery(&mut engine, &route, &mut ts);
 
     // Continue through E Washington Ave -> N Pinckney St -> Arrive at Capitol Square!
     for &pt in &route.polyline[5..] {

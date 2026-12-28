@@ -14,15 +14,21 @@ fn monotonic_prefix_formats_seconds_and_millis_cleanly() {
     );
 }
 
-#[test]
-#[allow(clippy::cognitive_complexity)]
-fn ui_fps_tracker_logs_every_30s_when_healthy_and_immediately_on_anomaly() {
-    let mut t = UiFpsLogTracker::new(0);
-    // Initial boot confirmation emits once at 5 s so fast boot checks see locked 60.0 fps
+fn record_steady_frames(
+    t: &mut UiFpsLogTracker,
+    count: usize,
+    render_us: u64,
+    gpu_us: u64,
+    frame_us: u64,
+) {
+    for _ in 0..count {
+        t.record_frame(render_us, gpu_us, frame_us, false, false, false);
+    }
+}
+
+fn assert_initial_5s_boot_report(t: &mut UiFpsLogTracker) {
     for sec in 1..=5 {
-        for _ in 0..60 {
-            t.record_frame(450, 1_200, 1_650, false, false, false);
-        }
+        record_steady_frames(t, 60, 450, 1_200, 1_650);
         let r = t.evaluate(sec * 1_000);
         if sec < 5 {
             assert!(r.is_none());
@@ -36,11 +42,11 @@ fn ui_fps_tracker_logs_every_30s_when_healthy_and_immediately_on_anomaly() {
             assert_eq!(rep.kawase_runs, 0);
         }
     }
-    // Next 25 s of locked 60.0 fps with 0 missed_vsync -> suppressed until +30 s (t=35 s)!
+}
+
+fn assert_30s_healthy_summary(t: &mut UiFpsLogTracker) {
     for sec in 6..=34 {
-        for _ in 0..60 {
-            t.record_frame(500, 1_200, 1_700, false, false, false);
-        }
+        record_steady_frames(t, 60, 500, 1_200, 1_700);
         assert!(
             t.evaluate(sec * 1_000).is_none(),
             "healthy 60 fps should not log at {sec}s"
@@ -60,11 +66,16 @@ fn ui_fps_tracker_logs_every_30s_when_healthy_and_immediately_on_anomaly() {
     assert_eq!(rep.transition_max_us, 0);
     assert_eq!(rep.kawase_runs, 1);
     assert_eq!(rep.missed_vsync, 0);
+}
+
+#[test]
+fn ui_fps_tracker_logs_every_30s_when_healthy_and_immediately_on_anomaly() {
+    let mut t = UiFpsLogTracker::new(0);
+    assert_initial_5s_boot_report(&mut t);
+    assert_30s_healthy_summary(&mut t);
 
     // Immediate anomaly on missed_vsync after 1 s (tracks transition max frame latency too)!
-    for _ in 0..59 {
-        t.record_frame(400, 1_300, 1_700, false, false, false);
-    }
+    record_steady_frames(&mut t, 59, 400, 1_300, 1_700);
     t.record_frame(6_400, 19_000, 25_400, true, true, true);
     let anom = t
         .evaluate(36_000)
@@ -77,9 +88,7 @@ fn ui_fps_tracker_logs_every_30s_when_healthy_and_immediately_on_anomaly() {
     assert_eq!(anom.missed_vsync, 1);
 
     // Immediate anomaly on fps < 58.0 over 5 s check window!
-    for _ in 0..250 {
-        t.record_frame(700, 2_000, 2_700, false, false, false);
-    }
+    record_steady_frames(&mut t, 250, 700, 2_000, 2_700);
     let low_fps = t
         .evaluate(41_000)
         .expect("fps < 58.0 must trigger immediate anomaly report");

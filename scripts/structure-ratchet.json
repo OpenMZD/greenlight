@@ -8,18 +8,6 @@
     "crates/greenlight-kodo/src/state/data.rs"
   ],
   "legacy_prod_file_caps": {
-    "crates/greenlight-carplay/src/ipc.rs": 1636,
-    "crates/greenlight-carplay/src/location.rs": 859,
-    "crates/greenlight-carplay/src/modes.rs": 1399,
-    "crates/greenlight-daemon/src/clock_sync.rs": 917,
-    "crates/greenlight-daemon/src/guest_storage.rs": 965,
-    "crates/greenlight-daemon/src/maps.rs": 696,
-    "crates/greenlight-daemon/src/media.rs": 673,
-    "crates/greenlight-daemon/src/realtime_input.rs": 665,
-    "crates/greenlight-maps/src/format.rs": 798,
-    "crates/greenlight-maps/src/guidance.rs": 779,
-    "crates/greenlight-maps/src/madison.rs": 700,
-    "crates/greenlight-maps/src/store.rs": 623,
     "crates/greenlight-media/src/metadata.rs": 909,
     "crates/greenlight-media/src/pcm.rs": 648,
     "crates/greenlight-media/src/player.rs": 970,
@@ -31,20 +19,16 @@
     "crates/greenlight-sync/src/wifi.rs": 1286
   },
   "legacy_inline_test_caps": {
-    "crates/greenlight-daemon/src/guest_storage.rs": 299,
-    "crates/greenlight-daemon/src/media.rs": 278,
-    "crates/greenlight-daemon/src/multitouch.rs": 255,
-    "crates/greenlight-daemon/src/realtime_input.rs": 508,
     "crates/greenlight-recorder/src/bin/greenlight-recorder.rs": 208,
     "crates/greenlight-recorder/src/lib.rs": 407
   },
   "max_clippy_allows": {
-    "clippy::too_many_arguments": 2,
-    "clippy::too_many_lines": 18,
+    "clippy::too_many_arguments": 0,
+    "clippy::too_many_lines": 8,
     "clippy::struct_excessive_bools": 0,
     "clippy::fn_params_excessive_bools": 0,
-    "clippy::cognitive_complexity": 12,
-    "clippy::match_same_arms": 7,
+    "clippy::cognitive_complexity": 4,
+    "clippy::match_same_arms": 3,
     "clippy::redundant_else": 1
   }
 }
