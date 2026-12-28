@@ -154,10 +154,12 @@ impl SupervisorCtx {
             None
         };
         self.subsys.on_connect_carplay_session(
-            Some(mac),
-            Some(target_name),
-            active_other_mac.clone(),
-            carplay_live,
+            crate::subsystems::ConnectCarPlayRequest {
+                target_bt_mac: Some(mac),
+                target_device_name: Some(target_name),
+                active_bt_mac_to_preempt: active_other_mac.clone(),
+                force_local_teardown: carplay_live,
+            },
             clock.now_ms,
             &mut self.engine,
             clock.elapsed_s,

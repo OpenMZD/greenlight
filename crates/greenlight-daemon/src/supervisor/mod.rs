@@ -156,7 +156,6 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) -> Result<(), String> {
 
         ctx.video.poll_in_flight(VideoExternalRefs {
             engine: &ctx.engine,
-            rev_hw: ctx.motion.rev_hw,
             run_dir: ctx.hal.run_dir(),
             waterfall: &ctx.waterfall,
             ui_rec: &ctx.ui_rec,
@@ -180,7 +179,6 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) -> Result<(), String> {
             &mut VideoDrainRefs {
                 last_night: ctx.display_cache.last_night,
                 power_awake: ctx.power_sync.is_power_awake(),
-                rev_hw: ctx.motion.rev_hw,
                 bt_devices: &ctx.bt.devices,
                 active_connect_mac: ctx.bt.active_connect_mac.as_deref(),
                 engine: &mut ctx.engine,
@@ -214,7 +212,6 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) -> Result<(), String> {
         ctx.video.update_camera_shm_and_edge_luma(
             clock,
             cam_vid,
-            ctx.motion.rev_hw,
             in_live_carplay,
             &mut ctx.engine,
             &ctx.ui_rec,
@@ -251,7 +248,6 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) -> Result<(), String> {
                 hal: &ctx.hal,
                 ext: VideoExternalRefs {
                     engine: &ctx.engine,
-                    rev_hw: ctx.motion.rev_hw,
                     run_dir: ctx.hal.run_dir(),
                     waterfall: &ctx.waterfall,
                     ui_rec: &ctx.ui_rec,

@@ -42,10 +42,10 @@ pub(super) fn emit_knob_hid_event(ui_rec: &FlightEmitter, report: CarPlayHidRepo
 
 pub(super) fn compute_in_live_carplay_state(
     engine: &KodoEngine,
-    rev_hw: bool,
     carplay_live: bool,
     screen_off: bool,
 ) -> bool {
+    let rev_hw = engine.hw_reverse_engaged();
     let modal_overlay_active = !rev_hw
         && (engine.frame().confirm_active.is_some()
             || !matches!(engine.frame().lifecycle_op_visible, LifecycleOpState::Idle));
@@ -439,10 +439,9 @@ impl SupervisorCtx {
         self.subsys
             .tick(clock.now_ms, &mut self.engine, clock.elapsed_s);
 
-        let rev_hw = self.motion.rev_hw;
         let carplay_live = self.video.is_carplay_live();
         let compute_live =
-            |eng: &KodoEngine| compute_in_live_carplay_state(eng, rev_hw, carplay_live, screen_off);
+            |eng: &KodoEngine| compute_in_live_carplay_state(eng, carplay_live, screen_off);
         let mut in_live_carplay = compute_live(&self.engine);
         self.sync_hid_live_now(in_live_carplay);
 

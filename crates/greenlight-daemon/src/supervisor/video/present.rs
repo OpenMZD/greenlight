@@ -118,8 +118,7 @@ impl VideoPresentationPipeline {
         ext: VideoExternalRefs<'_>,
     ) {
         let in_transition = self.current_in_transition(ext.engine);
-        let demand_eligible =
-            self.is_demand_eligible(ext.engine, ext.rev_hw, in_live_carplay, in_transition);
+        let demand_eligible = self.is_demand_eligible(ext.engine, in_live_carplay, in_transition);
         if demand_eligible || !self.demand_flip.is_in_flight() {
             return;
         }
@@ -131,7 +130,7 @@ impl VideoPresentationPipeline {
         if self.host.as_ref().is_none_or(|h| h.is_flip_pending()) {
             return;
         }
-        if (ext.rev_hw || ext.engine.frame().screen == Screen::Reverse)
+        if (ext.engine.hw_reverse_engaged() || ext.engine.frame().screen == Screen::Reverse)
             && self.camera_ipc.is_some()
             && let Some(ref mut host) = self.host
         {
@@ -157,12 +156,8 @@ impl VideoPresentationPipeline {
         let in_transition = self.current_in_transition(inputs.ext.engine);
         self.prev_set_scroll_sample = (ef.set_scroll_y, ef.cat_x, ef.row_screen_y);
 
-        let demand_eligible = self.is_demand_eligible(
-            inputs.ext.engine,
-            inputs.ext.rev_hw,
-            inputs.in_live_carplay,
-            in_transition,
-        );
+        let demand_eligible =
+            self.is_demand_eligible(inputs.ext.engine, inputs.in_live_carplay, in_transition);
         let direct_overlay_eligible = self.host.as_ref().is_some_and(|h| {
             is_direct_overlay_carplay_eligible(
                 demand_eligible,
@@ -174,7 +169,7 @@ impl VideoPresentationPipeline {
         let scene = FrameSceneSnapshot {
             screen: screen_now,
             in_live_carplay: inputs.in_live_carplay,
-            rev_hw: inputs.ext.rev_hw,
+            rev_hw: inputs.ext.engine.hw_reverse_engaged(),
             in_transition,
         };
         if demand_eligible {
@@ -239,7 +234,6 @@ impl VideoPresentationPipeline {
             let flip_t0 = Instant::now();
             match host.render_and_begin_flip_with_camera(
                 ext.engine,
-                ext.rev_hw,
                 self.video_ipc.as_ref(),
                 self.camera_ipc.as_ref(),
                 map_frame,
@@ -323,7 +317,6 @@ impl VideoPresentationPipeline {
             .or_else(|| self.demand_flip.take_present_rx());
         match host.begin_direct_overlay_carplay_flip(
             ext.engine,
-            ext.rev_hw,
             self.video_ipc.as_ref(),
             self.camera_ipc.as_ref(),
         ) {
@@ -391,7 +384,6 @@ impl VideoPresentationPipeline {
         let mut pace_sim = false;
         match host.render_and_swap_with_camera(
             inputs.ext.engine,
-            inputs.ext.rev_hw,
             self.video_ipc.as_ref(),
             self.camera_ipc.as_ref(),
             inputs.map_frame,

@@ -1309,10 +1309,12 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
     );
 
     subsys.on_connect_carplay_session(
-        Some("AA:BB:CC:DD:EE:FF".into()),
-        Some("Driver iPhone".into()),
-        None,
-        false,
+        crate::subsystems::ConnectCarPlayRequest {
+            target_bt_mac: Some("AA:BB:CC:DD:EE:FF".into()),
+            target_device_name: Some("Driver iPhone".into()),
+            active_bt_mac_to_preempt: None,
+            force_local_teardown: false,
+        },
         7_000,
         &mut engine,
         7.0,

@@ -141,17 +141,17 @@ pub(super) fn open_kodo_gles_host(
     let mut host = KodoGlesHost::try_open()?;
     if init_rev {
         host.warm_reverse_path();
-        if let Err(e) = host.render_and_swap_with_camera(engine, true, None, None, None) {
+        if let Err(e) = host.render_and_swap_with_camera(engine, None, None, None) {
             gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=init_rev err={e}");
         }
     } else if paint_home_frame1 && engine.is_boot_veil_active() {
         host.warm_boot_veil_fast_path();
         engine.step(1.0 / 60.0, 0.016);
-        if let Err(e) = host.render_and_swap_with_camera(engine, false, None, None, None) {
+        if let Err(e) = host.render_and_swap_with_camera(engine, None, None, None) {
             gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=boot_veil_frame1 err={e}");
         }
     } else if paint_home_frame1 {
-        if let Err(e) = host.render_and_swap_with_camera(engine, false, None, None, None) {
+        if let Err(e) = host.render_and_swap_with_camera(engine, None, None, None) {
             gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=home_frame0 err={e}");
         }
         host.warm_home_fast_path();
@@ -159,10 +159,10 @@ pub(super) fn open_kodo_gles_host(
             engine.begin_cold_boot_reveal();
         }
         engine.step(1.0 / 60.0, 0.016);
-        if let Err(e) = host.render_and_swap_with_camera(engine, false, None, None, None) {
+        if let Err(e) = host.render_and_swap_with_camera(engine, None, None, None) {
             gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=home_frame1 err={e}");
         }
-    } else if let Err(e) = host.render_and_swap_with_camera(engine, false, None, None, None) {
+    } else if let Err(e) = host.render_and_swap_with_camera(engine, None, None, None) {
         gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=dark_frame0 err={e}");
     }
     gl_log!("GREENLIGHT_DISPLAY_BACKEND: kodo_gles2");

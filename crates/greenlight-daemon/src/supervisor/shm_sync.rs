@@ -2,13 +2,13 @@
 //! Layer-1 `/run/mzd/state.shm` 60 Hz seqlock polling, DRM master failover reclaim, FMVSS 111
 //! Reverse level/edge synchronization, Continuity IPC polling, and shared power-wake helpers.
 
+use super::FrameClock;
 use super::ctx::SupervisorCtx;
 use super::power::{PowerWakeInput, apply_power_wake_sleep};
 use super::settings_maint::maybe_sync_maint_cluster_plan;
-use super::{FrameClock, screen_label};
 use crate::clock_sync::PhoneTimeUpdate;
 use greenlight_carplay::ContinuityEvent;
-use greenlight_kodo::state::{KodoInput, Screen};
+use greenlight_kodo::state::KodoInput;
 use mzd_protocol::{HalCommand, MzdFlags, StateSnapshot};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
@@ -125,7 +125,6 @@ impl SupervisorCtx {
         }
         self.subsys
             .sync_reverse_state(rev_after, clock.now_ms, &mut self.engine, clock.elapsed_s);
-        self.motion.rev_hw = rev_after;
         if let Some(ref mut rt) = self.map_rt {
             rt.set_reverse_engaged(rev_after);
         }
@@ -144,26 +143,9 @@ impl SupervisorCtx {
 
     fn sync_reverse_from_snapshot(&mut self, snap: &StateSnapshot, clock: FrameClock) {
         let eff_rev = snap.is_reverse() || self.motion.rev_override;
-        let rev_edge = eff_rev != self.motion.rev_hw;
-        let rev_desync = if eff_rev {
-            !self.subsys.is_reverse_active()
-                || !self.engine.hw_reverse_engaged()
-                || self.engine.frame().screen != Screen::Reverse
-        } else {
-            self.subsys.is_reverse_active() || self.engine.hw_reverse_engaged()
-        };
-        if !(rev_edge || rev_desync) {
+        if eff_rev == self.is_reverse_engaged() {
             return;
         }
-        if rev_desync && !rev_edge {
-            gl_warn!(
-                "REVERSE_STATE_RESYNC: hw={eff_rev} subsys={} eng_hw={} screen={}",
-                self.subsys.is_reverse_active(),
-                self.engine.hw_reverse_engaged(),
-                screen_label(self.engine.frame().screen),
-            );
-        }
-        self.motion.rev_hw = eff_rev;
         if let Some(ref mut rt) = self.map_rt {
             rt.set_reverse_engaged(eff_rev);
         }
@@ -256,7 +238,7 @@ impl SupervisorCtx {
         apply_power_wake_sleep(
             PowerWakeInput {
                 awake,
-                rev_hw: self.motion.rev_hw,
+                rev_hw: self.is_reverse_engaged(),
                 dmabuf_live,
                 clock,
                 snap,

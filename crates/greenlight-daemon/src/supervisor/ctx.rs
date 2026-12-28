@@ -33,7 +33,6 @@ pub(super) struct BootRuntimeState {
 }
 
 pub(super) struct VehicleMotionCache {
-    pub(super) rev_hw: bool,
     pub(super) rev_override: bool,
     pub(super) last_steer_x10: i16,
     pub(super) last_speed_kph_x10: u16,
@@ -100,9 +99,15 @@ pub(super) struct SupervisorCtx {
 }
 
 impl SupervisorCtx {
+    /// Single authoritative hardware Reverse state inside `greenlight` (`KodoEngine`).
+    #[inline]
+    pub(super) fn is_reverse_engaged(&self) -> bool {
+        self.engine.hw_reverse_engaged()
+    }
+
     pub(super) fn motion_gate(&self) -> VehicleMotionGate {
         VehicleMotionGate {
-            rev_hw: self.motion.rev_hw,
+            rev_hw: self.is_reverse_engaged(),
             ignition: self.motion.last_ignition,
             speed_kph_x10: self.motion.last_speed_kph_x10,
             gear: self.motion.last_vehicle_gear,
@@ -112,7 +117,6 @@ impl SupervisorCtx {
     pub(super) fn teardown_local_carplay_video(&mut self, elapsed_s: f64) {
         self.video.teardown_carplay_video(
             &mut self.engine,
-            self.motion.rev_hw,
             self.hal.run_dir(),
             &self.waterfall,
             &self.ui_rec,
@@ -123,7 +127,6 @@ impl SupervisorCtx {
     pub(super) fn shutdown_cleanup(&mut self) {
         let ext = VideoExternalRefs {
             engine: &self.engine,
-            rev_hw: self.motion.rev_hw,
             run_dir: self.hal.run_dir(),
             waterfall: &self.waterfall,
             ui_rec: &self.ui_rec,

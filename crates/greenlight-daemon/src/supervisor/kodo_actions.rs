@@ -65,12 +65,8 @@ impl SupervisorCtx {
         self.flush_post_step_outboxes(clock);
 
         let carplay_live_post = self.subsys.modes.carplay_connected();
-        let in_live_carplay = compute_in_live_carplay_state(
-            &self.engine,
-            self.motion.rev_hw,
-            carplay_live_post,
-            screen_off,
-        );
+        let in_live_carplay =
+            compute_in_live_carplay_state(&self.engine, carplay_live_post, screen_off);
         self.sync_hid_live_now(in_live_carplay);
         in_live_carplay
     }
@@ -257,7 +253,7 @@ impl SupervisorCtx {
                         KodoInput::VehicleCapabilitiesUpdated(self.vehicle_state),
                         clock.elapsed_s,
                     );
-                    if !self.motion.rev_hw {
+                    if !self.is_reverse_engaged() {
                         self.engine
                             .set_status_notice_for("Mazda HAL unavailable", 3.0);
                     }
@@ -296,7 +292,7 @@ impl SupervisorCtx {
                             self.engine.vehicle_telemetry().maint_schedules,
                         );
                     }
-                    if !self.motion.rev_hw {
+                    if !self.is_reverse_engaged() {
                         self.engine
                             .set_status_notice_for("Mazda HAL unavailable", 3.0);
                     }
@@ -323,7 +319,7 @@ impl SupervisorCtx {
                     id,
                     self.engine.system_lifecycle().live_usb_try
                 );
-                if id.is_none() && !self.motion.rev_hw {
+                if id.is_none() && !self.is_reverse_engaged() {
                     self.engine
                         .set_status_notice_for("Mazda HAL unavailable", 3.0);
                 }
@@ -336,7 +332,7 @@ impl SupervisorCtx {
                 }
                 let id = self.hal.send_boot_menu();
                 gl_log!("MZD_ENTER_BOOT_MENU_REQ: id={:?}", id);
-                if id.is_none() && !self.motion.rev_hw {
+                if id.is_none() && !self.is_reverse_engaged() {
                     self.engine
                         .set_status_notice_for("Mazda HAL unavailable", 3.0);
                 }
@@ -348,13 +344,13 @@ impl SupervisorCtx {
                     gl_warn!("MZD_USB_UPDATE_STORAGE_FLUSH_ERR: {e}");
                 }
                 let id = self.hal.send_usb_update(mode);
-                if id.is_none() && !self.motion.rev_hw {
+                if id.is_none() && !self.is_reverse_engaged() {
                     self.engine
                         .set_status_notice_for("Mazda HAL unavailable", 3.0);
                 }
             }
             SystemAction::DeepSleep => {
-                if !self.engine.frame().awake && !self.motion.rev_hw {
+                if !self.engine.frame().awake && !self.is_reverse_engaged() {
                     let _ = self.hal.send_hal(HalCommand::SetScreenOff { off: true });
                 }
             }
@@ -375,9 +371,10 @@ impl SupervisorCtx {
         }
         self.subsys.sync_nav_hud_hold(nav_hud_hold, clock.now_ms);
 
+        let rev_hw = self.is_reverse_engaged();
         if let Some(cmd) = self
             .backlight_scale
-            .sync_for_frame(self.engine.frame(), self.motion.rev_hw)
+            .sync_for_frame(self.engine.frame(), rev_hw)
         {
             let _ = self.hal.send_hal(cmd);
         }

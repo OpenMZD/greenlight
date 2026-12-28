@@ -171,7 +171,6 @@ impl VideoPresentationPipeline {
         match host.poll_pending_flip(
             inflight.pending,
             ext.engine,
-            ext.rev_hw,
             self.video_ipc.as_ref(),
             self.camera_ipc.as_ref(),
         ) {
@@ -194,7 +193,6 @@ impl VideoPresentationPipeline {
                         inflight.pending,
                         Duration::from_millis(5),
                         ext.engine,
-                        ext.rev_hw,
                         self.video_ipc.as_ref(),
                         self.camera_ipc.as_ref(),
                     ) {
@@ -249,7 +247,6 @@ impl VideoPresentationPipeline {
             inflight.pending,
             DEMAND_FLIP_WATCHDOG_TIMEOUT,
             ext.engine,
-            ext.rev_hw,
             self.video_ipc.as_ref(),
             self.camera_ipc.as_ref(),
         ) {

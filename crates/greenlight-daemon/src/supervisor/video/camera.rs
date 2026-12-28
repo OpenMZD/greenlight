@@ -177,7 +177,8 @@ impl VideoPresentationPipeline {
         snap: &StateSnapshot,
         refs: &mut VideoDrainRefs<'_>,
     ) -> TickCameraVideo {
-        let cam_visible_pre = refs.rev_hw || refs.engine.frame().screen == Screen::Reverse;
+        let rev_hw = refs.engine.hw_reverse_engaged();
+        let cam_visible_pre = rev_hw || refs.engine.frame().screen == Screen::Reverse;
         if cam_visible_pre && self.demand_flip.is_in_flight() {
             self.settle_in_flight_blocking(refs.as_external());
             self.demand_flip.on_leave_demand_mode();
@@ -234,7 +235,7 @@ impl VideoPresentationPipeline {
                 cam_signal.0,
                 cam_signal.1,
                 cam_dmabuf_live,
-                refs.rev_hw
+                rev_hw
             );
             refs.engine.handle_input(
                 KodoInput::ReverseCameraSignal {
@@ -257,11 +258,11 @@ impl VideoPresentationPipeline {
         &mut self,
         clock: FrameClock,
         cam: TickCameraVideo,
-        rev_hw: bool,
         in_live_carplay: bool,
         engine: &mut KodoEngine,
         ui_rec: &FlightEmitter,
     ) {
+        let rev_hw = engine.hw_reverse_engaged();
         let screen_now = engine.frame().screen;
         let cam_visible = rev_hw || screen_now == Screen::Reverse;
         let exit_blur_captured = self

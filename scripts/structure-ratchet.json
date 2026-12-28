@@ -13,11 +13,9 @@
     "crates/greenlight-carplay/src/modes.rs": 1399,
     "crates/greenlight-daemon/src/clock_sync.rs": 917,
     "crates/greenlight-daemon/src/guest_storage.rs": 965,
-    "crates/greenlight-daemon/src/kodo_host.rs": 1526,
     "crates/greenlight-daemon/src/maps.rs": 696,
     "crates/greenlight-daemon/src/media.rs": 673,
     "crates/greenlight-daemon/src/realtime_input.rs": 665,
-    "crates/greenlight-daemon/src/subsystems/mod.rs": 3140,
     "crates/greenlight-kodo/examples/kodo_preview.rs": 3587,
     "crates/greenlight-kodo/src/layout.rs": 811,
     "crates/greenlight-kodo/src/msdf/mod.rs": 622,
@@ -58,22 +56,20 @@
   },
   "legacy_inline_test_caps": {
     "crates/greenlight-daemon/src/guest_storage.rs": 299,
-    "crates/greenlight-daemon/src/kodo_host.rs": 433,
     "crates/greenlight-daemon/src/media.rs": 278,
     "crates/greenlight-daemon/src/multitouch.rs": 255,
     "crates/greenlight-daemon/src/realtime_input.rs": 508,
-    "crates/greenlight-daemon/src/subsystems/mod.rs": 3976,
     "crates/greenlight-kodo/src/layout.rs": 300,
     "crates/greenlight-kodo/src/msdf/mod.rs": 449,
     "crates/greenlight-recorder/src/bin/greenlight-recorder.rs": 208,
     "crates/greenlight-recorder/src/lib.rs": 407
   },
   "max_clippy_allows": {
-    "clippy::too_many_arguments": 45,
-    "clippy::too_many_lines": 93,
-    "clippy::struct_excessive_bools": 6,
+    "clippy::too_many_arguments": 43,
+    "clippy::too_many_lines": 83,
+    "clippy::struct_excessive_bools": 5,
     "clippy::fn_params_excessive_bools": 0,
-    "clippy::cognitive_complexity": 70,
+    "clippy::cognitive_complexity": 65,
     "clippy::match_same_arms": 15,
     "clippy::redundant_else": 1
   }

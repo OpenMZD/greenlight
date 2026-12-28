@@ -41,7 +41,6 @@ impl VideoPresentationPipeline {
     pub(in crate::supervisor) fn teardown_carplay_video(
         &mut self,
         engine: &mut KodoEngine,
-        rev_hw: bool,
         run_dir: &std::path::Path,
         waterfall: &crate::supervisor::boot_waterfall::BootWaterfall,
         ui_rec: &greenlight_recorder::FlightEmitter,
@@ -49,7 +48,6 @@ impl VideoPresentationPipeline {
     ) {
         self.settle_for_video_reset(VideoExternalRefs {
             engine,
-            rev_hw,
             run_dir,
             waterfall,
             ui_rec,
@@ -74,8 +72,7 @@ impl VideoPresentationPipeline {
     ) -> (TickCarPlayVideo, TickCameraVideo, CarPlaySessionEdge) {
         let dmabuf_dropped = self.drain_video_dmabuf_events(refs.last_night, refs.as_external());
         self.drain_camera_dmabuf_events();
-        let (bound_dmabuf_idx, bound_present_rx_us) =
-            self.maybe_bind_carplay_dmabuf(refs.engine, refs.rev_hw);
+        let (bound_dmabuf_idx, bound_present_rx_us) = self.maybe_bind_carplay_dmabuf(refs.engine);
         let dmabuf_live = self.dmabuf_stream_live();
         let edge = self.sync_carplay_video_and_session(clock, dmabuf_live, refs);
         let cam_vid = self.bind_camera_dmabuf_and_signal(clock, snap, refs);
@@ -147,22 +144,14 @@ impl VideoPresentationPipeline {
         dropped_count
     }
 
-    fn maybe_bind_carplay_dmabuf(
-        &mut self,
-        engine: &KodoEngine,
-        rev_hw: bool,
-    ) -> (Option<u32>, Option<u64>) {
+    fn maybe_bind_carplay_dmabuf(&mut self, engine: &KodoEngine) -> (Option<u32>, Option<u64>) {
         if self.demand_flip.is_in_flight() || self.host.as_ref().is_none_or(|h| h.is_flip_pending())
         {
             return (None, None);
         }
         let in_transition = self.current_in_transition(engine);
-        let demand_pre = self.is_demand_eligible(
-            engine,
-            rev_hw,
-            self.cp_video.last_carplay_live,
-            in_transition,
-        );
+        let demand_pre =
+            self.is_demand_eligible(engine, self.cp_video.last_carplay_live, in_transition);
         let direct_ready = self
             .host
             .as_ref()

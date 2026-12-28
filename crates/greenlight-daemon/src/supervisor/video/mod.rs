@@ -41,7 +41,6 @@ const POST_YIELD_REOPEN_RETRY_DELAY: Duration = Duration::from_millis(50);
 #[derive(Clone, Copy)]
 pub(super) struct VideoExternalRefs<'a> {
     pub(super) engine: &'a KodoEngine,
-    pub(super) rev_hw: bool,
     pub(super) run_dir: &'a Path,
     pub(super) waterfall: &'a BootWaterfall,
     pub(super) ui_rec: &'a FlightEmitter,
@@ -67,7 +66,6 @@ pub(super) struct ColdBootVideoConfig {
 pub(super) struct VideoDrainRefs<'a> {
     pub(super) last_night: bool,
     pub(super) power_awake: bool,
-    pub(super) rev_hw: bool,
     pub(super) bt_devices: &'a [mzd_protocol::BluetoothDevice],
     pub(super) active_connect_mac: Option<&'a str>,
     pub(super) engine: &'a mut KodoEngine,
@@ -82,7 +80,6 @@ impl VideoDrainRefs<'_> {
     pub(super) fn as_external(&self) -> VideoExternalRefs<'_> {
         VideoExternalRefs {
             engine: self.engine,
-            rev_hw: self.rev_hw,
             run_dir: self.run_dir,
             waterfall: self.waterfall,
             ui_rec: self.ui_rec,
@@ -269,7 +266,6 @@ impl VideoPresentationPipeline {
     fn is_demand_eligible(
         &self,
         engine: &KodoEngine,
-        rev_hw: bool,
         in_live_carplay: bool,
         in_transition: bool,
     ) -> bool {
@@ -287,7 +283,7 @@ impl VideoPresentationPipeline {
                 guest_warmed_emitted: self.telemetry.guest_warmed_emitted,
             },
             DemandSceneState {
-                rev_hw,
+                rev_hw: engine.hw_reverse_engaged(),
                 in_live_carplay,
                 in_transition,
             },

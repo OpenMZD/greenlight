@@ -66,6 +66,7 @@ impl SupervisorCtx {
                 clock.elapsed_s,
             );
         }
+        let rev_hw = self.is_reverse_engaged();
         let caps = self.video.guest_ready_caps();
         {
             let (mzd, ack_tracker) = self.hal.parts_mut();
@@ -74,7 +75,7 @@ impl SupervisorCtx {
                 ack_tracker,
                 &mut self.backlight_scale,
                 self.engine.frame(),
-                self.motion.rev_hw,
+                rev_hw,
                 caps,
             );
         }
@@ -95,7 +96,6 @@ impl SupervisorCtx {
         );
         let ext = super::video::VideoExternalRefs {
             engine: &self.engine,
-            rev_hw: self.motion.rev_hw,
             run_dir: self.hal.run_dir(),
             waterfall: &self.waterfall,
             ui_rec: &self.ui_rec,
@@ -186,7 +186,7 @@ impl SupervisorCtx {
                     clock.elapsed_s,
                 );
             }
-            if status != AckStatus::Ok && !self.motion.rev_hw {
+            if status != AckStatus::Ok && !self.is_reverse_engaged() {
                 self.engine.set_status_notice_for(
                     vehicle_setting_ack_error_notice(status, &ack.detail),
                     3.0,
@@ -200,11 +200,12 @@ impl SupervisorCtx {
                 ack.status,
                 ack.detail
             );
+            let rev_hw = self.is_reverse_engaged();
             if is_user
                 && apply_user_maint_action_ack(
                     act,
                     ack,
-                    self.motion.rev_hw,
+                    rev_hw,
                     clock.elapsed_s,
                     &mut self.engine,
                     &mut self.storage,
@@ -213,7 +214,8 @@ impl SupervisorCtx {
                 self.sync_maint_cluster();
             }
         }
+        let rev_hw = self.is_reverse_engaged();
         self.hal
-            .handle_lifecycle_ack(id, ack, self.motion.rev_hw, &mut self.engine);
+            .handle_lifecycle_ack(id, ack, rev_hw, &mut self.engine);
     }
 }

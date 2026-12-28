@@ -33,12 +33,8 @@ impl SupervisorCtx {
     }
 
     fn refresh_live_carplay_hid(&self, screen_off: bool, in_live_carplay: &mut bool) {
-        *in_live_carplay = compute_in_live_carplay_state(
-            &self.engine,
-            self.motion.rev_hw,
-            self.video.is_carplay_live(),
-            screen_off,
-        );
+        *in_live_carplay =
+            compute_in_live_carplay_state(&self.engine, self.video.is_carplay_live(), screen_off);
         self.sync_hid_live_now(*in_live_carplay);
     }
 
@@ -49,10 +45,9 @@ impl SupervisorCtx {
         screen_off: bool,
         in_live_carplay: &mut bool,
     ) {
-        let rev_hw = self.motion.rev_hw;
         let carplay_live = self.video.is_carplay_live();
         let compute_live =
-            |eng: &KodoEngine| compute_in_live_carplay_state(eng, rev_hw, carplay_live, screen_off);
+            |eng: &KodoEngine| compute_in_live_carplay_state(eng, carplay_live, screen_off);
 
         match uev {
             UiEvent::Knob(d) => self.input.forward_rotary(

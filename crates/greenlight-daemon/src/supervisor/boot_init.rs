@@ -167,7 +167,6 @@ impl SupervisorCtx {
                 exit_on_shutdown,
             },
             motion: VehicleMotionCache {
-                rev_hw: init_rev,
                 rev_override: false,
                 last_steer_x10: init_snap.steering_deg_x10,
                 last_speed_kph_x10: init_snap.speed_kph_x10,
@@ -196,7 +195,7 @@ impl SupervisorCtx {
         if self.boot.deferred_boot_started
             || !should_start_deferred_boot_subsystems_for_frame(
                 self.engine.frame(),
-                self.motion.rev_hw,
+                self.is_reverse_engaged(),
                 self.boot.reveal_started_at.elapsed(),
             )
         {
@@ -238,7 +237,7 @@ impl SupervisorCtx {
         self.continuity_bridge = Some(cb);
 
         let mut rt = MapRuntime::spawn_native();
-        rt.set_reverse_engaged(self.motion.rev_hw);
+        rt.set_reverse_engaged(self.is_reverse_engaged());
         self.map_rt = Some(rt);
         self.usb_audio.player = Some(UsbAudioPlayer::new());
         input::spawn_control_udp_thread(self.input.clone_udp_queue());
@@ -259,7 +258,7 @@ impl SupervisorCtx {
         gl_log!(
             "GREENLIGHT_POST_REVEAL_SUBSYSTEMS_READY: wake={:.3} rev_hw={} elapsed_ms={}",
             self.engine.frame().wake,
-            self.motion.rev_hw,
+            self.is_reverse_engaged(),
             self.boot.reveal_started_at.elapsed().as_millis()
         );
     }
