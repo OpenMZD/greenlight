@@ -130,12 +130,13 @@ jobs:
       - name: Run Real 3-Process Loopback & hid.sock Boundary Suites (Fail-Closed)
         env:
           MZD_REQUIRE_REAL_3PROC_TEST: "1"
+          LP_NUM_THREADS: "2"
           MZD_VM_BIN: ${{ steps.mzd_vm.outputs.mzd_vm_bin }}
           CPRXD_SIM_BIN: ${{ steps.cprxd_sim.outputs.cprxd_sim_bin }}
         run: |
           set -euo pipefail
           cargo test --locked -p greenlight-daemon --test hid_sock_boundary
-          cargo test --locked -p greenlight-daemon --test mzd_v1_loopback
+          cargo test --locked -p greenlight-daemon --test mzd_v1_loopback -- --test-threads=1
 
   rust-armv7-cross:
     name: ARMv7 Release Build, Clippy & ABI Gate (Pinned Bookworm, glibc <= 2.34)

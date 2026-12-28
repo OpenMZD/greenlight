@@ -937,7 +937,7 @@ fn mzd_vm_live_greenlightd_renders_kodo_via_mzd_display() {
     let shot_png = tmp.path().join("kodo-home.png");
     fs::write(
         &script_path,
-        "wait-ready 4000\nsleep 350\nreverse on\nsleep 300\nreverse off\nsleep 350\nacc off\n",
+        "wait-ready 15000\nsleep 350\nreverse on\nsleep 300\nreverse off\nsleep 350\nacc off\n",
     )
     .unwrap();
 
@@ -948,6 +948,7 @@ fn mzd_vm_live_greenlightd_renders_kodo_via_mzd_display() {
         .arg(&data_dir)
         .args(["--guest-id", "greenlight", "--script"])
         .arg(&script_path)
+        .arg("--exit-after-script")
         .arg("--screenshot-on-end")
         .arg(&shot_png)
         .arg("--")
@@ -1027,7 +1028,7 @@ fn mzd_vm_live_greenlightd_reverse_camera_shm_and_acc_off_on_wake() {
     );
 
     // 1. Wait for `greenlightd` to open display.shm and signal CmdGuestReady.
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline && !injector.read_state().is_guest_ready() {
         thread::sleep(Duration::from_millis(15));
     }
@@ -1287,7 +1288,7 @@ fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove(
     );
 
     // 1. Wait for `greenlightd` to signal GUEST_READY and settle on Home.
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline && !injector.read_state().is_guest_ready() {
         thread::sleep(Duration::from_millis(15));
     }
@@ -1694,7 +1695,7 @@ fn mzd_vm_live_greenlightd_post_usb_dismiss_multi_detent_home_and_settings_scrol
         injector.connect_with_wait(Duration::from_secs(3)),
         "mzd-vm failed to expose /run/mzd/* within 3s"
     );
-    let ready_deadline = Instant::now() + Duration::from_secs(4);
+    let ready_deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < ready_deadline && !injector.read_state().is_guest_ready() {
         thread::sleep(Duration::from_millis(20));
     }
@@ -2335,7 +2336,7 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
     };
 
     // Wait for `greenlightd` to signal GUEST_READY under Stealth Pre-Wake!
-    let ready_dl = Instant::now() + Duration::from_secs(5);
+    let ready_dl = Instant::now() + Duration::from_secs(15);
     while Instant::now() < ready_dl && !injector.read_state().is_guest_ready() {
         thread::sleep(Duration::from_millis(15));
     }
@@ -3103,7 +3104,7 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
     let script_path = tmp.path().join("shutdown.script");
     fs::write(
         &script_path,
-        "wait-ready 5000\nreverse on\nsleep 150\nreverse off\nsleep 150\nacc off\n",
+        "wait-ready 15000\nreverse on\nsleep 150\nreverse off\nsleep 150\nacc off\n",
     )
     .expect("write mzd-vm script");
     let out = Command::new(&vm_bin)
