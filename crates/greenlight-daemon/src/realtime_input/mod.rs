@@ -42,6 +42,16 @@ use worker::{create_nonblocking_cloexec_pipe, drain_pipe, run_rt_input_loop, sig
 
 const MAX_UI_QUEUE_LEN: usize = 256;
 
+#[cfg(target_os = "linux")]
+fn elevate_rt_input_thread_nice() {
+    // SAFETY: `setpriority(PRIO_PROCESS, 0, -10)` only adjusts the calling Linux thread's
+    // scheduling priority (best-effort; silently ignored when lacking `CAP_SYS_NICE`).
+    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -10) };
+    if rc == 0 {
+        gl_log!("GL_RT_INPUT_THREAD_NICE: nice=-10");
+    }
+}
+
 struct CarPlayRtState {
     router: MultiTouchRouter,
     clock: TouchTimestampClock,
@@ -247,6 +257,8 @@ impl RealtimeInputBridge {
         match thread::Builder::new()
             .name("gl-input-rt".into())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                elevate_rt_input_thread_nice();
                 let init_client = worker_client
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

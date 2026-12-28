@@ -12,9 +12,19 @@ use super::{
 };
 
 impl KodoEngine {
-    /// Single hierarchical Back router shared by BOTH `HardKey::Back` AND every top-left `<`
-    /// touch chevron (`HIT_TOP_BACK*`), making physical Back and touch Back impossible to diverge.
+    /// Hierarchical Back router for physical `HardKey::Back` (lifts focus `Pane -> Rail` in
+    /// Settings and `Actions -> Tabs` in Vehicle before leaving to Home).
     pub(crate) fn navigate_back(&mut self) {
+        self.navigate_back_inner(true);
+    }
+
+    /// Top-left `<` touch chevron router (1-tap exit to Home on root Settings/Vehicle while
+    /// preserving identical inner-route/modal/adjust unwinding everywhere else).
+    pub(crate) fn touch_top_back(&mut self) {
+        self.navigate_back_inner(false);
+    }
+
+    fn navigate_back_inner(&mut self, lift_tab_focus: bool) {
         if !self.sleep.is_awake() {
             return;
         }
@@ -78,6 +88,10 @@ impl KodoEngine {
                     self.set_zone = SettingsZone::Pane;
                     return;
                 }
+                if lift_tab_focus && self.set_zone == SettingsZone::Pane {
+                    self.set_zone = SettingsZone::Rail;
+                    return;
+                }
                 let _ = self.nav_stack.pop();
                 self.go_screen(Screen::Home);
             }
@@ -110,6 +124,10 @@ impl KodoEngine {
                 }
             }
             NavRoute::Vehicle(_) => {
+                if lift_tab_focus && self.vehicle_app.zone == VehicleZone::Actions {
+                    self.vehicle_app.zone = VehicleZone::Tabs;
+                    return;
+                }
                 self.home_idx = HOME_STOP_VEHICLE;
                 let _ = self.nav_stack.pop();
                 self.go_screen(Screen::Home);

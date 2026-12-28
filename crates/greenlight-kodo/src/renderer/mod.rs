@@ -63,15 +63,16 @@ use crate::state::{KodoFrameState, LifecycleOpState, Screen};
 /// directly with 0 GLSL shader compiles, 0 FBOs, and 0 draw calls.
 #[inline]
 pub(super) fn is_pure_black_frame(f: &KodoFrameState) -> bool {
+    let fully_dark =
+        (f.wake <= 0.001 && (f.carplay.w <= 0.001 || !f.awake)) || f.screen_curtain >= 0.999;
     f.screen != Screen::Reverse
         && !f.boot_veil_visible()
         && f.reverse.w <= 0.001
         && f.reverse.exit_phase == crate::state::ReverseExitPhase::Idle
-        && f.wake <= 0.001
-        && (f.carplay.w <= 0.001 || !f.awake)
+        && fully_dark
         && f.volume.phase == crate::state::VolHudPhase::Hidden
         && f.volume.alpha <= 0.015
-        && (f.confirm.w <= 0.01 || (f.confirm.active.is_none() && f.confirm.visual.is_none()))
+        && (f.confirm.w <= 0.005 || (f.confirm.active.is_none() && f.confirm.visual.is_none()))
         && matches!(f.lifecycle_op_visible, LifecycleOpState::Idle)
 }
 

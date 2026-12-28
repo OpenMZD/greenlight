@@ -3,7 +3,7 @@
 mod modals;
 mod warnings_nav;
 
-use mzd_protocol::{IgnitionState, MaintenanceAction, VehicleGear};
+use mzd_protocol::{IgnitionState, MaintenanceAction, VehicleGear, VehicleSettingKey};
 
 use super::{
     ConfirmKind, InterlockBlockReason, KodoAction, KodoEngine, LifecycleOpKind, LifecycleOpState,
@@ -200,6 +200,14 @@ impl KodoEngine {
                     Some("Ignition Required")
                 } else if key.requires_parked() && self.is_vehicle_unparked_for_interlock() {
                     Some("Park Required")
+                } else if key == VehicleSettingKey::HudBrightness
+                    && self.vehicle_state.hud_auto_brightness_state() == Some(true)
+                {
+                    Some("Auto")
+                } else if key == VehicleSettingKey::HudCalibration
+                    && self.vehicle_state.hud_auto_brightness_state() == Some(false)
+                {
+                    Some("Manual")
                 } else {
                     None
                 }
@@ -209,6 +217,8 @@ impl KodoEngine {
                     Some("Park Required")
                 } else if self.vehicle_app.tel.ignition != IgnitionState::Run {
                     Some("Ignition Required")
+                } else if self.vehicle_state.hud_auto_brightness_state() == Some(true) {
+                    Some("Auto")
                 } else {
                     None
                 }

@@ -16,6 +16,7 @@ pub mod modal_stack;
 pub mod nav;
 mod navigation;
 pub mod pose;
+pub mod screen_curtain;
 mod settings;
 pub mod springs;
 mod step;
@@ -48,11 +49,12 @@ pub use data::{
     SettingCategorySpec, SettingRowId, SliderFormat, StackStr, TONE_OBSIDIAN, TONE_TAKUMI, TONES,
     TonePalette, USB_AUDIO_PALETTE, USB_TRACKS, UsbTrackSpec, VEHICLE_BCM_COUNT,
     VEHICLE_BCM_UI_ORDER, VehicleSettingsGroup, audio_eq_bounds, audio_eq_param_slot,
-    audio_eq_ui_label, compute_map_scale_bar, default_settings_cats, format_map_distance_imperial,
-    format_mm_ss, format_slider_row, format_slider_val, format_slider_value, format_ssp_passkey,
-    freq_to_x, get_vol_stream_colors, preset_center_x, settings_cat_index_at_x, settings_cat_span,
-    settings_cat_x, settings_cat_y, station_for_freq, tone_palette, vehicle_setting_cycle_to_value,
-    vehicle_setting_default_i32, vehicle_setting_key_slot, vehicle_setting_ui_label,
+    audio_eq_ui_label, build_os_version, compute_map_scale_bar, default_settings_cats,
+    format_map_distance_imperial, format_mm_ss, format_os_version_label, format_slider_row,
+    format_slider_val, format_slider_value, format_ssp_passkey, freq_to_x, get_vol_stream_colors,
+    preset_center_x, settings_cat_index_at_x, settings_cat_span, settings_cat_x, settings_cat_y,
+    station_for_freq, tone_palette, vehicle_setting_cycle_to_value, vehicle_setting_default_i32,
+    vehicle_setting_key_slot, vehicle_setting_ui_label,
 };
 pub use glyph::{GlyphShape, morph_glyph_into, sample_all_glyphs, sample_glyph};
 pub use greenlight_maps::{
@@ -73,6 +75,7 @@ pub use pose::{
     compute_3d_poses_with_recede, compute_3d_poses_with_transitions, hinge_pose_x,
     pose_to_mvp_800x480, proj_plane_3d, project_plane_point_800x480,
 };
+pub use screen_curtain::ScreenCurtainState;
 pub use settings::{settings_row_screen_y, settings_row_screen_y_with_layout};
 pub use springs::{
     KodoSprings, Spring, WAKE_REVEAL_D, WAKE_REVEAL_K, WAKE_SLEEP_D, WAKE_SLEEP_K, rubber_band,
@@ -108,6 +111,7 @@ pub struct KodoEngine {
     /// True when `>= 2` OEM `Vehicle` groups are non-empty (`Vehicle` root shows group rows).
     pub(crate) vehicle_group_mode: bool,
     pub(crate) sleep: SleepLifecycle,
+    pub(crate) screen_curtain: ScreenCurtainState,
     pub(crate) screen: Screen,
     pub(crate) prev_screen: Screen,
     pub(crate) nav_stack: NavStack,
@@ -185,6 +189,7 @@ impl KodoEngine {
             live_mode: false,
             vehicle_group_mode: false,
             sleep: SleepLifecycle::default(),
+            screen_curtain: ScreenCurtainState::default(),
             screen: Screen::Home,
             prev_screen: Screen::Home,
             nav_stack: NavStack::new(),
@@ -207,7 +212,7 @@ impl KodoEngine {
             set_scroll_inertia_vy: 0.0,
             carplay_status_text: StackStr::from_str_trunc("Connected · 60 FPS"),
             system_storage_text: StackStr::from_str_trunc("Temporary · RAM Only"),
-            system_os_text: StackStr::from_str_trunc("v1.0.0 · i.MX6Q"),
+            system_os_text: format_os_version_label(build_os_version()),
             system_vip_text: StackStr::from_str_trunc("Offline"),
             vehicle_state: KodoVehicleState::default(),
             vehicle_rows_scratch: Vec::with_capacity(32),
@@ -230,6 +235,12 @@ impl KodoEngine {
             drag: None,
         };
 
+        let os_text = engine.system_os_text;
+        if let Some(r) = engine.find_setting_row_mut(SettingRowId::SystemOsVersion) {
+            r.kind = SettingKind::Info {
+                val: RowText::Dynamic(os_text),
+            };
+        }
         engine.rebuild_carplay_settings_rows();
         let poses = compute_3d_poses(&engine.springs);
         engine.sync_frame_from_state(poses, 0.0);
@@ -264,6 +275,12 @@ impl KodoEngine {
         engine.frame.clock.outside_temp_f = None;
         engine.frame.clock.valid = false;
         engine.frame.clock.date_label.clear();
+        let os_text = engine.system_os_text;
+        if let Some(r) = engine.find_setting_row_mut(SettingRowId::SystemOsVersion) {
+            r.kind = SettingKind::Info {
+                val: RowText::Dynamic(os_text),
+            };
+        }
         engine.rebuild_carplay_settings_rows();
         let poses = compute_3d_poses(&engine.springs);
         engine.sync_frame_from_state(poses, 0.0);

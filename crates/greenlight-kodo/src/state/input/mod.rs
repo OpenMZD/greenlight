@@ -37,6 +37,7 @@ impl KodoEngine {
             }),
             KodoInput::SspConfirmCleared => self.handle_ssp_confirm_cleared(),
             KodoInput::WakeSleep { awake } => self.set_awake(awake),
+            KodoInput::ScreenOffChanged { off } => self.screen_curtain.set_off(off),
             KodoInput::ActiveAudioStreamChanged(stream) => self.handle_active_audio_stream(stream),
             KodoInput::ExternalAudioRms(rms) => self.handle_external_audio_rms(rms),
             KodoInput::ClockSync {

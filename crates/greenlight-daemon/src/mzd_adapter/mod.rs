@@ -205,7 +205,11 @@ impl MzdGuestClient {
         if self.shm.is_none()
             && let Ok(r) = StateShmReader::open(&self.run_dir.join(STATE_SHM_FILE))
         {
-            self.last_snapshot = r.read();
+            if let Some(fresh) = r.try_read()
+                && fresh.is_valid_header()
+            {
+                self.last_snapshot = fresh;
+            }
             self.shm = Some(r);
         }
         if !self.input_delegated
@@ -309,10 +313,15 @@ impl MzdGuestClient {
     }
 
     /// Zero-syscall `< 50 ns` seqlock read of live vehicle hardware state.
+    /// Retains the last valid committed snapshot whenever the writer is mid-update
+    /// (`try_read() == None`) or the header is uninitialized, preventing 1-frame zeroed-flag glitches.
     #[inline]
     pub fn read_state(&mut self) -> StateSnapshot {
-        if let Some(ref shm) = self.shm {
-            self.last_snapshot = shm.read();
+        if let Some(ref shm) = self.shm
+            && let Some(fresh) = shm.try_read()
+            && fresh.is_valid_header()
+        {
+            self.last_snapshot = fresh;
         }
         self.last_snapshot
     }

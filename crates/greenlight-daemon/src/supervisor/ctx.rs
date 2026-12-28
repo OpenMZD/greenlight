@@ -34,6 +34,7 @@ pub(super) struct BootRuntimeState {
 
 pub(super) struct VehicleMotionCache {
     pub(super) rev_override: bool,
+    pub(super) last_rev_override: bool,
     pub(super) last_steer_x10: i16,
     pub(super) last_speed_kph_x10: u16,
     pub(super) last_vehicle_gear: VehicleGear,

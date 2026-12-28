@@ -3,7 +3,6 @@
 use greenlight_maps::ViewportFrame;
 
 use super::backdrop::BaseCompositeSpec;
-use super::frame::{BackdropClearMode, SceneFramePlan};
 use super::resources::ORTHO_800X480;
 use super::{BackdropDrawKind, KodoRenderer, day_mix};
 use crate::msdf::{FontWeight, TextAlign};
@@ -11,6 +10,109 @@ use crate::renderer::geometry::smoothstep;
 use crate::renderer::gl::GLuint;
 use crate::state::{FIRST_BOOT_USB_NOTICE, KodoEngine, KodoFrameState};
 use crate::{SCREEN_H, SCREEN_W};
+
+/// Mutually exclusive Pass-3 clear-vs-composite backdrop path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BackdropClearMode {
+    Composite,
+    SettledOpaqueMaps,
+    PureBlack,
+    FastHomeClear,
+}
+
+/// CarPlay / Reverse-exit / optical-curtain transition phase governing Pass 3 and early-return.
+#[derive(Clone, Copy)]
+pub(super) enum TransitionPhase {
+    Normal {
+        direct_crisp_cp: bool,
+        kawase_capture_fast_blit: bool,
+        modal_unblur_cp: bool,
+    },
+    ReverseUnblurCp,
+    ReverseDissolveNative,
+    DirectCpUnblur {
+        entering_dissolve: bool,
+    },
+    CurtainUnblurCp,
+}
+
+/// Derived Pass 1–3 backdrop & transition state computed once per scene frame.
+pub(super) struct SceneFramePlan {
+    pub(super) clear_mode: BackdropClearMode,
+    pub(super) phase: TransitionPhase,
+    pub(super) in_reverse_screen: bool,
+    pub(super) vol_visible: bool,
+    pub(super) has_sharp_cp: bool,
+    pub(super) modal_w: f32,
+    pub(super) mist_vis: f32,
+    pub(super) curtain_vis: f32,
+    pub(super) veil_home_reveal: f32,
+}
+
+impl SceneFramePlan {
+    #[inline]
+    pub(super) fn reverse_unblur_cp(&self) -> bool {
+        matches!(self.phase, TransitionPhase::ReverseUnblurCp)
+    }
+
+    #[inline]
+    pub(super) fn reverse_dissolve_native(&self) -> bool {
+        matches!(self.phase, TransitionPhase::ReverseDissolveNative)
+    }
+
+    #[inline]
+    pub(super) fn direct_cp_unblur(&self) -> bool {
+        matches!(self.phase, TransitionPhase::DirectCpUnblur { .. })
+    }
+
+    #[inline]
+    pub(super) fn curtain_unblur_cp(&self) -> bool {
+        matches!(self.phase, TransitionPhase::CurtainUnblurCp)
+    }
+
+    #[inline]
+    pub(super) fn modal_unblur_cp(&self) -> bool {
+        matches!(
+            self.phase,
+            TransitionPhase::Normal {
+                modal_unblur_cp: true,
+                ..
+            }
+        )
+    }
+
+    #[inline]
+    pub(super) fn entering_cp_dissolve(&self) -> bool {
+        matches!(
+            self.phase,
+            TransitionPhase::DirectCpUnblur {
+                entering_dissolve: true
+            }
+        )
+    }
+
+    #[inline]
+    pub(super) fn kawase_capture_fast_blit(&self) -> bool {
+        matches!(
+            self.phase,
+            TransitionPhase::Normal {
+                kawase_capture_fast_blit: true,
+                ..
+            }
+        )
+    }
+
+    #[inline]
+    pub(super) fn direct_crisp_cp(&self) -> bool {
+        matches!(
+            self.phase,
+            TransitionPhase::Normal {
+                direct_crisp_cp: true,
+                ..
+            }
+        )
+    }
+}
 
 impl KodoRenderer {
     pub(super) fn render_base_backdrop(
@@ -33,6 +135,10 @@ impl KodoRenderer {
             } else {
                 [0.0, 1.04, 1.0, 0.0]
             }
+        } else if plan.curtain_unblur_cp() {
+            [plan.modal_w, 1.06, 0.45, 0.0]
+        } else if plan.modal_unblur_cp() {
+            [plan.modal_w, 1.09, 0.72, 0.0]
         } else if plan.reverse_dissolve_native() {
             let d = (1.0 - f.reverse.exit_progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
             #[cfg(test)]
@@ -47,10 +153,18 @@ impl KodoRenderer {
         } else {
             [plan.modal_w, 0.0, 0.0, 0.0]
         };
-        let unblurring_cp = plan.reverse_unblur_cp() || plan.direct_cp_unblur();
+        let unblurring_cp = plan.reverse_unblur_cp()
+            || plan.direct_cp_unblur()
+            || plan.curtain_unblur_cp()
+            || plan.modal_unblur_cp();
 
-        let unblur_fade_from_dark = if plan.direct_cp_unblur() && f.carplay.enter_from.is_some() {
-            (1.0 - f.carplay.enter_start_bg_vis).clamp(0.0, 1.0)
+        let unblur_fade_from_dark = if plan.curtain_unblur_cp() {
+            1.0
+        } else if plan.direct_cp_unblur() && f.carplay.enter_from.is_some() {
+            let base = (1.0 - f.carplay.enter_start_bg_vis).clamp(0.0, 1.0);
+            if f.screen_curtain > 0.001 { 1.0 } else { base }
+        } else if plan.direct_cp_unblur() && f.screen_curtain > 0.001 {
+            1.0
         } else {
             0.0
         };
@@ -102,10 +216,10 @@ impl KodoRenderer {
         map_frame: Option<&ViewportFrame>,
         plan: &SceneFramePlan,
     ) {
-        // PASS 4: Ignition Wake / ACC-OFF Horizon Exhale Spark
+        // PASS 4: Ignition Wake / ACC-OFF Horizon Exhale Spark (suppressed during manual Screen Off)
         let exhaling = !f.awake;
         let spark_max = if exhaling { 0.985 } else { 0.96 };
-        if f.wake > 0.005 && f.wake < spark_max {
+        if f.screen_curtain <= 0.001 && f.wake > 0.005 && f.wake < spark_max {
             self.ribbons.clear();
             self.ribbons.push_wake_spark(f.wake, exhaling);
             self.flush_ribbons(&ORTHO_800X480, false);
@@ -130,15 +244,16 @@ impl KodoRenderer {
             plan.mist_vis * cp_att * confirm_att * plan.veil_home_reveal
         };
         let ui_gate = confirm_att * native_reveal * cp_att * plan.veil_home_reveal;
-        let ui_vis = f.wake_text * ui_gate;
+        let eff_wake_text = f.wake_text * plan.curtain_vis;
+        let ui_vis = eff_wake_text * ui_gate;
         let top_bar_vis = if entering_cp_dissolve {
-            f.wake_text
+            eff_wake_text
                 * confirm_att
                 * native_reveal
                 * f.carplay.enter_plane_alpha.clamp(0.0, 1.0)
                 * plan.veil_home_reveal
         } else {
-            f.wake_text
+            eff_wake_text
                 * confirm_att
                 * native_reveal
                 * (1.0 - f.carplay.unblur.clamp(0.0, 1.0))
@@ -188,11 +303,11 @@ impl KodoRenderer {
 
         // PASS 8–9: Top Bar, status notice, dissolving boot veil, Volume HUD, confirm modal, scrim
         self.draw_top_bar(engine, f, top_bar_vis);
-        self.draw_bottom_status_notice(f, plan.in_reverse_screen, plan.modal_w);
+        self.draw_bottom_status_notice(f, plan.in_reverse_screen, plan.modal_w, plan.curtain_vis);
         if !plan.in_reverse_screen && f.boot_veil_visible() {
             self.draw_boot_veil_layer(engine, f, f.boot_veil.alpha, f.boot_veil.scale);
         }
-        if plan.vol_visible && (plan.in_reverse_screen || f.wake_text > 0.015) {
+        if plan.vol_visible && (plan.in_reverse_screen || eff_wake_text > 0.015) {
             let use_blur = !plan.in_reverse_screen
                 && f.reverse.w <= 0.001
                 && f.carplay.w > 0.5
@@ -202,17 +317,30 @@ impl KodoRenderer {
         }
         if !plan.in_reverse_screen
             && f.reverse.w <= 0.001
-            && f.confirm.w > 0.01
+            && f.confirm.w > 0.005
+            && plan.curtain_vis > 0.005
             && (f.confirm.active.is_some() || f.confirm.visual.is_some())
         {
-            self.draw_confirm_overlay(f, day_boost);
+            self.draw_confirm_overlay(f, day_boost, plan.curtain_vis);
         }
-        if !plan.in_reverse_screen && f.night_scrim_alpha > 0.002 && f.reverse.w <= 0.001 {
+        // Skip the blended night-scrim pass whenever Kodo's optical blur-to-black curtain owns
+        // Screen Off/On darkening (zero double-darken, zero extra fullscreen blended pass).
+        if !plan.in_reverse_screen
+            && f.screen_curtain <= 0.001
+            && f.night_scrim_alpha > 0.002
+            && f.reverse.w <= 0.001
+        {
             self.draw_night_scrim(f.night_scrim_alpha, true);
         }
     }
 
-    fn draw_bottom_status_notice(&mut self, f: &KodoFrameState, in_reverse: bool, modal_w: f32) {
+    fn draw_bottom_status_notice(
+        &mut self,
+        f: &KodoFrameState,
+        in_reverse: bool,
+        modal_w: f32,
+        curtain_vis: f32,
+    ) {
         let bottom_notice = if !f.status_notice.is_empty() {
             Some(f.status_notice.as_str())
         } else if f.confirm.first_boot_notice_visible {
@@ -220,9 +348,10 @@ impl KodoRenderer {
         } else {
             None
         };
+        let eff_wake_text = f.wake_text * curtain_vis;
         if let Some(notice) = bottom_notice
             && !in_reverse
-            && f.wake_text > 0.015
+            && eff_wake_text > 0.015
             && f.volume.alpha < 0.05
             && modal_w < 0.05
             && f.carplay.w < 0.5
@@ -231,7 +360,7 @@ impl KodoRenderer {
             self.ribbons.clear();
             self.text.clear();
             if f.screen_w[1] > 0.15 {
-                let scrim_a = (0.94 * f.wake_text * f.screen_w[1]).clamp(0.0, 0.94);
+                let scrim_a = (0.94 * eff_wake_text * f.screen_w[1]).clamp(0.0, 0.94);
                 self.ribbons.push_gradient_rect(
                     0.0,
                     412.0,
@@ -249,7 +378,7 @@ impl KodoRenderer {
                 FontWeight::Regular,
                 22.0,
                 TextAlign::Center,
-                [0.980, 0.860, 0.560, 0.94 * f.wake_text],
+                [0.980, 0.860, 0.560, 0.94 * eff_wake_text],
             );
             self.flush_text(&ORTHO_800X480, false);
         }

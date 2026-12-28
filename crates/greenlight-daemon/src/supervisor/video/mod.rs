@@ -298,7 +298,7 @@ impl VideoPresentationPipeline {
         };
         let force_bind = screen == Screen::CarPlay;
         let bound_idx = host.bind_pending_dmabuf(self.video_ipc.as_ref(), force_bind);
-        let rx_us = bound_idx.and_then(|_| self.demand_flip.take_present_rx());
+        let rx_us = bound_idx.and_then(|idx| self.demand_flip.take_present_rx_for_slot(idx));
         (bound_idx, rx_us)
     }
 

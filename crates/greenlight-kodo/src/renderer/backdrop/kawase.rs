@@ -34,12 +34,13 @@ impl KodoRenderer {
         } else {
             1.0
         };
+        let curtain_vis = (1.0 - f.screen_curtain.clamp(0.0, 1.0)).clamp(0.0, 1.0);
         let stage1_wake = if f.awake {
             let s1 = crate::state::ease_out_cubic_01(f.wake_reveal_u / 0.50) * veil_home_reveal;
             if s1 <= 0.001 { 0.0 } else { 0.18 + 0.82 * s1 }
         } else {
             f.wake
-        };
+        } * curtain_vis;
         let eff_wake = if self.mist_state.fade < 0.999 {
             stage1_wake * (0.18 + 0.82 * self.mist_state.fade.clamp(0.0, 1.0))
         } else {

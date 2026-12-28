@@ -890,3 +890,154 @@ fn wave32b_oem_grouped_vehicle_settings_system_units_bypass_and_dynamic_resilien
     assert_grouped_settings_dynamic_removals_and_back(&mut eng, all_state, sys_only);
     assert_protocol_telemetry_helper_parity(&mut eng);
 }
+
+#[test]
+fn hud_auto_brightness_mutual_exclusion_order_badges_notices_and_adjust_exit() {
+    use mzd_protocol::{IgnitionState, VehicleGear};
+
+    // 1. Canonical Active Driving Display order places Auto Brightness directly above Brightness & Calibration.
+    assert_eq!(
+        VehicleSettingsGroup::ActiveDrivingDisplay.keys(),
+        &[
+            VehicleSettingKey::HudActive,
+            VehicleSettingKey::HudHeight,
+            VehicleSettingKey::HudAutoBrightness,
+            VehicleSettingKey::HudBrightness,
+            VehicleSettingKey::HudCalibration,
+            VehicleSettingKey::HudTilt,
+        ]
+    );
+
+    let mut eng = KodoEngine::new_live();
+    let t = step_frames(&mut eng, 60, 1.0 / 60.0, 0.0);
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), t);
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        t,
+    );
+
+    let mut st = KodoVehicleState {
+        hud_verified: true,
+        ..Default::default()
+    };
+    for &k in VehicleSettingsGroup::ActiveDrivingDisplay.keys() {
+        st.bcm_verified[vehicle_setting_key_slot(k).unwrap()] = true;
+    }
+    // Auto Brightness ON: manual brightness locked ("Auto"), calibration interactive (None).
+    st.set_bcm_value(
+        VehicleSettingKey::HudAutoBrightness,
+        &VehicleSettingValue::Bool(true),
+    );
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(st), t + 0.02);
+
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(
+            VehicleSettingKey::HudBrightness
+        )),
+        Some("Auto")
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleHudBrightnessPercent),
+        Some("Auto")
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(
+            VehicleSettingKey::HudCalibration
+        )),
+        None
+    );
+
+    // Attempting to push/adjust disabled HUD Brightness shows clear notice & emits zero action.
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.04);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Vehicle),
+        t + 0.04,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.05);
+    let bright_idx = eng
+        .active_settings_rows()
+        .iter()
+        .position(|r| r.id == SettingRowId::VehicleSetting(VehicleSettingKey::HudBrightness))
+        .unwrap();
+    eng.handle_input(KodoInput::CommanderRotate(bright_idx as i8), t + 0.06);
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+    assert_eq!(
+        eng.frame().status_notice.as_str(),
+        "Turn off HUD Auto Brightness to adjust manually"
+    );
+    assert!(eng.drain_actions().next().is_none());
+
+    // Toggle Auto Brightness OFF -> Brightness unlocks, Calibration locks ("Manual").
+    let auto_idx = eng
+        .active_settings_rows()
+        .iter()
+        .position(|r| r.id == SettingRowId::VehicleSetting(VehicleSettingKey::HudAutoBrightness))
+        .unwrap();
+    eng.set_row_toggle_in(
+        super::settings::SettingsRowTarget::Category(eng.frame().set_cat_idx),
+        auto_idx,
+        false,
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(
+            VehicleSettingKey::HudBrightness
+        )),
+        None
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleHudBrightnessPercent),
+        None
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(
+            VehicleSettingKey::HudCalibration
+        )),
+        Some("Manual")
+    );
+
+    // Enter Adjust on HUD Brightness while Manual; if BCM flips Auto back ON, Adjust auto-exits!
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Adjust);
+    st.set_bcm_value(
+        VehicleSettingKey::HudAutoBrightness,
+        &VehicleSettingValue::Bool(true),
+    );
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(st), t + 0.12);
+    assert_eq!(
+        eng.frame().set_zone,
+        SettingsZone::Pane,
+        "enabling HUD Auto Brightness while adjusting manual brightness must auto-exit Adjust"
+    );
+}
+
+#[test]
+fn os_version_label_formats_release_tag_and_initializes_system_row() {
+    assert_eq!(
+        format_os_version_label("2.0.0-rc7").as_str(),
+        "v2.0.0-rc7 · i.MX6Q"
+    );
+    assert_eq!(
+        format_os_version_label("v2.0.0-rc7").as_str(),
+        "v2.0.0-rc7 · i.MX6Q"
+    );
+    let fallback = format!("v{} · i.MX6Q", env!("CARGO_PKG_VERSION"));
+    assert_eq!(format_os_version_label("").as_str(), fallback.as_str());
+
+    let mut eng = KodoEngine::new_live();
+    let expected = format_os_version_label(build_os_version());
+    assert!(matches!(
+        eng.find_setting_row(SettingRowId::SystemOsVersion).map(|r| r.kind),
+        Some(SettingKind::Info { val }) if val.as_str() == expected.as_str()
+    ));
+    eng.set_os_version("v2.0.0-rc7 · i.MX6Q");
+    assert!(matches!(
+        eng.find_setting_row(SettingRowId::SystemOsVersion).map(|r| r.kind),
+        Some(SettingKind::Info { val }) if val.as_str() == "v2.0.0-rc7 · i.MX6Q"
+    ));
+}

@@ -1330,3 +1330,170 @@ fn wave17a_mist_predraw_uses_gl_uniform_1f_for_scalar_uripple() {
         "MIST_FRAG pre-draw must upload uRipple via glUniform1f"
     );
 }
+
+#[test]
+fn usb_modal_cancel_over_live_ext_carplay_uses_unblur_ext_continuously_zero_pop() {
+    use super::assert_gc2000_frame_budget;
+    use crate::renderer::BackdropDrawKind;
+    use crate::state::{HardKey, KodoInput, Screen, UsbOsBundleUi};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = Gc2000TestHarness::new();
+
+    h.engine
+        .handle_input(KodoInput::CarPlayConnected(true), h.now);
+    h.engine
+        .handle_input(KodoInput::CarPlayVideoReady(true), h.now);
+    h.renderer.set_external_carplay_texture(Some((77, true)));
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::CarPlay), h.now);
+    h.step_render(40);
+    assert_eq!(h.engine.frame().screen, Screen::CarPlay);
+    // Simulate a fresh 60 Hz live CarPlay DMABUF frame arriving while settled on CarPlay so
+    // stale blur clears and opening the modal genuinely captures fresh Kawase bokeh once.
+    h.renderer.set_external_carplay_texture(Some((77, true)));
+    h.step_render(1);
+
+    // Open USB OS bundle modal over settled live OES CarPlay.
+    h.engine.handle_input(
+        KodoInput::UsbOsBundleChanged(Some(UsbOsBundleUi::new(
+            "Greenlight",
+            "2.0.0-rc7",
+            "sha256-usb-cancel-test",
+            true,
+        ))),
+        h.now,
+    );
+    let mut open_ext_unblur = 0u32;
+    let mut open_kawase = 0u32;
+    for _ in 0..32 {
+        h.step_render(1);
+        let st = h.renderer.last_stats();
+        assert_gc2000_frame_budget("modal_open:ExtCarPlay", st);
+        assert_eq!(st.active_ui_planes, 0);
+        if st.kawase_ran {
+            open_kawase += 1;
+        }
+        if st.backdrop_kind == BackdropDrawKind::ExtCarPlayComposite {
+            open_ext_unblur += 1;
+            assert!(!st.mist_ran);
+        }
+    }
+    assert_eq!(open_kawase, 1, "open should capture CarPlay blur once");
+    assert!(
+        open_ext_unblur >= 25,
+        "modal open/settled over OES CarPlay must continuously use UNBLUR_EXT_FRAG"
+    );
+
+    // Cancel modal: dismiss MUST stay on UNBLUR_EXT_FRAG with 0 Kawase passes down to w <= 0.005.
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::Back), h.now);
+    let mut dismiss_ext_unblur = 0u32;
+    for _ in 0..48 {
+        h.step_render(1);
+        let f = h.engine.frame();
+        let st = h.renderer.last_stats();
+        assert_gc2000_frame_budget("modal_cancel:ExtCarPlay", st);
+        assert!(!st.kawase_ran, "Cancel dismiss must run 0 Kawase captures");
+        assert_eq!(st.active_ui_planes, 0);
+        if f.confirm.w > 0.005 {
+            assert_eq!(
+                st.backdrop_kind,
+                BackdropDrawKind::ExtCarPlayComposite,
+                "every dismiss frame w={:.3} must rack-focus via UNBLUR_EXT_FRAG (no one-two pop)",
+                f.confirm.w
+            );
+            assert!(!st.mist_ran);
+            dismiss_ext_unblur += 1;
+        }
+    }
+    assert!(
+        dismiss_ext_unblur >= 10,
+        "expected >= 10 coherent UNBLUR_EXT_FRAG dismiss frames, got {dismiss_ext_unblur}"
+    );
+    assert_eq!(h.engine.frame().confirm.w, 0.0);
+}
+
+#[test]
+fn screen_off_and_on_optical_curtain_carplay_and_native_gc2000_budget_and_no_scrim_clash() {
+    use super::assert_gc2000_frame_budget;
+    use crate::renderer::BackdropDrawKind;
+    use crate::state::{KodoInput, Screen};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = Gc2000TestHarness::new();
+
+    // A. Live OES CarPlay Screen Off (340 ms) -> Pure Black -> Screen On (300 ms), with simultaneous
+    // `night_scrim_alpha` asserted (must NEVER trigger blended night scrim clash!).
+    h.engine
+        .handle_input(KodoInput::CarPlayConnected(true), h.now);
+    h.engine
+        .handle_input(KodoInput::CarPlayVideoReady(true), h.now);
+    h.renderer.set_external_carplay_texture(Some((77, true)));
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::CarPlay), h.now);
+    h.step_render(40);
+    h.engine.handle_input(KodoInput::SetNightScrim(0.85), h.now);
+    h.engine
+        .handle_input(KodoInput::ScreenOffChanged { off: true }, h.now);
+
+    let mut off_ext_frames = 0u32;
+    for _ in 0..24 {
+        h.step_render(1);
+        let st = h.renderer.last_stats();
+        assert_gc2000_frame_budget("curtain_off:ExtCarPlay", st);
+        assert_eq!(st.fullscreen_blended_passes, 0);
+        if st.backdrop_kind == BackdropDrawKind::ExtCarPlayComposite {
+            off_ext_frames += 1;
+            assert!((st.probe.unblur_fade_from_dark - 1.0).abs() < 1e-4);
+            assert!(!st.mist_ran);
+        }
+    }
+    assert!(off_ext_frames >= 12);
+    assert!(
+        is_pure_black_frame(h.engine.frame()),
+        "settled Screen Off must hit zero-draw-call pure-black fast path"
+    );
+    h.step_render(1);
+    assert_eq!(h.renderer.last_stats().draw_calls, 0);
+
+    // Screen On over live OES CarPlay: 0 Kawase captures (reuses cached blur!), smooth UNBLUR_EXT.
+    // Mirror `mzdd` ramping `scrim_alpha` down to 0.0 as Screen On completes.
+    h.engine
+        .handle_input(KodoInput::ScreenOffChanged { off: false }, h.now);
+    let mut on_ext_frames = 0u32;
+    for i in 0..24 {
+        if i >= 15 {
+            h.engine.handle_input(KodoInput::SetNightScrim(0.0), h.now);
+        }
+        h.step_render(1);
+        let st = h.renderer.last_stats();
+        assert_gc2000_frame_budget("curtain_on:ExtCarPlay", st);
+        assert!(!st.kawase_ran);
+        if st.backdrop_kind == BackdropDrawKind::ExtCarPlayComposite {
+            on_ext_frames += 1;
+            assert!((st.probe.unblur_fade_from_dark - 1.0).abs() < 1e-4);
+        }
+    }
+    assert!(on_ext_frames >= 12);
+    assert_eq!(h.engine.frame().screen_curtain, 0.0);
+
+    // B. Native Home Screen Off -> Pure Black -> Screen On (0 fullscreen blended passes, GC2000 PASS).
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Home), h.now);
+    h.step_render(30);
+    h.engine
+        .handle_input(KodoInput::ScreenOffChanged { off: true }, h.now);
+    for _ in 0..24 {
+        h.step_render(1);
+        assert_gc2000_frame_budget("curtain_off:Home", h.renderer.last_stats());
+    }
+    assert!(is_pure_black_frame(h.engine.frame()));
+    h.engine
+        .handle_input(KodoInput::ScreenOffChanged { off: false }, h.now);
+    for _ in 0..24 {
+        h.step_render(1);
+        assert_gc2000_frame_budget("curtain_on:Home", h.renderer.last_stats());
+    }
+    assert_eq!(h.engine.frame().screen_curtain, 0.0);
+}

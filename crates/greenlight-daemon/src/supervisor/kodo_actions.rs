@@ -404,6 +404,10 @@ impl SupervisorCtx {
             }
         }
         while let Some(cmd) = self.subsys.outbox_hal.pop_front() {
+            if rev_hw && matches!(cmd, HalCommand::SetHudNav { .. }) {
+                self.subsys.defer_hud_nav_while_reverse(cmd);
+                continue;
+            }
             let _ = self.hal.send_hal(cmd);
         }
         self.hal.log_warnings_if_changed(&self.engine);

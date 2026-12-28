@@ -95,20 +95,35 @@ impl KodoRenderer {
     /// `1.00 -> 1.09` backdrop Z-zoom) are composited in Pass 3 (`COMPOSITE_FRAG`, `GL_BLEND` OFF ->
     /// zero extra full-screen blended pass on Vivante GC2000). Preempted unconditionally at 0 ms
     /// by FMVSS 111 Reverse.
-    pub(in crate::renderer) fn draw_confirm_overlay(&mut self, f: &KodoFrameState, day_boost: f32) {
+    pub(in crate::renderer) fn draw_confirm_overlay(
+        &mut self,
+        f: &KodoFrameState,
+        day_boost: f32,
+        curtain_vis: f32,
+    ) {
         let Some(kind) = f.confirm.active.or(f.confirm.visual) else {
             return;
         };
         let aw = f.confirm.w.clamp(0.0, 1.0);
-        if aw <= 0.01 {
+        if aw <= 0.005 || curtain_vis <= 0.005 {
             return;
         }
-        let fg_t = smoothstep(0.10, 0.96, aw);
-        let div_t = smoothstep(0.12, 0.88, aw);
-        let light_t = smoothstep(0.24, 1.0, aw);
+        let (fg_t, div_t, light_t) = if f.confirm.active.is_none() {
+            // Cohesive dismiss: text, divider, luminous beam, and Pass-3 optical blur dissolve together.
+            let u = smoothstep(0.0, 0.96, aw);
+            (u, u, u)
+        } else {
+            (
+                smoothstep(0.10, 0.96, aw),
+                smoothstep(0.12, 0.88, aw),
+                smoothstep(0.24, 1.0, aw),
+            )
+        };
         let fg_scale = 0.91 + 0.09 * fg_t;
         let ortho_z = scaled_ortho_800x480(fg_scale);
-        let a = fg_t;
+        let a = fg_t * curtain_vis;
+        let div_t = div_t * curtain_vis;
+        let light_t = light_t * curtain_vis;
         if a <= 0.005 && div_t <= 0.005 {
             return;
         }

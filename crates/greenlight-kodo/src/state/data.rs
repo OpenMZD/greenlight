@@ -327,8 +327,8 @@ impl VehicleSettingsGroup {
             Self::ActiveDrivingDisplay => &[
                 VehicleSettingKey::HudActive,
                 VehicleSettingKey::HudHeight,
-                VehicleSettingKey::HudBrightness,
                 VehicleSettingKey::HudAutoBrightness,
+                VehicleSettingKey::HudBrightness,
                 VehicleSettingKey::HudCalibration,
                 VehicleSettingKey::HudTilt,
             ],
@@ -536,8 +536,8 @@ pub const VEHICLE_BCM_UI_ORDER: [VehicleSettingKey; VEHICLE_BCM_COUNT] = [
     // Active Driving Display (ADD HUD)
     VehicleSettingKey::HudActive,
     VehicleSettingKey::HudHeight,
-    VehicleSettingKey::HudBrightness,
     VehicleSettingKey::HudAutoBrightness,
+    VehicleSettingKey::HudBrightness,
     VehicleSettingKey::HudCalibration,
     VehicleSettingKey::HudTilt,
     // Door Locks & Keyless Entry
@@ -908,6 +908,14 @@ impl KodoVehicleState {
 
     pub fn has_any_eq(&self) -> bool {
         self.eq_verified.iter().any(|&v| v)
+    }
+
+    /// Authoritative HUD Auto-Brightness mode (`Some(true)` = Auto, `Some(false)` = Manual,
+    /// `None` = not verified on this vehicle trim).
+    #[inline]
+    pub fn hud_auto_brightness_state(&self) -> Option<bool> {
+        let slot = vehicle_setting_key_slot(VehicleSettingKey::HudAutoBrightness)?;
+        self.bcm_verified[slot].then_some(self.bcm_values[slot] != 0)
     }
 
     /// True strictly when >= 1 verified item belongs to the 5 OEM `Settings -> Vehicle` groups
@@ -1299,6 +1307,30 @@ const CARPLAY_ROWS: &[SettingRow] = &[
     },
 ];
 
+/// Compile-time Greenlight release version (`GREENLIGHT_RELEASE_VERSION` stamped by release/USB
+/// builds, falling back to `CARGO_PKG_VERSION`).
+#[inline]
+pub const fn build_os_version() -> &'static str {
+    match option_env!("GREENLIGHT_RELEASE_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => env!("CARGO_PKG_VERSION"),
+    }
+}
+
+/// Format the `Settings -> System -> Greenlight` info label (`"v<ver> · i.MX6Q"`, zero-alloc).
+pub fn format_os_version_label(ver: &str) -> StackStr<48> {
+    use core::fmt::Write as _;
+    let trimmed = ver.trim().trim_start_matches('v');
+    let effective = if trimmed.is_empty() {
+        env!("CARGO_PKG_VERSION")
+    } else {
+        trimmed
+    };
+    let mut s = StackStr::<48>::new();
+    let _ = write!(s, "v{effective} · i.MX6Q");
+    s
+}
+
 const SYSTEM_ROWS: &[SettingRow] = &[
     SettingRow {
         id: SettingRowId::SystemStorage,
@@ -1311,7 +1343,7 @@ const SYSTEM_ROWS: &[SettingRow] = &[
         id: SettingRowId::SystemOsVersion,
         label: RowText::Static("Greenlight"),
         kind: SettingKind::Info {
-            val: RowText::Static("v1.0.0 · i.MX6Q"),
+            val: RowText::Static(concat!("v", env!("CARGO_PKG_VERSION"), " · i.MX6Q")),
         },
     },
     SettingRow {

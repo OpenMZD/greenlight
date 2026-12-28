@@ -330,6 +330,13 @@ impl GuestSubsystems {
             engine,
             &mut out,
         );
+        if let Some(cmd) = self.hud_nav.on_reverse_changed(hw_reverse) {
+            self.push_hal(cmd);
+        }
+    }
+
+    pub fn defer_hud_nav_while_reverse(&mut self, cmd: HalCommand) {
+        self.hud_nav.defer_queued_set_hud_nav(cmd);
     }
 
     pub fn on_reverse_changed(

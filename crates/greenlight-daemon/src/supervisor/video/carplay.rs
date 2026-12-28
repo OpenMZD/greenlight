@@ -109,7 +109,7 @@ impl VideoPresentationPipeline {
                         let rx_us = mono_now_us();
                         let d = host.enqueue_dmabuf_present(present, self.video_ipc.as_ref());
                         if host.has_pending_dmabuf() {
-                            self.demand_flip.note_present_rx(rx_us);
+                            self.demand_flip.note_present_rx(present.buf_idx, rx_us);
                         }
                         d
                     } else {

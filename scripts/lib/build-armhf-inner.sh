@@ -15,10 +15,56 @@ export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
 CARGO_HOME_EFF="${CARGO_HOME:-/usr/local/cargo}"
 RUSTUP_HOME_EFF="${RUSTUP_HOME:-/usr/local/rustup}"
 
+prepare_staged_guest_manifest() {
+  local src_dir="$1"
+  local stage_dir="$2"
+  rm -rf "$stage_dir"
+
+  if [ -z "${RELEASE_VERSION:-}" ] || [[ "$RELEASE_VERSION" == *-local ]]; then
+    printf '%s\n' "${src_dir}/mzd-guest.toml"
+    return 0
+  fi
+
+  local stamped_ver="${RELEASE_VERSION#v}"
+  mkdir -p "$stage_dir"
+  if [ -d "${src_dir}/assets" ]; then
+    cp -a "${src_dir}/assets" "${stage_dir}/assets"
+  fi
+  cp "${src_dir}/Cargo.toml" "${src_dir}/Cargo.lock" "${stage_dir}/"
+
+  python3 -B - "${src_dir}/mzd-guest.toml" "${stage_dir}/mzd-guest.toml" "$stamped_ver" <<'PY' || return 1
+import re, sys
+src_path, dst_path, ver = sys.argv[1], sys.argv[2], sys.argv[3]
+if not (1 <= len(ver) <= 24) or any(c.isspace() or ord(c) < 0x20 or ord(c) > 0x7e for c in ver):
+    sys.exit(f"ERROR: invalid stamped guest version '{ver}' (must be 1..=24 printable ASCII chars)")
+with open(src_path, "r", encoding="utf-8") as fh:
+    lines = fh.readlines()
+in_guest = False
+replaced = 0
+out = []
+for line in lines:
+    stripped = line.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        in_guest = (stripped == "[guest]")
+    elif in_guest and re.match(r'^version\s*=\s*"[^"]*"\s*$', stripped):
+        out.append(f'version = "{ver}"\n')
+        replaced += 1
+        continue
+    out.append(line)
+if replaced != 1:
+    sys.exit(f"ERROR: expected exactly 1 [guest] version field in {src_path}, replaced {replaced}")
+with open(dst_path, "w", encoding="utf-8") as fh:
+    fh.writelines(out)
+PY
+
+  printf '%s\n' "${stage_dir}/mzd-guest.toml"
+}
+
 check_elf_abi_and_gates() {
   local src_dir="$1"
-  local lock_path="$2"
-  local bin_path="$3"
+  local guest_toml="$2"
+  local lock_path="$3"
+  local bin_path="$4"
 
   echo "=== Enforcing ARMv7 ELF ABI + mzd-check 4/4 Gates ==="
   arm-linux-gnueabihf-readelf -h "$bin_path" | grep -Eq 'Machine:[[:space:]]+ARM$'
@@ -34,10 +80,10 @@ check_elf_abi_and_gates() {
 
   mzd-check elf "$bin_path" --max-glibc 2.34
   mzd-check glsl "${src_dir}/crates/greenlight-kodo/src/renderer/shaders.rs"
-  mzd-check manifest "${src_dir}/mzd-guest.toml"
+  mzd-check manifest "$guest_toml"
 
   local pkg_out
-  pkg_out="$(mzd-check package "${src_dir}/mzd-guest.toml" --lock "$lock_path" --binary "$bin_path" --max-glibc 2.34 2>&1)" || {
+  pkg_out="$(mzd-check package "$guest_toml" --lock "$lock_path" --binary "$bin_path" --max-glibc 2.34 2>&1)" || {
     printf '%s\n' "$pkg_out" >&2
     exit 1
   }
@@ -68,12 +114,17 @@ if [ "$ELF_ONLY" = "1" ]; then
   cargo clippy --locked --target armv7-unknown-linux-gnueabihf --workspace --all-features --all-targets -- -D warnings
 
   echo "=== ARMv7 Release Build (cortex-a9) ==="
+  if [ -n "${RELEASE_VERSION:-}" ]; then
+    export GREENLIGHT_RELEASE_VERSION="${RELEASE_VERSION#v}"
+  fi
   cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon --bin greenlightd
 
   cp "${CARGO_TARGET_DIR}/armv7-unknown-linux-gnueabihf/release/greenlightd" /out/greenlightd-armhf
   chmod 0755 /out/greenlightd-armhf
 
-  check_elf_abi_and_gates /src /src/mzd-kit.lock /out/greenlightd-armhf
+  ELF_GUEST_TOML="$(prepare_staged_guest_manifest /src /tmp/elf-guest-stage)"
+  check_elf_abi_and_gates /src "$ELF_GUEST_TOML" /src/mzd-kit.lock /out/greenlightd-armhf
+  rm -rf /tmp/elf-guest-stage
 
   (
     cd /out
@@ -205,6 +256,9 @@ run_pack_pass() {
     export CARGO_TARGET_DIR="$tgt_dir"
     export RUSTFLAGS="-C target-cpu=cortex-a9 -C debuginfo=0 --remap-path-prefix=${src_dir}=/greenlight --remap-path-prefix=${tgt_dir}=/target --remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=${RUSTUP_HOME_EFF}=/rustup --remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/usr/local/rustup=/rustup"
 
+    if [ -n "${RELEASE_VERSION:-}" ]; then
+      export GREENLIGHT_RELEASE_VERSION="${RELEASE_VERSION#v}"
+    fi
     local cargo_args=(build --locked --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon --bin greenlightd)
     if [ "$offline_flag" = "1" ]; then
       cargo_args+=(--offline)
@@ -214,8 +268,11 @@ run_pack_pass() {
     cp "${tgt_dir}/armv7-unknown-linux-gnueabihf/release/greenlightd" "${dist_dir}/greenlightd-armhf"
     chmod 0755 "${dist_dir}/greenlightd-armhf"
 
+    local eff_guest_toml
+    eff_guest_toml="$(prepare_staged_guest_manifest "$src_dir" "${dist_dir}/guest-stage")"
+
     if [ "$run_checks" = "1" ]; then
-      check_elf_abi_and_gates "$src_dir" "$EFF_LOCK_PATH" "${dist_dir}/greenlightd-armhf"
+      check_elf_abi_and_gates "$src_dir" "$eff_guest_toml" "$EFF_LOCK_PATH" "${dist_dir}/greenlightd-armhf"
     fi
 
     # Pass A: stage merged 3-stream guest-initramfs so rootfs.tar contains exact base+cprxd+guest files
@@ -229,7 +286,7 @@ run_pack_pass() {
     local stage_out
     stage_out="$(mzd-pack pack \
       --format live-usb \
-      --guest "${src_dir}/mzd-guest.toml" \
+      --guest "$eff_guest_toml" \
       --lock "$EFF_LOCK_PATH" \
       --base "$EFF_BASE_PATH" \
       --layer "cprxd=${EFF_CPRXD_PATH}" \
@@ -251,7 +308,7 @@ run_pack_pass() {
     local pack_out
     pack_out="$(mzd-pack pack \
       --format live-usb \
-      --guest "${src_dir}/mzd-guest.toml" \
+      --guest "$eff_guest_toml" \
       --lock "$EFF_LOCK_PATH" \
       --base "$EFF_BASE_PATH" \
       --layer "cprxd=${EFF_CPRXD_PATH}" \
@@ -261,11 +318,19 @@ run_pack_pass() {
       printf '%s\n' "$pack_out" >&2
       exit 1
     }
-    rm -f "$staged_rootfs_tar"
+    rm -rf "$staged_rootfs_tar" "${dist_dir}/guest-stage"
     printf '%s\n' "$pack_out"
     if printf '%s\n' "$pack_out" | grep -q 'MZD_COMPAT_WARN'; then
       echo "ERROR: unexpected MZD_COMPAT_WARN from mzd-pack pack" >&2
       exit 1
+    fi
+
+    if [ "$run_checks" = "1" ] && [ -n "${RELEASE_VERSION:-}" ] && [[ "$RELEASE_VERSION" != *-local ]]; then
+      local expected_ver="${RELEASE_VERSION#v}"
+      if ! grep -Fq "version = \"${expected_ver}\"" "${dist_dir}/live-usb/cmu-boot.toml"; then
+        echo "ERROR: cmu-boot.toml missing stamped version = \"${expected_ver}\"" >&2
+        exit 1
+      fi
     fi
 
     if [ "${DIAG_MODE:-0}" = "1" ]; then

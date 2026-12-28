@@ -191,6 +191,9 @@ impl KodoRenderer {
             self.last_stats.probe.composite_unblur_branch = spec.unblurring_cp;
         }
 
+        let curtain_vis = (1.0 - f.screen_curtain.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let eff_wake = (f.wake.clamp(0.0, 1.0) * curtain_vis).clamp(0.0, 1.0);
+
         let optical_cp_w = if unblurring_from_rev {
             f.reverse.exit_progress.clamp(0.0, 1.0)
         } else if f.screen == crate::state::Screen::CarPlay
@@ -198,7 +201,7 @@ impl KodoRenderer {
                 && f.reverse.camera.is_warming_up()
                 && f.prev_screen == crate::state::Screen::CarPlay)
         {
-            f.carplay.unblur.clamp(0.0, 1.0) * (1.0 - modal_scrim_w)
+            f.carplay.unblur.clamp(0.0, 1.0) * (1.0 - modal_scrim_w) * eff_wake
         } else {
             f.carplay.w.clamp(0.0, 1.0) * (1.0 - modal_scrim_w)
         };
@@ -218,7 +221,7 @@ impl KodoRenderer {
             || (optical_cp_w >= 0.999
                 && modal_scrim_w <= 0.001
                 && spec.transition[3] <= 0.001
-                && f.wake >= 0.999
+                && eff_wake >= 0.999
                 && (f.screen == crate::state::Screen::CarPlay
                     || (f.screen == crate::state::Screen::Reverse
                         && f.reverse.camera.is_warming_up()
@@ -272,7 +275,7 @@ impl KodoRenderer {
         }
 
         // Fast-Path 3: Pure mist direct blit via 1-sampler `BLIT_2D_FRAG`.
-        let cp_underlay_vis = effective_cp_w.max(effective_cp_bg_vis * f.wake);
+        let cp_underlay_vis = effective_cp_w.max(effective_cp_bg_vis * eff_wake);
         if !spec.unblurring_cp
             && cp_underlay_vis <= 0.01
             && modal_scrim_w <= 0.001
@@ -329,6 +332,8 @@ impl KodoRenderer {
             spec.transition[2]
         };
 
+        let curtain_vis = (1.0 - f.screen_curtain.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let eff_wake = (f.wake.clamp(0.0, 1.0) * curtain_vis).clamp(0.0, 1.0);
         // Fast-Path 4: Cached 160x96 pre-composited blur-only backdrop.
         let lowres_backdrop_eligible = !spec.unblurring_cp
             && (p.blur_only_cp || p.effective_cp_w <= 0.001)
@@ -343,7 +348,7 @@ impl KodoRenderer {
                 blur_b_gen: self.cp_blur.blur_b_gen,
                 cp_w_q: q1000(p.effective_cp_w),
                 cp_bg_vis_q: q1000(p.effective_cp_bg_vis),
-                wake_q: q1000(f.wake),
+                wake_q: q1000(eff_wake),
                 day_w_q: q1000(f.day_w),
                 modal_w_q: q1000(spec.transition[0]),
                 zoom_q: q1000(spec.transition[1]),
@@ -363,7 +368,7 @@ impl KodoRenderer {
                         rev_tex: rev_tex_2d,
                         cp_w: p.effective_cp_w,
                         cp_bg_vis: p.effective_cp_bg_vis,
-                        wake: f.wake,
+                        wake: eff_wake,
                         day_w: f.day_w,
                         transition: [
                             spec.transition[0],
@@ -411,7 +416,7 @@ impl KodoRenderer {
                 rev_tex: rev_tex_2d,
                 cp_w: p.effective_cp_w,
                 cp_bg_vis: p.effective_cp_bg_vis,
-                wake: f.wake,
+                wake: eff_wake,
                 day_w: f.day_w,
                 transition: [comp_t0, comp_t1, comp_t2, comp_t3],
             },

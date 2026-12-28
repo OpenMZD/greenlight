@@ -139,7 +139,8 @@ impl SupervisorCtx {
             return Ok(false);
         }
         let post_snap = self.hal.read_state();
-        let rev_after = post_snap.is_reverse() || self.motion.rev_override;
+        let rev_after =
+            (post_snap.is_valid_header() && post_snap.is_reverse()) || self.motion.rev_override;
         // Reconcile Reverse state BEFORE reclaiming/reopening GLES2 so an initial reopen swap
         // paints the exact post-yield screen (never flashing 1 stale Reverse frame when Reverse
         // disengaged, and snapping straight into Reverse with live camera lock state when true).
@@ -166,7 +167,15 @@ impl SupervisorCtx {
     }
 
     fn sync_reverse_from_snapshot(&mut self, snap: &StateSnapshot, clock: FrameClock) {
-        let eff_rev = snap.is_reverse() || self.motion.rev_override;
+        let override_changed = self.motion.rev_override != self.motion.last_rev_override;
+        self.motion.last_rev_override = self.motion.rev_override;
+        let eff_rev = if snap.is_valid_header() {
+            snap.is_reverse() || self.motion.rev_override
+        } else if override_changed {
+            self.motion.rev_override
+        } else {
+            return;
+        };
         if eff_rev == self.is_reverse_engaged() {
             return;
         }
@@ -181,6 +190,9 @@ impl SupervisorCtx {
     }
 
     fn sync_shm_fields(&mut self, snap: &StateSnapshot, clock: FrameClock) {
+        if !snap.is_valid_header() {
+            return;
+        }
         if snap.is_night_mode() != self.display_cache.last_night {
             self.display_cache.last_night = snap.is_night_mode();
             self.engine.handle_input(
@@ -238,7 +250,15 @@ impl SupervisorCtx {
         snap: &StateSnapshot,
         clock: FrameClock,
     ) {
-        if !self.power_sync.on_screen_off_observed(screen_off, snap) {
+        let prev_blanked = self.power_sync.is_screen_blanked();
+        let woke = self.power_sync.on_screen_off_observed(screen_off, snap);
+        if screen_off != prev_blanked {
+            self.engine.handle_input(
+                KodoInput::ScreenOffChanged { off: screen_off },
+                clock.elapsed_s,
+            );
+        }
+        if !woke {
             return;
         }
         self.subsys

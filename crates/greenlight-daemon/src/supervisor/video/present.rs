@@ -311,16 +311,16 @@ impl VideoPresentationPipeline {
             return OverlayAttempt::FallbackToGles;
         }
         let flip_t0 = Instant::now();
-        let direct_rx_us = cp_vid
-            .bound_present_rx_us
-            .take()
-            .or_else(|| self.demand_flip.take_present_rx());
         match host.begin_direct_overlay_carplay_flip(
             ext.engine,
             self.video_ipc.as_ref(),
             self.camera_ipc.as_ref(),
         ) {
             Ok(Some((slot_idx, KodoFlipSubmit::Completed(metrics)))) => {
+                let direct_rx_us = cp_vid
+                    .bound_present_rx_us
+                    .take()
+                    .or_else(|| self.demand_flip.take_present_rx_for_slot(slot_idx));
                 let was_idle_parked = self.demand_flip.on_demand_flip_completed(rendered_scrim);
                 let done_us = mono_now_us();
                 self.telemetry.record_completed_gles(
@@ -341,6 +341,10 @@ impl VideoPresentationPipeline {
                 OverlayAttempt::Submitted(PresentOutcome::Continue)
             }
             Ok(Some((slot_idx, KodoFlipSubmit::Pending(pending)))) => {
+                let direct_rx_us = cp_vid
+                    .bound_present_rx_us
+                    .take()
+                    .or_else(|| self.demand_flip.take_present_rx_for_slot(slot_idx));
                 self.demand_flip
                     .on_demand_flip_pending(rendered_scrim, |was_idle_parked| InFlightDemandFlip {
                         pending,
@@ -356,10 +360,7 @@ impl VideoPresentationPipeline {
                     drm_fd: host.drm_fd(),
                 })
             }
-            Ok(None) | Err(_) => {
-                cp_vid.bound_present_rx_us = direct_rx_us;
-                OverlayAttempt::FallbackToGles
-            }
+            Ok(None) | Err(_) => OverlayAttempt::FallbackToGles,
         }
     }
 

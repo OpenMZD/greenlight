@@ -1625,3 +1625,66 @@ fn go_screen_carplay_preserves_active_boot_veil_direct_dissolve_and_other_screen
     assert!(!eng_rev.frame().carplay.enter_from_boot_veil);
     assert!(!eng_rev.frame().boot_auto_launch_armed);
 }
+
+#[test]
+fn screen_off_curtain_timing_midpoint_reversal_reverse_bypass_and_no_warning_wipe() {
+    use mzd_protocol::{VehicleWarningsEvent, WARN_LOW_FUEL, WARN_SRC_0143};
+
+    let dt = 1.0 / 60.0;
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 45, dt, 0.0);
+    assert!(eng.frame().awake);
+    assert_eq!(eng.frame().screen_curtain, 0.0);
+
+    // Seed an active warning — manual Screen Off MUST NOT wipe warnings or emit RequestDeepSleep.
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0143,
+            warning_bits_lo: WARN_LOW_FUEL,
+            ..Default::default()
+        }),
+        t,
+    );
+    assert_eq!(eng.frame().warnings.count(), 1);
+    let _ = eng.drain_actions().count();
+
+    // 1. ScreenOffChanged(true): smooth 340 ms close (0.0 -> 1.0), stays awake, zero DeepSleep.
+    eng.handle_input(KodoInput::ScreenOffChanged { off: true }, t);
+    t = step_frames(&mut eng, 10, dt, t);
+    let mid_close = eng.frame().screen_curtain;
+    assert!(
+        mid_close > 0.15 && mid_close < 0.85,
+        "mid_close={mid_close}"
+    );
+    assert!(eng.frame().awake);
+
+    // Complete 340 ms close (~11 more frames).
+    t = step_frames(&mut eng, 12, dt, t);
+    assert!((eng.frame().screen_curtain - 1.0).abs() < 1e-4);
+    assert!(eng.frame().awake);
+    assert_eq!(eng.frame().warnings.count(), 1);
+    assert!(
+        eng.drain_actions()
+            .all(|a| !matches!(a, KodoAction::RequestDeepSleep))
+    );
+
+    // 2. FMVSS 111: engaging Reverse bypasses screen_curtain to 0.0 at 0 ms!
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().screen_curtain, 0.0);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.02);
+
+    // 3. ScreenOffChanged(false): smooth 300 ms open (1.0 -> 0.0) with midpoint reversal continuity.
+    eng.handle_input(KodoInput::ScreenOffChanged { off: false }, t + 0.04);
+    t = step_frames(&mut eng, 6, dt, t + 0.04);
+    let mid_open = eng.frame().screen_curtain;
+    assert!(mid_open > 0.05 && mid_open < 0.90, "mid_open={mid_open}");
+
+    // Reverse back to closing mid-flight: no jump/discontinuity.
+    eng.handle_input(KodoInput::ScreenOffChanged { off: true }, t);
+    assert!((eng.frame().screen_curtain - mid_open).abs() < 1e-4);
+    eng.handle_input(KodoInput::ScreenOffChanged { off: false }, t + 0.01);
+    t = step_frames(&mut eng, 20, dt, t + 0.01);
+    assert_eq!(eng.frame().screen_curtain, 0.0);
+    let _ = t;
+}

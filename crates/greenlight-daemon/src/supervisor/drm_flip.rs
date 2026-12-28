@@ -23,6 +23,7 @@ pub(super) const DEMAND_RENDER_MISS_US: u64 = 16_667;
 pub(super) fn frame_in_transition(ef: &KodoFrameState, prev_set_scroll: (f32, f32, f32)) -> bool {
     let cp_or_rev = (ef.carplay.w > 0.001 && ef.carplay.w < 0.999)
         || (ef.carplay.unblur > 0.001 && ef.carplay.unblur < 0.999)
+        || (ef.screen_curtain > 0.001 && ef.screen_curtain < 0.999)
         || ef.carplay.enter_from.is_some()
         || ef.reverse.exit_phase != ReverseExitPhase::Idle
         || matches!(
@@ -82,6 +83,7 @@ pub(super) fn is_demand_carplay_eligible(
     ef.screen == Screen::CarPlay
         && ef.awake
         && ef.wake >= 0.999
+        && ef.screen_curtain <= 0.001
         && ef.carplay.w >= 0.999
         && ef.carplay.unblur >= 0.999
         && ef.carplay.enter_from.is_none()
@@ -262,6 +264,10 @@ impl InFlightDemandFlip {
     }
 }
 
+/// Fixed slot table size for zero-allocation O(1) `DmabufPresent` RX timestamp correlation
+/// (covers all CODA960 8-slot and max 16-slot DMABUF pools with headroom).
+const PRESENT_RX_SLOT_CAP: usize = 32;
+
 /// Encapsulates all demand-driven non-blocking CarPlay flip state inside `SupervisorCtx` so
 /// reset & exit invariants cannot drift across call sites.
 #[derive(Debug)]
@@ -270,8 +276,7 @@ pub(super) struct DemandFlipState {
     settled_rendered: bool,
     parked_since_last_flip: bool,
     last_rendered_night_scrim_alpha: f32,
-    pending_present_rx_us: [u64; mzd_dmabuf_egl::MAX_PENDING_DMABUFS],
-    pending_present_rx_len: usize,
+    present_rx_by_slot: [Option<u64>; PRESENT_RX_SLOT_CAP],
 }
 
 impl DemandFlipState {
@@ -281,8 +286,7 @@ impl DemandFlipState {
             settled_rendered: false,
             parked_since_last_flip: false,
             last_rendered_night_scrim_alpha: initial_night_scrim_alpha,
-            pending_present_rx_us: [0; mzd_dmabuf_egl::MAX_PENDING_DMABUFS],
-            pending_present_rx_len: 0,
+            present_rx_by_slot: [None; PRESENT_RX_SLOT_CAP],
         }
     }
 
@@ -302,38 +306,22 @@ impl DemandFlipState {
     }
 
     #[inline]
-    pub(super) fn note_present_rx(&mut self, rx_us: u64) {
-        let cap = self.pending_present_rx_us.len();
-        if self.pending_present_rx_len < cap {
-            self.pending_present_rx_us[self.pending_present_rx_len] = rx_us;
-            self.pending_present_rx_len += 1;
-        } else {
-            for i in 0..cap - 1 {
-                self.pending_present_rx_us[i] = self.pending_present_rx_us[i + 1];
-            }
-            self.pending_present_rx_us[cap - 1] = rx_us;
+    pub(super) fn note_present_rx(&mut self, slot_index: u32, rx_us: u64) {
+        if let Some(slot) = self.present_rx_by_slot.get_mut(slot_index as usize) {
+            *slot = Some(rx_us);
         }
     }
 
     #[inline]
-    pub(super) fn take_present_rx(&mut self) -> Option<u64> {
-        if self.pending_present_rx_len == 0 {
-            return None;
-        }
-        let rx = self.pending_present_rx_us[0];
-        let last = self.pending_present_rx_len - 1;
-        for i in 0..last {
-            self.pending_present_rx_us[i] = self.pending_present_rx_us[i + 1];
-        }
-        self.pending_present_rx_us[last] = 0;
-        self.pending_present_rx_len = last;
-        Some(rx)
+    pub(super) fn take_present_rx_for_slot(&mut self, slot_index: u32) -> Option<u64> {
+        self.present_rx_by_slot
+            .get_mut(slot_index as usize)
+            .and_then(Option::take)
     }
 
     #[inline]
     pub(super) fn clear_pending_present_rx(&mut self) {
-        self.pending_present_rx_us = [0; mzd_dmabuf_egl::MAX_PENDING_DMABUFS];
-        self.pending_present_rx_len = 0;
+        self.present_rx_by_slot = [None; PRESENT_RX_SLOT_CAP];
     }
 
     #[inline]

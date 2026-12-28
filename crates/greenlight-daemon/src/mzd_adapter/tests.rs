@@ -770,3 +770,70 @@ fn hello_hydrates_per_trim_door_lock_mode_bounds_from_veh_setting_desc() {
     let st_legacy = mzd_hello_to_kodo_vehicle_state(&make_hello(legacy_desc), &st_at5);
     assert_eq!(st_legacy.bcm_max_values[dlm_slot], 4);
 }
+
+#[test]
+fn read_state_retains_last_valid_snapshot_across_contended_seqlock_and_corrupt_header() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = tmp_run_dir("shm_seqlock");
+    let shm_path = dir.join(STATE_SHM_FILE);
+    let init = StateSnapshot {
+        flags: MzdFlags::REVERSE_ACTIVE | MzdFlags::NIGHT_MODE | MzdFlags::ACC_ON,
+        steering_deg_x10: -125,
+        ..Default::default()
+    };
+    let mut writer = StateShmWriter::create(&shm_path, &init).unwrap();
+    writer.publish(&init);
+
+    let mut client = MzdGuestClient::new(&dir);
+    assert!(client.connect_with_wait(Duration::from_millis(200)));
+    let snap1 = client.read_state();
+    assert!(snap1.is_valid_header());
+    assert!(snap1.is_reverse());
+    assert!(snap1.is_night_mode());
+    assert_eq!(snap1.steering_deg_x10, -125);
+
+    // Simulate writer mid-publish contention: odd `seq` at byte offset 8 causes `try_read()` to
+    // return `None`. `MzdGuestClient::read_state()` MUST retain `last_snapshot` (never zeroed!).
+    let mut raw = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&shm_path)
+        .unwrap();
+    raw.seek(SeekFrom::Start(8)).unwrap();
+    raw.write_all(&3u32.to_ne_bytes()).unwrap();
+    raw.sync_data().unwrap();
+
+    let snap_contended = client.read_state();
+    assert!(snap_contended.is_valid_header());
+    assert!(
+        snap_contended.is_reverse(),
+        "contended seqlock must NEVER drop REVERSE_ACTIVE for 1 frame"
+    );
+    assert!(snap_contended.is_night_mode());
+    assert_eq!(snap_contended.steering_deg_x10, -125);
+
+    // Simulate zeroed/uninitialized SHM header bytes 0..4 -> must still retain last valid snapshot.
+    raw.seek(SeekFrom::Start(0)).unwrap();
+    raw.write_all(&[0u8; 4]).unwrap();
+    raw.sync_data().unwrap();
+
+    let snap_bad_hdr = client.read_state();
+    assert!(snap_bad_hdr.is_valid_header());
+    assert!(snap_bad_hdr.is_reverse());
+
+    // Restore valid header and publish Reverse cleared -> client observes fresh committed snapshot.
+    raw.seek(SeekFrom::Start(0)).unwrap();
+    raw.write_all(b"MZDS").unwrap();
+    raw.sync_data().unwrap();
+    let mut cleared = init;
+    cleared.flags = MzdFlags::ACC_ON;
+    writer.publish(&cleared);
+
+    let snap_after = client.read_state();
+    assert!(snap_after.is_valid_header());
+    assert!(!snap_after.is_reverse());
+    assert!(!snap_after.is_night_mode());
+
+    let _ = fs::remove_dir_all(&dir);
+}

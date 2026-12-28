@@ -252,11 +252,18 @@ fn assert_back_equiv_vehicle(base: &KodoEngine, t: f64) {
             let mut e_act = e.clone();
             e_act.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
             assert_eq!(e_act.frame().vehicle.zone, VehicleZone::Actions);
-            let e_act = assert_back_equiv(
-                &e_act,
-                &format!("Vehicle/{expected_tab:?}/Actions"),
-                t + 0.2,
-            );
+            // Physical Back lifts Actions -> Tabs first, then Tabs -> Home; touch `<` exits in 1 tap.
+            let mut e_phys = e_act.clone();
+            e_phys.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.2);
+            assert_eq!(e_phys.frame().screen, Screen::Vehicle);
+            assert_eq!(e_phys.frame().vehicle.zone, VehicleZone::Tabs);
+            e_phys.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.25);
+            assert_eq!(e_phys.frame().screen, Screen::Home);
+
+            let (bx, by) = crate::layout::top_back_hit_rect(Screen::Vehicle)
+                .unwrap()
+                .center();
+            tap_at(&mut e_act, bx, by, t + 0.2, t + 0.22);
             assert_eq!(e_act.frame().screen, Screen::Home);
         }
     }
@@ -309,7 +316,18 @@ fn assert_back_equiv_vehicle(base: &KodoEngine, t: f64) {
     assert_eq!(e.nav_route(), NavRoute::Vehicle(VehicleTab::Maintenance));
     assert_eq!(e.nav_stack().depth(), 2);
 
-    let e = assert_back_equiv(&e, "Vehicle/MaintSummary", t + 0.3);
+    let mut e_touch = e.clone();
+    let (bx, by) = crate::layout::top_back_hit_rect(Screen::Vehicle)
+        .unwrap()
+        .center();
+    tap_at(&mut e_touch, bx, by, t + 0.3, t + 0.32);
+    assert_eq!(e_touch.frame().screen, Screen::Home);
+
+    let mut e = e;
+    e.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.3);
+    assert_eq!(e.frame().screen, Screen::Vehicle);
+    assert_eq!(e.frame().vehicle.zone, VehicleZone::Tabs);
+    let e = assert_back_equiv(&e, "Vehicle/MaintTabs", t + 0.35);
     assert_eq!(e.frame().screen, Screen::Home);
     assert_eq!(e.nav_route(), NavRoute::Home);
 }
@@ -332,11 +350,24 @@ fn assert_back_equiv_settings(base: &KodoEngine, t: f64) {
         let mut e_pane = e.clone();
         e_pane.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
         assert_eq!(e_pane.frame().set_zone, SettingsZone::Pane);
-        let e_pane = assert_back_equiv(&e_pane, &format!("Settings/{cat_id:?}/Pane"), t + 0.2);
+        // Physical Back lifts Pane -> Rail (staying in Settings on the active tab), then Rail -> Home;
+        // top-left `<` touch exits directly to Home in 1 tap.
+        let mut e_phys = e_pane.clone();
+        e_phys.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.2);
+        assert_eq!(e_phys.frame().screen, Screen::Settings);
+        assert_eq!(e_phys.frame().set_zone, SettingsZone::Rail);
+        assert_eq!(e_phys.nav_route(), NavRoute::Settings(cat_id));
+        e_phys.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.25);
+        assert_eq!(e_phys.frame().screen, Screen::Home);
+
+        let (bx, by) = crate::layout::top_back_hit_rect(Screen::Settings)
+            .unwrap()
+            .center();
+        tap_at(&mut e_pane, bx, by, t + 0.2, t + 0.22);
         assert_eq!(e_pane.frame().screen, Screen::Home);
     }
 
-    // Settings -> Display Slider Adjust -> Pane -> Home
+    // Settings -> Display Slider Adjust -> Pane -> Rail -> Home (touch `<` leaves Pane in 1 tap)
     let mut e = base.clone();
     e.handle_input(KodoInput::GoScreen(Screen::Settings), t);
     e.handle_input(
@@ -347,13 +378,16 @@ fn assert_back_equiv_settings(base: &KodoEngine, t: f64) {
     e.handle_input(KodoInput::CommanderRotate(1), t);
     e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
     assert_eq!(e.frame().set_zone, SettingsZone::Adjust);
-    let e = assert_back_equiv(&e, "Settings/Display/SliderAdjust", t + 0.1);
+    let mut e = assert_back_equiv(&e, "Settings/Display/SliderAdjust", t + 0.1);
     assert_eq!(e.frame().screen, Screen::Settings);
     assert_eq!(e.frame().set_zone, SettingsZone::Pane);
-    let e = assert_back_equiv(&e, "Settings/Display/PostAdjustPane", t + 0.2);
+    e.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.2);
+    assert_eq!(e.frame().screen, Screen::Settings);
+    assert_eq!(e.frame().set_zone, SettingsZone::Rail);
+    let e = assert_back_equiv(&e, "Settings/Display/PostAdjustRail", t + 0.25);
     assert_eq!(e.frame().screen, Screen::Home);
 
-    // Settings -> Phones inline expanded phone -> collapse -> Home
+    // Settings -> Phones inline expanded phone -> collapse -> Rail -> Home
     let mut e = base.clone();
     e.handle_input(KodoInput::GoScreen(Screen::Settings), t);
     e.handle_input(
@@ -364,12 +398,20 @@ fn assert_back_equiv_settings(base: &KodoEngine, t: f64) {
     e.handle_input(KodoInput::CommanderRotate(1), t);
     e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
     assert_eq!(e.frame().expanded_phone_idx, Some(0));
-    let e = assert_back_equiv(&e, "Settings/Phones/ExpandedPhone", t + 0.1);
+    let mut e = assert_back_equiv(&e, "Settings/Phones/ExpandedPhone", t + 0.1);
     assert_eq!(e.frame().screen, Screen::Settings);
     assert_eq!(e.frame().expanded_phone_idx, None);
-    let e = assert_back_equiv(&e, "Settings/Phones/CollapsedPane", t + 0.2);
+    assert_eq!(e.frame().set_zone, SettingsZone::Pane);
+    e.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.2);
+    assert_eq!(e.frame().screen, Screen::Settings);
+    assert_eq!(e.frame().set_zone, SettingsZone::Rail);
+    let e = assert_back_equiv(&e, "Settings/Phones/CollapsedRail", t + 0.25);
     assert_eq!(e.frame().screen, Screen::Home);
 
+    assert_back_equiv_settings_groups(base, t);
+}
+
+fn assert_back_equiv_settings_groups(base: &KodoEngine, t: f64) {
     // ALL 5 OEM Vehicle SettingsGroups (0..=4) in BOTH Pane AND Adjust!
     for group in VehicleSettingsGroup::ALL {
         let mut e = base.clone();
@@ -425,12 +467,24 @@ fn assert_back_equiv_settings(base: &KodoEngine, t: f64) {
             "popping {group:?} must preserve focus on that group's row in Vehicle root"
         );
 
-        let e = assert_back_equiv(
-            &e,
-            &format!("Settings/SettingsGroup({group:?})/ParentToHome"),
-            t + 0.3,
+        assert_eq!(e.frame().set_zone, SettingsZone::Pane);
+        let mut e_phys = e.clone();
+        e_phys.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.3);
+        assert_eq!(e_phys.frame().screen, Screen::Settings);
+        assert_eq!(e_phys.frame().set_zone, SettingsZone::Rail);
+        let e_phys = assert_back_equiv(
+            &e_phys,
+            &format!("Settings/SettingsGroup({group:?})/ParentRailToHome"),
+            t + 0.35,
         );
-        assert_eq!(e.frame().screen, Screen::Home);
+        assert_eq!(e_phys.frame().screen, Screen::Home);
+
+        let mut e_touch = e;
+        let (bx, by) = crate::layout::top_back_hit_rect(Screen::Settings)
+            .unwrap()
+            .center();
+        tap_at(&mut e_touch, bx, by, t + 0.3, t + 0.32);
+        assert_eq!(e_touch.frame().screen, Screen::Home);
     }
 
     let mut e = base.clone();
@@ -522,7 +576,19 @@ fn assert_back_equiv_standby_and_warnings(base: &KodoEngine, t: f64) {
     );
     assert_eq!(e.nav_stack().depth(), 2);
 
-    let e = assert_back_equiv(&e, "Vehicle/MaintPostWarnings", t + 0.3);
+    assert_eq!(e.frame().vehicle.zone, VehicleZone::Actions);
+    let mut e_touch = e.clone();
+    let (bx, by) = crate::layout::top_back_hit_rect(Screen::Vehicle)
+        .unwrap()
+        .center();
+    tap_at(&mut e_touch, bx, by, t + 0.3, t + 0.32);
+    assert_eq!(e_touch.frame().screen, Screen::Home);
+
+    let mut e = e;
+    e.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.3);
+    assert_eq!(e.frame().screen, Screen::Vehicle);
+    assert_eq!(e.frame().vehicle.zone, VehicleZone::Tabs);
+    let e = assert_back_equiv(&e, "Vehicle/MaintPostWarningsTabs", t + 0.35);
     assert_eq!(e.frame().screen, Screen::Home);
     assert_eq!(e.nav_route(), NavRoute::Home);
 
@@ -705,7 +771,11 @@ fn assert_nav_stack_replace_top_and_pairing_origin() {
     assert!(eng.frame().pairing.horizon.is_pairing_open());
     eng.handle_input(KodoInput::KeyPress(HardKey::Back), 1.06);
     assert_eq!(eng.frame().screen, Screen::Settings);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
     eng.handle_input(KodoInput::KeyPress(HardKey::Back), 1.08);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Rail);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), 1.09);
     assert_eq!(eng.frame().screen, Screen::Home);
     eng.handle_input(KodoInput::KeyPress(HardKey::Home), 1.10);
     eng.handle_input(
@@ -768,11 +838,15 @@ fn wave32a_audit_regressions_pairing_origin_reverse_ieloop_replace_top_and_focus
     rev_eng.handle_input(KodoInput::KeyPress(HardKey::Back), 2.14);
     assert_eq!(rev_eng.frame().screen, Screen::Vehicle);
     assert!(!rev_eng.frame().vehicle.maint_editing);
+    assert_eq!(rev_eng.frame().vehicle.zone, VehicleZone::Actions);
     assert_eq!(
         rev_eng.nav_route(),
         NavRoute::Vehicle(VehicleTab::Maintenance)
     );
     rev_eng.handle_input(KodoInput::KeyPress(HardKey::Back), 2.16);
+    assert_eq!(rev_eng.frame().screen, Screen::Vehicle);
+    assert_eq!(rev_eng.frame().vehicle.zone, VehicleZone::Tabs);
+    rev_eng.handle_input(KodoInput::KeyPress(HardKey::Back), 2.18);
     assert_eq!(rev_eng.frame().screen, Screen::Home);
 
     // FocusSettingsCategory arriving during non-hw Reverse over Screen::Settings keeps NavStack synced!
@@ -811,8 +885,25 @@ fn assert_post_reverse_back_equiv(e: &KodoEngine, full_label: &str, t: f64) {
         let _ = a.drain_actions().count();
         let _ = b.drain_actions().count();
         let (bx, by) = back_rect.center();
+        let root_focus_lift = e.frame().confirm.active.is_none()
+            && ((matches!(e.nav_route(), NavRoute::Settings(_))
+                && e.frame().set_zone == SettingsZone::Pane
+                && e.frame().expanded_phone_idx.is_none())
+                || (matches!(e.nav_route(), NavRoute::Vehicle(_))
+                    && e.frame().vehicle.zone == VehicleZone::Actions));
         a.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.1);
         tap_at(&mut b, bx, by, t + 0.1, t + 0.12);
+        if root_focus_lift {
+            assert_eq!(a.frame().screen, e.frame().screen);
+            assert_eq!(b.frame().screen, Screen::Home);
+            a.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.14);
+            assert_eq!(
+                (a.nav_stack(), a.frame().screen),
+                (b.nav_stack(), b.frame().screen),
+                "[{full_label}] post-Reverse 2x Back != '<' exit"
+            );
+            return;
+        }
         assert_eq!(
             (
                 a.nav_stack(),

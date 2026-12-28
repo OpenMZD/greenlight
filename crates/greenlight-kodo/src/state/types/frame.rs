@@ -394,6 +394,9 @@ pub struct KodoFrameState {
     pub wake_text: f32,
     /// Smooth night-driving compositor black scrim (`0.0..=1.0`; forced `0.0` in Reverse).
     pub night_scrim_alpha: f32,
+    /// Smooth optical blur-to-black curtain for manual/auto Screen Off (`0.0` = visible,
+    /// `1.0` = pure `#000000`; unconditionally `0.0` at 0 ms during FMVSS 111 Reverse).
+    pub screen_curtain: f32,
     pub screen: Screen,
     pub prev_screen: Screen,
 
@@ -484,6 +487,7 @@ impl Default for KodoFrameState {
             wake_reveal_u: 1.0,
             wake_text: 1.0,
             night_scrim_alpha: 0.0,
+            screen_curtain: 0.0,
             screen: Screen::Home,
             prev_screen: Screen::Home,
             screen_w: [1.0, 0.0, 0.0],

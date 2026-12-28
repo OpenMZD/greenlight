@@ -334,7 +334,6 @@ impl DisplayPowerSync {
         self.mode
     }
 
-    #[cfg(test)]
     #[inline]
     pub(super) const fn is_screen_blanked(&self) -> bool {
         self.screen_blanked

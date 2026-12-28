@@ -37,6 +37,12 @@ pub const BOOT_VEIL_REVEAL_FADE_SECS: f32 = 0.250;
 pub const REVERSE_WARMUP_TIMEOUT_SECS: f32 = 1.50;
 /// Issue #58 ACC-OFF Horizon Exhale duration (`220 ms` cubic ease-in-out; fits `<= 250 ms` quiesce).
 pub const ACC_OFF_EXHALE_SECS: f32 = 0.220;
+/// Manual / auto Screen Off optical blur-to-black curtain duration (`340 ms` cubic ease-in-out,
+/// finishing 40 ms ahead of `mzdd`'s `380 ms` off PWM cut).
+pub const SCREEN_OFF_CURTAIN_SECS: f32 = 0.340;
+/// Manual / auto Screen On optical emergence duration (`300 ms` cubic ease-out, phase-locked 1:1
+/// with `mzdd`'s `300 ms` wake PWM ramp).
+pub const SCREEN_ON_CURTAIN_SECS: f32 = 0.300;
 /// Concept #7 Sculpted Right Crescent Volume HUD: Kodo Crescent Ignition duration (`280 ms`).
 pub const VOL_ENTER_SECS: f32 = 0.280;
 /// Concept #7 Sculpted Right Crescent Volume HUD: Kodo Eclipse Retract duration (`320 ms`).

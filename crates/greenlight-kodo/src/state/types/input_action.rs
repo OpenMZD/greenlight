@@ -60,6 +60,11 @@ pub enum KodoInput {
     WakeSleep {
         awake: bool,
     },
+    /// Manual or auto `SCREEN_OFF` edge from Layer 1 (`off = true` triggers the `340 ms` optical
+    /// blur-to-black curtain; `off = false` triggers the `300 ms` emergence; bypassed in Reverse).
+    ScreenOffChanged {
+        off: bool,
+    },
     ActiveAudioStreamChanged(AudioStream),
     /// Real hardware TLV320AIC310x low-pass RMS level (0.0..=1.0), or None for synthetic demo envelope.
     ExternalAudioRms(Option<f32>),

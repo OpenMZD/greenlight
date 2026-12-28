@@ -181,14 +181,14 @@ impl KodoEngine {
             return;
         }
 
-        // Hard Invariant (Impossible to Diverge): EVERY top-left `<` back chevron tap on
-        // EVERY screen routes unconditionally into the EXACT SAME `navigate_back()` called by
-        // `HardKey::Back` — zero per-screen ad-hoc jump-to-Home shortcuts anywhere!
+        // Top-left `<` touch chevron routes into the unified hierarchical Back router with
+        // single-tap root exit (`lift_tab_focus = false`) so touch drivers leave root Settings
+        // or Vehicle in one tap while inner routes/modals/Adjust match physical Back 1:1.
         if let Some(back_rect) = top_back_hit_rect(self.screen)
             && back_rect.contains_half_open(d.x0, d.y0)
             && back_rect.contains_half_open(x, y)
         {
-            self.navigate_back();
+            self.touch_top_back();
             return;
         }
 

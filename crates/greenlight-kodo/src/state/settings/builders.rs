@@ -45,6 +45,14 @@ impl KodoEngine {
         self.rebuild_vehicle_groups_tab(&next);
         self.rebuild_system_settings_rows_inner();
         self.restore_settings_focus_after_rebuild(prev_group, prev_cat_id, prev_row_id);
+        if self.set_zone == SettingsZone::Adjust
+            && self
+                .active_settings_rows()
+                .get(self.set_row_idx)
+                .is_some_and(|r| self.setting_row_disabled_badge(r.id).is_some())
+        {
+            self.set_zone = SettingsZone::Pane;
+        }
 
         let snap_scroll = self.screen != Screen::Settings;
         self.sync_settings_scroll(snap_scroll);

@@ -168,6 +168,7 @@ impl SupervisorCtx {
             },
             motion: VehicleMotionCache {
                 rev_override: false,
+                last_rev_override: false,
                 last_steer_x10: init_snap.steering_deg_x10,
                 last_speed_kph_x10: init_snap.speed_kph_x10,
                 last_vehicle_gear: VehicleGear::Unknown,
@@ -297,6 +298,9 @@ fn init_engine_from_snapshot(
         );
     }
     let power_sync = DisplayPowerSync::from_initial_snapshot(init_snap);
+    if power_sync.is_screen_blanked() {
+        engine.snap_screen_off_curtain(true);
+    }
     subsys.set_audio_output_ready(power_sync.is_power_awake());
     if init_snap.scrim_alpha != 0 {
         engine.handle_input(

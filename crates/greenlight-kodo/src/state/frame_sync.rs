@@ -110,8 +110,14 @@ impl KodoEngine {
         self.frame.set_row_idx = self.set_row_idx;
         self.frame.set_scroll_y = self.springs.set_scroll_y.v;
         self.frame.row_screen_y = self.springs.row_y.v - self.springs.set_scroll_y.v;
-        // FMVSS 111: night-driving black scrim is unconditionally 0.0 during Reverse!
+        // FMVSS 111: night-driving black scrim and manual Screen Off curtain are unconditionally
+        // 0.0 at 0 ms during Reverse!
         self.frame.night_scrim_alpha = if is_rev { 0.0 } else { self.night_scrim_alpha };
+        self.frame.screen_curtain = if is_rev {
+            0.0
+        } else {
+            self.screen_curtain.value()
+        };
 
         self.sync_reverse_and_carplay_frame(is_rev);
         self.sync_pairing_and_confirm_frame(is_rev);

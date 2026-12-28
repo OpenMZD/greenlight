@@ -720,11 +720,11 @@ fn wave16b_idle_park_to_sync_exit_suppresses_stale_vsync_false_alarm_and_catches
     assert!(st.scrim_dirty(0.5));
 
     assert!(!st.on_demand_flip_completed(0.25));
-    st.note_present_rx(123_456);
+    st.note_present_rx(0, 123_456);
     st.mark_parked_idle();
     st.on_video_reset();
     assert!(!st.is_settled_rendered());
-    assert_eq!(st.take_present_rx(), None);
+    assert_eq!(st.take_present_rx_for_slot(0), None);
     assert!(
         st.on_sync_swap_completed(0.25),
         "first post-teardown sync swap after idle park must suppress stale pre-park delta"
@@ -834,6 +834,16 @@ fn wave19c_direct_overlay_eligibility_gates_scrim_overlays_reverse_and_host_read
     assert!(!is_direct_overlay_carplay_eligible(demand_ok, true, &ef));
 
     ef.night_scrim_alpha = 0.0;
+    ef.screen_curtain = 0.4;
+    assert!(frame_in_transition(&ef, (0.0, 0.0, 0.0)));
+    assert!(!settled_demand_eligible(&ef));
+    assert!(!is_direct_overlay_carplay_eligible(
+        settled_demand_eligible(&ef),
+        true,
+        &ef
+    ));
+
+    ef.screen_curtain = 0.0;
     ef.volume.phase = VolHudPhase::Shown;
     let demand_vol = settled_demand_eligible(&ef);
     assert!(!demand_vol);
@@ -898,40 +908,45 @@ fn wave22b_prepare_cold_boot_engine_deferred_timing_and_demand_cp_gate() {
 }
 
 #[test]
-fn wave23e_demand_flip_state_2slot_present_rx_fifo_and_overflow() {
+fn demand_flip_state_slot_keyed_present_rx_stays_exact_across_overwrites_and_reset() {
     let mut df = DemandFlipState::new(0.0);
-    assert_eq!(df.take_present_rx(), None);
+    assert_eq!(df.take_present_rx_for_slot(0), None);
 
-    df.note_present_rx(10_000);
-    df.note_present_rx(12_500);
-    assert_eq!(df.take_present_rx(), Some(10_000));
-    assert_eq!(df.take_present_rx(), Some(12_500));
-    assert_eq!(df.take_present_rx(), None);
+    // Distinct slots track their own timestamps with zero FIFO drift even if slot 1 is superseded
+    // by slot 2 under depth-1 latest-frame-wins before binding.
+    df.note_present_rx(1, 10_000);
+    df.note_present_rx(2, 12_500);
+    assert_eq!(df.take_present_rx_for_slot(2), Some(12_500));
+    assert_eq!(df.take_present_rx_for_slot(2), None);
 
-    df.note_present_rx(20_000);
-    df.note_present_rx(22_000);
-    df.note_present_rx(24_000);
-    assert_eq!(df.take_present_rx(), Some(22_000));
-    assert_eq!(df.take_present_rx(), Some(24_000));
-    assert_eq!(df.take_present_rx(), None);
+    // Reusing slot 1 later overwrites any unconsumed stale timestamp cleanly.
+    df.note_present_rx(1, 24_000);
+    assert_eq!(df.take_present_rx_for_slot(1), Some(24_000));
+    assert_eq!(df.take_present_rx_for_slot(1), None);
 
-    df.note_present_rx(30_000);
-    df.note_present_rx(31_000);
+    // Out-of-range slot indices fail closed with None instead of panicking.
+    df.note_present_rx(99, 30_000);
+    assert_eq!(df.take_present_rx_for_slot(99), None);
+
+    df.note_present_rx(3, 30_000);
+    df.note_present_rx(4, 31_000);
     df.on_video_reset();
-    assert_eq!(df.take_present_rx(), None);
+    assert_eq!(df.take_present_rx_for_slot(3), None);
+    assert_eq!(df.take_present_rx_for_slot(4), None);
 }
 
 #[test]
-fn demand_flip_clear_pending_present_rx_drains_both_depth2_slots() {
+fn demand_flip_clear_pending_present_rx_drains_all_slot_timestamps() {
     let mut df = DemandFlipState::new(0.0);
-    df.note_present_rx(100_000);
-    df.note_present_rx(116_667);
+    df.note_present_rx(0, 100_000);
+    df.note_present_rx(7, 116_667);
     df.clear_pending_present_rx();
-    assert_eq!(df.take_present_rx(), None);
+    assert_eq!(df.take_present_rx_for_slot(0), None);
+    assert_eq!(df.take_present_rx_for_slot(7), None);
 
-    df.note_present_rx(500_000);
-    assert_eq!(df.take_present_rx(), Some(500_000));
-    assert_eq!(df.take_present_rx(), None);
+    df.note_present_rx(5, 500_000);
+    assert_eq!(df.take_present_rx_for_slot(5), Some(500_000));
+    assert_eq!(df.take_present_rx_for_slot(5), None);
 }
 
 #[test]

@@ -156,7 +156,7 @@ impl WarmupState {
             self.wake_settle_hold_frames = 0;
             self.scroll_settle_hold_frames = 0;
             self.deferred_warm_allowed = true;
-        } else if f.wake < 0.999 {
+        } else if f.wake < 0.999 || (f.screen_curtain > 0.001 && f.screen_curtain < 0.999) {
             self.wake_settle_hold_frames = WAKE_SETTLE_HOLD_FRAMES;
             self.deferred_warm_allowed = false;
         } else if calm_settled_frame {

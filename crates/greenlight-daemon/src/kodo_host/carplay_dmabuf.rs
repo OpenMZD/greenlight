@@ -9,8 +9,7 @@ use mzd_display::{
     DRM_FORMAT_NV12, DirectOverlaySlotDesc, FlipSubmission, GlDisplay, SwapTelemetry,
 };
 use mzd_dmabuf_egl::{
-    DmabufFrameDesc, DmabufGeometry, DmabufSlotRing, EglDmabufImporter, MAX_PENDING_DMABUFS,
-    TextureTarget,
+    DmabufFrameDesc, DmabufGeometry, DmabufSlotRing, EglDmabufImporter, TextureTarget,
 };
 use mzd_protocol::{DmabufPresent, DmabufRegV2};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -21,12 +20,12 @@ use std::time::Duration;
 /// (zero cooldown during Door-Open Stealth Pre-Wake while LVDS is dark!).
 const NV12_WARM_AWAKE_COOLDOWN_FRAMES: u8 = 4;
 
-/// Bounded elastic FIFO depth for CarPlay CODA960 DMABUF frames: absorbs 2-frame `< 4 ms` Wi-Fi
-/// decode bursts with 0 drops while capping added buffering to <= 1 VSync (`16.7 ms`) and holding
-/// at most 4 of CODA960's 8 CMA slots.
-pub(crate) const CARPLAY_DMABUF_MAX_PENDING: usize = MAX_PENDING_DMABUFS;
+/// Depth-1 latest-frame-wins pending policy for CarPlay CODA960 DMABUF frames: supersedes any
+/// stale queued frame before VSync so interactive touch/swipe gestures hit the glass 1 VSync
+/// (`~16.7 ms`) sooner while capping held CODA960 CMA slots.
+pub(crate) const CARPLAY_DMABUF_MAX_PENDING: usize = 1;
 
-/// Construct CarPlay's CODA960 DMABUF slot ring (bounded depth-2 elastic FIFO).
+/// Construct CarPlay's CODA960 DMABUF slot ring (depth-1 latest-frame-wins).
 pub(crate) fn new_carplay_dmabuf_ring() -> DmabufSlotRing {
     DmabufSlotRing::with_max_pending(CARPLAY_DMABUF_MAX_PENDING)
 }

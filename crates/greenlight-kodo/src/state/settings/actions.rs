@@ -5,7 +5,7 @@ use mzd_protocol::VehicleSettingValue;
 use super::super::data::{SettingRowId, vehicle_setting_cycle_to_value};
 use super::super::{
     ConfirmKind, KodoAction, KodoEngine, KodoSettingValue, LifecycleOpKind, Screen, SettingKind,
-    SettingRow, SettingsRowAction,
+    SettingRow, SettingsRowAction, SettingsZone,
 };
 use super::SettingsRowTarget;
 
@@ -131,6 +131,8 @@ impl KodoEngine {
         match badge {
             "Ignition Required" => "Switch Ignition to ON to change vehicle settings",
             "Park Required" => "Shift to Park to change vehicle settings",
+            "Auto" => "Turn off HUD Auto Brightness to adjust manually",
+            "Manual" => "Turn on HUD Auto Brightness to adjust calibration",
             other => other,
         }
     }
@@ -172,6 +174,14 @@ impl KodoEngine {
                 SettingRowId::VehicleSetting(key) => {
                     let v = KodoSettingValue::Bool(new_on);
                     self.vehicle_state.set_bcm_value(key, &v.to_hal());
+                    if self.set_zone == SettingsZone::Adjust
+                        && self
+                            .active_settings_rows()
+                            .get(self.set_row_idx)
+                            .is_some_and(|r| self.setting_row_disabled_badge(r.id).is_some())
+                    {
+                        self.set_zone = SettingsZone::Pane;
+                    }
                     self.push_action(KodoAction::SetVehicleSetting { key, value: v });
                 }
                 _ => {

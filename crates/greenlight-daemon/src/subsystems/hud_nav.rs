@@ -69,18 +69,64 @@ fn format_carplay_hud_maneuver(g: &CarPlayRouteGuidance) -> String {
     .to_string()
 }
 
-/// Owned CarPlay HUD route-guidance deduplicator and clear-on-disconnect controller.
+type HudNavPayload = (String, u32, Option<String>, Option<u16>);
+
+/// Owned CarPlay HUD route-guidance deduplicator, Reverse-inhibit deferral, and clear-on-disconnect
+/// controller.
 #[derive(Default)]
 pub(super) struct CarPlayHudNavController {
     /// Last `(maneuver, distance_m, road, speed_limit_kph)` pushed via `HalCommand::SetHudNav`
     /// for CarPlay, used to deduplicate identical updates and suppress redundant `ClearHud`.
-    last_sent: Option<(String, u32, Option<String>, Option<u16>)>,
+    last_sent: Option<HudNavPayload>,
+    /// Latest `SetHudNav` update deferred while hardware Reverse is engaged so `greenlight` never
+    /// spams `InhibitedByReverse` NACKs over `hal.sock` and immediately catches up on Reverse exit.
+    deferred_while_reverse: Option<HudNavPayload>,
+    /// Mirrored hardware Reverse engagement flag synchronized from `GuestSubsystems`.
+    reverse_engaged: bool,
     /// Last `(route_state, maneuver, road)` logged via `HUD_NAV_FWD` so distance ticks never spam.
     last_log_key: Option<(CarPlayRouteState, String, Option<String>)>,
 }
 
 impl CarPlayHudNavController {
+    pub(super) fn on_reverse_changed(&mut self, engaged: bool) -> Option<HalCommand> {
+        self.reverse_engaged = engaged;
+        if engaged {
+            return None;
+        }
+        let payload = self.deferred_while_reverse.take()?;
+        let (maneuver, distance_m, road, speed_limit_kph) = payload.clone();
+        gl_log!(
+            "HUD_NAV_FWD: flush_after_reverse maneuver={maneuver} dist_m={distance_m} road={:?} speed_limit_kph={speed_limit_kph:?}",
+            road.as_deref().unwrap_or(""),
+        );
+        self.last_sent = Some(payload);
+        Some(HalCommand::SetHudNav {
+            source: HudGuidanceSource::Carplay,
+            maneuver,
+            distance_m,
+            road,
+            speed_limit_kph,
+        })
+    }
+
+    /// Re-capture an already-queued `SetHudNav` if hardware Reverse engaged before the HAL outbox
+    /// drained on the same tick.
+    pub(super) fn defer_queued_set_hud_nav(&mut self, cmd: HalCommand) {
+        if let HalCommand::SetHudNav {
+            source: HudGuidanceSource::Carplay,
+            maneuver,
+            distance_m,
+            road,
+            speed_limit_kph,
+        } = cmd
+        {
+            self.reverse_engaged = true;
+            self.deferred_while_reverse = Some((maneuver, distance_m, road, speed_limit_kph));
+        }
+    }
+
     pub(super) fn clear_if_active(&mut self, reason: &str) -> Option<HalCommand> {
+        self.deferred_while_reverse = None;
         if self.last_sent.take().is_some() {
             self.last_log_key = None;
             gl_log!("HUD_NAV_FWD: clear reason={reason}");
@@ -88,6 +134,7 @@ impl CarPlayHudNavController {
                 source: HudGuidanceSource::Carplay,
             })
         } else {
+            self.last_log_key = None;
             None
         }
     }
@@ -138,6 +185,15 @@ impl CarPlayHudNavController {
         };
 
         let payload = (maneuver, distance_m, road, g.speed_limit_kph);
+        if self.reverse_engaged {
+            if self.deferred_while_reverse.as_ref() != Some(&payload)
+                && (self.deferred_while_reverse.is_some()
+                    || self.last_sent.as_ref() != Some(&payload))
+            {
+                self.deferred_while_reverse = Some(payload);
+            }
+            return None;
+        }
         if self.last_sent.as_ref() == Some(&payload) {
             return None;
         }

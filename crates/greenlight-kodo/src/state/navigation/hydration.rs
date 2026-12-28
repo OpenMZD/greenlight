@@ -6,6 +6,25 @@ use super::super::{
 };
 
 impl KodoEngine {
+    /// Immediately snap the manual/auto `SCREEN_OFF` optical curtain without animation
+    /// (used on cold boot when Layer-1 `MzdFlags::SCREEN_OFF` is already asserted).
+    pub fn snap_screen_off_curtain(&mut self, off: bool) {
+        self.screen_curtain.snap(off);
+        self.sync_frame_immediate();
+    }
+
+    /// Update the displayed `Settings -> System -> Greenlight` OS version row.
+    pub fn set_os_version(&mut self, os_version: &str) {
+        self.system_os_text.set_trunc(os_version);
+        let os_text = self.system_os_text;
+        if let Some(r) = self.find_setting_row_mut(SettingRowId::SystemOsVersion) {
+            r.kind = SettingKind::Info {
+                val: RowText::Dynamic(os_text),
+            };
+        }
+        self.sync_frame_immediate();
+    }
+
     /// Update live hardware & persistence telemetry rows in `CarPlay` and `System` (#29).
     pub fn set_system_telemetry(
         &mut self,

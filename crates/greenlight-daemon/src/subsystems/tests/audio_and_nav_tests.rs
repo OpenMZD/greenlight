@@ -804,3 +804,124 @@ fn continuity_time_observation_and_disconnect_queue_phone_time_updates() {
         vec![PhoneTimeUpdate::Disconnected]
     );
 }
+
+#[test]
+fn hud_nav_suppresses_tx_during_reverse_defers_latest_and_flushes_on_exit() {
+    let mut eng = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // 1. Active guidance before Reverse transmits immediately.
+    let mut g1 = base_route_guidance(CarPlayRouteState::Active, CarPlayManeuverType::Left);
+    g1.distance_to_maneuver_m = Some(400);
+    g1.road_name = Some("Oak St".into());
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance { guidance: g1 },
+        100,
+        &mut eng,
+        0.1,
+    );
+    assert!(matches!(
+        subsys.outbox_hal.pop_front(),
+        Some(HalCommand::SetHudNav {
+            distance_m: 400,
+            ..
+        })
+    ));
+
+    // 2. Engage Reverse: subsequent RouteGuidance updates MUST NOT emit SetHudNav over hal.sock.
+    subsys.sync_reverse_state(true, 200, &mut eng, 0.2);
+    subsys.outbox_hal.clear();
+
+    let mut g2 = base_route_guidance(CarPlayRouteState::Active, CarPlayManeuverType::Right);
+    g2.distance_to_maneuver_m = Some(250);
+    g2.road_name = Some("Maple Ave".into());
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance { guidance: g2 },
+        250,
+        &mut eng,
+        0.25,
+    );
+
+    let mut g3 = base_route_guidance(CarPlayRouteState::Active, CarPlayManeuverType::SharpRight);
+    g3.distance_to_maneuver_m = Some(80);
+    g3.road_name = Some("Pine Rd".into());
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance { guidance: g3 },
+        300,
+        &mut eng,
+        0.30,
+    );
+    assert!(
+        subsys.outbox_hal.is_empty(),
+        "SetHudNav must be suppressed while hardware Reverse is engaged"
+    );
+
+    // 3. Disengage Reverse: only the latest deferred update (g3) flushes immediately!
+    subsys.sync_reverse_state(false, 400, &mut eng, 0.40);
+    assert_eq!(
+        subsys.outbox_hal.pop_front(),
+        Some(HalCommand::SetHudNav {
+            source: HudGuidanceSource::Carplay,
+            maneuver: "SharpRight".into(),
+            distance_m: 80,
+            road: Some("Pine Rd".into()),
+            speed_limit_kph: None,
+        })
+    );
+    assert!(subsys.outbox_hal.is_empty());
+
+    // 4. Route cancellation during Reverse clears deferred update and still emits ClearHud.
+    subsys.sync_reverse_state(true, 500, &mut eng, 0.50);
+    let mut g4 = base_route_guidance(CarPlayRouteState::Active, CarPlayManeuverType::Straight);
+    g4.distance_to_maneuver_m = Some(600);
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance { guidance: g4 },
+        520,
+        &mut eng,
+        0.52,
+    );
+    assert!(subsys.outbox_hal.is_empty());
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance {
+            guidance: base_route_guidance(
+                CarPlayRouteState::Cancelled,
+                CarPlayManeuverType::NoTurn,
+            ),
+        },
+        550,
+        &mut eng,
+        0.55,
+    );
+    assert_eq!(
+        subsys.outbox_hal.pop_front(),
+        Some(HalCommand::ClearHud {
+            source: HudGuidanceSource::Carplay,
+        })
+    );
+    subsys.sync_reverse_state(false, 600, &mut eng, 0.60);
+    assert!(
+        subsys.outbox_hal.is_empty(),
+        "cancelled deferred guidance must not flush after exiting Reverse"
+    );
+
+    // 5. Same-tick outbox recapture helper defers queued SetHudNav until Reverse clears.
+    subsys.defer_hud_nav_while_reverse(HalCommand::SetHudNav {
+        source: HudGuidanceSource::Carplay,
+        maneuver: "Left".into(),
+        distance_m: 120,
+        road: Some("Main St".into()),
+        speed_limit_kph: Some(50),
+    });
+    assert!(subsys.outbox_hal.is_empty());
+    subsys.sync_reverse_state(false, 700, &mut eng, 0.70);
+    assert_eq!(
+        subsys.outbox_hal.pop_front(),
+        Some(HalCommand::SetHudNav {
+            source: HudGuidanceSource::Carplay,
+            maneuver: "Left".into(),
+            distance_m: 120,
+            road: Some("Main St".into()),
+            speed_limit_kph: Some(50),
+        })
+    );
+}
