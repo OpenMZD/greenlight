@@ -116,6 +116,9 @@ impl HalBridge {
 
     pub(super) fn clear_ack_tracker(&mut self) {
         self.ack_tracker.clear();
+        self.pending_usb_update_cmd_id = None;
+        self.pending_boot_menu_cmd_id = None;
+        self.pending_reboot_stock_cmd_id = None;
     }
 
     pub(super) fn take_ack_label(&mut self, id: u32) -> Option<&'static str> {

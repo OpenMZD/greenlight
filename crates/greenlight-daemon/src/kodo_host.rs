@@ -1626,8 +1626,8 @@ mod tests {
         assert!(ring.has_bound_frame());
 
         // Settled Home with frozen bokeh skips redundant rebinds when `force_bind == false`,
-        // but MUST bind immediately when `force_bind == true` (e.g., `AwaitingPostIdrReveal` or
-        // Frame 0 of `Screen::CarPlay` before `renderer.render()` clears `skip_bg_cp_bind`).
+        // but MUST bind immediately when `force_bind == true` (e.g., Frame 0 of `Screen::CarPlay`
+        // before `renderer.render()` clears `skip_bg_cp_bind`).
         assert!(should_skip_dmabuf_rebind(
             ring.has_bound_frame(),
             true,

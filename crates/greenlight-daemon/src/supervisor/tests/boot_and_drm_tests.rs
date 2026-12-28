@@ -12,7 +12,7 @@ use crate::supervisor::boot_waterfall::{
     stamp_guest_warmed_marker,
 };
 use crate::supervisor::display_backend::{
-    DrmYieldTracker, guest_ready_caps_for_display, reopen_with_retries,
+    DrmYieldTracker, guest_ready_caps_for_display, reclaim_or_reopen_host_slot, reopen_with_retries,
 };
 use crate::supervisor::drm_flip::{
     DemandFlipState, DemandHostReadiness, DemandSceneState, FlipPacing, classify_gles_missed_vsync,
@@ -951,4 +951,75 @@ fn post_yield_reopen_retries_transient_errors_and_fails_loud_when_exhausted() {
     let err = fatal.expect_err("exhausted reopen retries must return Err");
     assert!(err.contains("3 attempts"));
     assert!(err.contains("egl error #3"));
+}
+
+#[test]
+fn reclaim_or_reopen_host_slot_drops_old_context_strictly_before_opening_replacement() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct TrackedHost {
+        id: &'static str,
+        events: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Drop for TrackedHost {
+        fn drop(&mut self) {
+            self.events.borrow_mut().push(format!("drop:{}", self.id));
+        }
+    }
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut slot = Some(TrackedHost {
+        id: "old",
+        events: Rc::clone(&events),
+    });
+
+    // When `reclaim_master` fails, `old` MUST be dropped strictly BEFORE `open_fn` runs so the
+    // old EGL/CGL `Drop` impl can never execute against the newly bound replacement context.
+    let reopen_events = Rc::clone(&events);
+    let in_place = reclaim_or_reopen_host_slot(
+        &mut slot,
+        2,
+        Duration::ZERO,
+        |h| {
+            h.events.borrow_mut().push(format!("reclaim_fail:{}", h.id));
+            false
+        },
+        || {
+            reopen_events.borrow_mut().push("open:new".into());
+            Ok(TrackedHost {
+                id: "new",
+                events: Rc::clone(&reopen_events),
+            })
+        },
+    )
+    .expect("reopen should succeed");
+
+    assert!(!in_place);
+    assert_eq!(slot.as_ref().map(|h| h.id), Some("new"));
+    assert_eq!(
+        *events.borrow(),
+        vec!["reclaim_fail:old", "drop:old", "open:new"],
+        "old EGL/DRM host must drop strictly BEFORE opening replacement host"
+    );
+
+    // When `reclaim_master` succeeds in place, `new` stays alive and `open_fn` is never called.
+    let in_place2 = reclaim_or_reopen_host_slot(
+        &mut slot,
+        2,
+        Duration::ZERO,
+        |h| {
+            h.events.borrow_mut().push(format!("reclaim_ok:{}", h.id));
+            true
+        },
+        || panic!("open_fn must not run when reclaim succeeds in place"),
+    )
+    .expect("in-place reclaim should succeed");
+    assert!(in_place2);
+    assert_eq!(slot.as_ref().map(|h| h.id), Some("new"));
+    assert_eq!(
+        *events.borrow(),
+        vec!["reclaim_fail:old", "drop:old", "open:new", "reclaim_ok:new"]
+    );
 }

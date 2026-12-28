@@ -169,6 +169,32 @@ pub(super) fn open_kodo_gles_host(
     Ok(Box::new(host))
 }
 
+/// Reclaim DRM master in place on `slot` or drop any prior host strictly BEFORE opening a
+/// replacement via [`reopen_with_retries`].
+///
+/// Dropping `slot` before calling `open_fn` guarantees the old EGL/CGL/DRM `Drop` impl can NEVER
+/// execute against the newly bound replacement GL context (avoiding colliding GL object ID
+/// deletions and `eglMakeCurrent(..., EGL_NO_CONTEXT)` unbinding).
+///
+/// Returns `Ok(true)` if reclaimed in place, `Ok(false)` if reopened, or `Err` if retries failed.
+pub(super) fn reclaim_or_reopen_host_slot<T>(
+    slot: &mut Option<T>,
+    attempts: usize,
+    retry_delay: Duration,
+    reclaim_ok: impl FnOnce(&mut T) -> bool,
+    open_fn: impl FnMut() -> Result<T, String>,
+) -> Result<bool, String> {
+    if let Some(host) = slot.as_mut()
+        && reclaim_ok(host)
+    {
+        return Ok(true);
+    }
+    *slot = None;
+    let reopened = reopen_with_retries(attempts, retry_delay, open_fn)?;
+    *slot = Some(reopened);
+    Ok(false)
+}
+
 /// Bounded retry loop for reopening GLES2 after a cooperative Layer-1 DRM master yield so
 /// transient post-yield KMS/`etnaviv` release races recover cleanly while permanent GPU/DRM
 /// failure propagates `Err` for clean non-zero exit and `mzdd` supervisor restart.

@@ -13,7 +13,7 @@ pub(super) mod telemetry;
 
 use super::boot_waterfall::BootWaterfall;
 use super::display_backend::{
-    DrmYieldTracker, guest_ready_caps_for_display, open_kodo_gles_host, reopen_with_retries,
+    DrmYieldTracker, guest_ready_caps_for_display, open_kodo_gles_host, reclaim_or_reopen_host_slot,
 };
 use super::drm_flip::{
     DemandFlipState, DemandHostReadiness, DemandSceneState, frame_in_transition,
@@ -225,28 +225,21 @@ impl VideoPresentationPipeline {
         engine: &mut KodoEngine,
         rev_after: bool,
     ) -> Result<(bool, u32), String> {
-        let reclaimed_in_place = self
-            .host
-            .as_mut()
-            .is_some_and(|h| h.reclaim_master().is_ok());
-        if !reclaimed_in_place {
-            match reopen_with_retries(
-                POST_YIELD_REOPEN_ATTEMPTS,
-                POST_YIELD_REOPEN_RETRY_DELAY,
-                || open_kodo_gles_host(engine, rev_after, false),
-            ) {
-                Ok(reopened) => {
-                    if self.camera_ipc.is_none() {
-                        self.camera_ipc = Some(PacedDmabufClient::new(resolve_camera_sock_path()));
-                    }
-                    self.host = Some(reopened);
-                }
-                Err(e) => {
-                    gl_warn!("MZD_DRM_REOPEN_GLES_FATAL: {e}");
-                    self.host = None;
-                    return Err(e);
-                }
+        let reclaimed_in_place = match reclaim_or_reopen_host_slot(
+            &mut self.host,
+            POST_YIELD_REOPEN_ATTEMPTS,
+            POST_YIELD_REOPEN_RETRY_DELAY,
+            |h| h.reclaim_master().is_ok(),
+            || open_kodo_gles_host(engine, rev_after, false),
+        ) {
+            Ok(in_place) => in_place,
+            Err(e) => {
+                gl_warn!("MZD_DRM_REOPEN_GLES_FATAL: {e}");
+                return Err(e);
             }
+        };
+        if !reclaimed_in_place && self.camera_ipc.is_none() {
+            self.camera_ipc = Some(PacedDmabufClient::new(resolve_camera_sock_path()));
         }
         self.drm_yield.mark_reclaimed();
         Ok((reclaimed_in_place, self.guest_ready_caps()))
