@@ -1,0 +1,299 @@
+//! Reusable Zero-Box Focus Confirmation Overlays and paused-modal restoration (#28, #54, #55).
+
+use mzd_protocol::{MAINT_ACTION_RESET_AVG_FUEL, MaintenanceAction};
+
+use super::super::{
+    ConfirmKind, KodoAction, KodoEngine, LifecycleOpKind, LifecycleOpState, MaintenanceServiceId,
+    ModalOpenOutcome, Screen, SettingCategoryId, SettingsZone, UsbKeyKind, UsbOsBundleUi,
+    UsbUpdateMode,
+};
+
+impl KodoEngine {
+    pub(crate) fn set_confirm_focus_idx(&mut self, idx: u8) {
+        self.modals.set_focus_idx(idx);
+    }
+
+    pub(crate) fn step_confirm_focus(&mut self, delta: i32) {
+        self.modals.step_focus(delta);
+    }
+
+    /// Open the Reusable Zero-Box Focus Confirmation Overlay (0 ms preempted by hardware Reverse!).
+    pub fn open_confirm(&mut self, kind: ConfirmKind) {
+        if self.reverse.hw_engaged && !matches!(kind, ConfirmKind::SspPasskey { .. }) {
+            return;
+        }
+        match self.modals.open(kind) {
+            ModalOpenOutcome::ParkedBehindCritical {
+                decline_superseded_ssp,
+            } => {
+                if decline_superseded_ssp {
+                    self.push_action(KodoAction::RespondSspConfirm { accepted: false });
+                }
+            }
+            ModalOpenOutcome::Opened {
+                default_focus_idx,
+                decline_superseded_ssp,
+            } => {
+                if decline_superseded_ssp {
+                    self.push_action(KodoAction::RespondSspConfirm { accepted: false });
+                }
+                // Any blocking confirmation modal immediately yields the Boot Veil so the modal
+                // renders cleanly over the underlying plane.
+                self.cancel_boot_veil_immediate();
+                // Cancel any in-flight Home/Map finger drag cleanly so async modals never pin scroll springs.
+                self.home_drag.clear();
+                self.map.dragging = false;
+                self.drag = None;
+                self.springs
+                    .confirm_focus_y
+                    .snap(crate::layout::confirm_action_y(
+                        kind.action_count(),
+                        default_focus_idx,
+                    ));
+                self.springs
+                    .confirm_danger
+                    .snap(kind.beam_danger_target(default_focus_idx));
+                self.sync_frame_immediate();
+            }
+        }
+    }
+
+    /// Close any open confirmation overlay cleanly (emitting `RespondSspConfirm { accepted: false }` if SSP).
+    pub fn cancel_confirm(&mut self) {
+        if let Some((kind, _)) = self.modals.take_active() {
+            match kind {
+                ConfirmKind::SspPasskey { .. } => {
+                    self.push_action(KodoAction::RespondSspConfirm { accepted: false });
+                }
+                ConfirmKind::UsbKeyPrompt { .. } => {
+                    self.usb_prompts.key_prompt_dismissed = true;
+                }
+                ConfirmKind::UsbOsBundlePrompt { bundle } => {
+                    self.usb_prompts.os_bundle_dismissed_fp = Some(bundle.fingerprint);
+                }
+                ConfirmKind::CriticalWarning { id } => {
+                    self.acknowledge_critical_warning(id, false);
+                    return;
+                }
+                ConfirmKind::RebootToStock
+                | ConfirmKind::ClearPairings
+                | ConfirmKind::UsbUpdateConfirm { .. }
+                | ConfirmKind::MaintenanceReset { .. } => {}
+            }
+            self.sync_critical_warning_modal();
+        }
+        self.sync_frame_immediate();
+    }
+
+    pub(crate) fn confirm_focused_overlay(&mut self) {
+        let Some((kind, focus_idx)) = self.modals.take_active() else {
+            return;
+        };
+        let accepted = focus_idx > 0;
+        match kind {
+            ConfirmKind::SspPasskey { .. } => {
+                self.push_action(KodoAction::RespondSspConfirm { accepted });
+            }
+            ConfirmKind::RebootToStock => {
+                if accepted {
+                    self.confirm_reboot_to_stock();
+                }
+            }
+            ConfirmKind::ClearPairings => {
+                if accepted {
+                    self.bt.connecting_hold = None;
+                    self.push_action(KodoAction::RequestClearPairings);
+                }
+            }
+            ConfirmKind::UsbKeyPrompt { kind: usb_kind, .. } => {
+                self.usb_prompts.key_prompt_dismissed = true;
+                if accepted {
+                    self.confirm_usb_key_prompt(usb_kind);
+                }
+            }
+            ConfirmKind::UsbUpdateConfirm { .. } => {
+                if accepted {
+                    self.confirm_usb_update();
+                }
+            }
+            ConfirmKind::UsbOsBundlePrompt { bundle } => {
+                self.confirm_usb_os_bundle(bundle, focus_idx);
+            }
+            ConfirmKind::MaintenanceReset {
+                action, service, ..
+            } => {
+                if accepted {
+                    self.confirm_maintenance_reset(action, service);
+                }
+            }
+            ConfirmKind::CriticalWarning { id } => {
+                self.acknowledge_critical_warning(id, accepted);
+                return;
+            }
+        }
+        self.sync_critical_warning_modal();
+        self.sync_frame_immediate();
+    }
+
+    fn confirm_reboot_to_stock(&mut self) {
+        if let Some(reason) = self.effective_interlock_block(LifecycleOpKind::RebootToStock) {
+            self.set_status_notice_for(reason.notice_text(LifecycleOpKind::RebootToStock), 3.0);
+        } else {
+            // Do NOT paint a transient ~200-500 ms "Restarting…" / "Returning…" notice right
+            // before `mzdd` blanks LVDS and reboots; keep the UI calm until hardware blank.
+            self.push_action(KodoAction::RequestRebootToStock);
+        }
+    }
+
+    fn confirm_usb_key_prompt(&mut self, usb_kind: UsbKeyKind) {
+        match usb_kind {
+            UsbKeyKind::Update => self.confirm_usb_update(),
+            UsbKeyKind::Reinstall => {
+                if let Some(sys_idx) = self.category_index(SettingCategoryId::System) {
+                    self.set_cat_idx = sys_idx;
+                    self.set_row_idx = 0;
+                    self.set_scroll_idx = 0;
+                    self.set_zone = SettingsZone::Pane;
+                    self.disarm_boot_auto_launch();
+                    self.go_screen(Screen::Settings);
+                    self.sync_settings_scroll(true);
+                }
+            }
+        }
+    }
+
+    fn confirm_usb_update(&mut self) {
+        if let Some(reason) = self.effective_interlock_block(LifecycleOpKind::UsbUpdate) {
+            self.set_status_notice_for(reason.notice_text(LifecycleOpKind::UsbUpdate), 3.0);
+        } else {
+            self.lifecycle.op_state = LifecycleOpState::InProgress {
+                op: LifecycleOpKind::UsbUpdate,
+                progress_pct: None,
+            };
+            self.push_action(KodoAction::RequestUsbUpdate);
+        }
+    }
+
+    fn confirm_usb_os_bundle(&mut self, bundle: UsbOsBundleUi, focus_idx: u8) {
+        match focus_idx {
+            0 => {
+                // Cancel: dismiss modal cleanly until USB stick is removed or swapped.
+                self.usb_prompts.os_bundle_dismissed_fp = Some(bundle.fingerprint);
+            }
+            1 => {
+                // Try: non-destructive RAM boot from USB (still requires parked & non-Reverse).
+                if let Some(reason) = self.effective_usb_bundle_interlock_block(false) {
+                    self.set_status_notice_for(reason.notice_text(LifecycleOpKind::UsbUpdate), 3.0);
+                } else {
+                    self.usb_prompts.os_bundle_dismissed_fp = Some(bundle.fingerprint);
+                    self.push_action(KodoAction::RequestUsbOsUpdate {
+                        mode: UsbUpdateMode::Try,
+                    });
+                }
+            }
+            _ if bundle.can_install => {
+                // Install: hand off directly to standalone `mzd-boot`'s confirmation screen.
+                if let Some(reason) = self.effective_usb_bundle_interlock_block(true) {
+                    self.set_status_notice_for(reason.notice_text(LifecycleOpKind::UsbUpdate), 3.0);
+                } else {
+                    self.usb_prompts.os_bundle_dismissed_fp = Some(bundle.fingerprint);
+                    self.push_action(KodoAction::RequestUsbOsUpdate {
+                        mode: UsbUpdateMode::Install,
+                    });
+                }
+            }
+            _ => {
+                self.usb_prompts.os_bundle_dismissed_fp = Some(bundle.fingerprint);
+            }
+        }
+    }
+
+    fn confirm_maintenance_reset(
+        &mut self,
+        action: MaintenanceAction,
+        service: Option<MaintenanceServiceId>,
+    ) {
+        if let Some(badge) = self.maintenance_action_disabled_badge() {
+            let msg = match badge {
+                "Ignition Required" => "Switch Ignition to ON to reset",
+                _ => "Shift to Park to reset",
+            };
+            self.set_status_notice_for(msg, 3.0);
+            return;
+        }
+        if action.action == MAINT_ACTION_RESET_AVG_FUEL {
+            self.vehicle_app.tel.trip_start_odo_pulse =
+                Some(self.vehicle_app.tel.eco.odo_pulse_total);
+            self.vehicle_app.tel.trip_start_fuel_pulse =
+                Some(self.vehicle_app.tel.eco.fuel_pulse_total);
+            self.vehicle_app.tel.regen_wh_accum = 0.0;
+            self.vehicle_app.tel.skyline.reset();
+        }
+        if let Some(svc) = service {
+            let odo = self.vehicle_app.tel.powertrain.odometer_km;
+            let day = self.vehicle_app.tel.utc_day;
+            self.vehicle_app
+                .tel
+                .maint_schedules
+                .reset_baseline(svc, odo, day);
+            self.push_action(KodoAction::MaintenanceSchedulesUpdated(
+                self.vehicle_app.tel.maint_schedules,
+            ));
+        }
+        self.push_action(KodoAction::MaintenanceAction(action));
+        self.set_status_notice_for("Reset sent to vehicle", 2.5);
+    }
+
+    pub(crate) fn replace_paused_confirm(&mut self, next: Option<ConfirmKind>) {
+        if self.modals.replace_paused(next) {
+            // Never leave an unresponded BlueZ SSP handshake dangling if superseded/dropped.
+            self.push_action(KodoAction::RespondSspConfirm { accepted: false });
+        }
+    }
+
+    pub(super) fn try_restore_paused_confirm(&mut self) {
+        if self.modals.is_open()
+            || self.reverse.hw_engaged
+            || self.screen == Screen::Reverse
+            || !self.sleep.is_awake()
+            || self.is_lifecycle_op_blocking_input()
+        {
+            return;
+        }
+        let Some(paused) = self.modals.take_paused() else {
+            return;
+        };
+        let still_valid = match paused {
+            ConfirmKind::SspPasskey { .. } | ConfirmKind::ClearPairings => true,
+            ConfirmKind::RebootToStock => self
+                .effective_interlock_block(LifecycleOpKind::RebootToStock)
+                .is_none(),
+            ConfirmKind::UsbKeyPrompt { kind, .. } => {
+                self.lifecycle.usb_key.is_some()
+                    && !self.lifecycle.is_moving_or_unparked()
+                    && (kind == UsbKeyKind::Reinstall
+                        || self
+                            .effective_interlock_block(LifecycleOpKind::UsbUpdate)
+                            .is_none())
+            }
+            ConfirmKind::UsbUpdateConfirm { .. } => {
+                self.lifecycle.usb_key.is_some()
+                    && self
+                        .effective_interlock_block(LifecycleOpKind::UsbUpdate)
+                        .is_none()
+            }
+            ConfirmKind::UsbOsBundlePrompt { bundle } => {
+                !self.lifecycle.live_usb_try
+                    && self.usb_prompts.os_bundle == Some(bundle)
+                    && self.effective_usb_bundle_interlock_block(false).is_none()
+            }
+            ConfirmKind::MaintenanceReset { .. } => {
+                self.maintenance_action_disabled_badge().is_none()
+            }
+            ConfirmKind::CriticalWarning { .. } => false,
+        };
+        if still_valid {
+            self.open_confirm(paused);
+        }
+    }
+}

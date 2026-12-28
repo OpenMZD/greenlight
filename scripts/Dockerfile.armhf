@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Reproducible ARMv7-A (Cortex-A9, hard-float, GLIBC <= 2.34) cross-build and Live-USB packaging
+# image for Greenlight OS. Shared pinned multi-arch OCI digest (via mirror.gcr.io to avoid Docker
+# Hub anonymous 429 rate limits) supports both linux/amd64 (GitHub Actions) and linux/arm64 hosts.
+FROM mirror.gcr.io/library/rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+
+ARG MZD_TOOLS_VERSION=0.4.3
+
+ENV PATH="/opt/mzd-tools/bin:${PATH}" \
+    CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
+    TZ=UTC \
+    LC_ALL=C \
+    MZD_TOOLS_VERSION="${MZD_TOOLS_VERSION}"
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        binutils-arm-linux-gnueabihf \
+        ca-certificates \
+        curl \
+        gcc-arm-linux-gnueabihf \
+        git \
+        libc6-dev-armhf-cross \
+        pkg-config \
+        python3 \
+        tar \
+        zip \
+        zstd \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup component add clippy rustfmt \
+    && rustup target add armv7-unknown-linux-gnueabihf
+
+RUN mkdir -p /opt/mzd-tools \
+    && cargo install --locked mzd-check --version "${MZD_TOOLS_VERSION}" --root /opt/mzd-tools --force \
+    && cargo install --locked mzd-pack --version "${MZD_TOOLS_VERSION}" --root /opt/mzd-tools --force \
+    && rm -rf /usr/local/cargo/registry/cache /usr/local/cargo/registry/src /tmp/* \
+    && mzd-check --version \
+    && mzd-pack --version
+
+WORKDIR /src

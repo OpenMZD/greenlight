@@ -185,27 +185,28 @@ pub fn format_local_clock_and_date(unix_secs: i64, tz: TimezoneChoice) -> LocalC
     }
 }
 
+/// Snapshot of Layer-1 Bluetooth pairing state mirrored into `KodoEngine`.
+pub struct BtEventSnapshot<'a> {
+    pub adapter_name: &'a str,
+    pub discoverable: bool,
+    pub remaining_s: u16,
+    pub expired: bool,
+    pub devices: &'a [BluetoothDevice],
+    pub fault: Option<&'a str>,
+}
+
 /// Mirror `HalEvent::Bluetooth` from `mzdd` into `KodoEngine`.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_bt_event_to_kodo(
-    engine: &mut KodoEngine,
-    adapter_name: &str,
-    discoverable: bool,
-    remaining_s: u16,
-    expired: bool,
-    devices: &[BluetoothDevice],
-    fault: Option<&str>,
-    now_s: f64,
-) {
+pub fn apply_bt_event_to_kodo(engine: &mut KodoEngine, snapshot: &BtEventSnapshot<'_>, now_s: f64) {
     engine.set_pairing_state(
-        discoverable,
-        f32::from(remaining_s),
-        expired,
-        adapter_name.trim(),
+        snapshot.discoverable,
+        f32::from(snapshot.remaining_s),
+        snapshot.expired,
+        snapshot.adapter_name.trim(),
     );
-    let fault_val = fault.map(StackStr::from_str_trunc);
+    let fault_val = snapshot.fault.map(StackStr::from_str_trunc);
     engine.handle_input(KodoInput::CarPlayFault(fault_val), now_s);
-    let ui_devs: Vec<PairedDeviceUi> = devices
+    let ui_devs: Vec<PairedDeviceUi> = snapshot
+        .devices
         .iter()
         .take(6)
         .map(|d| PairedDeviceUi::new(&d.name, d.connected, d.connecting))
@@ -248,38 +249,76 @@ mod tests {
     #[test]
     fn bt_event_ignores_empty_or_blank_adapter_name_and_preserves_default() {
         let mut engine = KodoEngine::new_live();
-        assert_eq!(engine.frame().bt_adapter_name.as_str(), "Mazda Greenlight");
-
-        apply_bt_event_to_kodo(&mut engine, "", true, 120, false, &[], None, 1.0);
-        assert_eq!(engine.frame().bt_adapter_name.as_str(), "Mazda Greenlight");
-
-        apply_bt_event_to_kodo(&mut engine, "   \t\n ", true, 115, false, &[], None, 2.0);
-        assert_eq!(engine.frame().bt_adapter_name.as_str(), "Mazda Greenlight");
+        assert_eq!(
+            engine.frame().pairing.adapter_name.as_str(),
+            "Mazda Greenlight"
+        );
 
         apply_bt_event_to_kodo(
             &mut engine,
-            " Mazda Greenlight ",
-            true,
-            110,
-            false,
-            &[],
-            None,
+            &BtEventSnapshot {
+                adapter_name: "",
+                discoverable: true,
+                remaining_s: 120,
+                expired: false,
+                devices: &[],
+                fault: None,
+            },
+            1.0,
+        );
+        assert_eq!(
+            engine.frame().pairing.adapter_name.as_str(),
+            "Mazda Greenlight"
+        );
+
+        apply_bt_event_to_kodo(
+            &mut engine,
+            &BtEventSnapshot {
+                adapter_name: "   \t\n ",
+                discoverable: true,
+                remaining_s: 115,
+                expired: false,
+                devices: &[],
+                fault: None,
+            },
+            2.0,
+        );
+        assert_eq!(
+            engine.frame().pairing.adapter_name.as_str(),
+            "Mazda Greenlight"
+        );
+
+        apply_bt_event_to_kodo(
+            &mut engine,
+            &BtEventSnapshot {
+                adapter_name: " Mazda Greenlight ",
+                discoverable: true,
+                remaining_s: 110,
+                expired: false,
+                devices: &[],
+                fault: None,
+            },
             3.0,
         );
-        assert_eq!(engine.frame().bt_adapter_name.as_str(), "Mazda Greenlight");
+        assert_eq!(
+            engine.frame().pairing.adapter_name.as_str(),
+            "Mazda Greenlight"
+        );
 
         // Real timeout expiry must set `pairing_expired = true` without being wiped.
         apply_bt_event_to_kodo(
             &mut engine,
-            "Mazda Greenlight",
-            false,
-            0,
-            true,
-            &[],
-            None,
+            &BtEventSnapshot {
+                adapter_name: "Mazda Greenlight",
+                discoverable: false,
+                remaining_s: 0,
+                expired: true,
+                devices: &[],
+                fault: None,
+            },
             4.0,
         );
-        assert!(!engine.frame().pairing_active);
-        assert!(engine.frame().pairing_expired);
+        assert!(!engine.frame().pairing.session.is_active());
+        assert!(engine.frame().pairing.session.is_expired());
     }
 }

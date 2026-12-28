@@ -306,13 +306,7 @@ pub enum CarPlayKeyResult {
 #[derive(Debug, Default)]
 pub struct CarPlayHidState {
     live: bool,
-    sel: bool,
-    back: bool,
-    home: bool,
-    left: bool,
-    right: bool,
-    up: bool,
-    down: bool,
+    held_mask: u8,
     last_press: Option<(CarKey, Instant)>,
 }
 
@@ -329,40 +323,32 @@ impl CarPlayHidState {
         )
     }
 
-    pub fn any_held(&self) -> bool {
-        self.sel || self.back || self.home || self.left || self.right || self.up || self.down
+    pub const fn any_held(&self) -> bool {
+        self.held_mask != 0
     }
 
     /// Compact held-button bitmask mirrored atomically into `gl-input-rt` for `< 1 ms` CarPlay
     /// rotary forwarding without dropping held `sel`/`back`/`home`/D-pad chords.
     pub const fn held_mask(&self) -> u8 {
-        let mut m = 0u8;
-        if self.sel {
-            m |= HID_MASK_SEL;
+        self.held_mask
+    }
+
+    #[inline]
+    const fn has_bit(&self, bit: u8) -> bool {
+        (self.held_mask & bit) != 0
+    }
+
+    #[inline]
+    fn set_bit(&mut self, bit: u8, pressed: bool) {
+        if pressed {
+            self.held_mask |= bit;
+        } else {
+            self.held_mask &= !bit;
         }
-        if self.back {
-            m |= HID_MASK_BACK;
-        }
-        if self.home {
-            m |= HID_MASK_HOME;
-        }
-        if self.left {
-            m |= HID_MASK_LEFT;
-        }
-        if self.right {
-            m |= HID_MASK_RIGHT;
-        }
-        if self.up {
-            m |= HID_MASK_UP;
-        }
-        if self.down {
-            m |= HID_MASK_DOWN;
-        }
-        m
     }
 
     fn dx(&self) -> i8 {
-        match (self.left, self.right) {
+        match (self.has_bit(HID_MASK_LEFT), self.has_bit(HID_MASK_RIGHT)) {
             (true, false) => -CARPLAY_DPAD_DEFLECTION,
             (false, true) => CARPLAY_DPAD_DEFLECTION,
             _ => 0,
@@ -370,7 +356,7 @@ impl CarPlayHidState {
     }
 
     fn dy(&self) -> i8 {
-        match (self.up, self.down) {
+        match (self.has_bit(HID_MASK_UP), self.has_bit(HID_MASK_DOWN)) {
             (true, false) => -CARPLAY_DPAD_DEFLECTION,
             (false, true) => CARPLAY_DPAD_DEFLECTION,
             _ => 0,
@@ -379,9 +365,9 @@ impl CarPlayHidState {
 
     pub fn current_report(&self, wheel: i8) -> CarPlayHidReport {
         CarPlayHidReport {
-            sel: self.sel,
-            back: self.back,
-            home: self.home,
+            sel: self.has_bit(HID_MASK_SEL),
+            back: self.has_bit(HID_MASK_BACK),
+            home: self.has_bit(HID_MASK_HOME),
             dx: self.dx(),
             dy: self.dy(),
             wheel,
@@ -389,18 +375,18 @@ impl CarPlayHidState {
     }
 
     pub fn set_home(&mut self, pressed: bool) -> Option<CarPlayHidReport> {
-        if (pressed && !self.live) || self.home == pressed {
+        if (pressed && !self.live) || self.has_bit(HID_MASK_HOME) == pressed {
             return None;
         }
-        self.home = pressed;
+        self.set_bit(HID_MASK_HOME, pressed);
         Some(self.current_report(0))
     }
 
     pub fn set_back(&mut self, pressed: bool) -> Option<CarPlayHidReport> {
-        if (pressed && !self.live) || self.back == pressed {
+        if (pressed && !self.live) || self.has_bit(HID_MASK_BACK) == pressed {
             return None;
         }
-        self.back = pressed;
+        self.set_bit(HID_MASK_BACK, pressed);
         Some(self.current_report(0))
     }
 
@@ -409,13 +395,7 @@ impl CarPlayHidState {
         self.live = live;
         if !live {
             let had_held = self.any_held();
-            self.sel = false;
-            self.back = false;
-            self.home = false;
-            self.left = false;
-            self.right = false;
-            self.up = false;
-            self.down = false;
+            self.held_mask = 0;
             self.last_press = None;
             if was_live && had_held {
                 return Some(CarPlayHidReport::ALL_RELEASED);
@@ -451,15 +431,16 @@ impl CarPlayHidState {
         }
 
         let before = self.current_report(0);
-        match key {
-            CarKey::CommanderPush => self.sel = pressed,
-            CarKey::Back => self.back = pressed,
-            CarKey::CommanderLeft => self.left = pressed,
-            CarKey::CommanderRight => self.right = pressed,
-            CarKey::CommanderUp => self.up = pressed,
-            CarKey::CommanderDown => self.down = pressed,
+        let bit = match key {
+            CarKey::CommanderPush => HID_MASK_SEL,
+            CarKey::Back => HID_MASK_BACK,
+            CarKey::CommanderLeft => HID_MASK_LEFT,
+            CarKey::CommanderRight => HID_MASK_RIGHT,
+            CarKey::CommanderUp => HID_MASK_UP,
+            CarKey::CommanderDown => HID_MASK_DOWN,
             _ => unreachable!(),
-        }
+        };
+        self.set_bit(bit, pressed);
         let after = self.current_report(0);
         if after != before {
             CarPlayKeyResult::Send(after)

@@ -1,0 +1,171 @@
+//! Headless Real-GPU Offscreen Preview & Visual Verification Harness for Kodo Obsidian v1.3.
+//!
+//! Creates a real macOS Apple Silicon CGL OpenGL 2.1 offscreen context (zero external crates!),
+//! compiles every Kodo GLSL ES 1.00 shader, renders the full canonical v1.3 screen & transition
+//! suites at native 800x480 into PNG files, and reports per-frame draw calls, vertex counts, and GPU ms.
+//!
+//! Usage:
+//!   cargo run --release -p greenlight-kodo --features preview --example kodo_preview -- /path/to/out_dir
+
+#[cfg(target_os = "macos")]
+mod host;
+#[cfg(target_os = "macos")]
+mod scenes_boot_and_overlays;
+#[cfg(target_os = "macos")]
+mod scenes_core;
+#[cfg(target_os = "macos")]
+mod scenes_drive7_drive8;
+#[cfg(target_os = "macos")]
+mod scenes_grouped_settings;
+#[cfg(target_os = "macos")]
+mod scenes_maps_and_oem;
+#[cfg(target_os = "macos")]
+mod scenes_vehicle_and_settings;
+#[cfg(target_os = "macos")]
+mod scenes_vehicle_v3;
+#[cfg(target_os = "macos")]
+mod scenes_volume;
+#[cfg(target_os = "macos")]
+mod scenes_warnings;
+
+#[cfg(target_os = "macos")]
+mod macos_entry {
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    use greenlight_kodo::state::{KodoEngine, KodoInput, PairedDeviceUi, StackStr};
+
+    use super::host::{PreviewHarness, make_day_maps_rgba, step_settled};
+    use super::scenes_boot_and_overlays::{
+        run_b3_overlay_scenes, run_boot_veil_scenes, run_lifecycle_scenes,
+    };
+    use super::scenes_core::{run_core_v13_scenes, run_live_standby_scenes};
+    use super::scenes_drive7_drive8::{
+        run_drive7_polish_scenes, run_drive8_transition_scenes, run_phones_inline_scenes,
+        run_spatial_horizon_scenes,
+    };
+    use super::scenes_grouped_settings::{run_grouped_settings_suite, run_maint_single_back_suite};
+    use super::scenes_maps_and_oem::{
+        run_cold_boot_scenes, run_maps_scenes, run_oem_settings_scenes,
+    };
+    use super::scenes_vehicle_and_settings::run_vehicle_parity_suite;
+    use super::scenes_vehicle_v3::run_vehicle_v3_suite;
+    use super::scenes_volume::{run_cruising_volume_scenes, run_volume_hud_scenes};
+    use super::scenes_warnings::run_warnings_suite;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PreviewMode {
+        Default,
+        VehicleParity,
+        VehicleV3,
+        MaintSingleBack,
+        GroupedSettings,
+        Warnings,
+    }
+
+    fn parse_cli() -> (PreviewMode, PathBuf) {
+        let args: Vec<String> = std::env::args().collect();
+        let (mode, default_dir) = match args.get(1).map(String::as_str) {
+            Some("--wave29") => (PreviewMode::VehicleParity, "/tmp/kodo-preview-wave29"),
+            Some("--wave30") => (PreviewMode::VehicleV3, "/tmp/kodo-preview-wave30"),
+            Some("--wave32") => (PreviewMode::MaintSingleBack, "/tmp/kodo-preview-wave32"),
+            Some("--wave32b") => (PreviewMode::GroupedSettings, "/tmp/kodo-preview-wave32b"),
+            Some("--warnings") => (PreviewMode::Warnings, "/tmp/warnings-ui-gpu-snaps"),
+            _ => (PreviewMode::Default, "/tmp/kodo-preview"),
+        };
+        let dir_arg = if mode == PreviewMode::Default {
+            args.get(1)
+        } else {
+            args.get(2)
+        };
+        let out_dir = dir_arg
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(default_dir));
+        (mode, out_dir)
+    }
+
+    pub fn run() -> Result<(), String> {
+        let (mode, out_dir) = parse_cli();
+        let mut h = PreviewHarness::new(out_dir)?;
+
+        match mode {
+            PreviewMode::VehicleParity => return run_vehicle_parity_suite(&mut h, false),
+            PreviewMode::VehicleV3 => return run_vehicle_v3_suite(&mut h),
+            PreviewMode::MaintSingleBack => return run_maint_single_back_suite(&mut h),
+            PreviewMode::GroupedSettings => return run_grouped_settings_suite(&mut h),
+            PreviewMode::Warnings => return run_warnings_suite(&mut h),
+            PreviewMode::Default => {}
+        }
+
+        let mut engine = KodoEngine::new();
+        engine.handle_input(
+            KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Alex's iPhone")),
+            0.0,
+        );
+        engine.set_paired_devices(&[
+            PairedDeviceUi::new("Alex's iPhone", true, false),
+            PairedDeviceUi::new("Sarah's iPhone", false, false),
+        ]);
+        engine.set_system_telemetry(
+            "GL_DATA · Persistent",
+            "v1.0.0 · i.MX6Q",
+            "Online · 0x00e0",
+            "Connected · 60 FPS",
+        );
+        engine.set_live_rds(
+            91_500,
+            Some("WERN-FM"),
+            Some("PUBLIC"),
+            Some("Morning Edition · Wisconsin Public Radio"),
+            true,
+        );
+        let mut t = 0.0f64;
+        // Warm up wake breath to full awake
+        step_settled(&mut engine, 90, &mut t);
+
+        run_core_v13_scenes(&mut h, &mut engine, &mut t)?;
+        run_live_standby_scenes(&mut h)?;
+        run_maps_scenes(&mut h)?;
+        run_oem_settings_scenes(&mut h)?;
+        run_cold_boot_scenes(&mut h)?;
+        run_lifecycle_scenes(&mut h)?;
+        run_spatial_horizon_scenes(&mut h)?;
+        run_drive7_polish_scenes(&mut h)?;
+        run_drive8_transition_scenes(&mut h)?;
+
+        let day_maps_rgba = make_day_maps_rgba();
+        run_volume_hud_scenes(&mut h, &day_maps_rgba)?;
+        run_phones_inline_scenes(&mut h)?;
+        run_cruising_volume_scenes(&mut h, &day_maps_rgba)?;
+        run_b3_overlay_scenes(&mut h, &day_maps_rgba)?;
+        run_boot_veil_scenes(&mut h, &day_maps_rgba)?;
+        run_vehicle_parity_suite(&mut h, true)?;
+
+        // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
+        let b0 = Instant::now();
+        for _ in 0..120 {
+            t += 1.0 / 60.0;
+            engine.step(1.0 / 60.0, t);
+            h.render(&engine);
+        }
+        unsafe { (h.renderer.gl().finish)() };
+        let avg_ms = (b0.elapsed().as_secs_f64() * 1000.0) / 120.0;
+        println!(
+            "120-frame average (macOS real GPU): {avg_ms:.3} ms/frame ({:.1} FPS equiv)",
+            1000.0 / avg_ms.max(0.001)
+        );
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn main() -> Result<(), String> {
+    macos_entry::run()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!(
+        "kodo_preview currently uses macOS CGL offscreen host; use DRM/GBM/EGL on Linux ARMv7."
+    );
+}

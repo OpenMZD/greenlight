@@ -35,19 +35,22 @@ jobs:
 
       - name: Verify Shell & Python Script Syntax (bash -n & py_compile)
         run: |
-          for f in scripts/*.sh; do
+          for f in scripts/*.sh scripts/lib/*.sh; do
             [ -f "$f" ] || { echo "Expected shell script not found: $f" >&2; exit 1; }
             bash -n "$f"
           done
           PY_TMP="$(mktemp -d /tmp/gl-py-syntax.XXXXXX)"
           trap 'rm -rf "$PY_TMP"' EXIT
-          for f in scripts/*.py; do
+          for f in scripts/*.py scripts/lib/*.py; do
             [ -f "$f" ] || { echo "Expected Python script not found: $f" >&2; exit 1; }
-            python3 -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$f" "$PY_TMP/$(basename "$f").pyc"
+            python3 -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$f" "$PY_TMP/$(printf '%s' "$f" | tr '/' '_').pyc"
           done
 
-      - name: Verify Pure Layer-2 Guest Safety, GLSL ES 1.00, DRM & Privacy Invariants (9/9)
+      - name: Verify Pure Layer-2 Guest Safety, GLSL ES 1.00, DRM, Privacy & Structure Invariants (10/10)
         run: ./scripts/check-safety-invariants.sh --strict
+
+      - name: Verify Structural Maintainability, Lint Ratchet & .hypot() Guard (Standalone)
+        run: ./scripts/check-structure.sh
 
       - name: Run Offline HIL Bench Probes & UART2 Harness Self-Test
         run: ./scripts/test-hil-harness.sh
@@ -115,91 +118,69 @@ jobs:
           "$CPRXD_BIN" --version
           printf 'cprxd_sim_bin=%s\n' "$CPRXD_BIN" >> "$GITHUB_OUTPUT"
 
+      - name: Install Mesa Surfaceless EGL & GLES2 Runtime Libraries (for Real Kodo GLES2 under mzd-vm)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 \
+            libegl-mesa0 \
+            libgles2 \
+            libgl1-mesa-dri
+
       - name: Run Real 3-Process Loopback & hid.sock Boundary Suites (Fail-Closed)
         env:
           MZD_REQUIRE_REAL_3PROC_TEST: "1"
+          LP_NUM_THREADS: "2"
           MZD_VM_BIN: ${{ steps.mzd_vm.outputs.mzd_vm_bin }}
           CPRXD_SIM_BIN: ${{ steps.cprxd_sim.outputs.cprxd_sim_bin }}
         run: |
           set -euo pipefail
           cargo test --locked -p greenlight-daemon --test hid_sock_boundary
-          cargo test --locked -p greenlight-daemon --test mzd_v1_loopback
+          cargo test --locked -p greenlight-daemon --test mzd_v1_loopback -- --test-threads=1
 
   rust-armv7-cross:
-    name: ARMv7 Release Build, Clippy & ABI Gate (Bullseye, glibc <= 2.34)
+    name: ARMv7 Release Build, Clippy & ABI Gate (Pinned Bookworm, glibc <= 2.34)
     runs-on: ubuntu-latest
-    container:
-      image: mirror.gcr.io/library/rust:1-bullseye
-    defaults:
-      run:
-        shell: bash
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Pinned Rust Toolchain, Clippy & ARMv7 Cross-Toolchain (Debian 11 / glibc 2.31)
+      - name: Verify Dockerfile.armhf Matches Pinned MZD_TOOLS_VERSION
         run: |
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends \
-            gcc-arm-linux-gnueabihf \
-            libc6-dev-armhf-cross
-          rustup toolchain install "${RUST_TOOLCHAIN_VERSION}" \
-            --profile minimal \
-            --component clippy \
-            --target armv7-unknown-linux-gnueabihf
-          rustup default "${RUST_TOOLCHAIN_VERSION}"
+          grep -Fq "ARG MZD_TOOLS_VERSION=${MZD_TOOLS_VERSION}" scripts/Dockerfile.armhf
 
-      - name: Cache Cargo Build Artifacts & mzd-check
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Restore Cached ARMv7 Docker Builder Image
+        id: armhf_img_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: armv7-bullseye-abi-${{ env.MZD_TOOLS_VERSION }}
-          cache-directories: /opt/mzd-tools/bin
+          path: ${{ runner.temp }}/greenlight-armhf-image.tar.zst
+          key: greenlight-armhf-img-${{ hashFiles('scripts/Dockerfile.armhf') }}
 
-      - name: Install Pinned mzd-check (${{ env.MZD_TOOLS_VERSION }})
+      - name: Load or Build Pinned ARMv7 Docker Builder Image
         run: |
-          mkdir -p /opt/mzd-tools/bin
-          echo "/opt/mzd-tools/bin" >> "$GITHUB_PATH"
-          export PATH="/opt/mzd-tools/bin:$PATH"
-          if [ "$(mzd-check --version 2>/dev/null || true)" != "mzd-check ${MZD_TOOLS_VERSION}" ]; then
-            cargo install --locked mzd-check --version "${MZD_TOOLS_VERSION}" --root /opt/mzd-tools --force
+          set -euo pipefail
+          IMG_SHA12="$(sha256sum scripts/Dockerfile.armhf | awk '{print substr($1,1,12)}')"
+          IMG="greenlight-armhf:${IMG_SHA12}"
+          CACHE_TAR="${RUNNER_TEMP}/greenlight-armhf-image.tar.zst"
+          if [ -f "$CACHE_TAR" ]; then
+            zstd -dc "$CACHE_TAR" | docker load
           fi
-          mzd-check --version
+          if ! docker image inspect "$IMG" >/dev/null 2>&1; then
+            docker build -f scripts/Dockerfile.armhf -t "$IMG" scripts
+            docker save "$IMG" | zstd -3 -T0 -o "$CACHE_TAR"
+          fi
 
-      - name: Check Full Workspace (armv7-unknown-linux-gnueabihf, --all-features)
-        run: cargo check --locked --target armv7-unknown-linux-gnueabihf --workspace --all-features
-
-      - name: Clippy Full Workspace (armv7-unknown-linux-gnueabihf, --all-features)
-        run: cargo clippy --locked --target armv7-unknown-linux-gnueabihf --workspace --all-features --all-targets -- -D warnings
-
-      - name: Build Stripped ARMv7 Release greenlightd & Enforce mzd-check ABI/GLSL/Manifest/Package Gates
-        env:
-          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
-          RUSTFLAGS: "-C target-cpu=cortex-a9"
+      - name: Run Unified ARMv7 Check, Clippy, Stripped Release Build & mzd-check 4/4 Gate
         run: |
-          cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon --bin greenlightd
-          BIN="target/armv7-unknown-linux-gnueabihf/release/greenlightd"
-          arm-linux-gnueabihf-readelf -h "$BIN" | grep -Eq 'Machine:[[:space:]]+ARM$'
-
-          mzd-check elf "$BIN" --max-glibc 2.34
-          mzd-check glsl crates/greenlight-kodo/src/renderer/shaders.rs
-          mzd-check manifest mzd-guest.toml
-          PKG_OUT="$(mzd-check package mzd-guest.toml --lock mzd-kit.lock --binary "$BIN" --max-glibc 2.34 2>&1)"
-          printf '%s\n' "$PKG_OUT"
-          if printf '%s\n' "$PKG_OUT" | grep -q 'MZD_COMPAT_WARN'; then
-            echo "ERROR: unexpected MZD_COMPAT_WARN from mzd-check package" >&2
-            exit 1
-          fi
-
-          BIN_BYTES="$(wc -c < "$BIN" | tr -d '[:space:]')"
-          BIN_MIB="$(awk -v b="$BIN_BYTES" 'BEGIN { printf "%.2f", b / 1048576.0 }')"
-          echo "ARMv7 stripped release greenlightd: ${BIN_BYTES} bytes (${BIN_MIB} MiB, cap 4194304 bytes / 4.00 MiB)"
-          if [ "$BIN_BYTES" -gt 4194304 ]; then
-            echo "ERROR: stripped greenlightd (${BIN_BYTES} B) exceeds 4.0 MiB size cap (4194304 B)" >&2
-            exit 1
-          fi
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/greenlight-ci-armhf"
+          rm -rf "$OUT_DIR"
+          ./scripts/build-live-usb.sh --ci --elf-only --out-dir "$OUT_DIR"
+          ls -lh "$OUT_DIR"
+          cat "${OUT_DIR}/greenlight-SHA256SUMS.txt"
 
   cpp-strict:
     name: C/C++ Asset Bakers & ARMv7 Bench Probes (-Werror)

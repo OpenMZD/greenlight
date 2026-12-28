@@ -45,7 +45,7 @@ Greenlight OS is a pure-Rust **Layer-2 automotive infotainment Guest** running o
 
 | Area | Paths | Role |
 |---|---|---|
-| **UI & Compositor** | `crates/greenlight-kodo`, `crates/greenlight-compositor` | 60 fps Vivante GC2000 GLES2 Kodo Obsidian UI + fallback CPU DRM compositor |
+| **UI & Rendering** | `crates/greenlight-kodo` | 60 fps Vivante GC2000 GLES2 Kodo Obsidian UI (`mzd-display::GlDisplay`) |
 | **CarPlay & Media** | `crates/greenlight-carplay`, `crates/greenlight-media`, `crates/greenlight-maps` | CarPlay Continuity/ModeArbitrator/ButtonRouter, native USB audio, offline `.glmap` maps |
 | **Guest Daemon** | `crates/greenlight-daemon` | `greenlightd` (`/run/mzd/*` client, `mzd-display` host, DMABUF video/camera client, `BOOT_STAGE` profiler, `$MZD_GUEST_DIR` store) + `glctl` |
 | **Telemetry & Sync** | `crates/greenlight-recorder`, `crates/greenlight-sync` | `.glrec` flight recorder and Guest storage/Wi-Fi/OTA helpers |

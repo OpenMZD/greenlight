@@ -170,8 +170,49 @@ pub fn compute_3d_poses_with_entry(
     compute_3d_poses_with_transitions(springs, recede, cp_enter_from, cp_enter_p, None)
 }
 
+#[inline]
+fn screen_carplay_progress(
+    screen: Screen,
+    cp_enter_from: Option<Screen>,
+    ep: f32,
+    cp_exit_to: Option<Screen>,
+    cp_w: f32,
+) -> f32 {
+    if cp_enter_from == Some(screen) {
+        ep
+    } else if cp_exit_to == Some(screen) {
+        cp_w
+    } else {
+        0.0
+    }
+}
+
+/// Shared Z=2 beyond-the-horizon unfold around `y = 266` (`FM`, `Maps`, `Vehicle`, `Standby`).
+#[inline]
+fn beyond_horizon_pose(
+    weight: f32,
+    screen: Screen,
+    cp_enter_from: Option<Screen>,
+    ep: f32,
+    cp_exit_to: Option<Screen>,
+    cp_w: f32,
+    z_recede: f32,
+) -> Pose3D {
+    let dist = (1.0 - weight).max(0.0);
+    let screen_ep = screen_carplay_progress(screen, cp_enter_from, ep, cp_exit_to, cp_w);
+    hinge_pose_x(
+        266.0,
+        0.0,
+        -dist * 20.0 + screen_ep * 10.0,
+        -dist * 260.0 - screen_ep * 130.0 + z_recede,
+        dist * 0.31 + screen_ep * 0.14,
+        0.0,
+        0.0,
+    )
+}
+
 /// Unified 3D spatial choreography supporting symmetric `-130 px / +0.14 rad <-> 0` glides in
-/// BOTH directions across all native planes (`Home`, `Settings`, `FM`, `Maps`, `CarPlayStandby`).
+/// BOTH directions across all native planes (`Home`, `Settings`, `FM`, `Maps`, `Vehicle`, `Standby`).
 pub fn compute_3d_poses_with_transitions(
     springs: &KodoSprings,
     recede: f32,
@@ -222,13 +263,7 @@ pub fn compute_3d_poses_with_transitions(
     let in_rail = springs.rail_act.v.clamp(0.0, 1.0);
     let in_pane = 1.0 - in_rail;
     let cat_bank = (-springs.cat_x.vel * 0.00011).clamp(-0.045, 0.045) * set_w;
-    let set_ep = if cp_enter_from == Some(Screen::Settings) {
-        ep
-    } else if cp_exit_to == Some(Screen::Settings) {
-        cp_w
-    } else {
-        0.0
-    };
+    let set_ep = screen_carplay_progress(Screen::Settings, cp_enter_from, ep, cp_exit_to, cp_w);
 
     let set_rail = hinge_pose_x(
         126.0,
@@ -250,80 +285,41 @@ pub fn compute_3d_poses_with_transitions(
         0.0,
     );
 
-    // FM / USB Audio Beyond the Horizon (Z=2, hinged on its woven silk horizon y=266)
-    let fm_dist = (1.0 - fm_w).max(0.0);
-    let fm_ep = if cp_enter_from == Some(Screen::Fm) {
-        ep
-    } else if cp_exit_to == Some(Screen::Fm) {
-        cp_w
-    } else {
-        0.0
-    };
-    let fm = hinge_pose_x(
-        266.0,
-        0.0,
-        -fm_dist * 20.0 + fm_ep * 10.0,
-        -fm_dist * 260.0 - fm_ep * 130.0 + z_recede,
-        fm_dist * 0.31 + fm_ep * 0.14,
-        0.0,
-        0.0,
+    let fm = beyond_horizon_pose(
+        fm_w,
+        Screen::Fm,
+        cp_enter_from,
+        ep,
+        cp_exit_to,
+        cp_w,
+        z_recede,
     );
-
-    // Offline Vector Maps Beyond the Horizon (Z=2, exact 18 deg / 0.31 rad unfold around y=266)
-    let maps_dist = (1.0 - maps_w).max(0.0);
-    let maps_ep = if cp_enter_from == Some(Screen::Maps) {
-        ep
-    } else if cp_exit_to == Some(Screen::Maps) {
-        cp_w
-    } else {
-        0.0
-    };
-    let maps = hinge_pose_x(
-        266.0,
-        0.0,
-        -maps_dist * 20.0 + maps_ep * 10.0,
-        -maps_dist * 260.0 - maps_ep * 130.0 + z_recede,
-        maps_dist * 0.31 + maps_ep * 0.14,
-        0.0,
-        0.0,
+    let maps = beyond_horizon_pose(
+        maps_w,
+        Screen::Maps,
+        cp_enter_from,
+        ep,
+        cp_exit_to,
+        cp_w,
+        z_recede,
     );
-
-    // Native 3-Tab Vehicle App Beyond the Horizon (Z=2, exact 18 deg / 0.31 rad unfold around y=266)
-    let vehicle_dist = (1.0 - vehicle_w).max(0.0);
-    let vehicle_ep = if cp_enter_from == Some(Screen::Vehicle) {
-        ep
-    } else if cp_exit_to == Some(Screen::Vehicle) {
-        cp_w
-    } else {
-        0.0
-    };
-    let vehicle = hinge_pose_x(
-        266.0,
-        0.0,
-        -vehicle_dist * 20.0 + vehicle_ep * 10.0,
-        -vehicle_dist * 260.0 - vehicle_ep * 130.0 + z_recede,
-        vehicle_dist * 0.31 + vehicle_ep * 0.14,
-        0.0,
-        0.0,
+    let vehicle = beyond_horizon_pose(
+        vehicle_w,
+        Screen::Vehicle,
+        cp_enter_from,
+        ep,
+        cp_exit_to,
+        cp_w,
+        z_recede,
     );
-
-    // CarPlay Standby / Pairing Beyond the Horizon (Z=2, exact 18 deg / 0.31 rad unfold around y=266)
-    let standby_dist = (1.0 - standby_w).max(0.0);
-    let standby_ep = if cp_enter_from == Some(Screen::CarPlayStandby) {
-        ep
-    } else if cp_exit_to == Some(Screen::CarPlayStandby) {
-        cp_w
-    } else {
-        0.0
-    };
-    let standby = hinge_pose_x(
-        266.0,
-        0.0,
-        -standby_dist * 20.0 + standby_ep * 10.0,
-        -standby_dist * 260.0 - standby_ep * 130.0 + z_recede,
-        standby_dist * 0.31 + standby_ep * 0.14,
-        0.0,
-        0.0,
+    let standby = beyond_horizon_pose(
+        standby_w,
+        Screen::CarPlayStandby,
+        cp_enter_from,
+        ep,
+        cp_exit_to,
+        cp_w,
+        z_recede,
     );
 
     let cam_target_roll = 0.0;

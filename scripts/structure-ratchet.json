@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "max_prod_loc": 600,
+  "max_inline_test_loc": 150,
+  "data_table_exemptions": [
+    "crates/greenlight-kodo/src/msdf/atlas_data.rs",
+    "crates/greenlight-kodo/src/renderer/shaders.rs",
+    "crates/greenlight-kodo/src/state/data.rs"
+  ],
+  "legacy_prod_file_caps": {},
+  "legacy_inline_test_caps": {},
+  "max_clippy_allows": {
+    "clippy::too_many_arguments": 0,
+    "clippy::too_many_lines": 0,
+    "clippy::struct_excessive_bools": 0,
+    "clippy::fn_params_excessive_bools": 0,
+    "clippy::cognitive_complexity": 0,
+    "clippy::match_same_arms": 0,
+    "clippy::redundant_else": 0
+  }
+}
+

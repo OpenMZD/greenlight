@@ -1,7 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/greenlight-compositor",
     "crates/greenlight-kodo",
     "crates/greenlight-carplay",
     "crates/greenlight-media",
@@ -23,7 +22,6 @@ mzd-display = "0.4.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
-greenlight-compositor = { path = "crates/greenlight-compositor" }
 greenlight-kodo = { path = "crates/greenlight-kodo" }
 greenlight-carplay = { path = "crates/greenlight-carplay" }
 greenlight-maps = { path = "crates/greenlight-maps" }
@@ -36,3 +34,12 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[workspace.lints.clippy]
+too_many_lines = "warn"
+too_many_arguments = "warn"
+struct_excessive_bools = "warn"
+fn_params_excessive_bools = "warn"
+cognitive_complexity = "warn"
+match_same_arms = "warn"
+redundant_else = "warn"

@@ -6,8 +6,7 @@
 //! UDP bench control compatibility with zero Layer-1 hardware access.
 
 use greenlight_carplay::{CommanderHomeMapping, FavoritesMapping, NightModeOverride};
-use greenlight_compositor::AutoScreenOffTimeout;
-use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab};
+use greenlight_kodo::state::{Screen, SettingCategoryId};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
 use mzd_protocol::CarKey;
 use std::collections::VecDeque;
@@ -19,6 +18,13 @@ use std::time::{Duration, Instant};
 
 pub const GREENLIGHT_CTL_ADDR: &str = "127.0.0.1:49875";
 const CTL_AUTO_RELEASE_DELAY: Duration = Duration::from_millis(50);
+
+/// Target Kodo screen or Settings category for local UDP `glctl` bench commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiViewTarget {
+    Screen(Screen),
+    Settings(SettingCategoryId),
+}
 
 #[derive(Debug, Clone)]
 pub enum UiEvent {
@@ -34,12 +40,12 @@ pub enum UiEvent {
         x: u16,
         y: u16,
     },
-    SetView(ActiveView),
+    SetView(UiViewTarget),
     SetBrightnessPct(u8),
     SetReverseOverride(bool),
     SetRadioMode(bool),
     SetNightOverride(NightModeOverride),
-    SetAutoScreenOff(AutoScreenOffTimeout),
+    SetAutoScreenOffSecs(u16),
     SetWakeForNav(bool),
     SetCommanderMapping {
         home: CommanderHomeMapping,
@@ -143,6 +149,15 @@ fn push_event(q: &Arc<Mutex<VecDeque<UiEvent>>>, ev: UiEvent) {
     }
 }
 
+fn push_auto_release_key(
+    q: &Arc<Mutex<VecDeque<UiEvent>>>,
+    pending_releases: &mut Vec<(Instant, CarKey)>,
+    key: CarKey,
+) {
+    push_event(q, UiEvent::Key { key, pressed: true });
+    pending_releases.push((Instant::now() + CTL_AUTO_RELEASE_DELAY, key));
+}
+
 fn parse_udp_line(
     line: &str,
     q: &Arc<Mutex<VecDeque<UiEvent>>>,
@@ -154,188 +169,8 @@ fn parse_udp_line(
         return;
     }
     match parts[0] {
-        "home" => push_event(q, UiEvent::SetView(ActiveView::Home(HomeTile::CarPlay))),
-        "view" if parts.len() >= 2 => {
-            let view = match parts[1] {
-                "carplay" => ActiveView::CarPlay,
-                "camera" | "reverse" => ActiveView::BackupCamera,
-                "radio" | "fm" | "entertainment" => ActiveView::Entertainment,
-                "maps" | "nav" | "navigation" => ActiveView::Navigation,
-                "settings" => ActiveView::Settings(SettingsTab::MazdaVehicle),
-                "display" => ActiveView::Settings(SettingsTab::Display),
-                "system" => ActiveView::Settings(SettingsTab::System),
-                _ => ActiveView::Home(HomeTile::CarPlay),
-            };
-            push_event(q, UiEvent::SetView(view));
-        }
-        "knob" if parts.len() >= 2 => {
-            if let Ok(d) = parts[1].parse::<i8>() {
-                push_event(q, UiEvent::Knob(d));
-            }
-        }
-        "vol" | "volume" if parts.len() >= 2 => {
-            if let Ok(d) = parts[1].parse::<i8>() {
-                push_event(q, UiEvent::Volume(d));
-            }
-        }
-        "select" | "push" => {
-            push_event(
-                q,
-                UiEvent::Key {
-                    key: CarKey::CommanderPush,
-                    pressed: true,
-                },
-            );
-            pending_releases.push((
-                Instant::now() + CTL_AUTO_RELEASE_DELAY,
-                CarKey::CommanderPush,
-            ));
-        }
-        "back" => {
-            push_event(
-                q,
-                UiEvent::Key {
-                    key: CarKey::Back,
-                    pressed: true,
-                },
-            );
-            pending_releases.push((Instant::now() + CTL_AUTO_RELEASE_DELAY, CarKey::Back));
-        }
-        "touch" if parts.len() >= 4 => {
-            if let (Ok(down), Ok(x), Ok(y)) = (
-                parts[1].parse::<u8>(),
-                parts[2].parse::<u16>(),
-                parts[3].parse::<u16>(),
-            ) {
-                push_event(
-                    q,
-                    UiEvent::Touch {
-                        slot: 0,
-                        down: down != 0,
-                        x: x.min(800),
-                        y: y.min(480),
-                    },
-                );
-            }
-        }
-        "reverse" if parts.len() >= 2 => {
-            let on = matches!(parts[1], "1" | "on" | "true");
-            push_event(q, UiEvent::SetReverseOverride(on));
-        }
-        "brightness" if parts.len() >= 2 => {
-            if let Ok(v) = parts[1].parse::<u16>() {
-                // Accept either 0..=100% or legacy 0..=5000 PWM scale seamlessly.
-                let pct = if v <= 100 {
-                    v as u8
-                } else {
-                    ((u32::from(v.min(9800)) * 100) / 5000).min(100) as u8
-                };
-                push_event(q, UiEvent::SetBrightnessPct(pct));
-            }
-        }
-        "radio" if parts.len() >= 2 => {
-            let on = matches!(parts[1], "1" | "on" | "true");
-            push_event(q, UiEvent::SetRadioMode(on));
-        }
-        "night" if parts.len() >= 2 => {
-            let ov = match parts[1] {
-                "on" | "night" | "1" => NightModeOverride::ForceNight,
-                "off" | "day" | "0" => NightModeOverride::ForceDay,
-                _ => NightModeOverride::AutoCarSync,
-            };
-            push_event(q, UiEvent::SetNightOverride(ov));
-        }
-        "screenoff" if parts.len() >= 2 => {
-            let t = match parts[1] {
-                "15" => AutoScreenOffTimeout::Sec15,
-                "30" => AutoScreenOffTimeout::Sec30,
-                "60" => AutoScreenOffTimeout::Sec60,
-                "120" => AutoScreenOffTimeout::Sec120,
-                _ => AutoScreenOffTimeout::Off,
-            };
-            push_event(q, UiEvent::SetAutoScreenOff(t));
-        }
-        "wake-nav" if parts.len() >= 2 => {
-            push_event(
-                q,
-                UiEvent::SetWakeForNav(matches!(parts[1], "1" | "on" | "true")),
-            );
-        }
-        "home-mode" if parts.len() >= 2 => {
-            let (home, favorites) = match parts[1] {
-                "fav" | "favorites" => (
-                    CommanderHomeMapping::StockMazda,
-                    FavoritesMapping::ToggleCarPlayGreenlight,
-                ),
-                "short" => (
-                    CommanderHomeMapping::ShortExitsToGreenlight,
-                    FavoritesMapping::NativeFavorites,
-                ),
-                _ => (
-                    CommanderHomeMapping::StockMazda,
-                    FavoritesMapping::ToggleCarPlayGreenlight,
-                ),
-            };
-            push_event(q, UiEvent::SetCommanderMapping { home, favorites });
-        }
-        "timezone" if parts.len() >= 2 => {
-            push_event(q, UiEvent::SetTimezone(parts[1].to_string()));
-        }
-        "preset" if parts.len() >= 3 => {
-            if let (Ok(slot), Ok(freq_khz)) = (parts[1].parse::<u8>(), parts[2].parse::<u32>()) {
-                let label = (parts.len() > 3).then(|| parts[3..].join(" "));
-                push_event(
-                    q,
-                    UiEvent::SaveFmPreset {
-                        slot,
-                        freq_khz,
-                        label,
-                    },
-                );
-            }
-        }
-        "preset-clear" if parts.len() >= 2 => {
-            if let Ok(slot) = parts[1].parse::<u8>() {
-                push_event(q, UiEvent::RemoveFmPreset { slot });
-            }
-        }
-        "pair" => push_event(q, UiEvent::SetBtPairing(true)),
-        "pair-cancel" => push_event(q, UiEvent::SetBtPairing(false)),
-        "clear-pairings" => push_event(q, UiEvent::ClearPairings),
-        "map-zoom" if parts.len() >= 2 => {
-            if let Ok(z) = parts[1].parse::<f32>() {
-                push_event(q, UiEvent::MapZoom(z));
-            }
-        }
-        "map-orient" if parts.len() >= 2 => {
-            push_event(q, UiEvent::MapOrientationNorthUp(parts[1] == "north"));
-        }
-        "map-recenter" => push_event(q, UiEvent::MapRecenter),
-        "map-gps" if parts.len() >= 3 => {
-            if parts[1] == "clear" {
-                push_event(q, UiEvent::MapGpsClear);
-            } else if let (Ok(lat_deg), Ok(lon_deg)) =
-                (parts[1].parse::<f64>(), parts[2].parse::<f64>())
-            {
-                let heading_deg = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-                let speed_mps = parts.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-                push_event(
-                    q,
-                    UiEvent::MapGps {
-                        lat_deg,
-                        lon_deg,
-                        heading_deg,
-                        speed_mps,
-                    },
-                );
-            }
-        }
-        "map-pack" if parts.len() >= 2 => {
-            push_event(q, UiEvent::MapLoadPack(parts[1..].join(" ")));
-        }
-        "map-demo" if parts.len() >= 2 => {
-            push_event(q, UiEvent::MapDemo(parts[1].to_string()));
-        }
+        "select" | "push" => push_auto_release_key(q, pending_releases, CarKey::CommanderPush),
+        "back" => push_auto_release_key(q, pending_releases, CarKey::Back),
         "mark" => {
             let reason = if parts.len() > 1 {
                 parts[1..].join(" ")
@@ -347,6 +182,153 @@ fn parse_udp_line(
                 manual: true,
             });
         }
-        _ => {}
+        _ => {
+            let ev = parse_nav_and_input_event(&parts)
+                .or_else(|| parse_settings_and_radio_event(&parts))
+                .or_else(|| parse_map_event(&parts));
+            if let Some(ev) = ev {
+                push_event(q, ev);
+            }
+        }
+    }
+}
+
+fn parse_nav_and_input_event(parts: &[&str]) -> Option<UiEvent> {
+    match parts[0] {
+        "home" => Some(UiEvent::SetView(UiViewTarget::Screen(Screen::Home))),
+        "view" if parts.len() >= 2 => {
+            let view = match parts[1] {
+                "carplay" => UiViewTarget::Screen(Screen::CarPlay),
+                "camera" | "reverse" => UiViewTarget::Screen(Screen::Reverse),
+                "radio" | "fm" | "entertainment" => UiViewTarget::Screen(Screen::Fm),
+                "maps" | "nav" | "navigation" => UiViewTarget::Screen(Screen::Maps),
+                "settings" => UiViewTarget::Settings(SettingCategoryId::Vehicle),
+                "display" => UiViewTarget::Settings(SettingCategoryId::Display),
+                "system" => UiViewTarget::Settings(SettingCategoryId::System),
+                _ => UiViewTarget::Screen(Screen::Home),
+            };
+            Some(UiEvent::SetView(view))
+        }
+        "knob" if parts.len() >= 2 => parts[1].parse::<i8>().ok().map(UiEvent::Knob),
+        "vol" | "volume" if parts.len() >= 2 => parts[1].parse::<i8>().ok().map(UiEvent::Volume),
+        "touch" if parts.len() >= 4 => {
+            let down = parts[1].parse::<u8>().ok()?;
+            let x = parts[2].parse::<u16>().ok()?;
+            let y = parts[3].parse::<u16>().ok()?;
+            Some(UiEvent::Touch {
+                slot: 0,
+                down: down != 0,
+                x: x.min(800),
+                y: y.min(480),
+            })
+        }
+        "reverse" if parts.len() >= 2 => Some(UiEvent::SetReverseOverride(matches!(
+            parts[1],
+            "1" | "on" | "true"
+        ))),
+        _ => None,
+    }
+}
+
+fn parse_settings_and_radio_event(parts: &[&str]) -> Option<UiEvent> {
+    match parts[0] {
+        "brightness" if parts.len() >= 2 => {
+            let v = parts[1].parse::<u16>().ok()?;
+            // Accept either 0..=100% or legacy 0..=5000 PWM scale seamlessly.
+            let pct = if v <= 100 {
+                v as u8
+            } else {
+                ((u32::from(v.min(9800)) * 100) / 5000).min(100) as u8
+            };
+            Some(UiEvent::SetBrightnessPct(pct))
+        }
+        "radio" if parts.len() >= 2 => Some(UiEvent::SetRadioMode(matches!(
+            parts[1],
+            "1" | "on" | "true"
+        ))),
+        "night" if parts.len() >= 2 => {
+            let ov = match parts[1] {
+                "on" | "night" | "1" => NightModeOverride::ForceNight,
+                "off" | "day" | "0" => NightModeOverride::ForceDay,
+                _ => NightModeOverride::AutoCarSync,
+            };
+            Some(UiEvent::SetNightOverride(ov))
+        }
+        "screenoff" if parts.len() >= 2 => {
+            let secs = match parts[1] {
+                "15" => 15,
+                "30" => 30,
+                "60" => 60,
+                "120" => 120,
+                _ => 0,
+            };
+            Some(UiEvent::SetAutoScreenOffSecs(secs))
+        }
+        "wake-nav" if parts.len() >= 2 => Some(UiEvent::SetWakeForNav(matches!(
+            parts[1],
+            "1" | "on" | "true"
+        ))),
+        "home-mode" if parts.len() >= 2 => {
+            let (home, favorites) = match parts[1] {
+                "short" => (
+                    CommanderHomeMapping::ShortExitsToGreenlight,
+                    FavoritesMapping::NativeFavorites,
+                ),
+                // "fav" / "favorites" and any unrecognized mode default to stock Mazda mapping.
+                _ => (
+                    CommanderHomeMapping::StockMazda,
+                    FavoritesMapping::ToggleCarPlayGreenlight,
+                ),
+            };
+            Some(UiEvent::SetCommanderMapping { home, favorites })
+        }
+        "timezone" if parts.len() >= 2 => Some(UiEvent::SetTimezone(parts[1].to_string())),
+        "preset" if parts.len() >= 3 => {
+            let slot = parts[1].parse::<u8>().ok()?;
+            let freq_khz = parts[2].parse::<u32>().ok()?;
+            let label = (parts.len() > 3).then(|| parts[3..].join(" "));
+            Some(UiEvent::SaveFmPreset {
+                slot,
+                freq_khz,
+                label,
+            })
+        }
+        "preset-clear" if parts.len() >= 2 => parts[1]
+            .parse::<u8>()
+            .ok()
+            .map(|slot| UiEvent::RemoveFmPreset { slot }),
+        "pair" => Some(UiEvent::SetBtPairing(true)),
+        "pair-cancel" => Some(UiEvent::SetBtPairing(false)),
+        "clear-pairings" => Some(UiEvent::ClearPairings),
+        _ => None,
+    }
+}
+
+fn parse_map_event(parts: &[&str]) -> Option<UiEvent> {
+    match parts[0] {
+        "map-zoom" if parts.len() >= 2 => parts[1].parse::<f32>().ok().map(UiEvent::MapZoom),
+        "map-orient" if parts.len() >= 2 => {
+            Some(UiEvent::MapOrientationNorthUp(parts[1] == "north"))
+        }
+        "map-recenter" => Some(UiEvent::MapRecenter),
+        "map-gps" if parts.len() >= 3 => {
+            if parts[1] == "clear" {
+                Some(UiEvent::MapGpsClear)
+            } else {
+                let lat_deg = parts[1].parse::<f64>().ok()?;
+                let lon_deg = parts[2].parse::<f64>().ok()?;
+                let heading_deg = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let speed_mps = parts.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                Some(UiEvent::MapGps {
+                    lat_deg,
+                    lon_deg,
+                    heading_deg,
+                    speed_mps,
+                })
+            }
+        }
+        "map-pack" if parts.len() >= 2 => Some(UiEvent::MapLoadPack(parts[1..].join(" "))),
+        "map-demo" if parts.len() >= 2 => Some(UiEvent::MapDemo(parts[1].to_string())),
+        _ => None,
     }
 }

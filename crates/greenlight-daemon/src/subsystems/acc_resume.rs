@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One-shot recovery when ACC returns without a receiver or guest restart.
 
-use super::GuestSubsystems;
+use super::{CarPlayReconnectPolicy, GuestSubsystems};
 use greenlight_carplay::ContinuityCommand;
 use greenlight_kodo::state::{KodoFrameState, Screen};
 use mzd_protocol::{BluetoothDevice, MzdFlags, ShutdownReason, StateSnapshot};
@@ -11,32 +11,8 @@ use mzd_protocol::{BluetoothDevice, MzdFlags, ShutdownReason, StateSnapshot};
 const AP_SETTLE_MS: u64 = 1_000;
 const RESUME_WINDOW_MS: u64 = 30_000;
 
-pub(super) enum AccSession {
-    Idle,
-    Wireless(String),
-    Interrupted {
-        target: String,
-        deadline_ms: u64,
-        awake_since_ms: Option<u64>,
-    },
-}
-
-impl AccSession {
-    pub(super) fn observe(&mut self, connected: bool, wireless: bool, bt_mac: Option<String>) {
-        // The expected teardown clears the live session, but we need its exact peer until
-        // wake. Any new session supersedes the pending request, even on a different phone.
-        if !connected && matches!(self, Self::Interrupted { .. }) {
-            return;
-        }
-        *self = match bt_mac {
-            Some(mac) if connected && wireless && valid_address(&mac) => Self::Wireless(mac),
-            _ => Self::Idle,
-        };
-    }
-}
-
 // An invalid target would turn ConnectSession into an untargeted page in cprxd.
-fn valid_address(mac: &str) -> bool {
+pub(super) fn valid_address(mac: &str) -> bool {
     mac.len() == 17
         && mac.bytes().enumerate().all(|(i, b)| {
             if i % 3 == 2 {
@@ -48,25 +24,32 @@ fn valid_address(mac: &str) -> bool {
 }
 
 impl GuestSubsystems {
-    pub fn on_shutdown_disconnect(&mut self, reason: ShutdownReason, now_ms: u64) {
-        if reason != ShutdownReason::AccOff
-            || self.bt_pairing_active
-            || self.pairing_handoff.is_some()
-            || self.explicit_connect_target.is_some()
-            || self.call_active
+    pub(super) fn clear_acc_recovery(&mut self) {
+        self.wireless_peer = None;
+        self.reconnect_policy.take_cancelled_quiesce_recovery();
+    }
+
+    pub fn on_shutdown_carplay_disconnect_sent(
+        &mut self,
+        sent: bool,
+        reason: ShutdownReason,
+        now_ms: u64,
+    ) {
+        if !sent
+            || reason != ShutdownReason::AccOff
+            || self.is_bt_pairing_active()
+            || self.is_pairing_handoff_active()
+            || self.explicit_target.has_target()
+            || self.audio_nav.is_call_active()
             || self.modes.phone_call_owner().is_some()
         {
-            self.acc_session = AccSession::Idle;
+            self.clear_acc_recovery();
             return;
         }
-        if let AccSession::Wireless(target) = &mut self.acc_session {
-            self.acc_session = AccSession::Interrupted {
-                target: std::mem::take(target),
-                deadline_ms: now_ms.saturating_add(RESUME_WINDOW_MS),
-                awake_since_ms: None,
-            };
-            gl_log!("CARPLAY_ACC_RESUME: armed");
-        }
+        self.reconnect_policy.on_shutdown_disconnect_sent(
+            self.wireless_peer.take(),
+            now_ms.saturating_add(RESUME_WINDOW_MS),
+        );
     }
 
     /// Run after processing phone actions so a manual choice in this frame always wins.
@@ -77,26 +60,26 @@ impl GuestSubsystems {
         frame: &KodoFrameState,
         paired: Option<&[BluetoothDevice]>,
     ) {
-        let AccSession::Interrupted {
+        let audio_ready = self.is_audio_output_ready();
+        let CarPlayReconnectPolicy::PendingCancelledQuiesceRecovery {
             target,
             deadline_ms,
             awake_since_ms,
-        } = &mut self.acc_session
+        } = &mut self.reconnect_policy
         else {
             return;
         };
         if now_ms >= *deadline_ms
-            || self.call_active
+            || self.audio_nav.is_call_active()
             || self.modes.phone_call_owner().is_some()
-            || self.bt_pairing_active
             || snap.is_bt_pairing_active()
-            || frame.pairing_active
+            || frame.pairing.session.is_active()
         {
-            self.acc_session = AccSession::Idle;
+            self.clear_acc_recovery();
             gl_log!("CARPLAY_ACC_RESUME: cancelled or expired");
             return;
         }
-        if !self.audio_output_ready
+        if !audio_ready
             || !snap.is_acc_on()
             || !snap.is_hal_ready()
             || snap.flags & (MzdFlags::STEALTH_DARK | MzdFlags::QUIESCING) != 0
@@ -105,10 +88,10 @@ impl GuestSubsystems {
             return;
         }
         if now_ms.saturating_sub(*awake_since_ms.get_or_insert(now_ms)) < AP_SETTLE_MS
-            || self.reverse_borrowed
+            || self.modes.is_reverse_active()
             || snap.is_reverse()
             || frame.screen == Screen::Reverse
-            || self.continuity_session_active
+            || self.link.is_session_active()
             || self.modes.carplay_connected()
         {
             return;
@@ -119,14 +102,15 @@ impl GuestSubsystems {
             .any(|d| d.address.eq_ignore_ascii_case(target))
             || devices.iter().any(|d| d.connecting)
         {
-            self.acc_session = AccSession::Idle;
+            self.clear_acc_recovery();
             gl_log!("CARPLAY_ACC_RESUME: paired phone unavailable or already connecting");
             return;
         }
         // Leave focus to the existing session and first-frame logic, including a user
         // who had returned to native screens before ACC fell.
-        let bt_mac = Some(std::mem::take(target));
-        self.push_continuity(ContinuityCommand::ConnectSession { bt_mac });
-        gl_log!("CARPLAY_ACC_RESUME: queued targeted reconnect");
+        if let Some(peer) = self.reconnect_policy.take_cancelled_quiesce_recovery() {
+            self.push_continuity(ContinuityCommand::ConnectSession { bt_mac: Some(peer) });
+            gl_log!("CARPLAY_ACC_RESUME: queued targeted reconnect");
+        }
     }
 }
