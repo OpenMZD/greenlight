@@ -139,6 +139,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) -> Result<(), String> {
     let mut scratch = LoopScratch::new();
     let mut last_frame = Instant::now();
 
+    let mut loop_err: Option<String> = None;
+
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
         let now = Instant::now();
         let dt = now
@@ -162,7 +164,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) -> Result<(), String> {
         ctx.maybe_start_deferred_boot_subsystems();
         ctx.reconnect_channels();
 
-        let snap = ctx.poll_shm_and_drm_reclaim(clock);
+        let snap = match ctx.poll_shm_and_drm_reclaim(clock) {
+            Ok(snap) => snap,
+            Err(e) => {
+                loop_err = Some(e);
+                break;
+            }
+        };
         ctx.drain_and_dispatch_hal(clock, &snap, &mut scratch.hal_batch);
         ctx.poll_continuity_and_icons(clock, &mut scratch.cont_batch);
 
@@ -255,5 +263,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) -> Result<(), String> {
     }
 
     ctx.shutdown_cleanup();
-    Ok(())
+    match loop_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }

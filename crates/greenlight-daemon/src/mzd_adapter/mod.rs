@@ -43,6 +43,8 @@ use std::time::{Duration, Instant};
 const RECONNECT_INTERVAL: Duration = Duration::from_millis(150);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const HAL_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_CLAIM_READS_PER_TICK: usize = 64;
+pub(crate) const MAX_BUFFERED_HAL_FRAMES: usize = 256;
 
 /// Pure-binary `/run/mzd/*` Guest client with non-blocking auto-reconnect and atomic DRM claim.
 pub struct MzdGuestClient {
@@ -255,7 +257,10 @@ impl MzdGuestClient {
             if self.hal.is_none() {
                 return false;
             }
-            loop {
+            for _ in 0..MAX_CLAIM_READS_PER_TICK {
+                if Instant::now() >= deadline {
+                    break;
+                }
                 let Some(hal) = self.hal.as_mut() else {
                     return false;
                 };
@@ -266,6 +271,13 @@ impl MzdGuestClient {
                     Ok(Some(frame)) => {
                         if let HalFrame::Hello(ref h) = frame {
                             self.hello = Some((**h).clone());
+                        }
+                        if self.buffered_frames.len() >= MAX_BUFFERED_HAL_FRAMES {
+                            let _ = self.buffered_frames.pop_front();
+                            self.log_hal_err_rate_limited(
+                                "MZD_HAL_BUFFER_OVERFLOW",
+                                &format!("cap={MAX_BUFFERED_HAL_FRAMES} dropping_oldest=true"),
+                            );
                         }
                         self.buffered_frames.push_back(frame);
                     }

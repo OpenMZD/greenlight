@@ -168,3 +168,32 @@ pub(super) fn open_kodo_gles_host(
     gl_log!("GREENLIGHT_DISPLAY_BACKEND: kodo_gles2");
     Ok(Box::new(host))
 }
+
+/// Bounded retry loop for reopening GLES2 after a cooperative Layer-1 DRM master yield so
+/// transient post-yield KMS/`etnaviv` release races recover cleanly while permanent GPU/DRM
+/// failure propagates `Err` for clean non-zero exit and `mzdd` supervisor restart.
+pub(super) fn reopen_with_retries<T>(
+    attempts: usize,
+    retry_delay: Duration,
+    mut open_fn: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let total = attempts.max(1);
+    let mut last_err = String::new();
+    for attempt in 1..=total {
+        match open_fn() {
+            Ok(host) => return Ok(host),
+            Err(e) => {
+                last_err = e;
+                if attempt < total {
+                    gl_warn!("MZD_DRM_REOPEN_GLES_RETRY: attempt={attempt}/{total} err={last_err}");
+                    if !retry_delay.is_zero() {
+                        std::thread::sleep(retry_delay);
+                    }
+                }
+            }
+        }
+    }
+    Err(format!(
+        "post-yield GLES2 reopen failed after {total} attempts: {last_err}"
+    ))
+}

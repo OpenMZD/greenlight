@@ -424,6 +424,88 @@ fn claim_drm_master_eof_discards_dead_session_buffered_frames() {
 }
 
 #[test]
+fn claim_drm_master_caps_buffered_frames_and_respects_deadline() {
+    let dir = tmp_run_dir("cap");
+    let _shm =
+        StateShmWriter::create(&dir.join(STATE_SHM_FILE), &StateSnapshot::default()).unwrap();
+    let _inp = InputServer::bind(&dir.join(INPUT_SOCK_FILE)).unwrap();
+    let hal_srv = HalServer::bind(&dir.join(HAL_SOCK_FILE)).unwrap();
+
+    let mut client = MzdGuestClient::new(&dir);
+    assert!(client.connect_with_wait(Duration::from_secs(1)));
+    let mut conn = accept_hal_conn(&hal_srv, Duration::from_secs(1));
+
+    let burst_total = (MAX_BUFFERED_HAL_FRAMES + 44) as u32;
+    let srv_thread = thread::spawn(move || {
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl {
+            if let Ok(Some(HalFrame::Command {
+                id,
+                cmd: HalCommand::ClaimDrmMaster,
+                ..
+            })) = conn.try_recv()
+            {
+                for seq in 1..=burst_total {
+                    // Pace slightly when socket buffer fills on small macOS UNIX stream buffers.
+                    let send_dl = Instant::now() + Duration::from_secs(1);
+                    while Instant::now() < send_dl {
+                        match conn.send_event(HalEvent::WatchdogHeartbeat {
+                            seq,
+                            uptime_ms: u64::from(seq),
+                        }) {
+                            Ok(()) => break,
+                            Err(_) => thread::sleep(Duration::from_millis(1)),
+                        }
+                    }
+                }
+                let ack_dl = Instant::now() + Duration::from_secs(1);
+                while Instant::now() < ack_dl {
+                    if conn
+                        .send_ack(
+                            id,
+                            HalAck {
+                                status: AckStatus::Ok,
+                                detail: "claimed".into(),
+                                persisted: false,
+                            },
+                        )
+                        .is_ok()
+                    {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                panic!("failed to send ClaimDrmMaster ack");
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!("server never received ClaimDrmMaster");
+    });
+
+    assert!(client.claim_drm_master(Duration::from_secs(2)));
+    srv_thread.join().unwrap();
+
+    let mut frames = Vec::new();
+    client.drain_hal(&mut frames);
+    assert_eq!(
+        frames.len(),
+        MAX_BUFFERED_HAL_FRAMES,
+        "claim_drm_master must strictly cap buffered_frames at MAX_BUFFERED_HAL_FRAMES"
+    );
+    let first_seq = match frames.first() {
+        Some(HalFrame::Event(HalEvent::WatchdogHeartbeat { seq, .. })) => *seq,
+        other => panic!("unexpected first frame: {other:?}"),
+    };
+    let last_seq = match frames.last() {
+        Some(HalFrame::Event(HalEvent::WatchdogHeartbeat { seq, .. })) => *seq,
+        other => panic!("unexpected last frame: {other:?}"),
+    };
+    assert_eq!(first_seq, burst_total - MAX_BUFFERED_HAL_FRAMES as u32 + 1);
+    assert_eq!(last_seq, burst_total);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn typed_vehicle_setting_key_roundtrip_is_complete() {
     for &mzd_k in &VEHICLE_BCM_UI_ORDER {
         assert_ne!(mzd_k, VehicleSettingKey::Custom);

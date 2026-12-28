@@ -89,24 +89,19 @@ impl VideoPresentationPipeline {
         (cp_vid, cam_vid, edge)
     }
 
+    fn pop_next_video_ipc_event(&mut self) -> Option<DmabufIpcEvent> {
+        self.video_ipc.as_mut()?.try_recv()
+    }
+
     fn drain_video_dmabuf_events(&mut self, last_night: bool, ext: VideoExternalRefs<'_>) -> u32 {
         let mut dropped_count = 0u32;
-        let Some(ref mut vipc) = self.video_ipc else {
-            return 0;
-        };
-        while let Some(vev) = vipc.try_recv() {
+        while let Some(vev) = self.pop_next_video_ipc_event() {
             match vev {
                 DmabufIpcEvent::Registered { info, fds } => {
                     self.telemetry.cp_vid_tracker.reset_stream_gap();
-                    self.telemetry.settle_for_video_reset(
-                        &mut self.demand_flip,
-                        &mut self.host,
-                        Some(&*vipc),
-                        self.camera_ipc.as_ref(),
-                        ext.settle_env(),
-                    );
+                    self.settle_for_video_reset(ext);
                     if let Some(ref mut host) = self.host {
-                        host.register_dmabufs(info, fds, Some(&*vipc));
+                        host.register_dmabufs(info, fds, self.video_ipc.as_ref());
                     }
                 }
                 DmabufIpcEvent::Present(present) => {
@@ -115,13 +110,15 @@ impl VideoPresentationPipeline {
                     }
                     let dropped = if let Some(ref mut host) = self.host {
                         let rx_us = mono_now_us();
-                        let d = host.enqueue_dmabuf_present(present, Some(&*vipc));
+                        let d = host.enqueue_dmabuf_present(present, self.video_ipc.as_ref());
                         if host.has_pending_dmabuf() {
                             self.demand_flip.note_present_rx(rx_us);
                         }
                         d
                     } else {
-                        vipc.send_release(present.buf_idx);
+                        if let Some(ref vipc) = self.video_ipc {
+                            vipc.send_release(present.buf_idx);
+                        }
                         false
                     };
                     if dropped {
@@ -130,13 +127,7 @@ impl VideoPresentationPipeline {
                 }
                 DmabufIpcEvent::Stopped => {
                     self.telemetry.cp_vid_tracker.reset_stream_gap();
-                    self.telemetry.settle_for_video_reset(
-                        &mut self.demand_flip,
-                        &mut self.host,
-                        Some(&*vipc),
-                        self.camera_ipc.as_ref(),
-                        ext.settle_env(),
-                    );
+                    self.settle_for_video_reset(ext);
                     if let Some(ref mut host) = self.host {
                         let day_w = if last_night { 0.0 } else { 1.0 };
                         let ef = ext.engine.frame();
@@ -145,7 +136,7 @@ impl VideoPresentationPipeline {
                             || ef.cp_unblur > 0.001
                             || ef.cp_enter_from.is_some();
                         let _ = host.clear_dmabufs_preserving_blur(
-                            Some(&*vipc),
+                            self.video_ipc.as_ref(),
                             day_w,
                             defer_egl_destroy,
                         );

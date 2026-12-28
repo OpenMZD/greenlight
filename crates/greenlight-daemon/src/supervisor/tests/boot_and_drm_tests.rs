@@ -11,7 +11,9 @@ use crate::supervisor::boot_waterfall::{
     should_start_deferred_boot_subsystems, should_start_deferred_boot_subsystems_for_frame,
     stamp_guest_warmed_marker,
 };
-use crate::supervisor::display_backend::{DrmYieldTracker, guest_ready_caps_for_display};
+use crate::supervisor::display_backend::{
+    DrmYieldTracker, guest_ready_caps_for_display, reopen_with_retries,
+};
 use crate::supervisor::drm_flip::{
     DemandFlipState, DemandHostReadiness, DemandSceneState, FlipPacing, classify_gles_missed_vsync,
     frame_in_transition, is_demand_carplay_eligible, is_demand_flip_missed_vsync,
@@ -921,4 +923,32 @@ fn demand_flip_clear_pending_present_rx_drains_both_depth2_slots() {
     df.note_present_rx(500_000);
     assert_eq!(df.take_present_rx(), Some(500_000));
     assert_eq!(df.take_present_rx(), None);
+}
+
+#[test]
+fn post_yield_reopen_retries_transient_errors_and_fails_loud_when_exhausted() {
+    // Recovers cleanly when DRM/GLES2 succeeds after transient post-yield busy errors.
+    let mut tries = 0usize;
+    let recovered = reopen_with_retries(3, Duration::ZERO, || {
+        tries += 1;
+        if tries < 3 {
+            Err(format!("busy #{tries}"))
+        } else {
+            Ok(42usize)
+        }
+    });
+    assert_eq!(recovered, Ok(42));
+    assert_eq!(tries, 3);
+
+    // Exhausted retries fail loudly (`Err`) so `greenlightd` exits non-zero rather than staying
+    // alive as a headless black-screen zombie with `GuestReady { caps: 0 }`.
+    let mut failed_tries = 0usize;
+    let fatal: Result<usize, String> = reopen_with_retries(3, Duration::ZERO, || {
+        failed_tries += 1;
+        Err(format!("egl error #{failed_tries}"))
+    });
+    assert_eq!(failed_tries, 3);
+    let err = fatal.expect_err("exhausted reopen retries must return Err");
+    assert!(err.contains("3 attempts"));
+    assert!(err.contains("egl error #3"));
 }

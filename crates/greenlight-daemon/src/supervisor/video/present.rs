@@ -260,7 +260,7 @@ impl VideoPresentationPipeline {
                             present_rx_us: cp_vid.bound_present_rx_us,
                             submit_done_us: Some(done_us),
                         },
-                        ext.settle_env(),
+                        ext,
                     );
                     PresentOutcome::Continue
                 }
@@ -343,7 +343,7 @@ impl VideoPresentationPipeline {
                         present_rx_us: direct_rx_us,
                         submit_done_us: Some(done_us),
                     },
-                    ext.settle_env(),
+                    ext,
                 );
                 OverlayAttempt::Submitted(PresentOutcome::Continue)
             }
@@ -411,7 +411,7 @@ impl VideoPresentationPipeline {
                         present_rx_us: None,
                         submit_done_us: None,
                     },
-                    inputs.ext.settle_env(),
+                    inputs.ext,
                 );
                 pace_sim = !host.is_drm_kms();
             }

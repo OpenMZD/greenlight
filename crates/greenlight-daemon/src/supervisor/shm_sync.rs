@@ -28,15 +28,18 @@ impl SupervisorCtx {
 
     /// Step 5b: `< 50 ns` zero-syscall `state.shm` seqlock read, DRM master reclaim after yield,
     /// FMVSS 111 Reverse edge/desync synchronization, and SHM telemetry mirror.
-    pub(super) fn poll_shm_and_drm_reclaim(&mut self, clock: FrameClock) -> StateSnapshot {
+    pub(super) fn poll_shm_and_drm_reclaim(
+        &mut self,
+        clock: FrameClock,
+    ) -> Result<StateSnapshot, String> {
         let snap = self.hal.read_state();
         if snap.max_volume > 0 {
             self.display_cache.last_max_vol = snap.max_volume;
         }
-        self.reclaim_drm_master_if_ready(&snap, clock);
+        self.reclaim_drm_master_if_ready(&snap, clock)?;
         self.sync_reverse_from_snapshot(&snap, clock);
         self.sync_shm_fields(&snap, clock);
-        snap
+        Ok(snap)
     }
 
     /// Step 5d: Poll deferred OEM icon loader & CarPlay Continuity Unix client IPC
@@ -98,27 +101,45 @@ impl SupervisorCtx {
         }
     }
 
-    fn reclaim_drm_master_if_ready(&mut self, snap: &StateSnapshot, clock: FrameClock) {
+    fn reclaim_drm_master_if_ready(
+        &mut self,
+        snap: &StateSnapshot,
+        clock: FrameClock,
+    ) -> Result<(), String> {
         if !self.video.poll_ready_to_reclaim(snap, clock.now) {
-            return;
+            return Ok(());
         }
         if !(self.hal.claim_drm_master(Duration::from_millis(250))
             || !self.hal.read_state().is_drm_failover())
         {
-            return;
+            return Ok(());
         }
         let post_snap = self.hal.read_state();
         let rev_after = post_snap.is_reverse() || self.motion.rev_override;
-        let (reclaimed_in_place, caps) =
+        // Reconcile Reverse state BEFORE reclaiming/reopening GLES2 so an initial reopen swap
+        // paints the exact post-yield screen (never flashing 1 stale Reverse frame when Reverse
+        // disengaged, and snapping straight into Reverse with live camera lock state when true).
+        if rev_after {
             self.video
-                .reclaim_or_reopen_drm(&mut self.engine, rev_after, &post_snap);
+                .prepare_reverse_for_reclaim(&mut self.engine, &post_snap);
+        }
         self.subsys
             .sync_reverse_state(rev_after, clock.now_ms, &mut self.engine, clock.elapsed_s);
         self.motion.rev_hw = rev_after;
+        if let Some(ref mut rt) = self.map_rt {
+            rt.set_reverse_engaged(rev_after);
+        }
+        if rev_after {
+            self.sync_hid_live_now(false);
+        }
+        let (reclaimed_in_place, caps) = self
+            .video
+            .reclaim_or_reopen_drm(&mut self.engine, rev_after)?;
         let _ = self.hal.send_hal(HalCommand::GuestReady { caps });
         gl_log!(
             "MZD_DRM_MASTER_RECLAIMED_AFTER_YIELD: caps=0x{caps:x} in_place={reclaimed_in_place}"
         );
+        Ok(())
     }
 
     fn sync_reverse_from_snapshot(&mut self, snap: &StateSnapshot, clock: FrameClock) {

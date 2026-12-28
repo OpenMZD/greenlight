@@ -12,7 +12,9 @@ mod present;
 pub(super) mod telemetry;
 
 use super::boot_waterfall::BootWaterfall;
-use super::display_backend::{DrmYieldTracker, guest_ready_caps_for_display, open_kodo_gles_host};
+use super::display_backend::{
+    DrmYieldTracker, guest_ready_caps_for_display, open_kodo_gles_host, reopen_with_retries,
+};
 use super::drm_flip::{
     DemandFlipState, DemandHostReadiness, DemandSceneState, frame_in_transition,
     is_demand_carplay_eligible,
@@ -28,8 +30,11 @@ use greenlight_recorder::FlightEmitter;
 use mzd_dmabuf_egl::{resolve_camera_sock_path, resolve_video_sock_path};
 use mzd_protocol::{DrmYieldReason, StateSnapshot};
 use std::path::Path;
-use std::time::Instant;
-use telemetry::{FlipSettleEnv, FrameTelemetryState};
+use std::time::{Duration, Instant};
+use telemetry::FrameTelemetryState;
+
+const POST_YIELD_REOPEN_ATTEMPTS: usize = 3;
+const POST_YIELD_REOPEN_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// External non-pipeline references needed during DRM flip settlement and telemetry emission.
 #[derive(Clone, Copy)]
@@ -39,18 +44,6 @@ pub(super) struct VideoExternalRefs<'a> {
     pub(super) run_dir: &'a Path,
     pub(super) waterfall: &'a BootWaterfall,
     pub(super) ui_rec: &'a FlightEmitter,
-}
-
-impl<'a> VideoExternalRefs<'a> {
-    pub(in crate::supervisor::video) fn settle_env(self) -> FlipSettleEnv<'a> {
-        FlipSettleEnv {
-            engine: self.engine,
-            rev_hw: self.rev_hw,
-            run_dir: self.run_dir,
-            waterfall: self.waterfall,
-            ui_rec: self.ui_rec,
-        }
-    }
 }
 
 /// Initial Reverse camera signal lock state observed on cold boot.
@@ -189,13 +182,7 @@ impl VideoPresentationPipeline {
     }
 
     pub(super) fn prepare_and_drop_drm_master(&mut self, ext: VideoExternalRefs<'_>) {
-        self.telemetry.settle_for_drm_yield(
-            &mut self.demand_flip,
-            &mut self.host,
-            self.video_ipc.as_ref(),
-            self.camera_ipc.as_ref(),
-            ext.settle_env(),
-        );
+        self.settle_for_drm_yield(ext);
         if let Some(ref mut host) = self.host
             && let Err(e) = host.drop_master()
         {
@@ -213,28 +200,41 @@ impl VideoPresentationPipeline {
         self.drm_yield.begin_yield(reason, yield_cmd_id, now);
     }
 
+    /// Snap `KodoEngine` straight into Reverse with live camera signal lock state strictly BEFORE
+    /// `sync_reverse_state` and post-yield GLES2 reclaim/reopen when Reverse is engaged.
+    pub(super) fn prepare_reverse_for_reclaim(
+        &mut self,
+        engine: &mut KodoEngine,
+        post_snap: &StateSnapshot,
+    ) {
+        let locked_now = post_snap.camera_sig_state == 2
+            || self.cam_video.last_cam_ipc_sig == Some(2)
+            || self.cam_video.last_cam_signal.is_some_and(|(l, _)| l);
+        let warming_now = !locked_now;
+        engine.enter_cold_reverse_boot(locked_now, warming_now);
+        self.cam_video.last_cam_signal = Some((locked_now, warming_now));
+    }
+
     /// Reclaim DRM master in place or reopen GLES2 after a cooperative Layer-1 yield.
-    /// Returns `(reclaimed_in_place, guest_ready_caps)`.
+    ///
+    /// Fails loudly (`Err`) if both in-place reclaim and bounded GLES2 reopen fail so `greenlightd`
+    /// exits non-zero (dropping `/run/mzd/healthy` and letting `mzdd` respawn cleanly) instead of
+    /// staying alive as a headless black-screen zombie.
     pub(super) fn reclaim_or_reopen_drm(
         &mut self,
         engine: &mut KodoEngine,
         rev_after: bool,
-        post_snap: &StateSnapshot,
-    ) -> (bool, u32) {
-        if rev_after {
-            let locked_now = post_snap.camera_sig_state == 2
-                || self.cam_video.last_cam_ipc_sig == Some(2)
-                || self.cam_video.last_cam_signal.is_some_and(|(l, _)| l);
-            let warming_now = !locked_now;
-            engine.enter_cold_reverse_boot(locked_now, warming_now);
-            self.cam_video.last_cam_signal = Some((locked_now, warming_now));
-        }
+    ) -> Result<(bool, u32), String> {
         let reclaimed_in_place = self
             .host
             .as_mut()
             .is_some_and(|h| h.reclaim_master().is_ok());
         if !reclaimed_in_place {
-            match open_kodo_gles_host(engine, rev_after, false) {
+            match reopen_with_retries(
+                POST_YIELD_REOPEN_ATTEMPTS,
+                POST_YIELD_REOPEN_RETRY_DELAY,
+                || open_kodo_gles_host(engine, rev_after, false),
+            ) {
                 Ok(reopened) => {
                     if self.camera_ipc.is_none() {
                         self.camera_ipc = Some(PacedDmabufClient::new(resolve_camera_sock_path()));
@@ -242,46 +242,14 @@ impl VideoPresentationPipeline {
                     self.host = Some(reopened);
                 }
                 Err(e) => {
-                    gl_warn!("MZD_DRM_REOPEN_GLES_ERR: {e}");
+                    gl_warn!("MZD_DRM_REOPEN_GLES_FATAL: {e}");
                     self.host = None;
+                    return Err(e);
                 }
             }
         }
         self.drm_yield.mark_reclaimed();
-        (reclaimed_in_place, self.guest_ready_caps())
-    }
-
-    pub(super) fn poll_in_flight(&mut self, ext: VideoExternalRefs<'_>) {
-        if !self.demand_flip.is_in_flight() {
-            return;
-        }
-        self.telemetry.poll_in_flight(
-            &mut self.demand_flip,
-            &mut self.host,
-            self.video_ipc.as_ref(),
-            self.camera_ipc.as_ref(),
-            ext.settle_env(),
-        );
-    }
-
-    pub(super) fn settle_in_flight_blocking(&mut self, ext: VideoExternalRefs<'_>) {
-        self.telemetry.settle_in_flight_blocking(
-            &mut self.demand_flip,
-            &mut self.host,
-            self.video_ipc.as_ref(),
-            self.camera_ipc.as_ref(),
-            ext.settle_env(),
-        );
-    }
-
-    pub(super) fn settle_for_video_reset(&mut self, ext: VideoExternalRefs<'_>) {
-        self.telemetry.settle_for_video_reset(
-            &mut self.demand_flip,
-            &mut self.host,
-            self.video_ipc.as_ref(),
-            self.camera_ipc.as_ref(),
-            ext.settle_env(),
-        );
+        Ok((reclaimed_in_place, self.guest_ready_caps()))
     }
 
     /// Single shared eligibility check for Tier-1 demand-driven CarPlay flips.

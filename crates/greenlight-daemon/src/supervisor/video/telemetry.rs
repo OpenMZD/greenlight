@@ -1,25 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Per-frame GLES2/DMABUF flip telemetry, async flip settling/watchdog, and periodic `UI_FPS`
-//! reporting.
+//! Per-frame GLES2/DMABUF flip telemetry, async flip settling/watchdog on
+//! [`VideoPresentationPipeline`], and periodic `UI_FPS` reporting.
 
-use super::VideoPresentationPipeline;
 use super::carplay::TickCarPlayVideo;
-use crate::kodo_host::PacedDmabufClient;
+use super::{VideoExternalRefs, VideoPresentationPipeline};
 use crate::kodo_host::linux_gles::{KodoGlesHost, KodoSwapMetrics};
 use crate::log_ts::{
     CarPlayVideoFpsTracker, FrameCadence, FrameMetricsSample, UiFpsLogTracker, mono_now_ms,
     mono_now_us,
 };
-use crate::supervisor::boot_waterfall::{BootWaterfall, emit_guest_warmed_once};
+use crate::supervisor::boot_waterfall::emit_guest_warmed_once;
 use crate::supervisor::drm_flip::{
-    DEMAND_FLIP_WATCHDOG_TIMEOUT, DemandFlipState, FlipMode, FlipPacing, FrameSceneSnapshot,
+    DEMAND_FLIP_WATCHDOG_TIMEOUT, FlipMode, FlipPacing, FrameSceneSnapshot,
     classify_gles_missed_vsync,
 };
 use crate::supervisor::screen_label;
 use greenlight_daemon::profiler::BootStage;
 use greenlight_kodo::state::KodoEngine;
-use greenlight_recorder::{FlightEmitter, FlightEvent};
-use std::path::Path;
+use greenlight_recorder::FlightEvent;
 use std::time::{Duration, Instant};
 
 pub(in crate::supervisor) struct CompletedGlesFrameMeta {
@@ -31,16 +29,6 @@ pub(in crate::supervisor) struct CompletedGlesFrameMeta {
     pub(in crate::supervisor) was_idle_parked: bool,
     pub(in crate::supervisor) present_rx_us: Option<u64>,
     pub(in crate::supervisor) submit_done_us: Option<u64>,
-}
-
-/// Borrowed external context needed during flip settling & telemetry recording.
-#[derive(Clone, Copy)]
-pub(super) struct FlipSettleEnv<'a> {
-    pub(super) engine: &'a KodoEngine,
-    pub(super) rev_hw: bool,
-    pub(super) run_dir: &'a Path,
-    pub(super) waterfall: &'a BootWaterfall,
-    pub(super) ui_rec: &'a FlightEmitter,
 }
 
 /// Shared per-frame telemetry, boot-waterfall, and DMABUF presentation counters across synchronous
@@ -75,7 +63,7 @@ impl FrameTelemetryState {
         host: &KodoGlesHost,
         metrics: KodoSwapMetrics,
         meta: CompletedGlesFrameMeta,
-        env: FlipSettleEnv<'_>,
+        ext: VideoExternalRefs<'_>,
     ) {
         let telem = metrics.telem;
         let demand_driven = meta.flip_mode.is_demand();
@@ -123,8 +111,8 @@ impl FrameTelemetryState {
         if !self.guest_warmed_emitted && host.is_post_warm_ready() {
             self.guest_warmed_emitted = true;
             emit_guest_warmed_once(
-                env.waterfall,
-                env.run_dir,
+                ext.waterfall,
+                ext.run_dir,
                 self.backend_tag,
                 self.boot_t.elapsed().as_millis(),
             );
@@ -150,7 +138,7 @@ impl FrameTelemetryState {
                 }
             }
             if !meta.scene.rev_hw {
-                env.waterfall
+                ext.waterfall
                     .emit_stage(BootStage::FirstIdrOnGlass, Some("dmabuf"));
             }
             let gap_us = meta
@@ -158,7 +146,7 @@ impl FrameTelemetryState {
                 .duration_since(self.last_overlay_flip)
                 .as_micros() as u32;
             self.last_overlay_flip = Instant::now();
-            env.ui_rec.emit(FlightEvent::DrmFlip {
+            ext.ui_rec.emit(FlightEvent::DrmFlip {
                 seq: self.dmabuf_frames_presented as u32,
                 plane: u32::from(direct_overlay),
                 fb: buf_idx,
@@ -170,35 +158,30 @@ impl FrameTelemetryState {
             });
         }
     }
+}
 
-    pub(super) fn poll_in_flight(
-        &mut self,
-        demand: &mut DemandFlipState,
-        host_slot: &mut Option<Box<KodoGlesHost>>,
-        video_ipc: Option<&PacedDmabufClient>,
-        camera_ipc: Option<&PacedDmabufClient>,
-        env: FlipSettleEnv<'_>,
-    ) -> bool {
-        let Some(mut inflight) = demand.in_flight.take() else {
+impl VideoPresentationPipeline {
+    pub(in crate::supervisor) fn poll_in_flight(&mut self, ext: VideoExternalRefs<'_>) -> bool {
+        let Some(mut inflight) = self.demand_flip.in_flight.take() else {
             return false;
         };
-        let Some(ref mut host) = *host_slot else {
+        let Some(ref mut host) = self.host else {
             return false;
         };
         match host.poll_pending_flip(
             inflight.pending,
-            env.engine,
-            env.rev_hw,
-            video_ipc,
-            camera_ipc,
+            ext.engine,
+            ext.rev_hw,
+            self.video_ipc.as_ref(),
+            self.camera_ipc.as_ref(),
         ) {
             Ok(Some(metrics)) => {
-                demand.on_in_flight_completed();
-                self.record_completed_gles(
+                self.demand_flip.on_in_flight_completed();
+                self.telemetry.record_completed_gles(
                     host,
                     metrics,
                     inflight.into_completed_meta(metrics),
-                    env,
+                    ext,
                 );
                 true
             }
@@ -210,18 +193,18 @@ impl FrameTelemetryState {
                     match host.wait_pending_flip(
                         inflight.pending,
                         Duration::from_millis(5),
-                        env.engine,
-                        env.rev_hw,
-                        video_ipc,
-                        camera_ipc,
+                        ext.engine,
+                        ext.rev_hw,
+                        self.video_ipc.as_ref(),
+                        self.camera_ipc.as_ref(),
                     ) {
                         Ok(Some(metrics)) => {
-                            demand.on_in_flight_completed();
-                            self.record_completed_gles(
+                            self.demand_flip.on_in_flight_completed();
+                            self.telemetry.record_completed_gles(
                                 host,
                                 metrics,
                                 inflight.into_completed_meta(metrics),
-                                env,
+                                ext,
                             );
                             return true;
                         }
@@ -242,48 +225,41 @@ impl FrameTelemetryState {
                         }
                     }
                 }
-                demand.in_flight = Some(inflight);
+                self.demand_flip.in_flight = Some(inflight);
                 false
             }
             Err(e) => {
                 gl_warn!("GREENLIGHT_KODO_SWAP_ERR: {e}");
                 if host.is_flip_pending() {
-                    demand.in_flight = Some(inflight);
+                    self.demand_flip.in_flight = Some(inflight);
                 }
                 false
             }
         }
     }
 
-    pub(super) fn settle_in_flight_blocking(
-        &mut self,
-        demand: &mut DemandFlipState,
-        host_slot: &mut Option<Box<KodoGlesHost>>,
-        video_ipc: Option<&PacedDmabufClient>,
-        camera_ipc: Option<&PacedDmabufClient>,
-        env: FlipSettleEnv<'_>,
-    ) {
-        let Some(inflight) = demand.in_flight.take() else {
+    pub(in crate::supervisor) fn settle_in_flight_blocking(&mut self, ext: VideoExternalRefs<'_>) {
+        let Some(inflight) = self.demand_flip.in_flight.take() else {
             return;
         };
-        let Some(ref mut host) = *host_slot else {
+        let Some(ref mut host) = self.host else {
             return;
         };
         match host.wait_pending_flip(
             inflight.pending,
             DEMAND_FLIP_WATCHDOG_TIMEOUT,
-            env.engine,
-            env.rev_hw,
-            video_ipc,
-            camera_ipc,
+            ext.engine,
+            ext.rev_hw,
+            self.video_ipc.as_ref(),
+            self.camera_ipc.as_ref(),
         ) {
             Ok(Some(metrics)) => {
-                demand.on_in_flight_completed();
-                self.record_completed_gles(
+                self.demand_flip.on_in_flight_completed();
+                self.telemetry.record_completed_gles(
                     host,
                     metrics,
                     inflight.into_completed_meta(metrics),
-                    env,
+                    ext,
                 );
             }
             Ok(None) => {
@@ -292,44 +268,28 @@ impl FrameTelemetryState {
                         "GREENLIGHT_KODO_DEMAND_FLIP_SETTLE_TIMEOUT: elapsed_ms={}",
                         inflight.pending.submit_t0.elapsed().as_millis()
                     );
-                    demand.in_flight = Some(inflight);
+                    self.demand_flip.in_flight = Some(inflight);
                 }
             }
             Err(e) => {
                 gl_warn!("GREENLIGHT_KODO_SWAP_ERR: {e}");
                 if host.is_flip_pending() {
-                    demand.in_flight = Some(inflight);
+                    self.demand_flip.in_flight = Some(inflight);
                 }
             }
         }
     }
 
-    pub(super) fn settle_for_video_reset(
-        &mut self,
-        demand: &mut DemandFlipState,
-        host_slot: &mut Option<Box<KodoGlesHost>>,
-        video_ipc: Option<&PacedDmabufClient>,
-        camera_ipc: Option<&PacedDmabufClient>,
-        env: FlipSettleEnv<'_>,
-    ) {
-        self.settle_in_flight_blocking(demand, host_slot, video_ipc, camera_ipc, env);
-        demand.on_video_reset();
+    pub(super) fn settle_for_video_reset(&mut self, ext: VideoExternalRefs<'_>) {
+        self.settle_in_flight_blocking(ext);
+        self.demand_flip.on_video_reset();
     }
 
-    pub(super) fn settle_for_drm_yield(
-        &mut self,
-        demand: &mut DemandFlipState,
-        host_slot: &mut Option<Box<KodoGlesHost>>,
-        video_ipc: Option<&PacedDmabufClient>,
-        camera_ipc: Option<&PacedDmabufClient>,
-        env: FlipSettleEnv<'_>,
-    ) {
-        self.settle_in_flight_blocking(demand, host_slot, video_ipc, camera_ipc, env);
-        demand.on_drm_yield();
+    pub(super) fn settle_for_drm_yield(&mut self, ext: VideoExternalRefs<'_>) {
+        self.settle_in_flight_blocking(ext);
+        self.demand_flip.on_drm_yield();
     }
-}
 
-impl VideoPresentationPipeline {
     pub(in crate::supervisor) fn log_fps_if_due(
         &mut self,
         engine: &KodoEngine,
