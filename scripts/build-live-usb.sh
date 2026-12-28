@@ -7,7 +7,7 @@
 #   ./scripts/build-live-usb.sh [options]
 #
 # Options:
-#   --ci                     Fail-closed CI/Release mode (forbids --local-*, --serve)
+#   --ci                     Fail-closed CI/Release mode (forbids --local-*, --serve, --diag)
 #   --elf-only               Build/verify ARMv7 greenlightd ELF + clippy + mzd-check 4/4 only
 #   --repro                  Two clean independent passes + byte-for-byte cmp verification
 #   --version <ver>          Release/bundle version (X.Y.Z[-prerelease])

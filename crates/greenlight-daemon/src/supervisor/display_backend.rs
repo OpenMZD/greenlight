@@ -195,6 +195,29 @@ pub(super) fn reclaim_or_reopen_host_slot<T>(
     Ok(false)
 }
 
+/// Drop and reconnect DMABUF IPC clients after a post-yield GLES2 reopen (`!reclaimed_in_place`).
+///
+/// Drops each prior client FD strictly BEFORE opening its replacement so single-client Layer-1
+/// producers (`mzd-vpu`, `mzd-cam`) observe peer EOF (`peer_is_dead() == true`) rather than
+/// `reject_busy`, reclaim buffers, accept the replacement, and immediately re-send
+/// `DMABUF_CMD_REGISTER` (`SCM_RIGHTS`) onto the fresh `KodoGlesHost`.
+///
+/// `video_slot` is only reconnected when already `Some(...)` so cold-boot yields prior to
+/// `start_deferred_ipc()` never prematurely connect `/run/mzd/video.sock`.
+pub(super) fn reconnect_dmabuf_ipc_slots_after_reopen<V, C>(
+    video_slot: &mut Option<V>,
+    camera_slot: &mut Option<C>,
+    connect_video: impl FnOnce() -> V,
+    connect_camera: impl FnOnce() -> C,
+) {
+    if let Some(old_video) = video_slot.take() {
+        drop(old_video);
+        *video_slot = Some(connect_video());
+    }
+    drop(camera_slot.take());
+    *camera_slot = Some(connect_camera());
+}
+
 /// Bounded retry loop for reopening GLES2 after a cooperative Layer-1 DRM master yield so
 /// transient post-yield KMS/`etnaviv` release races recover cleanly while permanent GPU/DRM
 /// failure propagates `Err` for clean non-zero exit and `mzdd` supervisor restart.

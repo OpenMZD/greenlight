@@ -12,7 +12,8 @@ use crate::supervisor::boot_waterfall::{
     stamp_guest_warmed_marker,
 };
 use crate::supervisor::display_backend::{
-    DrmYieldTracker, guest_ready_caps_for_display, reclaim_or_reopen_host_slot, reopen_with_retries,
+    DrmYieldTracker, guest_ready_caps_for_display, reclaim_or_reopen_host_slot,
+    reconnect_dmabuf_ipc_slots_after_reopen, reopen_with_retries,
 };
 use crate::supervisor::drm_flip::{
     DemandFlipState, DemandHostReadiness, DemandSceneState, FlipPacing, classify_gles_missed_vsync,
@@ -1022,4 +1023,89 @@ fn reclaim_or_reopen_host_slot_drops_old_context_strictly_before_opening_replace
         *events.borrow(),
         vec!["reclaim_fail:old", "drop:old", "open:new", "reclaim_ok:new"]
     );
+}
+
+#[test]
+fn reconnect_dmabuf_ipc_slots_drops_old_fds_before_reconnecting_and_preserves_deferred_video() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct TrackedIpc {
+        label: &'static str,
+        events: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Drop for TrackedIpc {
+        fn drop(&mut self) {
+            self.events
+                .borrow_mut()
+                .push(format!("drop:{}", self.label));
+        }
+    }
+
+    // 1. Post-deferred reopen: BOTH existing `video_ipc` and `camera_ipc` FDs MUST drop strictly
+    //    before their replacement clients connect so `mzd-vpu` / `mzd-cam` see peer EOF and
+    //    re-send `DMABUF_CMD_REGISTER`.
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut video_slot = Some(TrackedIpc {
+        label: "old_video",
+        events: Rc::clone(&events),
+    });
+    let mut camera_slot = Some(TrackedIpc {
+        label: "old_camera",
+        events: Rc::clone(&events),
+    });
+    let ev_v = Rc::clone(&events);
+    let ev_c = Rc::clone(&events);
+    reconnect_dmabuf_ipc_slots_after_reopen(
+        &mut video_slot,
+        &mut camera_slot,
+        || {
+            ev_v.borrow_mut().push("connect:new_video".into());
+            TrackedIpc {
+                label: "new_video",
+                events: Rc::clone(&ev_v),
+            }
+        },
+        || {
+            ev_c.borrow_mut().push("connect:new_camera".into());
+            TrackedIpc {
+                label: "new_camera",
+                events: Rc::clone(&ev_c),
+            }
+        },
+    );
+    assert_eq!(video_slot.as_ref().map(|v| v.label), Some("new_video"));
+    assert_eq!(camera_slot.as_ref().map(|c| c.label), Some("new_camera"));
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            "drop:old_video",
+            "connect:new_video",
+            "drop:old_camera",
+            "connect:new_camera",
+        ]
+    );
+
+    // 2. Pre-deferred cold-boot yield: `video_slot == None` MUST stay `None` (never prematurely
+    //    connecting `video.sock`), while `camera_slot` still connects cleanly.
+    let events2 = Rc::new(RefCell::new(Vec::new()));
+    let mut deferred_video: Option<TrackedIpc> = None;
+    let mut cold_camera: Option<TrackedIpc> = None;
+    let ev_c2 = Rc::clone(&events2);
+    reconnect_dmabuf_ipc_slots_after_reopen(
+        &mut deferred_video,
+        &mut cold_camera,
+        || panic!("deferred video.sock must stay None prior to start_deferred_ipc()"),
+        || {
+            ev_c2.borrow_mut().push("connect:cold_camera".into());
+            TrackedIpc {
+                label: "cold_camera",
+                events: Rc::clone(&ev_c2),
+            }
+        },
+    );
+    assert!(deferred_video.is_none());
+    assert_eq!(cold_camera.as_ref().map(|c| c.label), Some("cold_camera"));
+    assert_eq!(*events2.borrow(), vec!["connect:cold_camera"]);
 }

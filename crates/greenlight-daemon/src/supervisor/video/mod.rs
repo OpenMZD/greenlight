@@ -13,7 +13,8 @@ pub(super) mod telemetry;
 
 use super::boot_waterfall::BootWaterfall;
 use super::display_backend::{
-    DrmYieldTracker, guest_ready_caps_for_display, open_kodo_gles_host, reclaim_or_reopen_host_slot,
+    DrmYieldTracker, guest_ready_caps_for_display, open_kodo_gles_host,
+    reclaim_or_reopen_host_slot, reconnect_dmabuf_ipc_slots_after_reopen,
 };
 use super::drm_flip::{
     DemandFlipState, DemandHostReadiness, DemandSceneState, frame_in_transition,
@@ -187,6 +188,8 @@ impl VideoPresentationPipeline {
             && let Err(e) = host.drop_master()
         {
             gl_warn!("MZD_DROP_MASTER_FALLBACK_CLOSE: {e}");
+            let _ = host.clear_dmabufs(self.video_ipc.as_ref());
+            let _ = host.clear_camera_dmabufs(self.camera_ipc.as_ref());
             self.host = None;
         }
     }
@@ -225,11 +228,21 @@ impl VideoPresentationPipeline {
         engine: &mut KodoEngine,
         rev_after: bool,
     ) -> Result<(bool, u32), String> {
+        let video_ipc_ref = self.video_ipc.as_ref();
+        let camera_ipc_ref = self.camera_ipc.as_ref();
         let reclaimed_in_place = match reclaim_or_reopen_host_slot(
             &mut self.host,
             POST_YIELD_REOPEN_ATTEMPTS,
             POST_YIELD_REOPEN_RETRY_DELAY,
-            |h| h.reclaim_master().is_ok(),
+            |h| {
+                if h.reclaim_master().is_ok() {
+                    true
+                } else {
+                    let _ = h.clear_dmabufs(video_ipc_ref);
+                    let _ = h.clear_camera_dmabufs(camera_ipc_ref);
+                    false
+                }
+            },
             || open_kodo_gles_host(engine, rev_after, false),
         ) {
             Ok(in_place) => in_place,
@@ -238,8 +251,15 @@ impl VideoPresentationPipeline {
                 return Err(e);
             }
         };
-        if !reclaimed_in_place && self.camera_ipc.is_none() {
-            self.camera_ipc = Some(PacedDmabufClient::new(resolve_camera_sock_path()));
+        if !reclaimed_in_place {
+            reconnect_dmabuf_ipc_slots_after_reopen(
+                &mut self.video_ipc,
+                &mut self.camera_ipc,
+                || PacedDmabufClient::new(resolve_video_sock_path()),
+                || PacedDmabufClient::new(resolve_camera_sock_path()),
+            );
+            self.cam_video.last_cam_ipc_sig = None;
+            self.demand_flip.on_video_reset();
         }
         self.drm_yield.mark_reclaimed();
         Ok((reclaimed_in_place, self.guest_ready_caps()))
