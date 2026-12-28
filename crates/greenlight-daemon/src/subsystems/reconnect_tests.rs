@@ -193,7 +193,23 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_block
         pol.poll_cancelled_quiesce_recovery(awake_poll(4_100, RecoveryDeferReason::None, None)),
         CancelledQuiesceAction::Wait
     );
-    // Live BT list confirming `mac` emits targeted ConnectSession once.
+    // Stale pre-shutdown `carplay_connected == true` (wake racing async `SessionState(false)`)
+    // MUST defer without disarming until teardown completes.
+    assert_eq!(
+        pol.poll_cancelled_quiesce_recovery(CancelledQuiescePoll {
+            now_ms: 4_150,
+            power: RecoveryPowerReadiness::Awake,
+            defer: RecoveryDeferReason::None,
+            carplay_connected: true,
+            live_bt_devices: Some(&devs),
+        }),
+        CancelledQuiesceAction::Wait
+    );
+    assert!(matches!(
+        pol,
+        CarPlayReconnectPolicy::PendingCancelledQuiesceRecovery { .. }
+    ));
+    // Live BT list confirming `mac` emits targeted ConnectSession once teardown clears.
     assert_eq!(
         pol.poll_cancelled_quiesce_recovery(awake_poll(
             4_200,

@@ -1556,6 +1556,106 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
 }
 
 #[test]
+fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_off_reconnect() {
+    let mac = "AA:BB:CC:DD:EE:FF";
+    let paired = [make_bt_device(mac, "Driver iPhone", false, false)];
+    let mut engine = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.on_continuity_connected();
+
+    // 1. CarPlay is live when ShutdownRequested transmits DisconnectSession; ACC wakes BEFORE
+    //    `cprxd`'s asynchronous `SessionState { connected: false }` arrives.
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac.into()),
+        },
+        1_000,
+        &mut engine,
+        1.0,
+    );
+    assert!(subsys.modes.carplay_connected());
+    subsys.set_audio_output_ready(false);
+    subsys.on_shutdown_carplay_disconnect_sent(true);
+    subsys.outbox_continuity.clear();
+
+    // ACC wakes while local `carplay_connected` is still `true` (pre-teardown): must stay armed
+    // across awake ticks both before and after AP_SETTLE_MS without prematurely disarming.
+    subsys.set_audio_output_ready(true);
+    assert!(!subsys.tick_cancelled_quiesce_recovery(1_020, true, &engine, Some(&paired)));
+    assert!(!subsys.tick_cancelled_quiesce_recovery(
+        1_020 + CANCELLED_QUIESCE_AP_SETTLE_MS,
+        true,
+        &engine,
+        Some(&paired),
+    ));
+    assert!(
+        subsys
+            .outbox_continuity
+            .iter()
+            .all(|c| !matches!(c, ContinuityCommand::ConnectSession { .. }))
+    );
+
+    // Now `cprxd` finishes RTSP teardown and emits `SessionState(false)`: next tick emits targeted
+    // `ConnectSession { bt_mac: Some(mac) }` cleanly (cprxd is never stranded in UserDisconnected).
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: true,
+            bt_mac: None,
+        },
+        2_050,
+        &mut engine,
+        2.05,
+    );
+    assert!(subsys.tick_cancelled_quiesce_recovery(2_060, true, &engine, Some(&paired)));
+    assert!(subsys.outbox_continuity.iter().any(|c| matches!(
+        c,
+        ContinuityCommand::ConnectSession { bt_mac: Some(m) } if m == mac
+    )));
+
+    // 2. Manual Screen Off after ACC wake (`audio_output_ready == true`, `engine.frame().awake == false`):
+    //    a fresh `SessionState(true)` MUST disarm PendingCancelledQuiesceRecovery -> Auto so a
+    //    later natural disconnect during Screen Off never fires a stale ConnectSession.
+    subsys.outbox_continuity.clear();
+    subsys.set_audio_output_ready(false);
+    subsys.on_shutdown_carplay_disconnect_sent(true);
+    subsys.set_audio_output_ready(true);
+    engine.handle_input(KodoInput::WakeSleep { awake: false }, 3.0);
+    assert!(!engine.frame().awake);
+    assert!(subsys.is_audio_output_ready());
+
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac.into()),
+        },
+        3_100,
+        &mut engine,
+        3.1,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: true,
+            bt_mac: None,
+        },
+        3_500,
+        &mut engine,
+        3.5,
+    );
+    subsys.outbox_continuity.clear();
+    assert!(!subsys.tick_cancelled_quiesce_recovery(5_000, true, &engine, Some(&paired)));
+    assert!(subsys.outbox_continuity.is_empty());
+}
+
+#[test]
 fn typed_power_display_state_tracks_prewake_awake_crank_quiescing_and_screen_off() {
     let mut snap = StateSnapshot {
         seq: 1,

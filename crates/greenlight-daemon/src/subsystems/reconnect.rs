@@ -211,6 +211,11 @@ impl CarPlayReconnectPolicy {
     }
 
     /// Advance pending cancelled-quiesce recovery on each 60 Hz supervisor tick.
+    ///
+    /// Defers (without disarming) while `poll.carplay_connected` is still `true` so a fast ACC
+    /// wake racing `cprxd`'s asynchronous `DisconnectSession` teardown (`SessionState(false)`)
+    /// never strands `cprxd` in `UserDisconnected`; genuinely fresh post-wake sessions disarm
+    /// via [`Self::on_session_connected`].
     pub fn poll_cancelled_quiesce_recovery(
         &mut self,
         poll: CancelledQuiescePoll<'_>,
@@ -222,12 +227,7 @@ impl CarPlayReconnectPolicy {
         else {
             return CancelledQuiesceAction::Wait;
         };
-        let is_awake = matches!(poll.power, RecoveryPowerReadiness::Awake);
-        if poll.carplay_connected && is_awake {
-            *self = Self::Auto;
-            return CancelledQuiesceAction::Wait;
-        }
-        if !is_awake {
+        if !matches!(poll.power, RecoveryPowerReadiness::Awake) {
             *awake_since_ms = None;
             return CancelledQuiesceAction::Wait;
         }
@@ -264,20 +264,21 @@ impl CarPlayReconnectPolicy {
 
     /// Reconcile policy on `ContinuityEvent::SessionState { connected: true }`.
     ///
-    /// Requires `awake_and_audio_ready` (`engine.frame().awake && audio_output_ready`) before
-    /// disarming `PendingCancelledQuiesceRecovery`, so FMVSS 111 Reverse holding `awake == true`
-    /// during `ShutdownRequested` quiesce cannot let an in-flight `SessionState(true)` wipe recovery.
+    /// Requires `audio_output_ready` (`false` unconditionally across `ShutdownRequested` quiesce,
+    /// including under FMVSS 111 Reverse where `engine.frame().awake == true`, and `true` whenever
+    /// ACC power is awake, including manual Screen Off) before disarming
+    /// `PendingCancelledQuiesceRecovery`.
     #[inline]
     pub fn on_session_connected(
         &mut self,
-        awake_and_audio_ready: bool,
+        audio_output_ready: bool,
         wireless_bt_mac: Option<&str>,
     ) {
         match self {
             Self::UserDisconnected => {
                 *self = Self::Auto;
             }
-            Self::PendingCancelledQuiesceRecovery { .. } if awake_and_audio_ready => {
+            Self::PendingCancelledQuiesceRecovery { .. } if audio_output_ready => {
                 *self = Self::Auto;
             }
             Self::PendingCancelledQuiesceRecovery { target_bt_mac, .. } => {

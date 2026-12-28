@@ -700,6 +700,7 @@ fn home_fm_scroll_and_maps_roundabout_maneuvers_stay_within_gc2000_budget() {
     use crate::state::{AudioSource, MapGuidanceUiState, StackStr};
     use greenlight_maps::HudManeuver;
 
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = Gc2000TestHarness::new();
     h.warm_all();
     h.engine

@@ -512,10 +512,8 @@ impl GuestSubsystems {
                 .flatten()
                 .filter(|m| is_valid_bt_mac(m));
             self.active_wireless_bt_mac.clone_from(&valid_wireless_mac);
-            self.reconnect_policy.on_session_connected(
-                engine.frame().awake && self.is_audio_output_ready(),
-                valid_wireless_mac.as_deref(),
-            );
+            self.reconnect_policy
+                .on_session_connected(self.is_audio_output_ready(), valid_wireless_mac.as_deref());
             self.video_watchdog.clear_suppression();
             let eval = self
                 .explicit_target
