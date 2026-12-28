@@ -1,0 +1,286 @@
+//! Cohesive private cache & warmup sub-states owned by `KodoRenderer`.
+
+use super::resources::{BackdropCacheKey, CarPlayBlurStage};
+use crate::state::{KodoFrameState, Screen};
+
+/// Previous-frame UI scroll/animation sample for motion-gated mist throttling & deferred warmup.
+#[derive(Clone, Copy)]
+struct ScrollSample {
+    home_scroll: f32,
+    set_scroll_y: f32,
+    cat_x: f32,
+    row_screen_y: f32,
+    dev_pos_s: f32,
+    slider_norm: f32,
+}
+
+impl ScrollSample {
+    fn from_frame(f: &KodoFrameState) -> Self {
+        Self {
+            home_scroll: f.home_scroll,
+            set_scroll_y: f.set_scroll_y,
+            cat_x: f.cat_x,
+            row_screen_y: f.row_screen_y,
+            dev_pos_s: f.dev_pos_s,
+            slider_norm: f.slider_norm,
+        }
+    }
+}
+
+/// Per-frame motion summary computed once at frame entry.
+#[derive(Clone, Copy)]
+pub(super) struct FrameMotion {
+    pub(super) active_scroll: bool,
+    pub(super) native_motion_active: bool,
+    pub(super) modal_animating: bool,
+}
+
+/// Deferred shader/FBO/VBO warmup state and settle-window motion gate.
+pub(super) struct WarmupState {
+    pub(super) profile_init: bool,
+    pub(super) all_warmed: bool,
+    pub(super) deferred_warm_allowed: bool,
+    pub(super) vbo_ring_warmed_slots: u8,
+    pub(super) predraw_warmed_mask: u8,
+    pub(super) ext_nv12_warmed_mask: u8,
+    wake_settle_hold_frames: u8,
+    scroll_settle_hold_frames: u8,
+    prev_scroll_sample: Option<ScrollSample>,
+}
+
+impl WarmupState {
+    pub(super) fn new(profile_init: bool) -> Self {
+        Self {
+            profile_init,
+            all_warmed: false,
+            deferred_warm_allowed: true,
+            vbo_ring_warmed_slots: 0,
+            predraw_warmed_mask: 0,
+            ext_nv12_warmed_mask: 0,
+            wake_settle_hold_frames: 0,
+            scroll_settle_hold_frames: 0,
+            prev_scroll_sample: None,
+        }
+    }
+
+    /// Sample frame scroll/animation deltas and update `deferred_warm_allowed` settle windows.
+    pub(super) fn sample_motion_and_update_gate(&mut self, f: &KodoFrameState) -> FrameMotion {
+        let cur = ScrollSample::from_frame(f);
+        let prev = self.prev_scroll_sample.unwrap_or(cur);
+        self.prev_scroll_sample = Some(cur);
+
+        let home_scroll_active = f.screen == Screen::Home
+            && ((f.home_scroll - f.home_scroll.round()).abs() > 0.005
+                || f.home_scroll_vel.abs() > 0.05
+                || (f.home_scroll - prev.home_scroll).abs() > 0.001
+                || (f.dev_pos_s - prev.dev_pos_s).abs() > 0.002);
+        let settings_scroll_active = f.screen == Screen::Settings
+            && ((f.set_scroll_y - prev.set_scroll_y).abs() > 0.05
+                || (f.cat_x - prev.cat_x).abs() > 0.05
+                || (f.row_screen_y - prev.row_screen_y).abs() > 0.05);
+        let native_screen_transition = f.cam_vel.abs() > 0.01
+            || f.screen_w.iter().any(|&w| w > 0.005 && w < 0.995)
+            || (f.maps_w > 0.005 && f.maps_w < 0.995)
+            || (f.standby_w > 0.005 && f.standby_w < 0.995);
+        let settings_micro_animating = f.screen == Screen::Settings
+            && ((f.rail_act > 0.005 && f.rail_act < 0.995)
+                || (f.adjust_w > 0.005 && f.adjust_w < 0.995)
+                || (f.takeover_w > 0.005 && f.takeover_w < 0.995)
+                || (f.phone_expand_s > 0.005 && f.phone_expand_s < 0.995)
+                || (f.phone_inline_action_s > 0.005 && f.phone_inline_action_s < 0.995)
+                || (f.slider_norm - prev.slider_norm).abs() > 0.002);
+        let home_micro_animating = f.screen == Screen::Home
+            && ((f.dive_s.abs() > 0.005 && (f.dive_s - 1.0).abs() > 0.005)
+                || (f.pairing_morph_s > 0.005 && f.pairing_morph_s < 0.995));
+        let fm_micro_animating = f.screen == Screen::Fm
+            && ((f.fm_fine_w > 0.005 && f.fm_fine_w < 0.995)
+                || (f.usb_w > 0.005 && f.usb_w < 0.995));
+
+        let active_scroll = home_scroll_active || settings_scroll_active;
+        let native_motion_active = native_screen_transition
+            || settings_micro_animating
+            || home_micro_animating
+            || fm_micro_animating;
+        let modal_animating =
+            f.confirm_active.is_some() || f.confirm_visual.is_some() || f.confirm_w > 0.005;
+        let any_motion_for_warm = active_scroll || native_motion_active || modal_animating;
+
+        const WAKE_SETTLE_HOLD_FRAMES: u8 = 2;
+        const SCROLL_SETTLE_HOLD_FRAMES: u8 = 12;
+        let vol_visible_now =
+            f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015;
+        let in_rev_now = f.screen == Screen::Reverse
+            || f.rev_w > 0.001
+            || f.reverse_exit_phase != crate::state::ReverseExitPhase::Idle;
+        let settled_stealth_dark = !f.awake
+            && f.wake <= 0.001
+            && f.cp_w <= 0.001
+            && !in_rev_now
+            && !vol_visible_now
+            && !modal_animating;
+        let settled_home_for_warm = f.screen == Screen::Home
+            && !f.boot_veil_visible()
+            && f.screen_w[0] >= 0.99
+            && f.cp_w <= 0.005
+            && f.dive_s.abs() <= 0.005
+            && f.pairing_morph_s <= 0.005
+            && !f.device_horizon_open
+            && !f.pairing_horizon_open
+            && !any_motion_for_warm;
+        let settled_cp_for_warm = f.screen == Screen::CarPlay
+            && f.cp_w >= 0.995
+            && f.cp_unblur >= 0.999
+            && !modal_animating;
+        let settled_boot_veil_for_warm = f.boot_veil_phase == crate::state::BootVeilPhase::Active
+            && f.boot_veil_elapsed_s >= crate::state::BOOT_VEIL_REVEAL_FADE_SECS
+            && !in_rev_now
+            && !vol_visible_now
+            && !modal_animating;
+        let settled_reverse_for_warm = f.screen == Screen::Reverse
+            && f.awake
+            && f.wake >= 0.999
+            && f.reverse_exit_phase == crate::state::ReverseExitPhase::Idle
+            && !vol_visible_now
+            && !modal_animating
+            && ((f.camera_signal_live && f.reverse_video_alpha >= 0.999)
+                || f.reverse_signal_unavailable);
+        let calm_settled_frame = !vol_visible_now
+            && ((!in_rev_now
+                && (settled_home_for_warm || settled_cp_for_warm || settled_boot_veil_for_warm))
+                || settled_reverse_for_warm);
+
+        if any_motion_for_warm && !settled_cp_for_warm && !settled_reverse_for_warm {
+            self.scroll_settle_hold_frames = SCROLL_SETTLE_HOLD_FRAMES;
+        }
+        if settled_stealth_dark {
+            self.wake_settle_hold_frames = 0;
+            self.scroll_settle_hold_frames = 0;
+            self.deferred_warm_allowed = true;
+        } else if f.wake < 0.999 {
+            self.wake_settle_hold_frames = WAKE_SETTLE_HOLD_FRAMES;
+            self.deferred_warm_allowed = false;
+        } else if calm_settled_frame {
+            self.wake_settle_hold_frames = self.wake_settle_hold_frames.saturating_sub(1);
+            self.scroll_settle_hold_frames = self.scroll_settle_hold_frames.saturating_sub(1);
+            self.deferred_warm_allowed =
+                self.wake_settle_hold_frames == 0 && self.scroll_settle_hold_frames == 0;
+        } else {
+            self.deferred_warm_allowed = false;
+        }
+
+        FrameMotion {
+            active_scroll,
+            native_motion_active,
+            modal_animating,
+        }
+    }
+}
+
+/// Home CarPlay bokeh cache and pre-composited `160x96` backdrop cache key.
+pub(super) struct CarPlayBlurState {
+    pub(super) stage: CarPlayBlurStage,
+    pub(super) valid: bool,
+    pub(super) retained: bool,
+    pub(super) dirty: bool,
+    pub(super) vib_q: i32,
+    pub(super) blur_b_gen: u64,
+    pub(super) backdrop_cache: Option<BackdropCacheKey>,
+}
+
+impl CarPlayBlurState {
+    pub(super) fn new() -> Self {
+        Self {
+            stage: CarPlayBlurStage::Empty,
+            valid: false,
+            retained: false,
+            dirty: false,
+            vib_q: -1,
+            blur_b_gen: 0,
+            backdrop_cache: None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn invalidate_for_new_frame(&mut self) {
+        self.valid = false;
+        self.stage = CarPlayBlurStage::Empty;
+        self.retained = false;
+        self.dirty = true;
+    }
+
+    #[inline]
+    pub(super) fn clear_cached_blur(&mut self) {
+        self.valid = false;
+        self.stage = CarPlayBlurStage::Empty;
+        self.retained = false;
+    }
+
+    #[inline]
+    pub(super) fn bump_blur_b_gen(&mut self) {
+        self.blur_b_gen = self.blur_b_gen.wrapping_add(1);
+        self.backdrop_cache = None;
+    }
+}
+
+/// 1-shot Kawase guards ensuring at most one blur capture per Reverse entry/exit transition.
+pub(super) struct ReverseBlurState {
+    pub(super) entry_captured: bool,
+    pub(super) exit_captured: bool,
+    pub(super) holds_reverse: bool,
+}
+
+impl ReverseBlurState {
+    pub(super) fn new() -> Self {
+        Self {
+            entry_captured: false,
+            exit_captured: false,
+            holds_reverse: false,
+        }
+    }
+}
+
+/// Quarter-resolution atmospheric mist validity, throttle cadence, and post-boot fade state.
+pub(super) struct MistCacheState {
+    pub(super) valid: bool,
+    pub(super) last_veil_exiting: bool,
+    pub(super) generation: u64,
+    pub(super) fade: f32,
+    pub(super) frame_skip: u8,
+    pub(super) last_day_w: f32,
+    pub(super) last_screen: Option<Screen>,
+}
+
+impl MistCacheState {
+    pub(super) fn new() -> Self {
+        Self {
+            valid: false,
+            last_veil_exiting: false,
+            generation: 0,
+            fade: 0.0,
+            frame_skip: 0,
+            last_day_w: -1.0,
+            last_screen: None,
+        }
+    }
+}
+
+/// Transient 1-pass K1 frosted right-wing cache in `fbo_blur_a` for Volume HUD.
+pub(super) struct VolFrostState {
+    pub(super) valid: bool,
+    pub(super) skip: u8,
+}
+
+impl VolFrostState {
+    pub(super) fn new() -> Self {
+        Self {
+            valid: false,
+            skip: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn invalidate(&mut self) {
+        self.valid = false;
+        self.skip = 0;
+    }
+}

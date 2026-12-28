@@ -102,8 +102,8 @@ impl KodoRenderer {
         }
         #[cfg(test)]
         {
-            self.last_stats.boot_veil_drawn = true;
-            self.last_stats.boot_veil_alpha_drawn = a;
+            self.last_stats.probe.boot_veil_drawn = true;
+            self.last_stats.probe.boot_veil_alpha_drawn = a;
         }
         let sc = scale.clamp(0.85, 1.15);
         let light = compute_crest_light_state(f.boot_veil_elapsed_s);

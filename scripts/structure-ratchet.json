@@ -19,15 +19,6 @@
     "crates/greenlight-kodo/examples/kodo_preview.rs": 3587,
     "crates/greenlight-kodo/src/layout.rs": 811,
     "crates/greenlight-kodo/src/msdf/mod.rs": 622,
-    "crates/greenlight-kodo/src/renderer/backdrop.rs": 791,
-    "crates/greenlight-kodo/src/renderer/geometry.rs": 3562,
-    "crates/greenlight-kodo/src/renderer/home.rs": 1033,
-    "crates/greenlight-kodo/src/renderer/lazy_gl.rs": 1254,
-    "crates/greenlight-kodo/src/renderer/maps.rs": 751,
-    "crates/greenlight-kodo/src/renderer/mod.rs": 2833,
-    "crates/greenlight-kodo/src/renderer/overlays.rs": 1418,
-    "crates/greenlight-kodo/src/renderer/settings.rs": 794,
-    "crates/greenlight-kodo/src/renderer/vehicle.rs": 4159,
     "crates/greenlight-kodo/src/state/controls.rs": 1363,
     "crates/greenlight-kodo/src/state/devices.rs": 658,
     "crates/greenlight-kodo/src/state/input.rs": 686,
@@ -65,12 +56,12 @@
     "crates/greenlight-recorder/src/lib.rs": 407
   },
   "max_clippy_allows": {
-    "clippy::too_many_arguments": 43,
-    "clippy::too_many_lines": 83,
-    "clippy::struct_excessive_bools": 5,
+    "clippy::too_many_arguments": 9,
+    "clippy::too_many_lines": 55,
+    "clippy::struct_excessive_bools": 3,
     "clippy::fn_params_excessive_bools": 0,
-    "clippy::cognitive_complexity": 65,
-    "clippy::match_same_arms": 15,
+    "clippy::cognitive_complexity": 48,
+    "clippy::match_same_arms": 14,
     "clippy::redundant_else": 1
   }
 }

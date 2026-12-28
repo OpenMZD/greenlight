@@ -1,0 +1,373 @@
+//! Deterministic headless GLES2/GL2.1 mock backend for KodoRenderer unit tests.
+
+use core::ffi::{c_char, c_void};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+use crate::renderer::gl::*;
+
+pub static LOCK: Mutex<()> = Mutex::new(());
+static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+static GL_MODE: AtomicUsize = AtomicUsize::new(0);
+
+pub static BUFFER_DATA_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static BUFFER_DATA_BYTES: AtomicUsize = AtomicUsize::new(0);
+pub static BUFFER_SUB_DATA_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static BUFFER_SUB_DATA_BYTES: AtomicUsize = AtomicUsize::new(0);
+pub static DRAW_ARRAYS_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static TEX_IMAGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static TEX_SUB_IMAGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static LAST_TEX_INTERNAL_FMT: AtomicUsize = AtomicUsize::new(0);
+pub static LAST_TEX_FMT: AtomicUsize = AtomicUsize::new(0);
+pub static LAST_TEX_TYPE: AtomicUsize = AtomicUsize::new(0);
+pub static LAST_TEX_W: AtomicUsize = AtomicUsize::new(0);
+pub static LAST_TEX_H: AtomicUsize = AtomicUsize::new(0);
+pub static LAST_UPLOAD_TEX_ID: AtomicU32 = AtomicU32::new(0);
+pub static LAST_UNPACK_ALIGN: AtomicUsize = AtomicUsize::new(0);
+
+static BOUND_ARRAY_VBO: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_TEX_UNIT: AtomicU32 = AtomicU32::new(0);
+static BOUND_TEX_2D: [AtomicU32; 4] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+pub static SUB_DATA_LOG: Mutex<Vec<(GLuint, GLintptr)>> = Mutex::new(Vec::new());
+
+pub fn bound_tex_2d(unit: usize) -> GLuint {
+    BOUND_TEX_2D[unit].load(Ordering::SeqCst)
+}
+
+pub fn take_sub_data_log() -> Vec<(GLuint, GLintptr)> {
+    let mut log = SUB_DATA_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    core::mem::take(&mut *log)
+}
+
+pub const MODE_GLES2_GC2000: usize = 0;
+pub const MODE_DESKTOP_GL21: usize = 1;
+pub const MODE_GLES2_NO_BGRA: usize = 2;
+
+pub fn reset_counters() {
+    BUFFER_DATA_CALLS.store(0, Ordering::SeqCst);
+    BUFFER_DATA_BYTES.store(0, Ordering::SeqCst);
+    BUFFER_SUB_DATA_CALLS.store(0, Ordering::SeqCst);
+    BUFFER_SUB_DATA_BYTES.store(0, Ordering::SeqCst);
+    DRAW_ARRAYS_CALLS.store(0, Ordering::SeqCst);
+    TEX_IMAGE_CALLS.store(0, Ordering::SeqCst);
+    TEX_SUB_IMAGE_CALLS.store(0, Ordering::SeqCst);
+    LAST_TEX_INTERNAL_FMT.store(0, Ordering::SeqCst);
+    LAST_TEX_FMT.store(0, Ordering::SeqCst);
+    LAST_TEX_TYPE.store(0, Ordering::SeqCst);
+    LAST_TEX_W.store(0, Ordering::SeqCst);
+    LAST_TEX_H.store(0, Ordering::SeqCst);
+    LAST_UPLOAD_TEX_ID.store(0, Ordering::SeqCst);
+    LAST_UNPACK_ALIGN.store(0, Ordering::SeqCst);
+    SUB_DATA_LOG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+fn alloc_id() -> GLuint {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+unsafe extern "C" fn mock_active_texture(tex: GLenum) {
+    let unit = tex.saturating_sub(GL_TEXTURE0);
+    ACTIVE_TEX_UNIT.store(unit, Ordering::SeqCst);
+}
+unsafe extern "C" fn mock_attach_shader(_: GLuint, _: GLuint) {}
+unsafe extern "C" fn mock_bind_attrib_location(_: GLuint, _: GLuint, _: *const GLchar) {}
+unsafe extern "C" fn mock_bind_buffer(target: GLenum, vbo: GLuint) {
+    if target == GL_ARRAY_BUFFER {
+        BOUND_ARRAY_VBO.store(vbo, Ordering::SeqCst);
+    }
+}
+unsafe extern "C" fn mock_bind_framebuffer(_: GLenum, _: GLuint) {}
+unsafe extern "C" fn mock_bind_texture(target: GLenum, tex: GLuint) {
+    if target == GL_TEXTURE_2D {
+        let unit = ACTIVE_TEX_UNIT.load(Ordering::SeqCst) as usize;
+        if unit < BOUND_TEX_2D.len() {
+            BOUND_TEX_2D[unit].store(tex, Ordering::SeqCst);
+        }
+    }
+}
+unsafe extern "C" fn mock_blend_func(_: GLenum, _: GLenum) {}
+unsafe extern "C" fn mock_buffer_data(_: GLenum, size: GLsizeiptr, _: *const c_void, _: GLenum) {
+    BUFFER_DATA_CALLS.fetch_add(1, Ordering::SeqCst);
+    if size > 0 {
+        BUFFER_DATA_BYTES.fetch_add(size as usize, Ordering::SeqCst);
+    }
+}
+unsafe extern "C" fn mock_buffer_sub_data(
+    _: GLenum,
+    offset: GLintptr,
+    size: GLsizeiptr,
+    _: *const c_void,
+) {
+    BUFFER_SUB_DATA_CALLS.fetch_add(1, Ordering::SeqCst);
+    if size > 0 {
+        BUFFER_SUB_DATA_BYTES.fetch_add(size as usize, Ordering::SeqCst);
+    }
+    let vbo = BOUND_ARRAY_VBO.load(Ordering::SeqCst);
+    SUB_DATA_LOG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((vbo, offset));
+}
+unsafe extern "C" fn mock_check_framebuffer_status(_: GLenum) -> GLenum {
+    GL_FRAMEBUFFER_COMPLETE
+}
+unsafe extern "C" fn mock_clear(_: GLbitfield) {}
+unsafe extern "C" fn mock_clear_color(_: GLfloat, _: GLfloat, _: GLfloat, _: GLfloat) {}
+unsafe extern "C" fn mock_compile_shader(_: GLuint) {}
+unsafe extern "C" fn mock_create_program() -> GLuint {
+    alloc_id()
+}
+unsafe extern "C" fn mock_create_shader(_: GLenum) -> GLuint {
+    alloc_id()
+}
+unsafe extern "C" fn mock_delete_handles(_: GLsizei, _: *const GLuint) {}
+unsafe extern "C" fn mock_delete_handle(_: GLuint) {}
+unsafe extern "C" fn mock_disable(_: GLenum) {}
+unsafe extern "C" fn mock_disable_vaa(_: GLuint) {}
+unsafe extern "C" fn mock_draw_arrays(_: GLenum, _: GLint, _: GLsizei) {
+    DRAW_ARRAYS_CALLS.fetch_add(1, Ordering::SeqCst);
+}
+unsafe extern "C" fn mock_enable(_: GLenum) {}
+unsafe extern "C" fn mock_enable_vaa(_: GLuint) {}
+unsafe extern "C" fn mock_finish() {}
+unsafe extern "C" fn mock_fb_tex_2d(_: GLenum, _: GLenum, _: GLenum, _: GLuint, _: GLint) {}
+unsafe extern "C" fn mock_gen_handles(n: GLsizei, out: *mut GLuint) {
+    for i in 0..(n.max(0) as usize) {
+        unsafe {
+            *out.add(i) = alloc_id();
+        }
+    }
+}
+unsafe extern "C" fn mock_get_attrib_location(_: GLuint, _: *const GLchar) -> GLint {
+    0
+}
+unsafe extern "C" fn mock_get_error() -> GLenum {
+    0
+}
+unsafe extern "C" fn mock_get_integer_v(_: GLenum, out: *mut GLint) {
+    unsafe {
+        *out = 0;
+    }
+}
+unsafe extern "C" fn mock_get_info_log(_: GLuint, _: GLsizei, len: *mut GLsizei, _: *mut GLchar) {
+    if !len.is_null() {
+        unsafe {
+            *len = 0;
+        }
+    }
+}
+unsafe extern "C" fn mock_get_iv(_: GLuint, pname: GLenum, out: *mut GLint) {
+    let val = if pname == GL_COMPILE_STATUS || pname == GL_LINK_STATUS {
+        1
+    } else {
+        0
+    };
+    unsafe {
+        *out = val;
+    }
+}
+unsafe extern "C" fn mock_get_string(name: GLenum) -> *const u8 {
+    let mode = GL_MODE.load(Ordering::SeqCst);
+    match (name, mode) {
+        (GL_VERSION, MODE_DESKTOP_GL21) => c"2.1 Metal - 88".as_ptr().cast::<u8>(),
+        (GL_VERSION, _) => c"OpenGL ES 2.0 Mesa 24.0.9".as_ptr().cast::<u8>(),
+        (GL_RENDERER, MODE_DESKTOP_GL21) => c"Apple M2".as_ptr().cast::<u8>(),
+        (GL_RENDERER, _) => c"Vivante GC2000 rev 5108".as_ptr().cast::<u8>(),
+        (GL_EXTENSIONS, MODE_GLES2_GC2000) => {
+            c"GL_OES_EGL_image_external GL_EXT_texture_format_BGRA8888"
+                .as_ptr()
+                .cast::<u8>()
+        }
+        (GL_EXTENSIONS, MODE_GLES2_NO_BGRA) => c"GL_OES_EGL_image_external".as_ptr().cast::<u8>(),
+        _ => c"".as_ptr().cast::<u8>(),
+    }
+}
+
+pub static URIPPLE_1F_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static URIPPLE_4F_CALLS: AtomicUsize = AtomicUsize::new(0);
+const LOC_URIPPLE: GLint = 11;
+
+unsafe extern "C" fn mock_get_uniform_location(_: GLuint, name: *const GLchar) -> GLint {
+    if !name.is_null() {
+        let s = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
+        if s == b"uRipple" {
+            return LOC_URIPPLE;
+        }
+    }
+    0
+}
+unsafe extern "C" fn mock_link_program(_: GLuint) {}
+unsafe extern "C" fn mock_pixel_store_i(pname: GLenum, param: GLint) {
+    if pname == GL_UNPACK_ALIGNMENT {
+        LAST_UNPACK_ALIGN.store(param.max(0) as usize, Ordering::SeqCst);
+    }
+}
+unsafe extern "C" fn mock_read_pixels(
+    _: GLint,
+    _: GLint,
+    _: GLsizei,
+    _: GLsizei,
+    _: GLenum,
+    _: GLenum,
+    _: *mut c_void,
+) {
+}
+
+pub static SCISSOR_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static LAST_SCISSOR_X: AtomicUsize = AtomicUsize::new(0);
+pub static LAST_SCISSOR_W: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn mock_scissor(x: GLint, _y: GLint, width: GLsizei, _height: GLsizei) {
+    SCISSOR_CALLS.fetch_add(1, Ordering::SeqCst);
+    LAST_SCISSOR_X.store(x.max(0) as usize, Ordering::SeqCst);
+    LAST_SCISSOR_W.store(width.max(0) as usize, Ordering::SeqCst);
+}
+unsafe extern "C" fn mock_shader_source(
+    _: GLuint,
+    _: GLsizei,
+    _: *const *const c_char,
+    _: *const GLint,
+) {
+}
+unsafe extern "C" fn mock_tex_image_2d(
+    _: GLenum,
+    _: GLint,
+    internalformat: GLint,
+    width: GLsizei,
+    height: GLsizei,
+    _: GLint,
+    format: GLenum,
+    ty: GLenum,
+    _: *const c_void,
+) {
+    TEX_IMAGE_CALLS.fetch_add(1, Ordering::SeqCst);
+    LAST_TEX_INTERNAL_FMT.store(internalformat as usize, Ordering::SeqCst);
+    LAST_TEX_FMT.store(format as usize, Ordering::SeqCst);
+    LAST_TEX_TYPE.store(ty as usize, Ordering::SeqCst);
+    LAST_TEX_W.store(width.max(0) as usize, Ordering::SeqCst);
+    LAST_TEX_H.store(height.max(0) as usize, Ordering::SeqCst);
+    let unit = ACTIVE_TEX_UNIT.load(Ordering::SeqCst) as usize;
+    if unit < BOUND_TEX_2D.len() {
+        LAST_UPLOAD_TEX_ID.store(BOUND_TEX_2D[unit].load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+}
+unsafe extern "C" fn mock_tex_parameter_i(_: GLenum, _: GLenum, _: GLint) {}
+unsafe extern "C" fn mock_tex_sub_image_2d(
+    _: GLenum,
+    _: GLint,
+    _: GLint,
+    _: GLint,
+    width: GLsizei,
+    height: GLsizei,
+    format: GLenum,
+    ty: GLenum,
+    _: *const c_void,
+) {
+    TEX_SUB_IMAGE_CALLS.fetch_add(1, Ordering::SeqCst);
+    LAST_TEX_FMT.store(format as usize, Ordering::SeqCst);
+    LAST_TEX_TYPE.store(ty as usize, Ordering::SeqCst);
+    LAST_TEX_W.store(width.max(0) as usize, Ordering::SeqCst);
+    LAST_TEX_H.store(height.max(0) as usize, Ordering::SeqCst);
+    let unit = ACTIVE_TEX_UNIT.load(Ordering::SeqCst) as usize;
+    if unit < BOUND_TEX_2D.len() {
+        LAST_UPLOAD_TEX_ID.store(BOUND_TEX_2D[unit].load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+}
+unsafe extern "C" fn mock_uniform_1f(loc: GLint, _: GLfloat) {
+    if loc == LOC_URIPPLE {
+        URIPPLE_1F_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+unsafe extern "C" fn mock_uniform_1i(_: GLint, _: GLint) {}
+unsafe extern "C" fn mock_uniform_2f(_: GLint, _: GLfloat, _: GLfloat) {}
+unsafe extern "C" fn mock_uniform_3f(_: GLint, _: GLfloat, _: GLfloat, _: GLfloat) {}
+unsafe extern "C" fn mock_uniform_4f(loc: GLint, _: GLfloat, _: GLfloat, _: GLfloat, _: GLfloat) {
+    if loc == LOC_URIPPLE {
+        URIPPLE_4F_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+unsafe extern "C" fn mock_uniform_matrix_4fv(
+    _: GLint,
+    _: GLsizei,
+    _: GLboolean,
+    _: *const GLfloat,
+) {
+}
+unsafe extern "C" fn mock_use_program(_: GLuint) {}
+unsafe extern "C" fn mock_vertex_attrib_pointer(
+    _: GLuint,
+    _: GLint,
+    _: GLenum,
+    _: GLboolean,
+    _: GLsizei,
+    _: *const c_void,
+) {
+}
+unsafe extern "C" fn mock_viewport(_: GLint, _: GLint, _: GLsizei, _: GLsizei) {}
+
+pub fn make_gl(mode: usize) -> Gl {
+    GL_MODE.store(mode, Ordering::SeqCst);
+    Gl::load_with(|name| match name {
+        "glActiveTexture" => mock_active_texture as *const c_void,
+        "glAttachShader" => mock_attach_shader as *const c_void,
+        "glBindAttribLocation" => mock_bind_attrib_location as *const c_void,
+        "glBindBuffer" => mock_bind_buffer as *const c_void,
+        "glBindFramebuffer" => mock_bind_framebuffer as *const c_void,
+        "glBindTexture" => mock_bind_texture as *const c_void,
+        "glBlendFunc" => mock_blend_func as *const c_void,
+        "glBufferData" => mock_buffer_data as *const c_void,
+        "glBufferSubData" => mock_buffer_sub_data as *const c_void,
+        "glCheckFramebufferStatus" => mock_check_framebuffer_status as *const c_void,
+        "glClear" => mock_clear as *const c_void,
+        "glClearColor" => mock_clear_color as *const c_void,
+        "glCompileShader" => mock_compile_shader as *const c_void,
+        "glCreateProgram" => mock_create_program as *const c_void,
+        "glCreateShader" => mock_create_shader as *const c_void,
+        "glDeleteBuffers" | "glDeleteFramebuffers" | "glDeleteTextures" => {
+            mock_delete_handles as *const c_void
+        }
+        "glDeleteProgram" | "glDeleteShader" => mock_delete_handle as *const c_void,
+        "glDisable" => mock_disable as *const c_void,
+        "glDisableVertexAttribArray" => mock_disable_vaa as *const c_void,
+        "glDrawArrays" => mock_draw_arrays as *const c_void,
+        "glEnable" => mock_enable as *const c_void,
+        "glEnableVertexAttribArray" => mock_enable_vaa as *const c_void,
+        "glFinish" => mock_finish as *const c_void,
+        "glFramebufferTexture2D" => mock_fb_tex_2d as *const c_void,
+        "glGenBuffers" | "glGenFramebuffers" | "glGenTextures" => mock_gen_handles as *const c_void,
+        "glGetAttribLocation" => mock_get_attrib_location as *const c_void,
+        "glGetError" => mock_get_error as *const c_void,
+        "glGetIntegerv" => mock_get_integer_v as *const c_void,
+        "glGetProgramInfoLog" | "glGetShaderInfoLog" => mock_get_info_log as *const c_void,
+        "glGetProgramiv" | "glGetShaderiv" => mock_get_iv as *const c_void,
+        "glGetString" => mock_get_string as *const c_void,
+        "glGetUniformLocation" => mock_get_uniform_location as *const c_void,
+        "glLinkProgram" => mock_link_program as *const c_void,
+        "glPixelStorei" => mock_pixel_store_i as *const c_void,
+        "glReadPixels" => mock_read_pixels as *const c_void,
+        "glScissor" => mock_scissor as *const c_void,
+        "glShaderSource" => mock_shader_source as *const c_void,
+        "glTexImage2D" => mock_tex_image_2d as *const c_void,
+        "glTexParameteri" => mock_tex_parameter_i as *const c_void,
+        "glTexSubImage2D" => mock_tex_sub_image_2d as *const c_void,
+        "glUniform1f" => mock_uniform_1f as *const c_void,
+        "glUniform1i" => mock_uniform_1i as *const c_void,
+        "glUniform2f" => mock_uniform_2f as *const c_void,
+        "glUniform3f" => mock_uniform_3f as *const c_void,
+        "glUniform4f" => mock_uniform_4f as *const c_void,
+        "glUniformMatrix4fv" => mock_uniform_matrix_4fv as *const c_void,
+        "glUseProgram" => mock_use_program as *const c_void,
+        "glVertexAttribPointer" => mock_vertex_attrib_pointer as *const c_void,
+        "glViewport" => mock_viewport as *const c_void,
+        other => panic!("unexpected GL symbol requested by KodoRenderer: {other}"),
+    })
+    .expect("mock GL loader must succeed")
+}
