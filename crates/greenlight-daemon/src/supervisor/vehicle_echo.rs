@@ -4,8 +4,9 @@
 use crate::mzd_adapter::{MzdGuestClient, hal_command_label};
 use greenlight_kodo::state::KodoVehicleState;
 use mzd_protocol::{
-    AckStatus, AudioEqParam, HalCommand, VehicleSettingKey as MzdVehicleSettingKey,
-    VehicleSettingValue,
+    AckStatus, AudioEqParam, HUD_BRIGHTNESS_STEP_MAX, HUD_BRIGHTNESS_STEP_MIN, HalCommand,
+    VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue, hud_brightness_pct_to_step,
+    hud_brightness_step_to_pct,
 };
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -63,8 +64,9 @@ pub(super) fn signal_guest_ready_tracked(
     }
 }
 
-/// Grace window suppressing stale in-flight `HalEvent::Audio` / `HalEvent::VehicleSetting`
-/// hardware echoes after a local user EQ, BCM setting, or HUD brightness mutation.
+/// Grace window suppressing out-of-order in-flight `hal.sock` pipelining echoes during rapid
+/// multi-detent local EQ/BCM/HUD changes (Layer-1 `mzdd 0.4.4` independently owns the `450 ms`
+/// CAN/VIP hardware readback settle window).
 pub(super) const VEHICLE_ECHO_GRACE: Duration = Duration::from_millis(600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,38 +77,37 @@ struct InFlightBcmWrite {
     attempted_value: VehicleSettingValue,
 }
 
-/// Optimistic local mirror + per-key echo-suppression guard for `KodoVehicleState` mutations.
+/// Normalize an ADD HUD manual brightness integer into `(canonical_step: -20..=+20, percent: 0..=100)`
+/// using `mzd-protocol`'s canonical ADD HUD brightness helpers while preserving compatibility with
+/// legacy `0..=100%` integer echoes.
+#[inline]
+const fn normalize_hud_brightness(raw: i32) -> (i32, u8) {
+    if raw >= HUD_BRIGHTNESS_STEP_MIN && raw <= HUD_BRIGHTNESS_STEP_MAX {
+        (raw, hud_brightness_step_to_pct(raw))
+    } else {
+        let pct = if raw < 0 {
+            0
+        } else if raw > 100 {
+            100
+        } else {
+            raw as u8
+        };
+        (hud_brightness_pct_to_step(pct), pct)
+    }
+}
+
+/// Optimistic local mirror, ACK rollback tracker, and `hal.sock` IPC-pipelining echo guard for
+/// `KodoVehicleState` mutations.
 ///
-/// Prevents delayed TAU/BCM hardware readback echoes (e.g., `0x019C` carrying step `N-1` while
-/// the user is already at step `N+1`) from snapping EQ/Vehicle/HUD sliders backwards under the
-/// driver's knob or finger, while immediately confirming matching echoes and accepting hardware's
-/// authoritative value once [`VEHICLE_ECHO_GRACE`] elapses or `mzdd` reconnects.
+/// While Layer-1 `mzdd 0.4.4` owns the `450 ms` CAN/VIP bus echo suppression window, Layer 2
+/// still tracks in-flight `SetVehicleSetting` ACKs for interlock/trim rollback and suppresses
+/// stale pipelined `HalEvent` confirmations when the driver spins an EQ/HUD/BCM control across
+/// consecutive 60 Hz frames.
 #[derive(Debug, Default)]
 pub(super) struct VehicleStateEchoGuard {
     pending_eq: HashMap<AudioEqParam, (i8, Instant)>,
     pending_bcm: HashMap<MzdVehicleSettingKey, (VehicleSettingValue, Instant)>,
-    pending_hud_brightness: Option<(u8, Instant)>,
     in_flight_bcm_cmds: HashMap<u32, InFlightBcmWrite>,
-}
-
-/// Convert `0..=100%` ADD HUD brightness onto Mazda's signed `-20..=+20` step range.
-#[inline]
-pub(super) const fn hud_percent_to_step(percent: u8) -> i32 {
-    let pct = if percent > 100 { 100 } else { percent };
-    (((pct as u16 * 40 + 50) / 100) as i32) - 20
-}
-
-/// Convert Mazda's signed `-20..=+20` ADD HUD brightness step onto `0..=100%`.
-#[inline]
-pub(super) const fn hud_step_to_percent(step: i32) -> u8 {
-    let s = if step < -20 {
-        -20
-    } else if step > 20 {
-        20
-    } else {
-        step
-    };
-    (((s + 20) * 100 + 20) / 40) as u8
 }
 
 impl VehicleStateEchoGuard {
@@ -133,19 +134,18 @@ impl VehicleStateEchoGuard {
         if key == MzdVehicleSettingKey::Custom {
             return;
         }
-        vehicle_state.set_bcm_value(key, &value);
-        if key == MzdVehicleSettingKey::HudBrightness {
-            if let VehicleSettingValue::Int(step) = value {
-                vehicle_state.hud_brightness_percent = if (-20..=20).contains(&step) {
-                    hud_step_to_percent(step)
-                } else {
-                    step.clamp(0, 100) as u8
-                };
-            }
-            self.pending_hud_brightness = None;
-        }
+        let stored = if key == MzdVehicleSettingKey::HudBrightness
+            && let VehicleSettingValue::Int(raw) = value
+        {
+            let (step, pct) = normalize_hud_brightness(raw);
+            vehicle_state.hud_brightness_percent = pct;
+            VehicleSettingValue::Int(step)
+        } else {
+            value
+        };
+        vehicle_state.set_bcm_value(key, &stored);
         self.pending_bcm
-            .insert(key, (value, now + VEHICLE_ECHO_GRACE));
+            .insert(key, (stored, now + VEHICLE_ECHO_GRACE));
     }
 
     pub(super) fn on_local_hud_brightness(
@@ -155,15 +155,13 @@ impl VehicleStateEchoGuard {
         now: Instant,
     ) {
         let clamped = percent.min(100);
-        let expected_step = hud_percent_to_step(clamped);
+        let stored = VehicleSettingValue::Int(hud_brightness_pct_to_step(clamped));
         vehicle_state.hud_brightness_percent = clamped;
-        vehicle_state.set_bcm_value(
+        vehicle_state.set_bcm_value(MzdVehicleSettingKey::HudBrightness, &stored);
+        self.pending_bcm.insert(
             MzdVehicleSettingKey::HudBrightness,
-            &VehicleSettingValue::Int(expected_step),
+            (stored, now + VEHICLE_ECHO_GRACE),
         );
-        self.pending_hud_brightness = Some((clamped, now + VEHICLE_ECHO_GRACE));
-        self.pending_bcm
-            .remove(&MzdVehicleSettingKey::HudBrightness);
     }
 
     pub(super) fn apply_hal_audio(
@@ -205,49 +203,27 @@ impl VehicleStateEchoGuard {
             return false;
         }
         let prev = *vehicle_state;
-        if let Some(&(expected, deadline)) = self.pending_bcm.get(&resolved) {
-            if *value == expected {
-                self.pending_bcm.remove(&resolved);
-            } else if now < deadline {
-                return false;
-            } else {
-                self.pending_bcm.remove(&resolved);
-            }
-        }
-        if resolved == MzdVehicleSettingKey::HudBrightness
-            && let Some((expected_pct, deadline)) = self.pending_hud_brightness
+        let (normalized_val, hud_pct) = if resolved == MzdVehicleSettingKey::HudBrightness
+            && let VehicleSettingValue::Int(raw) = *value
         {
-            let expected_step = hud_percent_to_step(expected_pct);
-            let matches = match *value {
-                VehicleSettingValue::Int(v) if (-20..=20).contains(&v) => v == expected_step,
-                VehicleSettingValue::Int(v) => v.clamp(0, 100) as u8 == expected_pct,
-                _ => false,
-            };
-            if matches {
-                self.pending_hud_brightness = None;
-            } else if now < deadline {
-                return false;
-            } else {
-                self.pending_hud_brightness = None;
-            }
-        }
-        if resolved == MzdVehicleSettingKey::HudBrightness
-            && let VehicleSettingValue::Int(v) = *value
-        {
-            if (-20..=20).contains(&v) {
-                vehicle_state.set_bcm_value(resolved, value);
-                vehicle_state.hud_brightness_percent = hud_step_to_percent(v);
-            } else {
-                let pct = v.clamp(0, 100) as u8;
-                vehicle_state.hud_brightness_percent = pct;
-                vehicle_state.set_bcm_value(
-                    resolved,
-                    &VehicleSettingValue::Int(hud_percent_to_step(pct)),
-                );
-            }
+            let (step, pct) = normalize_hud_brightness(raw);
+            (VehicleSettingValue::Int(step), Some(pct))
         } else {
-            vehicle_state.set_bcm_value(resolved, value);
+            (*value, None)
+        };
+        if let Some(&(expected, deadline)) = self.pending_bcm.get(&resolved) {
+            if normalized_val == expected {
+                self.pending_bcm.remove(&resolved);
+            } else if now < deadline {
+                return false;
+            } else {
+                self.pending_bcm.remove(&resolved);
+            }
         }
+        if let Some(pct) = hud_pct {
+            vehicle_state.hud_brightness_percent = pct;
+        }
+        vehicle_state.set_bcm_value(resolved, &normalized_val);
         *vehicle_state != prev
     }
 
@@ -310,10 +286,7 @@ impl VehicleStateEchoGuard {
         if status == AckStatus::Ok {
             let accepted_hud_pct = if entry.key == MzdVehicleSettingKey::HudBrightness {
                 match entry.attempted_value {
-                    VehicleSettingValue::Int(step) if (-20..=20).contains(&step) => {
-                        hud_step_to_percent(step)
-                    }
-                    VehicleSettingValue::Int(v) => v.clamp(0, 100) as u8,
+                    VehicleSettingValue::Int(raw) => normalize_hud_brightness(raw).1,
                     _ => vehicle_state.hud_brightness_percent,
                 }
             } else {
@@ -350,7 +323,6 @@ impl VehicleStateEchoGuard {
         if !has_newer_for_key {
             self.pending_bcm.remove(&entry.key);
             if entry.key == MzdVehicleSettingKey::HudBrightness {
-                self.pending_hud_brightness = None;
                 vehicle_state.hud_brightness_percent = entry.prev_hud_pct;
             }
             vehicle_state.set_bcm_value(entry.key, &entry.prev_value);
@@ -362,7 +334,6 @@ impl VehicleStateEchoGuard {
     pub(super) fn clear_pending(&mut self) {
         self.pending_eq.clear();
         self.pending_bcm.clear();
-        self.pending_hud_brightness = None;
         self.in_flight_bcm_cmds.clear();
     }
 }

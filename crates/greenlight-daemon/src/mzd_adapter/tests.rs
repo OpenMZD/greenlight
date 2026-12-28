@@ -613,13 +613,7 @@ fn wave29_hello_maps_all_31_bcm_settings_and_mask_bits() {
         audio_eq: Vec::new(),
         vehicle_settings: VEHICLE_BCM_UI_ORDER
             .iter()
-            .map(|&k| VehicleSettingDescriptor {
-                key_id: k,
-                key: k.as_str().to_string(),
-                support: CapabilitySupport::Verified,
-                value_kind: u8::from(!k.is_bool()),
-                live_tx: true,
-            })
+            .map(|&k| k.verified_descriptor(true))
             .collect(),
         guest_storage: GuestStorageInfo {
             path: "/var/lib/mzd/guest/greenlight".into(),
@@ -684,13 +678,7 @@ fn wave29_hello_respects_live_tx_false_kill_switches_despite_nonzero_masks() {
             .collect(),
         vehicle_settings: VEHICLE_BCM_UI_ORDER
             .iter()
-            .map(|&k| VehicleSettingDescriptor {
-                key_id: k,
-                key: k.as_str().to_string(),
-                support: CapabilitySupport::Verified,
-                value_kind: u8::from(!k.is_bool()),
-                live_tx: false,
-            })
+            .map(|&k| k.verified_descriptor(false))
             .collect(),
         guest_storage: GuestStorageInfo {
             path: "/var/lib/mzd/guest/greenlight".into(),
@@ -721,4 +709,64 @@ fn wave29_hello_respects_live_tx_false_kill_switches_despite_nonzero_masks() {
     for &k in &VEHICLE_BCM_UI_ORDER {
         assert!(st_legacy.bcm_verified[vehicle_setting_key_slot(k).unwrap()]);
     }
+}
+
+#[test]
+fn hello_hydrates_per_trim_door_lock_mode_bounds_from_veh_setting_desc() {
+    let dlm_slot = vehicle_setting_key_slot(VehicleSettingKey::DoorLockMode).unwrap();
+    let make_hello = |desc: VehicleSettingDescriptor| HalHello {
+        board_id: "mazda-gen1-imx6q".into(),
+        display: [800, 480],
+        has_backup_camera: true,
+        has_carplay: true,
+        has_tuner: true,
+        has_hud: false,
+        hud_support: CapabilitySupport::Unsupported,
+        hud_live_tx_enabled: false,
+        bose_amp: false,
+        max_volume: 63,
+        region: VehicleRegion::NorthAmerica,
+        boot1_bytes: 0,
+        verified_eq_mask: 0,
+        verified_bcm_mask: VehicleSettingKey::DoorLockMode.mask_bit(),
+        audio_eq: Vec::new(),
+        vehicle_settings: vec![desc],
+        guest_storage: GuestStorageInfo {
+            path: "/var/lib/mzd/guest/greenlight".into(),
+            backing: GuestStorageBacking::Memory,
+            quota_bytes: 0,
+        },
+    };
+
+    let st_mt = mzd_hello_to_kodo_vehicle_state(
+        &make_hello(VehicleSettingKey::DoorLockMode.verified_descriptor_with_bounds(true, 0, 2)),
+        &KodoVehicleState::default(),
+    );
+    assert!(st_mt.bcm_verified[dlm_slot]);
+    assert_eq!(st_mt.bcm_max_values[dlm_slot], 2);
+
+    let st_at5 = mzd_hello_to_kodo_vehicle_state(
+        &make_hello(VehicleSettingKey::DoorLockMode.verified_descriptor_with_bounds(true, 0, 4)),
+        &st_mt,
+    );
+    assert_eq!(st_at5.bcm_max_values[dlm_slot], 4);
+
+    let st_at6 = mzd_hello_to_kodo_vehicle_state(
+        &make_hello(VehicleSettingKey::DoorLockMode.verified_descriptor_with_bounds(true, 0, 5)),
+        &st_at5,
+    );
+    assert_eq!(st_at6.bcm_max_values[dlm_slot], 5);
+
+    // Legacy descriptor without bounds (`None`) preserves prior `bcm_max_values` cleanly.
+    let legacy_desc = VehicleSettingDescriptor {
+        key_id: VehicleSettingKey::DoorLockMode,
+        key: VehicleSettingKey::DoorLockMode.as_str().into(),
+        support: CapabilitySupport::Verified,
+        value_kind: 1,
+        live_tx: true,
+        min_value: None,
+        max_value: None,
+    };
+    let st_legacy = mzd_hello_to_kodo_vehicle_state(&make_hello(legacy_desc), &st_at5);
+    assert_eq!(st_legacy.bcm_max_values[dlm_slot], 4);
 }

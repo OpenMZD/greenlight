@@ -29,9 +29,7 @@ impl SupervisorCtx {
             BtAction::StartPairing => {
                 self.bt.hydrating_from_cache = false;
                 self.bt.active_connect_mac = None;
-                self.bt
-                    .pairing
-                    .on_start_pairing(&self.bt.devices, clock.now);
+                self.bt.pairing.on_start_pairing(clock.now);
                 let active_mac = resolve_active_carplay_bt_mac(
                     &self.bt.devices,
                     self.bt.last_active_carplay_mac.as_deref(),
@@ -106,9 +104,6 @@ impl SupervisorCtx {
             }
             BtAction::RespondSspConfirm { accepted } => {
                 if let Some(addr) = self.bt.pending_ssp_addr.take() {
-                    if accepted {
-                        self.bt.pairing.on_ssp_accepted(&addr);
-                    }
                     let _ = self.hal.send_hal(HalCommand::BtRespondSsp {
                         address: addr,
                         accepted,

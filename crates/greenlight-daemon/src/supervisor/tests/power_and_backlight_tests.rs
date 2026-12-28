@@ -11,9 +11,9 @@ use crate::supervisor::boot_waterfall::{
     prepare_cold_boot_engine,
 };
 use crate::supervisor::power::{
-    BacklightScaleSync, ColdBootBacklightConfig, DisplayPowerSync, PowerDisplayState,
-    PowerWakeInput, ShutdownDisconnectOutcome, apply_power_wake_sleep,
-    handle_hal_hello_guest_ready, send_shutdown_carplay_disconnect,
+    BacklightScaleSync, ColdBootBacklightConfig, DisplayPowerSync, PowerWakeInput,
+    ShutdownDisconnectOutcome, apply_power_wake_sleep, handle_hal_hello_guest_ready,
+    send_shutdown_carplay_disconnect,
 };
 use crate::supervisor::vehicle_echo::{
     PendingHalAckTracker, send_hal_cmd_tracked, signal_guest_ready_tracked,
@@ -29,10 +29,10 @@ use greenlight_kodo::state::{
 };
 use greenlight_recorder::FlightEmitter;
 use mzd_protocol::{
-    CapabilitySupport, GUEST_CAP_REVERSE_RENDER, GuestStorageBacking, GuestStorageInfo,
-    HAL_SOCK_FILE, HalCommand, HalConn, HalFrame, HalHello, HalServer, INPUT_SOCK_FILE,
-    InputServer, MzdFlags, PowerPhase, STATE_SHM_FILE, StateShmWriter, StateSnapshot,
-    VehicleRegion,
+    CapabilitySupport, DisplayPowerMode, GUEST_CAP_REVERSE_RENDER, GuestStorageBacking,
+    GuestStorageInfo, HAL_SOCK_FILE, HalCommand, HalConn, HalFrame, HalHello, HalServer,
+    INPUT_SOCK_FILE, InputServer, MzdFlags, PowerPhase, STATE_SHM_FILE, StateShmWriter,
+    StateSnapshot, VehicleRegion,
 };
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -142,14 +142,14 @@ fn display_power_sync_wakes_on_acc_on_without_aborting_manual_sleep() {
 
     assert!(!sync.on_screen_off_observed(false, &snap));
     assert_eq!(
-        sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+        sync.on_power_event(DisplayPowerMode::Awake, &snap),
         (None, false)
     );
 
     snap.flags |= MzdFlags::SCREEN_OFF;
     assert!(!sync.on_screen_off_observed(true, &snap));
     assert_eq!(
-        sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+        sync.on_power_event(DisplayPowerMode::Awake, &snap),
         (None, false)
     );
 
@@ -159,7 +159,7 @@ fn display_power_sync_wakes_on_acc_on_without_aborting_manual_sleep() {
     snap.flags = MzdFlags::QUIESCING;
     snap.power_phase = PowerPhase::Quiescing as u8;
     assert_eq!(
-        sync.on_power_event(false, false, true, PowerPhase::Quiescing, &snap),
+        sync.on_power_event(DisplayPowerMode::Quiescing, &snap),
         (Some(false), false)
     );
     snap.flags |= MzdFlags::SCREEN_OFF;
@@ -170,19 +170,19 @@ fn display_power_sync_wakes_on_acc_on_without_aborting_manual_sleep() {
     assert!(sync.on_screen_off_observed(false, &snap));
     assert!(sync.is_power_awake());
     assert_eq!(
-        sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+        sync.on_power_event(DisplayPowerMode::Awake, &snap),
         (None, false)
     );
 
     snap.flags = MzdFlags::SCREEN_OFF | MzdFlags::QUIESCING;
     snap.power_phase = PowerPhase::Quiescing as u8;
     assert_eq!(
-        sync.on_power_event(false, false, true, PowerPhase::Quiescing, &snap),
+        sync.on_power_event(DisplayPowerMode::Quiescing, &snap),
         (Some(false), false)
     );
     assert!(!sync.on_screen_off_observed(true, &snap));
     assert_eq!(
-        sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+        sync.on_power_event(DisplayPowerMode::Awake, &snap),
         (Some(true), true)
     );
     snap.flags = MzdFlags::ACC_ON;
@@ -192,13 +192,13 @@ fn display_power_sync_wakes_on_acc_on_without_aborting_manual_sleep() {
     snap.flags = MzdFlags::QUIESCING;
     snap.power_phase = PowerPhase::Quiescing as u8;
     assert_eq!(
-        sync.on_power_event(false, false, true, PowerPhase::Quiescing, &snap),
+        sync.on_power_event(DisplayPowerMode::Quiescing, &snap),
         (Some(false), false)
     );
     snap.flags = MzdFlags::ACC_ON;
     snap.power_phase = PowerPhase::Running as u8;
     assert_eq!(
-        sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+        sync.on_power_event(DisplayPowerMode::Awake, &snap),
         (Some(true), false)
     );
 
@@ -223,13 +223,13 @@ fn wave11_display_power_sync_stealth_prewake_to_acc_on_awake() {
 
     snap.flags = MzdFlags::ACC_ON;
     snap.power_phase = PowerPhase::Running as u8;
-    let (wake_opt, _) = sync.on_power_event(true, false, false, PowerPhase::Running, &snap);
+    let (wake_opt, _) = sync.on_power_event(DisplayPowerMode::Awake, &snap);
     assert_eq!(wake_opt, Some(true));
     assert!(sync.is_power_awake());
 
     snap.flags = MzdFlags::QUIESCING;
     snap.power_phase = PowerPhase::Quiescing as u8;
-    let (sleep_opt, _) = sync.on_power_event(false, false, true, PowerPhase::Quiescing, &snap);
+    let (sleep_opt, _) = sync.on_power_event(DisplayPowerMode::Quiescing, &snap);
     assert_eq!(sleep_opt, Some(false));
     assert!(!sync.is_power_awake());
 }
@@ -864,15 +864,15 @@ fn wave25b_display_power_sync_ignores_redundant_prewake_dark_and_preserves_boot_
     assert!(!sync.is_power_awake());
 
     assert_eq!(
-        sync.on_power_event(false, true, false, PowerPhase::PreWake, &snap),
+        sync.on_power_event(DisplayPowerMode::StealthDark, &snap),
         (None, false)
     );
     assert_eq!(
-        sync.on_power_event(false, false, false, PowerPhase::AccOffDebounce, &snap),
+        sync.on_power_event(DisplayPowerMode::Quiescing, &snap),
         (None, false)
     );
     assert_eq!(
-        sync.on_power_event(true, true, false, PowerPhase::PreWake, &snap),
+        sync.on_power_event(DisplayPowerMode::StealthDark, &snap),
         (None, false)
     );
     assert!(!sync.is_power_awake());
@@ -887,18 +887,19 @@ fn wave25b_display_power_sync_ignores_redundant_prewake_dark_and_preserves_boot_
     let waterfall = BootWaterfall::new(FlightEmitter::new("w25b-test"));
     let mut acc_emitted = false;
 
-    for (acc_on, stealth, phase) in [
-        (false, true, PowerPhase::PreWake),
-        (false, false, PowerPhase::AccOffDebounce),
-        (true, true, PowerPhase::PreWake),
+    for mode in [
+        DisplayPowerMode::StealthDark,
+        DisplayPowerMode::Quiescing,
+        DisplayPowerMode::StealthDark,
     ] {
-        let (wake_opt, clear_off) = sync.on_power_event(acc_on, stealth, false, phase, &snap);
+        let (wake_opt, clear_off) = sync.on_power_event(mode, &snap);
         assert_eq!((wake_opt, clear_off), (None, false));
     }
 
-    snap.flags = MzdFlags::ACC_ON;
+    snap.flags = MzdFlags::ACC_ON | MzdFlags::HAS_DISPLAY_POWER_MODE;
     snap.power_phase = PowerPhase::Running as u8;
-    let (wake_opt, clear_off) = sync.on_power_event(true, false, false, PowerPhase::Running, &snap);
+    snap.display_power_mode = DisplayPowerMode::Awake as u8;
+    let (wake_opt, clear_off) = sync.on_power_event(DisplayPowerMode::Awake, &snap);
     assert_eq!((wake_opt, clear_off), (Some(true), false));
     apply_power_wake_sleep(
         wake_input(false, 5_420, 5.42, &snap, 80),
@@ -914,22 +915,23 @@ fn wave25b_display_power_sync_ignores_redundant_prewake_dark_and_preserves_boot_
         BootRevealMode::BootVeil
     );
 
-    snap.flags = MzdFlags::SCREEN_OFF | MzdFlags::QUIESCING;
+    snap.flags = MzdFlags::SCREEN_OFF | MzdFlags::QUIESCING | MzdFlags::HAS_DISPLAY_POWER_MODE;
     snap.power_phase = PowerPhase::Quiescing as u8;
+    snap.display_power_mode = DisplayPowerMode::Quiescing as u8;
     assert_eq!(
-        sync.on_power_event(false, false, true, PowerPhase::Quiescing, &snap),
+        sync.on_power_event(DisplayPowerMode::Quiescing, &snap),
         (Some(false), false)
     );
     assert_eq!(
-        sync.on_power_event(false, false, true, PowerPhase::Quiescing, &snap),
+        sync.on_power_event(DisplayPowerMode::Quiescing, &snap),
         (None, false)
     );
     assert_eq!(
-        sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+        sync.on_power_event(DisplayPowerMode::Awake, &snap),
         (Some(true), true)
     );
     assert_eq!(
-        sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+        sync.on_power_event(DisplayPowerMode::Awake, &snap),
         (None, false)
     );
 }
@@ -1000,35 +1002,33 @@ fn display_power_sync_screen_off_wake_recovers_audio_output_ready() {
 
 fn verify_cold_start_and_power_hold(sync: &mut DisplayPowerSync, snap: &mut StateSnapshot) {
     snap.seq = 9;
-    snap.flags = MzdFlags::POWER_HOLD_ACTIVE;
+    snap.flags = MzdFlags::POWER_HOLD_ACTIVE | MzdFlags::HAS_DISPLAY_POWER_MODE;
     snap.power_phase = PowerPhase::PowerHold as u8;
+    snap.display_power_mode = DisplayPowerMode::Quiescing as u8;
     assert_eq!(
-        sync.on_power_event(false, false, false, PowerPhase::PowerHold, snap),
+        sync.on_power_event(DisplayPowerMode::Quiescing, snap),
         (Some(false), false)
     );
     assert!(!sync.is_power_awake());
 
-    let cold_debounce = StateSnapshot {
+    // Authoritative `HAS_DISPLAY_POWER_MODE` StealthDark snapshot (e.g. Reverse pausing PreWake).
+    let cold_stealth_debounce = StateSnapshot {
         seq: 1,
-        flags: 0,
+        flags: MzdFlags::STEALTH_DARK | MzdFlags::HAS_DISPLAY_POWER_MODE,
         power_phase: PowerPhase::AccOffDebounce as u8,
+        display_power_mode: DisplayPowerMode::StealthDark as u8,
         ..Default::default()
     };
-    let mut sync_cold = DisplayPowerSync::from_initial_snapshot(&cold_debounce);
+    let mut sync_cold = DisplayPowerSync::from_initial_snapshot(&cold_stealth_debounce);
     assert!(!sync_cold.is_power_awake());
     assert!(sync_cold.initial_should_sleep());
     assert_eq!(
-        sync_cold.on_power_event(
-            false,
-            false,
-            false,
-            PowerPhase::AccOffDebounce,
-            &cold_debounce
-        ),
+        sync_cold.on_power_event(DisplayPowerMode::StealthDark, &cold_stealth_debounce),
         (None, false)
     );
     assert!(!sync_cold.is_power_awake());
 
+    // Legacy snapshot without `HAS_DISPLAY_POWER_MODE` falls back via `derive_from_power_fields`.
     let cold_quiesce = StateSnapshot {
         seq: 1,
         flags: MzdFlags::ACC_ON | MzdFlags::QUIESCING,
@@ -1042,8 +1042,9 @@ fn verify_cold_start_and_power_hold(sync: &mut DisplayPowerSync, snap: &mut Stat
 fn display_power_sync_rides_through_crank_sag_acc_off_debounce_and_sleeps_on_quiesce() {
     let mut snap = StateSnapshot {
         seq: 1,
-        flags: MzdFlags::ACC_ON,
+        flags: MzdFlags::ACC_ON | MzdFlags::HAS_DISPLAY_POWER_MODE,
         power_phase: PowerPhase::Running as u8,
+        display_power_mode: DisplayPowerMode::Awake as u8,
         ..Default::default()
     };
     let mut sync = DisplayPowerSync::from_initial_snapshot(&snap);
@@ -1055,13 +1056,15 @@ fn display_power_sync_rides_through_crank_sag_acc_off_debounce_and_sleeps_on_qui
     subsys.on_continuity_connected();
     subsys.outbox_continuity.clear();
 
+    // Starter-crank `AccOffDebounce` is normalized by Layer 1 as `DisplayPowerMode::Awake`.
     snap.seq = 2;
-    snap.flags = 0;
+    snap.flags = MzdFlags::HAS_DISPLAY_POWER_MODE;
     snap.power_phase = PowerPhase::AccOffDebounce as u8;
+    snap.display_power_mode = DisplayPowerMode::Awake as u8;
     assert_eq!(
-        sync.on_power_event(false, false, false, PowerPhase::AccOffDebounce, &snap),
+        sync.on_power_event(DisplayPowerMode::Awake, &snap),
         (None, false),
-        "transient starter-crank AccOffDebounce while awake must ride through"
+        "transient starter-crank AccOffDebounce (DisplayPowerMode::Awake) must ride through"
     );
     assert!(sync.is_power_awake());
     subsys.set_audio_output_ready(sync.is_power_awake());
@@ -1069,64 +1072,69 @@ fn display_power_sync_rides_through_crank_sag_acc_off_debounce_and_sleeps_on_qui
     assert!(subsys.outbox_continuity.is_empty());
 
     snap.seq = 3;
-    snap.flags = MzdFlags::ACC_ON;
+    snap.flags = MzdFlags::ACC_ON | MzdFlags::HAS_DISPLAY_POWER_MODE;
     snap.power_phase = PowerPhase::Running as u8;
+    snap.display_power_mode = DisplayPowerMode::Awake as u8;
     assert_eq!(
-        sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+        sync.on_power_event(DisplayPowerMode::Awake, &snap),
         (None, false)
     );
     assert!(sync.is_power_awake());
 
     snap.seq = 4;
-    snap.flags = MzdFlags::SCREEN_OFF;
+    snap.flags = MzdFlags::SCREEN_OFF | MzdFlags::HAS_DISPLAY_POWER_MODE;
     snap.power_phase = PowerPhase::AccOffDebounce as u8;
+    snap.display_power_mode = DisplayPowerMode::Awake as u8;
     assert!(!sync.on_screen_off_observed(true, &snap));
     snap.seq = 5;
-    snap.flags = 0;
+    snap.flags = MzdFlags::HAS_DISPLAY_POWER_MODE;
     assert!(sync.on_screen_off_observed(false, &snap));
     assert!(sync.is_power_awake());
 
     snap.seq = 6;
-    snap.flags = 0;
+    snap.flags = MzdFlags::HAS_DISPLAY_POWER_MODE;
     snap.power_phase = PowerPhase::AccOffDebounce as u8;
+    snap.display_power_mode = DisplayPowerMode::Awake as u8;
     assert_eq!(
-        sync.on_power_event(false, false, false, PowerPhase::AccOffDebounce, &snap),
+        sync.on_power_event(DisplayPowerMode::Awake, &snap),
         (None, false)
     );
     snap.seq = 7;
-    snap.flags = MzdFlags::QUIESCING;
+    snap.flags = MzdFlags::QUIESCING | MzdFlags::HAS_DISPLAY_POWER_MODE;
     snap.power_phase = PowerPhase::Quiescing as u8;
+    snap.display_power_mode = DisplayPowerMode::Quiescing as u8;
     assert_eq!(
-        sync.on_power_event(false, false, true, PowerPhase::Quiescing, &snap),
+        sync.on_power_event(DisplayPowerMode::Quiescing, &snap),
         (Some(false), false)
     );
     assert!(!sync.is_power_awake());
-    snap.flags = MzdFlags::QUIESCING | MzdFlags::SCREEN_OFF;
+    snap.flags = MzdFlags::QUIESCING | MzdFlags::SCREEN_OFF | MzdFlags::HAS_DISPLAY_POWER_MODE;
     assert!(!sync.on_screen_off_observed(true, &snap));
-    snap.flags = MzdFlags::QUIESCING;
+    snap.flags = MzdFlags::QUIESCING | MzdFlags::HAS_DISPLAY_POWER_MODE;
     assert!(!sync.on_screen_off_observed(false, &snap));
     assert!(!sync.is_power_awake());
     snap.seq = 8;
-    snap.flags = MzdFlags::ACC_ON;
+    snap.flags = MzdFlags::ACC_ON | MzdFlags::HAS_DISPLAY_POWER_MODE;
     snap.power_phase = PowerPhase::Running as u8;
+    snap.display_power_mode = DisplayPowerMode::Awake as u8;
     assert_eq!(
-        sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+        sync.on_power_event(DisplayPowerMode::Awake, &snap),
         (Some(true), false)
     );
     assert!(sync.is_power_awake());
 
     assert_eq!(
-        sync.on_power_event(false, false, false, PowerPhase::AccOffDebounce, &snap),
+        sync.on_power_event(DisplayPowerMode::Awake, &snap),
         (None, false)
     );
     sync.on_shutdown_requested();
     assert!(!sync.is_power_awake());
     assert_eq!(
-        sync.on_power_event(false, false, true, PowerPhase::Quiescing, &snap),
+        sync.on_power_event(DisplayPowerMode::Quiescing, &snap),
         (None, false)
     );
     assert_eq!(
-        sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+        sync.on_power_event(DisplayPowerMode::Awake, &snap),
         (Some(true), false)
     );
     assert!(sync.is_power_awake());
@@ -1184,7 +1192,7 @@ fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
     rev_subsys.outbox_continuity.clear();
 
     // ACC wakes while Reverse is still engaged: settles for 1_000 ms AND defers until Reverse ends.
-    let (rev_wake_opt, _) = rev_sync.on_power_event(true, false, false, PowerPhase::Running, snap);
+    let (rev_wake_opt, _) = rev_sync.on_power_event(DisplayPowerMode::Awake, snap);
     assert_eq!(rev_wake_opt, Some(true));
     rev_subsys.set_audio_output_ready(rev_sync.is_power_awake());
     assert!(!rev_subsys.tick_cancelled_quiesce_recovery(
@@ -1283,7 +1291,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
 
     // ACC wakes: SetAudioOutputReady(true) emits immediately; ConnectSession waits AP_SETTLE_MS.
     snap.seq = 2;
-    let (wake_opt, _) = power_sync.on_power_event(true, false, false, PowerPhase::Running, &snap);
+    let (wake_opt, _) = power_sync.on_power_event(DisplayPowerMode::Awake, &snap);
     assert_eq!(wake_opt, Some(true));
     apply_power_wake_sleep(
         wake_input(false, 3_000, 3.0, &snap, 80),
@@ -1369,7 +1377,7 @@ fn verify_user_disconnect_and_prewake_quiesce(
     subsys.outbox_continuity.clear();
 
     assert_eq!(
-        power_sync.on_power_event(true, false, false, PowerPhase::Running, snap),
+        power_sync.on_power_event(DisplayPowerMode::Awake, snap),
         (Some(true), false)
     );
     apply_power_wake_sleep(
@@ -1659,105 +1667,64 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
 fn typed_power_display_state_tracks_prewake_awake_crank_quiescing_and_screen_off() {
     let mut snap = StateSnapshot {
         seq: 1,
-        flags: MzdFlags::STEALTH_DARK,
+        flags: MzdFlags::STEALTH_DARK | MzdFlags::HAS_DISPLAY_POWER_MODE,
         power_phase: PowerPhase::PreWake as u8,
+        display_power_mode: DisplayPowerMode::StealthDark as u8,
         ..Default::default()
     };
     let mut sync = DisplayPowerSync::from_initial_snapshot(&snap);
-    assert_eq!(
-        sync.state(),
-        PowerDisplayState::PreWakeDark {
-            screen_blanked: false,
-        }
-    );
+    assert_eq!(sync.mode(), DisplayPowerMode::StealthDark);
+    assert!(!sync.is_screen_blanked());
     assert!(sync.initial_should_sleep());
 
-    // ACC-ON wake moves PreWakeDark -> Awake.
-    snap.flags = MzdFlags::ACC_ON;
+    // ACC-ON wake moves StealthDark -> Awake.
+    snap.flags = MzdFlags::ACC_ON | MzdFlags::HAS_DISPLAY_POWER_MODE;
     snap.power_phase = PowerPhase::Running as u8;
+    snap.display_power_mode = DisplayPowerMode::Awake as u8;
     assert_eq!(
-        sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
+        sync.on_power_event(DisplayPowerMode::Awake, &snap),
         (Some(true), false)
     );
-    assert_eq!(
-        sync.state(),
-        PowerDisplayState::Awake {
-            screen_blanked: false,
-            crank_debounce: false,
-        }
-    );
+    assert_eq!(sync.mode(), DisplayPowerMode::Awake);
+    assert!(!sync.is_screen_blanked());
 
-    // Transient starter-crank AccOffDebounce rides through inside Awake { crank_debounce: true }.
-    snap.flags = 0;
+    // Transient starter-crank AccOffDebounce arrives as `DisplayPowerMode::Awake` (zero churn).
+    snap.flags = MzdFlags::HAS_DISPLAY_POWER_MODE;
     snap.power_phase = PowerPhase::AccOffDebounce as u8;
+    snap.display_power_mode = DisplayPowerMode::Awake as u8;
     assert_eq!(
-        sync.on_power_event(false, false, false, PowerPhase::AccOffDebounce, &snap),
+        sync.on_power_event(DisplayPowerMode::Awake, &snap),
         (None, false)
     );
-    assert_eq!(
-        sync.state(),
-        PowerDisplayState::Awake {
-            screen_blanked: false,
-            crank_debounce: true,
-        }
-    );
-
-    // Recovery back to Running clears crank_debounce with zero spurious wake/sleep edges.
-    snap.flags = MzdFlags::ACC_ON;
-    snap.power_phase = PowerPhase::Running as u8;
-    assert_eq!(
-        sync.on_power_event(true, false, false, PowerPhase::Running, &snap),
-        (None, false)
-    );
-    assert_eq!(
-        sync.state(),
-        PowerDisplayState::Awake {
-            screen_blanked: false,
-            crank_debounce: false,
-        }
-    );
+    assert_eq!(sync.mode(), DisplayPowerMode::Awake);
+    assert!(!sync.is_screen_blanked());
 
     // Manual SCREEN_OFF flips screen_blanked inside Awake without dropping power-awake.
-    snap.flags = MzdFlags::ACC_ON | MzdFlags::SCREEN_OFF;
+    snap.flags = MzdFlags::ACC_ON | MzdFlags::SCREEN_OFF | MzdFlags::HAS_DISPLAY_POWER_MODE;
+    snap.power_phase = PowerPhase::Running as u8;
     assert!(!sync.on_screen_off_observed(true, &snap));
-    assert_eq!(
-        sync.state(),
-        PowerDisplayState::Awake {
-            screen_blanked: true,
-            crank_debounce: false,
-        }
-    );
+    assert_eq!(sync.mode(), DisplayPowerMode::Awake);
+    assert!(sync.is_screen_blanked());
     assert!(sync.is_power_awake());
 
     // ShutdownRequested moves directly into Quiescing while preserving screen_blanked.
     sync.on_shutdown_requested();
-    assert_eq!(
-        sync.state(),
-        PowerDisplayState::Quiescing {
-            screen_blanked: true,
-        }
-    );
+    assert_eq!(sync.mode(), DisplayPowerMode::Quiescing);
+    assert!(sync.is_screen_blanked());
     assert!(!sync.is_power_awake());
 
-    // Deep sleep transitions to Sleeping; clearing SCREEN_OFF while Sleeping does NOT wake.
-    snap.flags = MzdFlags::SCREEN_OFF;
+    // Deep sleep stays Quiescing; clearing SCREEN_OFF while Quiescing does NOT wake.
+    snap.flags = MzdFlags::SCREEN_OFF | MzdFlags::HAS_DISPLAY_POWER_MODE;
     snap.power_phase = PowerPhase::PoweringDown as u8;
+    snap.display_power_mode = DisplayPowerMode::Quiescing as u8;
     assert_eq!(
-        sync.on_power_event(false, false, false, PowerPhase::PoweringDown, &snap),
+        sync.on_power_event(DisplayPowerMode::Quiescing, &snap),
         (None, false)
     );
-    assert_eq!(
-        sync.state(),
-        PowerDisplayState::Sleeping {
-            screen_blanked: true,
-        }
-    );
-    snap.flags = 0;
+    assert_eq!(sync.mode(), DisplayPowerMode::Quiescing);
+    assert!(sync.is_screen_blanked());
+    snap.flags = MzdFlags::HAS_DISPLAY_POWER_MODE;
     assert!(!sync.on_screen_off_observed(false, &snap));
-    assert_eq!(
-        sync.state(),
-        PowerDisplayState::Sleeping {
-            screen_blanked: false,
-        }
-    );
+    assert_eq!(sync.mode(), DisplayPowerMode::Quiescing);
+    assert!(!sync.is_screen_blanked());
 }

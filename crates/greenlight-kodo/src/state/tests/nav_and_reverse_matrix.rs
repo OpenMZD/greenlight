@@ -4,7 +4,6 @@ fn make_fully_equipped_engine(with_carplay_live: bool) -> (KodoEngine, f64) {
     use mzd_protocol::{
         CapabilitySupport, EEM_VALID_REGEN_EQUIP, EnergyEconomyEvent, GuestStorageBacking,
         GuestStorageInfo, HalHello, IgnitionState, VehicleGear, VehicleRegion,
-        VehicleSettingDescriptor,
     };
 
     let mut base = wake_engine();
@@ -49,13 +48,7 @@ fn make_fully_equipped_engine(with_carplay_live: bool) -> (KodoEngine, f64) {
         audio_eq: Vec::new(),
         vehicle_settings: VEHICLE_BCM_UI_ORDER
             .iter()
-            .map(|&k| VehicleSettingDescriptor {
-                key_id: k,
-                key: k.as_str().into(),
-                support: CapabilitySupport::Verified,
-                value_kind: u8::from(!k.is_bool()),
-                live_tx: true,
-            })
+            .map(|&k| k.verified_descriptor(true))
             .collect(),
         guest_storage: GuestStorageInfo {
             path: "/var/lib/mzd/guest/greenlight".into(),

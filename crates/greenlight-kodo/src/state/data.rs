@@ -835,6 +835,43 @@ impl Default for KodoVehicleState {
 }
 
 impl KodoVehicleState {
+    /// Hydrate Rule-05 capability flags and per-trim setting bounds from Layer-1 [`HalHello`]
+    /// while preserving existing live EQ/BCM values.
+    pub fn apply_hal_hello_capabilities(&mut self, hello: &HalHello) {
+        self.bose_amp_present = hello.bose_amp;
+        self.hud_verified = hello.has_hud
+            && hello.hud_support == CapabilitySupport::Verified
+            && hello.hud_live_tx_enabled;
+        self.eq_verified = [false; 7];
+        self.bcm_verified = [false; VEHICLE_BCM_COUNT];
+
+        for &param in &AUDIO_EQ_UI_ORDER {
+            self.eq_verified[audio_eq_param_slot(param)] = hello.is_eq_live(param);
+        }
+        for &key in &VEHICLE_BCM_UI_ORDER {
+            if let Some(slot) = vehicle_setting_key_slot(key) {
+                self.bcm_verified[slot] = hello.is_setting_live(key);
+            }
+        }
+        for desc in &hello.vehicle_settings {
+            if desc.support != CapabilitySupport::Verified || !desc.live_tx {
+                continue;
+            }
+            let resolved = if desc.key_id != VehicleSettingKey::Custom {
+                desc.key_id
+            } else {
+                VehicleSettingKey::from_key_str(&desc.key)
+            };
+            if let Some(slot) = vehicle_setting_key_slot(resolved) {
+                self.bcm_verified[slot] = true;
+                if let Some(max_v) = desc.max_value {
+                    let (lo, hi) = resolved.default_bounds();
+                    self.bcm_max_values[slot] = i32::from(max_v).clamp(lo, hi);
+                }
+            }
+        }
+    }
+
     /// Build a strictly Rule-05-compliant [`KodoVehicleState`] from Layer-1 [`HalHello`]
     /// and current hardware values. Any control whose `support != Verified` or `!live_tx`
     /// is unconditionally hidden.
@@ -845,46 +882,25 @@ impl KodoVehicleState {
         bcm_value: impl Fn(VehicleSettingKey) -> VehicleSettingValue,
     ) -> Self {
         let mut st = Self {
-            bose_amp_present: hello.bose_amp,
-            hud_verified: hello.has_hud
-                && hello.hud_support == CapabilitySupport::Verified
-                && hello.hud_live_tx_enabled,
             hud_brightness_percent: hud_brightness_percent.min(100),
             ..Self::default()
         };
+        st.apply_hal_hello_capabilities(hello);
         for &param in &AUDIO_EQ_UI_ORDER {
-            if hello.is_eq_live(param) {
-                let slot = audio_eq_param_slot(param);
-                st.eq_verified[slot] = true;
+            let slot = audio_eq_param_slot(param);
+            if st.eq_verified[slot] {
                 st.eq_values[slot] = audio_eq_clamp(param, eq_value(param));
             }
         }
         for &key in &VEHICLE_BCM_UI_ORDER {
-            if hello.is_setting_live(key)
-                && let Some(slot) = vehicle_setting_key_slot(key)
+            if let Some(slot) = vehicle_setting_key_slot(key)
+                && st.bcm_verified[slot]
             {
-                st.bcm_verified[slot] = true;
                 let v = bcm_value(key);
                 st.bcm_values[slot] = match v {
                     VehicleSettingValue::Bool(b) => i32::from(b),
                     VehicleSettingValue::Int(n) => n,
                 };
-            }
-        }
-        for desc in &hello.vehicle_settings {
-            if desc.key_id == VehicleSettingKey::Custom
-                && desc.support == CapabilitySupport::Verified
-                && desc.live_tx
-            {
-                let key = VehicleSettingKey::from_key_str(&desc.key);
-                if let Some(slot) = vehicle_setting_key_slot(key) {
-                    st.bcm_verified[slot] = true;
-                    let v = bcm_value(key);
-                    st.bcm_values[slot] = match v {
-                        VehicleSettingValue::Bool(b) => i32::from(b),
-                        VehicleSettingValue::Int(n) => n,
-                    };
-                }
             }
         }
         st

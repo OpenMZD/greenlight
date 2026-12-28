@@ -29,9 +29,9 @@ use greenlight_kodo::state::{
 };
 use greenlight_recorder::FlightEmitter;
 use mzd_protocol::{
-    AckStatus, DrmYieldReason, GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY,
-    GUEST_CAP_REVERSE_RENDER, HAL_SOCK_FILE, HalAck, HalCommand, HalFrame, HalServer, MzdFlags,
-    STATE_SHM_FILE, StateShmWriter, StateSnapshot,
+    AckStatus, DrmYieldReason, GUEST_CAP_BOOT_UI, GUEST_CAP_BT_PAIRING_EVENTS,
+    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, HAL_SOCK_FILE, HalAck, HalCommand,
+    HalFrame, HalServer, MzdFlags, STATE_SHM_FILE, StateShmWriter, StateSnapshot,
 };
 use std::path::PathBuf;
 use std::thread;
@@ -110,6 +110,7 @@ fn verify_drm_yield_wire_sequence(
                             GUEST_CAP_REVERSE_RENDER
                                 | GUEST_CAP_BOOT_UI
                                 | GUEST_CAP_EXTENDED_TELEMETRY
+                                | GUEST_CAP_BT_PAIRING_EVENTS
                         );
                         order.push("guest_ready");
                         let _ = c.send_ack(
@@ -221,7 +222,10 @@ fn p1_1_yield_drm_master_waits_for_ack_and_failover_then_claims_drm_master() {
 fn p1_3_guest_ready_caps_fails_safe_without_display() {
     assert_eq!(
         guest_ready_caps_for_display(true),
-        GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI | GUEST_CAP_EXTENDED_TELEMETRY
+        GUEST_CAP_REVERSE_RENDER
+            | GUEST_CAP_BOOT_UI
+            | GUEST_CAP_EXTENDED_TELEMETRY
+            | GUEST_CAP_BT_PAIRING_EVENTS
     );
     assert_eq!(guest_ready_caps_for_display(false), 0);
 }

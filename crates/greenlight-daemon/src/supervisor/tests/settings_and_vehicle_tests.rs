@@ -27,8 +27,8 @@ use greenlight_kodo::state::{
 };
 use mzd_protocol::{
     AckStatus, AudioEqParam, AudioStream as MzdAudioStream, GUEST_CAP_BOOT_UI,
-    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, HalAck, HalCommand,
-    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, MAINT_ACTION_RESET_OIL_CHANGE,
+    GUEST_CAP_BT_PAIRING_EVENTS, GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, HalAck,
+    HalCommand, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, MAINT_ACTION_RESET_OIL_CHANGE,
     MaintenanceAction, NightModePolicy, RadioBand, VehicleSettingKey as MzdVehicleSettingKey,
     VehicleSettingValue,
 };
@@ -474,7 +474,10 @@ fn wave27_vehicle_echo_guard_bcm_and_hud_brightness() {
 fn wave29_extended_telemetry_caps_and_signed_hud_brightness_step_echoes() {
     assert_eq!(
         guest_ready_caps_for_display(true),
-        GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI | GUEST_CAP_EXTENDED_TELEMETRY
+        GUEST_CAP_REVERSE_RENDER
+            | GUEST_CAP_BOOT_UI
+            | GUEST_CAP_EXTENDED_TELEMETRY
+            | GUEST_CAP_BT_PAIRING_EVENTS
     );
     assert_eq!(guest_ready_caps_for_display(false), 0);
 

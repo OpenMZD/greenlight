@@ -5,7 +5,7 @@
 
 use super::FrameClock;
 use super::bt_pairing::{
-    BtEventInput, bt_devices_to_cached, should_preserve_hydrated_bt_cache,
+    BtDeviceBondedInput, BtEventInput, bt_devices_to_cached, should_preserve_hydrated_bt_cache,
     should_sync_bt_disk_cache,
 };
 use super::ctx::SupervisorCtx;
@@ -131,6 +131,7 @@ impl SupervisorCtx {
         }
         if disconnected_edge {
             self.bt.live_devices_authoritative = false;
+            self.bt.pairing.reset_on_hal_disconnect();
             self.motion.ignition_observed = false;
             self.engine
                 .handle_input(KodoInput::ClearVehicleWarnings, clock.elapsed_s);
@@ -163,24 +164,11 @@ impl SupervisorCtx {
                 ..
             } => self.handle_hal_display(scrim_alpha, screen_off, snap, clock),
             HalEvent::Power {
-                acc_on,
-                stealth_dark,
-                quiescing,
-                power_phase,
+                display_power_mode,
                 ignition,
                 battery_mv,
                 ..
-            } => {
-                self.update_power_battery_and_ignition(battery_mv, ignition, clock.elapsed_s);
-                let (wake_opt, clear_screen_off) = self.power_sync.on_power_event(
-                    acc_on,
-                    stealth_dark,
-                    quiescing,
-                    power_phase,
-                    snap,
-                );
-                self.apply_power_transition(wake_opt, clear_screen_off, snap, clock);
-            }
+            } => self.handle_hal_power(display_power_mode, ignition, battery_mv, snap, clock),
             HalEvent::Bluetooth {
                 adapter_name,
                 discoverable,
@@ -228,6 +216,17 @@ impl SupervisorCtx {
             HalEvent::BtSspCleared => {
                 self.bt.pending_ssp_addr = None;
                 clear_bt_ssp_in_kodo(&mut self.engine, clock.elapsed_s);
+            }
+            HalEvent::BtDeviceBonded {
+                mac,
+                name,
+                connected,
+                repaired,
+            } => self.handle_hal_bt_device_bonded(&mac, &name, connected, repaired, clock),
+            HalEvent::BtPairingEnded { reason } => {
+                self.bt
+                    .pairing
+                    .on_pairing_ended(reason, &mut self.subsys, &mut self.engine);
             }
             HalEvent::Vehicle {
                 speed_kph_x10,
@@ -450,6 +449,19 @@ impl SupervisorCtx {
             .handle_input(KodoInput::SystemLifecycleUpdated(ui), elapsed_s);
     }
 
+    fn handle_hal_power(
+        &mut self,
+        display_power_mode: mzd_protocol::DisplayPowerMode,
+        ignition: IgnitionState,
+        battery_mv: Option<u16>,
+        snap: &StateSnapshot,
+        clock: FrameClock,
+    ) {
+        self.update_power_battery_and_ignition(battery_mv, ignition, clock.elapsed_s);
+        let (wake_opt, clear_screen_off) = self.power_sync.on_power_event(display_power_mode, snap);
+        self.apply_power_transition(wake_opt, clear_screen_off, snap, clock);
+    }
+
     fn update_power_battery_and_ignition(
         &mut self,
         battery_mv: Option<u16>,
@@ -518,7 +530,7 @@ impl SupervisorCtx {
             return;
         }
         self.bt.hydrating_from_cache = false;
-        let outcome = self.bt.pairing.on_bt_event(
+        self.bt.pairing.on_bt_event(
             BtEventInput {
                 adapter_name,
                 discoverable,
@@ -530,18 +542,6 @@ impl SupervisorCtx {
             &mut self.subsys,
             &mut self.engine,
         );
-        if outcome.new_phone_paired {
-            if let Some(ref mac) = outcome.paired_mac {
-                self.bt.active_connect_mac = Some(mac.clone());
-            }
-            gl_log!(
-                "BT_NEW_PHONE_PAIRED: devices={} discoverable={} mac={} name='{}'",
-                devices.len(),
-                discoverable,
-                outcome.paired_mac.as_deref().unwrap_or("<unknown>"),
-                outcome.paired_name.as_deref().unwrap_or("<unnamed>")
-            );
-        }
         self.bt.devices = devices;
         if !self.boot.acc_on_reveal_emitted
             && !self.engine.frame().awake
@@ -565,5 +565,36 @@ impl SupervisorCtx {
             );
             let _ = self.storage.sync_cached_paired_devices(&next_cached);
         }
+    }
+
+    fn handle_hal_bt_device_bonded(
+        &mut self,
+        mac: &str,
+        name: &str,
+        connected: bool,
+        repaired: bool,
+        clock: FrameClock,
+    ) {
+        self.bt.hydrating_from_cache = false;
+        let outcome = self.bt.pairing.on_device_bonded(
+            BtDeviceBondedInput {
+                mac,
+                name,
+                connected,
+            },
+            clock,
+            &mut self.subsys,
+            &mut self.engine,
+        );
+        if let Some(ref bonded_mac) = outcome.paired_mac {
+            self.bt.active_connect_mac = Some(bonded_mac.clone());
+        }
+        gl_log!(
+            "BT_NEW_PHONE_PAIRED: mac={} name='{}' connected={} repaired={}",
+            outcome.paired_mac.as_deref().unwrap_or("<unknown>"),
+            outcome.paired_name.as_deref().unwrap_or("<unnamed>"),
+            connected,
+            repaired
+        );
     }
 }

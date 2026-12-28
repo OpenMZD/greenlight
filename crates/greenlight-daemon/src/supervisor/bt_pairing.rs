@@ -6,8 +6,7 @@ use crate::guest_storage::{CachedPairedDevice, MAX_CACHED_PAIRED_DEVICES};
 use crate::pairing::{BtEventSnapshot, apply_bt_event_to_kodo};
 use crate::subsystems::{GuestSubsystems, normalize_device_name};
 use greenlight_kodo::state::{KodoEngine, PairedDeviceUi};
-use mzd_protocol::{BluetoothDevice, HalCommand};
-use std::collections::HashMap;
+use mzd_protocol::{BluetoothDevice, BtPairingEndReason, HalCommand};
 use std::time::{Duration, Instant};
 
 /// Bounded grace while `mzdd` enables BlueZ `Powered -> Pairable -> Discoverable` (up to <= 3 s
@@ -97,22 +96,6 @@ pub(super) fn bt_devices_to_cached(
     out
 }
 
-pub(super) fn snapshot_bt_devices(devices: &[BluetoothDevice]) -> HashMap<String, bool> {
-    devices
-        .iter()
-        .map(|d| (d.address.to_ascii_uppercase(), d.connected))
-        .collect()
-}
-
-pub(super) fn pairing_has_new_device(
-    baseline: &HashMap<String, bool>,
-    devices: &[BluetoothDevice],
-) -> bool {
-    devices
-        .iter()
-        .any(|d| !baseline.contains_key(&d.address.to_ascii_uppercase()))
-}
-
 pub(super) fn connected_bt_mac(devices: &[BluetoothDevice]) -> Option<String> {
     devices
         .iter()
@@ -162,62 +145,6 @@ pub(super) fn resolve_active_carplay_bt_mac(
     None
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PairMatchFlags {
-    brand_new_phone: bool,
-    ssp_repair_done: bool,
-    same_phone_reconnected: bool,
-    mzdd_closed_early_on_bond: bool,
-}
-
-impl PairMatchFlags {
-    const fn any(self) -> bool {
-        self.brand_new_phone
-            || self.ssp_repair_done
-            || self.same_phone_reconnected
-            || self.mzdd_closed_early_on_bond
-    }
-}
-
-/// Identify the exact newly bonded / re-paired device from `HalEvent::Bluetooth` so post-bond
-/// `ConnectSession { bt_mac }` and `explicit_connect_target` bind strictly to the new phone.
-fn find_newly_paired_device<'a>(
-    baseline: Option<&HashMap<String, bool>>,
-    ssp_accepted_addr: Option<&str>,
-    devices: &'a [BluetoothDevice],
-    flags: PairMatchFlags,
-) -> Option<&'a BluetoothDevice> {
-    if flags.brand_new_phone
-        && let Some(base) = baseline
-        && let Some(dev) = devices
-            .iter()
-            .find(|d| !base.contains_key(&d.address.to_ascii_uppercase()))
-    {
-        return Some(dev);
-    }
-    if flags.ssp_repair_done
-        && let Some(mac) = ssp_accepted_addr
-        && let Some(dev) = devices.iter().find(|d| d.address.eq_ignore_ascii_case(mac))
-    {
-        return Some(dev);
-    }
-    if flags.same_phone_reconnected
-        && let Some(base) = baseline
-        && let Some(dev) = devices
-            .iter()
-            .find(|d| d.connected && base.get(&d.address.to_ascii_uppercase()) == Some(&false))
-    {
-        return Some(dev);
-    }
-    if flags.mzdd_closed_early_on_bond {
-        return devices
-            .iter()
-            .find(|d| d.connected)
-            .or_else(|| (devices.len() == 1).then_some(&devices[0]));
-    }
-    None
-}
-
 /// Returns `true` when forgetting `addr` removes the last remaining paired Bluetooth phone.
 pub(super) fn is_forgetting_last_bt_device(devices: &[BluetoothDevice], addr: &str) -> bool {
     !devices
@@ -235,99 +162,63 @@ pub(super) struct BtEventInput<'a> {
     pub(super) fault: Option<&'a str>,
 }
 
-/// Synchronizes Layer-1 `HalEvent::Bluetooth` discoverability & brand-new / same-phone re-paired
-/// detection with `GuestSubsystems` (`PAIR_COEX_1` + deferred `SetRadioCoex` flush) and `KodoEngine`.
-#[derive(Debug, Default)]
-pub(super) struct BtPairingSync {
-    baseline_devices: Option<HashMap<String, bool>>,
-    ssp_accepted_addr: Option<String>,
-    requested_at: Option<Instant>,
-    cancel_grace_until: Option<Instant>,
-    last_discoverable: bool,
-    explicit_cancel: bool,
+/// Authoritative Layer-1 `HalEvent::BtDeviceBonded` (`0x0023`) payload fed into
+/// [`BtPairingSync::on_device_bonded`].
+#[derive(Clone, Copy)]
+pub(super) struct BtDeviceBondedInput<'a> {
+    pub(super) mac: &'a str,
+    pub(super) name: &'a str,
+    pub(super) connected: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct BtPairEventOutcome {
-    pub(super) new_phone_paired: bool,
+pub(super) struct BtBondedOutcome {
     pub(super) paired_mac: Option<String>,
     pub(super) paired_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PairingCancelKind {
+    #[default]
+    None,
+    Manual,
+    LocalExpired,
+}
+
+/// Synchronizes Layer-1 `HalEvent::Bluetooth` discoverability plus authoritative
+/// `HalEvent::BtDeviceBonded` (`0x0023`) / `HalEvent::BtPairingEnded` (`0x0024`) edges
+/// with `GuestSubsystems` (`PAIR_COEX_1` + deferred `SetRadioCoex` flush) and `KodoEngine`.
+#[derive(Debug, Default)]
+pub(super) struct BtPairingSync {
+    requested_at: Option<Instant>,
+    cancel_grace_until: Option<Instant>,
+    last_adapter_name: String,
+    last_discoverable: bool,
+    cancel_kind: PairingCancelKind,
+}
+
 impl BtPairingSync {
-    pub(super) fn on_start_pairing(&mut self, devices: &[BluetoothDevice], now: Instant) {
-        self.baseline_devices = Some(snapshot_bt_devices(devices));
-        self.ssp_accepted_addr = None;
+    pub(super) fn on_start_pairing(&mut self, now: Instant) {
         self.requested_at = Some(now);
         self.cancel_grace_until = None;
-        self.explicit_cancel = false;
-    }
-
-    pub(super) fn on_ssp_accepted(&mut self, addr: &str) {
-        if self.baseline_devices.is_some() {
-            self.ssp_accepted_addr = Some(addr.to_ascii_uppercase());
-        }
+        self.cancel_kind = PairingCancelKind::None;
     }
 
     pub(super) fn on_cancel_pairing(&mut self, expired: bool, now: Instant) {
-        self.baseline_devices = None;
-        self.ssp_accepted_addr = None;
         self.requested_at = None;
         self.cancel_grace_until = Some(now + PAIRING_ACK_GRACE);
-        self.explicit_cancel = !expired;
+        self.cancel_kind = if expired {
+            PairingCancelKind::LocalExpired
+        } else {
+            PairingCancelKind::Manual
+        };
     }
 
-    fn clear_active_pairing(&mut self) {
-        self.baseline_devices = None;
-        self.ssp_accepted_addr = None;
+    pub(super) fn reset_on_hal_disconnect(&mut self) {
         self.requested_at = None;
-    }
-
-    fn refresh_baseline_disconnections(&mut self, devices: &[BluetoothDevice]) {
-        if let Some(ref mut base) = self.baseline_devices {
-            for (mac, was_conn) in base.iter_mut() {
-                if *was_conn
-                    && !devices
-                        .iter()
-                        .any(|d| d.address.eq_ignore_ascii_case(mac) && d.connected)
-                {
-                    *was_conn = false;
-                }
-            }
-        }
-    }
-
-    fn detect_pair_match(&self, ev: BtEventInput<'_>) -> PairMatchFlags {
-        let brand_new_phone = self
-            .baseline_devices
-            .as_ref()
-            .is_some_and(|base| pairing_has_new_device(base, ev.devices));
-        let ssp_repair_done = self.baseline_devices.is_some()
-            && self.ssp_accepted_addr.as_deref().is_some_and(|mac| {
-                ev.devices
-                    .iter()
-                    .any(|d| d.address.eq_ignore_ascii_case(mac) && d.connected)
-                    || (self.last_discoverable && !ev.discoverable && ev.fault.is_none())
-            });
-        let same_phone_reconnected = (self.last_discoverable || ev.discoverable)
-            && self.baseline_devices.as_ref().is_some_and(|base| {
-                ev.devices.iter().any(|d| {
-                    d.connected && base.get(&d.address.to_ascii_uppercase()) == Some(&false)
-                })
-            });
-        let mzdd_closed_early_on_bond = self.baseline_devices.is_some()
-            && self.last_discoverable
-            && !ev.discoverable
-            && !self.explicit_cancel
-            && ev.fault.is_none()
-            && ev.remaining_s > 0
-            && !ev.devices.is_empty();
-        PairMatchFlags {
-            brand_new_phone,
-            ssp_repair_done,
-            same_phone_reconnected,
-            mzdd_closed_early_on_bond,
-        }
+        self.cancel_grace_until = None;
+        self.last_discoverable = false;
+        self.cancel_kind = PairingCancelKind::None;
     }
 
     pub(super) fn on_bt_event(
@@ -336,79 +227,39 @@ impl BtPairingSync {
         clock: FrameClock,
         subsys: &mut GuestSubsystems,
         engine: &mut KodoEngine,
-    ) -> BtPairEventOutcome {
+    ) {
+        let trimmed_name = ev.adapter_name.trim();
+        if !trimmed_name.is_empty() {
+            self.last_adapter_name.clear();
+            self.last_adapter_name.push_str(trimmed_name);
+        }
         if ev.discoverable {
             self.requested_at = None;
         } else {
             self.cancel_grace_until = None;
         }
-        self.refresh_baseline_disconnections(ev.devices);
-
-        let flags = self.detect_pair_match(ev);
-        let new_phone_paired = flags.any();
-        let paired_device = if new_phone_paired {
-            find_newly_paired_device(
-                self.baseline_devices.as_ref(),
-                self.ssp_accepted_addr.as_deref(),
-                ev.devices,
-                flags,
-            )
-        } else {
-            None
-        };
-        let paired_mac = paired_device.map(|d| d.address.clone());
-        let paired_name = paired_device
-            .map(|d| d.name.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let paired_connected = paired_device.is_some_and(|d| d.connected);
 
         let pre_ack_grace = !ev.discoverable
             && ev.fault.is_none()
-            && !new_phone_paired
             && subsys.is_bt_pairing_active()
             && !self.last_discoverable
             && self
                 .requested_at
                 .is_some_and(|t| clock.now.saturating_duration_since(t) < PAIRING_ACK_GRACE);
 
-        if new_phone_paired {
-            self.clear_active_pairing();
-            if ev.discoverable {
-                self.cancel_grace_until = Some(clock.now + PAIRING_ACK_GRACE);
-                subsys.push_hal(HalCommand::BtCancelPairing);
-            }
-            subsys.on_new_phone_paired(
-                paired_mac.clone(),
-                paired_name.clone(),
-                paired_connected,
-                clock.now_ms,
-            );
-        } else {
-            if (self.last_discoverable && !ev.discoverable)
-                || (!ev.discoverable && !pre_ack_grace && subsys.is_bt_pairing_active())
-            {
-                self.clear_active_pairing();
-                if subsys.is_bt_pairing_active() {
-                    subsys.on_set_pairing_mode(false);
-                }
-            }
-            subsys.on_bt_devices_observed(ev.devices, clock.now_ms);
+        if !ev.discoverable && !pre_ack_grace && subsys.is_bt_pairing_active() {
+            self.requested_at = None;
+            subsys.on_set_pairing_mode(false);
         }
+        subsys.on_bt_devices_observed(ev.devices, clock.now_ms);
 
-        let timed_out_now = self.last_discoverable
-            && !ev.discoverable
-            && !new_phone_paired
-            && !self.explicit_cancel
-            && ev.fault.is_none()
-            && ev.remaining_s == 0;
         self.last_discoverable = ev.discoverable;
         let post_cancel_grace = ev.discoverable
             && !subsys.is_bt_pairing_active()
             && self
                 .cancel_grace_until
                 .is_some_and(|until| clock.now < until);
-        let eff_discoverable =
-            (ev.discoverable && !new_phone_paired && !post_cancel_grace) || pre_ack_grace;
+        let eff_discoverable = (ev.discoverable && !post_cancel_grace) || pre_ack_grace;
         let eff_remaining = if pre_ack_grace && ev.remaining_s == 0 {
             120
         } else if eff_discoverable {
@@ -417,9 +268,8 @@ impl BtPairingSync {
             0
         };
         let eff_expired = !eff_discoverable
-            && !new_phone_paired
-            && !self.explicit_cancel
-            && (timed_out_now || engine.frame().pairing.session.is_expired());
+            && self.cancel_kind != PairingCancelKind::Manual
+            && engine.frame().pairing.session.is_expired();
         apply_bt_event_to_kodo(
             engine,
             &BtEventSnapshot {
@@ -432,13 +282,71 @@ impl BtPairingSync {
             },
             clock.elapsed_s,
         );
-        if new_phone_paired {
-            engine.on_new_bt_device_paired_named(paired_name.as_deref());
+    }
+
+    /// Consume an authoritative Layer-1 `HalEvent::BtDeviceBonded` (`0x0023`) edge for either a
+    /// brand-new bond or a same-phone `JustWorksRepairing` re-authorization.
+    pub(super) fn on_device_bonded(
+        &mut self,
+        ev: BtDeviceBondedInput<'_>,
+        clock: FrameClock,
+        subsys: &mut GuestSubsystems,
+        engine: &mut KodoEngine,
+    ) -> BtBondedOutcome {
+        self.requested_at = None;
+        self.cancel_kind = PairingCancelKind::None;
+        if self.last_discoverable || subsys.is_bt_pairing_active() {
+            self.cancel_grace_until = Some(clock.now + PAIRING_ACK_GRACE);
+            subsys.push_hal(HalCommand::BtCancelPairing);
         }
-        BtPairEventOutcome {
-            new_phone_paired,
+        let paired_mac = {
+            let trimmed = ev.mac.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_ascii_uppercase())
+        };
+        let paired_name = {
+            let trimmed = ev.name.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        subsys.on_new_phone_paired(
+            paired_mac.clone(),
+            paired_name.clone(),
+            ev.connected,
+            clock.now_ms,
+        );
+        engine.on_new_bt_device_paired_named(paired_name.as_deref());
+        BtBondedOutcome {
             paired_mac,
             paired_name,
+        }
+    }
+
+    /// Consume an authoritative Layer-1 `HalEvent::BtPairingEnded` (`0x0024`) edge.
+    pub(super) fn on_pairing_ended(
+        &mut self,
+        reason: BtPairingEndReason,
+        subsys: &mut GuestSubsystems,
+        engine: &mut KodoEngine,
+    ) {
+        self.requested_at = None;
+        if subsys.is_bt_pairing_active() {
+            subsys.on_set_pairing_mode(false);
+        }
+        match reason {
+            BtPairingEndReason::Bonded => {
+                self.cancel_kind = PairingCancelKind::None;
+            }
+            BtPairingEndReason::TimedOut => {
+                self.cancel_kind = PairingCancelKind::None;
+                engine.set_pairing_state(false, 0.0, true, &self.last_adapter_name);
+            }
+            BtPairingEndReason::Cancelled => {
+                let expired = self.cancel_kind == PairingCancelKind::LocalExpired;
+                engine.set_pairing_state(false, 0.0, expired, &self.last_adapter_name);
+            }
+            BtPairingEndReason::Fault => {
+                self.cancel_kind = PairingCancelKind::None;
+                engine.set_pairing_state(false, 0.0, false, &self.last_adapter_name);
+            }
         }
     }
 }

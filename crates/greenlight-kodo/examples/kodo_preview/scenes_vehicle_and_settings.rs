@@ -3,7 +3,7 @@
 use greenlight_kodo::state::{
     AUDIO_EQ_UI_ORDER, AudioEqDescriptor, CapabilitySupport, HOME_STOP_VEHICLE, HalHello, HardKey,
     KodoEngine, KodoInput, KodoVehicleState, PairedDeviceUi, Screen, SettingCategoryId, StackStr,
-    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VehicleTab, audio_eq_bounds,
+    VehicleSettingKey, VehicleSettingValue, VehicleTab, audio_eq_bounds,
     vehicle_setting_default_i32,
 };
 use mzd_protocol::{
@@ -88,16 +88,7 @@ pub fn build_vehicle_state_for_keys(keys: &[VehicleSettingKey]) -> KodoVehicleSt
                 }
             })
             .collect(),
-        vehicle_settings: keys
-            .iter()
-            .map(|&k| VehicleSettingDescriptor {
-                key_id: k,
-                key: k.as_str().to_string(),
-                support: CapabilitySupport::Verified,
-                value_kind: u8::from(!k.is_bool()),
-                live_tx: true,
-            })
-            .collect(),
+        vehicle_settings: keys.iter().map(|&k| k.verified_descriptor(true)).collect(),
         guest_storage: GuestStorageInfo {
             path: "/var/lib/mzd/guest/greenlight".into(),
             backing: GuestStorageBacking::Memory,

@@ -22,13 +22,9 @@ fn bcm_desc(
     support: CapabilitySupport,
     live_tx: bool,
 ) -> VehicleSettingDescriptor {
-    VehicleSettingDescriptor {
-        key_id: key,
-        key: key.as_str().to_string(),
-        support,
-        value_kind: u8::from(!key.is_bool()),
-        live_tx,
-    }
+    let mut desc = key.verified_descriptor(live_tx);
+    desc.support = support;
+    desc
 }
 
 fn bcm_default_value(key: VehicleSettingKey) -> VehicleSettingValue {

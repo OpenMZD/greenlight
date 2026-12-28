@@ -31,7 +31,7 @@ fn check_vehicle_frames(
 fn seed_all_vehicle_settings_fixture(eng: &mut KodoEngine, now: f64) {
     use crate::state::{
         CapabilitySupport, HalHello, KodoInput, KodoVehicleState, VEHICLE_BCM_UI_ORDER,
-        VehicleSettingDescriptor, VehicleSettingValue, vehicle_setting_default_i32,
+        VehicleSettingValue, vehicle_setting_default_i32,
     };
     use mzd_protocol::{
         GuestStorageBacking, GuestStorageInfo, IgnitionState, VehicleGear, VehicleRegion,
@@ -68,13 +68,7 @@ fn seed_all_vehicle_settings_fixture(eng: &mut KodoEngine, now: f64) {
         audio_eq: Vec::new(),
         vehicle_settings: VEHICLE_BCM_UI_ORDER
             .iter()
-            .map(|&k| VehicleSettingDescriptor {
-                key_id: k,
-                key: k.as_str().to_string(),
-                support: CapabilitySupport::Verified,
-                value_kind: u8::from(!k.is_bool()),
-                live_tx: true,
-            })
+            .map(|&k| k.verified_descriptor(true))
             .collect(),
         guest_storage: GuestStorageInfo {
             path: "/var/lib/mzd/guest/greenlight".into(),
@@ -565,8 +559,8 @@ fn wave30_vehicle_v3_all_4_ieloop_states_skyline_recent_drives_and_drilldown_zer
 fn wave32b_grouped_vehicle_settings_subpages_and_system_units_zero_vbo_grow() {
     use crate::state::{
         CapabilitySupport, HalHello, HardKey, IgnitionState, KodoInput, KodoVehicleState, NavRoute,
-        Screen, SettingCategoryId, VEHICLE_BCM_UI_ORDER, VehicleGear, VehicleSettingDescriptor,
-        VehicleSettingValue, VehicleSettingsGroup, vehicle_setting_default_i32,
+        Screen, SettingCategoryId, VEHICLE_BCM_UI_ORDER, VehicleGear, VehicleSettingValue,
+        VehicleSettingsGroup, vehicle_setting_default_i32,
     };
     use mzd_protocol::{GuestStorageBacking, GuestStorageInfo, VehicleRegion};
 
@@ -619,13 +613,7 @@ fn wave32b_grouped_vehicle_settings_subpages_and_system_units_zero_vbo_grow() {
         audio_eq: Vec::new(),
         vehicle_settings: VEHICLE_BCM_UI_ORDER
             .iter()
-            .map(|&k| VehicleSettingDescriptor {
-                key_id: k,
-                key: k.as_str().into(),
-                support: CapabilitySupport::Verified,
-                value_kind: u8::from(!k.is_bool()),
-                live_tx: true,
-            })
+            .map(|&k| k.verified_descriptor(true))
             .collect(),
         guest_storage: GuestStorageInfo {
             path: "/var/lib/mzd/guest/greenlight".into(),

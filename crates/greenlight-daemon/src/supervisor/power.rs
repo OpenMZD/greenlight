@@ -10,7 +10,7 @@ use crate::subsystems::GuestSubsystems;
 use crate::subsystems::unix_ipc::ContinuityIpcBridge;
 use greenlight_carplay::ContinuityCommand;
 use greenlight_kodo::state::{KodoEngine, KodoFrameState, KodoInput, LifecycleOpState, Screen};
-use mzd_protocol::{HalCommand, MzdFlags, PowerPhase, StateSnapshot};
+use mzd_protocol::{DisplayPowerMode, HalCommand, MzdFlags, StateSnapshot};
 
 /// Inputs driving the initial pre-`CmdGuestReady` LVDS PWM backlight command.
 #[derive(Debug, Clone, Copy)]
@@ -300,146 +300,59 @@ pub(super) fn apply_power_wake_sleep(
     }
 }
 
-pub(super) fn phase_is_sleep_or_shutdown(phase: PowerPhase) -> bool {
-    matches!(
-        phase,
-        PowerPhase::PreWake
-            | PowerPhase::PowerHold
-            | PowerPhase::Quiescing
-            | PowerPhase::PoweringDown
-    )
-}
-
-/// Explicit display/power phase modeled by [`DisplayPowerSync`].
+/// Edge-tracked Display `SCREEN_OFF` and Layer-1 [`DisplayPowerMode`] wake synchronizer.
 ///
-/// Makes door-open stealth pre-wake, normal running + starter-crank `AccOffDebounce` ride-through,
-/// shutdown quiesce, and non-quiescing sleep mutually exclusive at compile time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PowerDisplayState {
-    /// Door-open stealth pre-wake dark phase (`PowerPhase::PreWake` or `MzdFlags::STEALTH_DARK`).
-    PreWakeDark { screen_blanked: bool },
-    /// Normal running display power, including transient starter-crank `AccOffDebounce`
-    /// ride-through (`crank_debounce: true`) with zero `WakeSleep(false)` churn.
-    Awake {
-        screen_blanked: bool,
-        crank_debounce: bool,
-    },
-    /// Shutdown quiesce (`HalEvent::ShutdownRequested`, `MzdFlags::QUIESCING`, or `PowerPhase::Quiescing`).
-    Quiescing { screen_blanked: bool },
-    /// Non-quiescing sleep (`PowerPhase::PowerHold`, `PowerPhase::PoweringDown`, or ACC off).
-    Sleeping { screen_blanked: bool },
-}
-
-impl PowerDisplayState {
-    #[inline]
-    pub(super) const fn is_power_awake(self) -> bool {
-        matches!(self, Self::Awake { .. })
-    }
-
-    #[inline]
-    pub(super) const fn is_screen_blanked(self) -> bool {
-        match self {
-            Self::PreWakeDark { screen_blanked }
-            | Self::Awake { screen_blanked, .. }
-            | Self::Quiescing { screen_blanked }
-            | Self::Sleeping { screen_blanked } => screen_blanked,
-        }
-    }
-
-    #[inline]
-    fn set_screen_blanked(&mut self, blanked: bool) {
-        match self {
-            Self::PreWakeDark { screen_blanked }
-            | Self::Awake { screen_blanked, .. }
-            | Self::Quiescing { screen_blanked }
-            | Self::Sleeping { screen_blanked } => *screen_blanked = blanked,
-        }
-    }
-
-    const fn classify_non_awake(
-        stealth_dark: bool,
-        quiescing: bool,
-        phase: Option<PowerPhase>,
-        screen_blanked: bool,
-    ) -> Self {
-        if stealth_dark || matches!(phase, Some(PowerPhase::PreWake)) {
-            Self::PreWakeDark { screen_blanked }
-        } else if quiescing || matches!(phase, Some(PowerPhase::Quiescing)) {
-            Self::Quiescing { screen_blanked }
-        } else {
-            Self::Sleeping { screen_blanked }
-        }
-    }
-}
-
-/// Edge-tracked Display `SCREEN_OFF` and Power wake synchronizer with crank-sag ride-through.
-///
-/// Prevents unrelated `HalEvent::Power` / `HalEvent::Display` updates from aborting a manual
-/// Screen Off exhale or waking a manually blanked display, rides through transient starter-crank
-/// `PowerPhase::AccOffDebounce` dips while already awake without triggering sleep/disconnect, and
-/// guarantees zero-touch wake on:
-/// - `acc_on && !stealth_dark && !quiescing` transitions `false -> true`
-/// - Layer-1 `SCREEN_OFF` transitions `true -> false` (wake-on-touch/knob or ACC-On clear).
+/// Consumes Layer-1's authoritative [`DisplayPowerMode`] (`Awake | StealthDark | Quiescing`,
+/// which already absorbs transient `< 3 s` starter-crank `AccOffDebounce` dips as `Awake`),
+/// prevents unrelated `HalEvent::Power` / `HalEvent::Display` updates from waking a manually
+/// blanked screen, and guarantees zero-touch wake on:
+/// - `DisplayPowerMode::is_awake()` transitions `false -> true`
+/// - Layer-1 `SCREEN_OFF` transitions `true -> false` while awake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DisplayPowerSync {
-    state: PowerDisplayState,
+    mode: DisplayPowerMode,
+    screen_blanked: bool,
 }
 
 impl DisplayPowerSync {
     pub(super) fn from_initial_snapshot(init_snap: &StateSnapshot) -> Self {
         let screen_blanked = (init_snap.flags & MzdFlags::SCREEN_OFF) != 0;
-        let state = if init_snap.seq == 0 {
-            PowerDisplayState::Awake {
-                screen_blanked,
-                crank_debounce: false,
-            }
+        let mode = if init_snap.seq == 0 {
+            DisplayPowerMode::Awake
         } else {
-            let phase = PowerPhase::try_from(init_snap.power_phase).ok();
-            let stealth_dark = (init_snap.flags & MzdFlags::STEALTH_DARK) != 0;
-            let quiescing = (init_snap.flags & MzdFlags::QUIESCING) != 0;
-            if init_snap.is_acc_on()
-                && !stealth_dark
-                && !quiescing
-                && !phase.is_some_and(phase_is_sleep_or_shutdown)
-            {
-                PowerDisplayState::Awake {
-                    screen_blanked,
-                    crank_debounce: false,
-                }
-            } else {
-                PowerDisplayState::classify_non_awake(
-                    stealth_dark,
-                    quiescing,
-                    phase,
-                    screen_blanked,
-                )
-            }
+            init_snap.display_power_mode()
         };
-        Self { state }
+        Self {
+            mode,
+            screen_blanked,
+        }
     }
 
     #[cfg(test)]
     #[inline]
-    pub(super) const fn state(&self) -> PowerDisplayState {
-        self.state
+    pub(super) const fn mode(&self) -> DisplayPowerMode {
+        self.mode
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) const fn is_screen_blanked(&self) -> bool {
+        self.screen_blanked
     }
 
     pub(super) const fn initial_should_sleep(&self) -> bool {
-        !self.state.is_power_awake() || self.state.is_screen_blanked()
+        !self.mode.is_awake() || self.screen_blanked
     }
 
     pub(super) const fn is_power_awake(&self) -> bool {
-        self.state.is_power_awake()
+        self.mode.is_awake()
     }
 
-    /// Synchronize power-awake state when `HalEvent::ShutdownRequested` fires directly (e.g., if
-    /// `ShutdownRequested` arrives ahead of `HalEvent::Power { power_phase: Quiescing, .. }`
-    /// following an `AccOffDebounce` crank-sag ride-through), so a subsequent cancelled-quiesce
-    /// `Running` event observes a clean `false -> true` wake edge.
+    /// Synchronize power-awake state when `HalEvent::ShutdownRequested` fires directly (e.g.
+    /// ahead of `HalEvent::Power { display_power_mode: Quiescing, .. }`), so a subsequent
+    /// cancelled-quiesce `Awake` event observes a clean `false -> true` wake edge.
     pub(super) fn on_shutdown_requested(&mut self) {
-        self.state = PowerDisplayState::Quiescing {
-            screen_blanked: self.state.is_screen_blanked(),
-        };
+        self.mode = DisplayPowerMode::Quiescing;
     }
 
     pub(super) fn on_screen_off_observed(
@@ -447,44 +360,15 @@ impl DisplayPowerSync {
         screen_off: bool,
         snap: &StateSnapshot,
     ) -> bool {
-        let woke = self.state.is_screen_blanked() && !screen_off;
-        self.state.set_screen_blanked(screen_off);
-        let (power_awake, crank_debounce) = if snap.seq == 0 {
-            (
-                self.state.is_power_awake(),
-                matches!(
-                    self.state,
-                    PowerDisplayState::Awake {
-                        crank_debounce: true,
-                        ..
-                    }
-                ),
-            )
+        let woke = self.screen_blanked && !screen_off;
+        self.screen_blanked = screen_off;
+        let power_awake = if snap.seq == 0 {
+            self.mode.is_awake()
         } else {
-            let phase = PowerPhase::try_from(snap.power_phase).ok();
-            let snap_stealth = (snap.flags & MzdFlags::STEALTH_DARK) != 0;
-            let snap_quiescing = (snap.flags & MzdFlags::QUIESCING) != 0
-                || matches!(
-                    phase,
-                    Some(PowerPhase::Quiescing | PowerPhase::PoweringDown)
-                );
-            let riding_crank_debounce = self.state.is_power_awake()
-                && !snap.is_acc_on()
-                && !snap_stealth
-                && !snap_quiescing
-                && phase == Some(PowerPhase::AccOffDebounce);
-            let awake = riding_crank_debounce
-                || (snap.is_acc_on()
-                    && !snap_stealth
-                    && !snap_quiescing
-                    && !phase.is_some_and(phase_is_sleep_or_shutdown));
-            (awake, riding_crank_debounce)
+            snap.display_power_mode().is_awake()
         };
         if woke && power_awake {
-            self.state = PowerDisplayState::Awake {
-                screen_blanked: false,
-                crank_debounce,
-            };
+            self.mode = DisplayPowerMode::Awake;
             return true;
         }
         false
@@ -492,55 +376,21 @@ impl DisplayPowerSync {
 
     pub(super) fn on_power_event(
         &mut self,
-        acc_on: bool,
-        stealth_dark: bool,
-        quiescing: bool,
-        power_phase: PowerPhase,
+        mode: DisplayPowerMode,
         snap: &StateSnapshot,
     ) -> (Option<bool>, bool) {
-        let prev_awake = self.state.is_power_awake();
-        let screen_blanked = self.state.is_screen_blanked();
-        // Ride through transient starter-crank ACC dips while already awake: Layer-1 `mzdd` keeps
-        // display & CarPlay hot during `PowerPhase::AccOffDebounce`, only entering sleep/teardown
-        // once `Quiescing` / `PowerHold` / `PoweringDown` / `ShutdownRequested` commits.
-        if prev_awake
-            && !acc_on
-            && !stealth_dark
-            && !quiescing
-            && power_phase == PowerPhase::AccOffDebounce
-        {
-            self.state = PowerDisplayState::Awake {
-                screen_blanked,
-                crank_debounce: true,
-            };
-            return (None, false);
-        }
-        let awake =
-            acc_on && !stealth_dark && !quiescing && !phase_is_sleep_or_shutdown(power_phase);
-        if !awake {
-            self.state = PowerDisplayState::classify_non_awake(
-                stealth_dark,
-                quiescing,
-                Some(power_phase),
-                screen_blanked,
-            );
+        let prev_awake = self.mode.is_awake();
+        self.mode = mode;
+        if !mode.is_awake() {
             if prev_awake {
                 (Some(false), false)
             } else {
                 (None, false)
             }
         } else if !prev_awake {
-            self.state = PowerDisplayState::Awake {
-                screen_blanked,
-                crank_debounce: false,
-            };
-            let clear_screen_off = (snap.flags & MzdFlags::SCREEN_OFF) != 0 || screen_blanked;
+            let clear_screen_off = (snap.flags & MzdFlags::SCREEN_OFF) != 0 || self.screen_blanked;
             (Some(true), clear_screen_off)
         } else {
-            self.state = PowerDisplayState::Awake {
-                screen_blanked,
-                crank_debounce: false,
-            };
             (None, false)
         }
     }

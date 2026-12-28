@@ -7,9 +7,9 @@ use crate::guest_storage::{CachedPairedDevice, GuestSettings};
 use crate::pairing::{BtEventSnapshot, apply_bt_event_to_kodo, apply_bt_ssp_to_kodo};
 use crate::subsystems::GuestSubsystems;
 use crate::supervisor::bt_pairing::{
-    BtEventInput, BtPairEventOutcome, BtPairingSync, bt_devices_to_cached, connected_bt_mac,
-    is_forgetting_last_bt_device, pairing_has_new_device, resolve_active_carplay_bt_mac,
-    should_preserve_hydrated_bt_cache, should_sync_bt_disk_cache, snapshot_bt_devices,
+    BtBondedOutcome, BtDeviceBondedInput, BtEventInput, BtPairingSync, bt_devices_to_cached,
+    connected_bt_mac, is_forgetting_last_bt_device, resolve_active_carplay_bt_mac,
+    should_preserve_hydrated_bt_cache, should_sync_bt_disk_cache,
 };
 use crate::supervisor::settings_maint::hydrate_kodo_and_subsys_from_settings;
 use greenlight_carplay::{ButtonRouterConfig, ContinuityCommand, ContinuityEvent};
@@ -18,7 +18,8 @@ use greenlight_kodo::state::{
     Screen, WarningId,
 };
 use mzd_protocol::{
-    BluetoothDevice, HalCommand, VehicleWarningsEvent, WARN_OIL_PRESSURE, WARN_SRC_0157,
+    BluetoothDevice, BtPairingEndReason, HalCommand, VehicleWarningsEvent, WARN_OIL_PRESSURE,
+    WARN_SRC_0157,
 };
 use std::time::{Duration, Instant};
 
@@ -47,7 +48,7 @@ impl BtHarness {
         fault: Option<&str>,
         offset_ms: u64,
         now_ms: u64,
-    ) -> BtPairEventOutcome {
+    ) {
         self.pairing.on_bt_event(
             BtEventInput {
                 adapter_name: "Mazda Greenlight",
@@ -63,7 +64,36 @@ impl BtHarness {
             ),
             &mut self.subsys,
             &mut self.engine,
+        );
+    }
+
+    fn device_bonded(
+        &mut self,
+        mac: &str,
+        name: &str,
+        connected: bool,
+        offset_ms: u64,
+        now_ms: u64,
+    ) -> BtBondedOutcome {
+        self.pairing.on_device_bonded(
+            BtDeviceBondedInput {
+                mac,
+                name,
+                connected,
+            },
+            make_clock(
+                self.t0 + Duration::from_millis(offset_ms),
+                now_ms,
+                (now_ms as f64) * 1e-3,
+            ),
+            &mut self.subsys,
+            &mut self.engine,
         )
+    }
+
+    fn pairing_ended(&mut self, reason: BtPairingEndReason) {
+        self.pairing
+            .on_pairing_ended(reason, &mut self.subsys, &mut self.engine);
     }
 
     fn connect_session(&mut self, name: &str, now_ms: u64) {
@@ -91,39 +121,16 @@ impl BtHarness {
 }
 
 #[test]
-fn v1_silicon_p1_pairing_baseline_detects_only_new_bt_device() {
-    let existing = vec![make_bt_device(
-        "aa:bb:cc:dd:ee:01",
-        "Bench iPhone",
-        true,
-        false,
-    )];
-    let baseline = snapshot_bt_devices(&existing);
-    assert_eq!(
-        connected_bt_mac(&existing),
-        Some("aa:bb:cc:dd:ee:01".into())
-    );
-
-    let bouncing = vec![make_bt_device(
-        "AA:BB:CC:DD:EE:01",
-        "Bench iPhone",
-        true,
-        false,
-    )];
-    assert!(!pairing_has_new_device(&baseline, &bouncing));
-
-    let with_new = vec![
-        bouncing[0].clone(),
+fn connected_bt_mac_returns_first_connected_device() {
+    let devices = vec![
         make_bt_device("11:22:33:44:55:66", "Passenger iPhone", false, false),
+        make_bt_device("aa:bb:cc:dd:ee:01", "Bench iPhone", true, false),
     ];
-    assert!(pairing_has_new_device(&baseline, &with_new));
+    assert_eq!(connected_bt_mac(&devices), Some("aa:bb:cc:dd:ee:01".into()));
+    assert_eq!(connected_bt_mac(&devices[..1]), None);
 }
 
-fn open_pairing_from_device_horizon(
-    h: &mut BtHarness,
-    initial_phones: &[BluetoothDevice],
-    phone_a_addr: &str,
-) {
+fn open_pairing_from_device_horizon(h: &mut BtHarness, phone_a_addr: &str) {
     h.engine
         .handle_input(KodoInput::GoScreen(Screen::Home), 1.0);
     h.engine
@@ -138,7 +145,7 @@ fn open_pairing_from_device_horizon(
     assert!(h.engine.frame().pairing.session.is_active());
     let _ = h.engine.drain_actions().count();
 
-    h.pairing.on_start_pairing(initial_phones, h.t0);
+    h.pairing.on_start_pairing(h.t0);
     h.subsys.on_set_pairing_mode(true);
     h.subsys.on_disconnect_carplay_session(
         Some(phone_a_addr.into()),
@@ -178,12 +185,9 @@ fn post_pair_handoff_cancels_bt_flushes_deferred_coex_exits_kodo_and_preserves_p
     h.connect_session("Driver iPhone", 500);
     assert_eq!(h.engine.frame().screen, Screen::CarPlay);
 
-    open_pairing_from_device_horizon(&mut h, &initial_phones, &phone_a.address);
+    open_pairing_from_device_horizon(&mut h, &phone_a.address);
 
-    assert!(
-        !h.bt_event(true, 118, &initial_phones, None, 200, 1_500)
-            .new_phone_paired
-    );
+    h.bt_event(true, 118, &initial_phones, None, 200, 1_500);
     assert!(h.subsys.is_bt_pairing_active());
     assert!(h.engine.frame().pairing.session.is_active());
     assert!(h.engine.frame().pairing.horizon.is_pairing_open());
@@ -196,12 +200,17 @@ fn post_pair_handoff_cancels_bt_flushes_deferred_coex_exits_kodo_and_preserves_p
     assert!(h.engine.frame().pairing.horizon.is_pairing_open());
     h.subsys.outbox_continuity.clear();
 
+    // Authoritative Layer-1 `HalEvent::Bluetooth` + `HalEvent::BtDeviceBonded` (`0x0023`).
     let all_phones = vec![phone_a, phone_prev, phone_b.clone()];
-    let paired_out = h.bt_event(true, 95, &all_phones, None, 3_050, 3_050);
-    assert!(paired_out.new_phone_paired);
+    h.bt_event(true, 95, &all_phones, None, 3_050, 3_050);
+    let paired_out = h.device_bonded(&phone_b.address, &phone_b.name, false, 3_050, 3_050);
     assert_eq!(
         paired_out.paired_mac.as_deref(),
         Some(phone_b.address.as_str())
+    );
+    assert_eq!(
+        paired_out.paired_name.as_deref(),
+        Some(phone_b.name.as_str())
     );
     assert!(!h.subsys.is_bt_pairing_active());
     assert!(h.subsys.is_pairing_handoff_active());
@@ -229,12 +238,16 @@ fn post_pair_handoff_cancels_bt_flushes_deferred_coex_exits_kodo_and_preserves_p
 }
 
 fn verify_post_bond_coex_shield_and_handoff(h: &mut BtHarness, all_phones: &[BluetoothDevice]) {
-    assert!(
-        !h.bt_event(true, 94, all_phones, None, 3_100, 3_100)
-            .new_phone_paired
-    );
+    // Stale `discoverable=true` frame during post-cancel grace must not reopen pairing.
+    h.bt_event(true, 94, all_phones, None, 3_100, 3_100);
     assert!(!h.engine.frame().pairing.session.is_active());
     assert!(!h.engine.frame().pairing.horizon.is_pairing_open());
+
+    // Authoritative `BtPairingEnded(Bonded)` must neither mark expired nor disturb active handoff.
+    h.bt_event(false, 0, all_phones, None, 3_150, 3_150);
+    h.pairing_ended(BtPairingEndReason::Bonded);
+    assert!(!h.engine.frame().pairing.session.is_expired());
+    assert!(h.subsys.is_pairing_handoff_active());
 
     h.radio_priority(true, 3_270);
     assert!(h.subsys.outbox_hal.is_empty());
@@ -262,7 +275,8 @@ fn verify_post_bond_coex_shield_and_handoff(h: &mut BtHarness, all_phones: &[Blu
 fn bt_pairing_sync_preserves_timeout_expiry_and_never_expires_on_manual_stop() {
     let mut h = BtHarness::new();
 
-    h.pairing.on_start_pairing(&[], h.t0);
+    // 1. Manual stop -> `BtPairingEnded(Cancelled)` must NOT mark expired.
+    h.pairing.on_start_pairing(h.t0);
     h.subsys.on_set_pairing_mode(true);
     h.bt_event(true, 120, &[], None, 100, 100);
     assert!(h.engine.frame().pairing.session.is_active());
@@ -272,22 +286,25 @@ fn bt_pairing_sync_preserves_timeout_expiry_and_never_expires_on_manual_stop() {
         .on_cancel_pairing(false, h.t0 + Duration::from_millis(500));
     h.subsys.on_set_pairing_mode(false);
     h.bt_event(false, 0, &[], None, 600, 600);
+    h.pairing_ended(BtPairingEndReason::Cancelled);
     assert!(!h.engine.frame().pairing.session.is_active());
     assert!(!h.engine.frame().pairing.session.is_expired());
 
-    h.pairing
-        .on_start_pairing(&[], h.t0 + Duration::from_secs(2));
+    // 2. Layer-1 authoritative timeout -> `BtPairingEnded(TimedOut)` marks expired & persists.
+    h.pairing.on_start_pairing(h.t0 + Duration::from_secs(2));
     h.subsys.on_set_pairing_mode(true);
     h.bt_event(true, 120, &[], None, 2_100, 2_100);
     h.bt_event(false, 0, &[], None, 122_000, 122_000);
+    h.pairing_ended(BtPairingEndReason::TimedOut);
     assert!(!h.engine.frame().pairing.session.is_active());
     assert!(h.engine.frame().pairing.session.is_expired());
 
     h.bt_event(false, 0, &[], None, 123_000, 123_000);
     assert!(h.engine.frame().pairing.session.is_expired());
 
-    h.pairing
-        .on_start_pairing(&[], h.t0 + Duration::from_secs(130));
+    // 3. Kodo local 120 s timer fires `CancelBtPairing { expired: true }` ahead of Layer-1 timer:
+    //    subsequent `BtPairingEnded(Cancelled)` + idle `Bluetooth` MUST preserve `expired == true`.
+    h.pairing.on_start_pairing(h.t0 + Duration::from_secs(130));
     h.subsys.on_set_pairing_mode(true);
     h.engine
         .set_pairing_state(false, 0.0, true, "Mazda Greenlight");
@@ -295,8 +312,21 @@ fn bt_pairing_sync_preserves_timeout_expiry_and_never_expires_on_manual_stop() {
         .on_cancel_pairing(true, h.t0 + Duration::from_secs(250));
     h.subsys.on_set_pairing_mode(false);
     h.bt_event(false, 0, &[], None, 251_000, 251_000);
+    h.pairing_ended(BtPairingEndReason::Cancelled);
     assert!(!h.engine.frame().pairing.session.is_active());
     assert!(h.engine.frame().pairing.session.is_expired());
+    h.bt_event(false, 0, &[], None, 252_000, 252_000);
+    assert!(h.engine.frame().pairing.session.is_expired());
+
+    // 4. Authoritative `BtPairingEnded(Fault)` clears pairing without marking expired.
+    h.pairing.on_start_pairing(h.t0 + Duration::from_secs(260));
+    h.subsys.on_set_pairing_mode(true);
+    h.bt_event(true, 120, &[], None, 260_100, 260_100);
+    h.bt_event(false, 0, &[], Some("BlueZ fault"), 261_000, 261_000);
+    h.pairing_ended(BtPairingEndReason::Fault);
+    assert!(!h.engine.frame().pairing.session.is_active());
+    assert!(!h.engine.frame().pairing.session.is_expired());
+    assert!(!h.subsys.is_bt_pairing_active());
 }
 
 #[test]
@@ -323,27 +353,23 @@ fn walkup4_same_phone_repair_exits_pairing_cancels_bt_flushes_coex_and_arms_hold
     h.engine
         .set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", true, false)]);
 
-    h.pairing.on_start_pairing(&existing, h.t0);
+    h.pairing.on_start_pairing(h.t0);
     h.subsys.on_set_pairing_mode(true);
-    assert!(
-        !h.bt_event(false, 0, &existing, None, 3_000, 3_000)
-            .new_phone_paired
-    );
+    h.bt_event(false, 0, &existing, None, 3_000, 3_000);
     assert!(h.engine.frame().pairing.session.is_active());
 
-    assert!(
-        !h.bt_event(true, 120, &dropped, None, 3_200, 3_200)
-            .new_phone_paired
-    );
+    h.bt_event(true, 120, &dropped, None, 3_200, 3_200);
     assert!(h.engine.frame().pairing.session.is_active());
 
     h.radio_priority(true, 3_300);
     h.subsys.outbox_hal.clear();
     h.subsys.outbox_continuity.clear();
 
-    h.pairing.on_ssp_accepted("02:00:00:00:00:aa");
-    let outcome = h.bt_event(true, 95, &repaired, None, 5_000, 5_000);
-    assert!(outcome.new_phone_paired);
+    // Authoritative Layer-1 same-phone re-pair (`repaired: true`) exits pairing cleanly.
+    h.bt_event(true, 95, &repaired, None, 5_000, 5_000);
+    let outcome = h.device_bonded("02:00:00:00:00:aa", "Alex's iPhone", true, 5_000, 5_000);
+    assert_eq!(outcome.paired_mac.as_deref(), Some("02:00:00:00:00:AA"));
+    assert_eq!(outcome.paired_name.as_deref(), Some("Alex's iPhone"));
     assert!(!h.engine.frame().pairing.session.is_active());
     assert!(!h.subsys.is_bt_pairing_active());
     assert!(
@@ -377,8 +403,7 @@ fn walkup4_same_phone_repair_exits_pairing_cancels_bt_flushes_coex_and_arms_hold
     )));
     assert!(h.engine.is_device_carplay_connecting(0));
 
-    h.pairing
-        .on_start_pairing(&dropped, h.t0 + Duration::from_secs(10));
+    h.pairing.on_start_pairing(h.t0 + Duration::from_secs(10));
     h.subsys.on_set_pairing_mode(true);
     h.bt_event(
         false,
@@ -388,6 +413,7 @@ fn walkup4_same_phone_repair_exits_pairing_cancels_bt_flushes_coex_and_arms_hold
         10_200,
         10_200,
     );
+    h.pairing_ended(BtPairingEndReason::Fault);
     assert!(!h.engine.frame().pairing.session.is_active());
     assert!(!h.subsys.is_bt_pairing_active());
 }
@@ -429,8 +455,7 @@ fn wave10_pair_new_phone_while_phone_a_live_protects_bt_coex_and_blocks_hijack()
     );
     assert_eq!(active_mac.as_deref(), Some("02:00:00:00:00:17"));
 
-    h.pairing
-        .on_start_pairing(std::slice::from_ref(&phone_a), h.t0);
+    h.pairing.on_start_pairing(h.t0);
     h.subsys.on_set_pairing_mode(true);
     h.subsys
         .on_disconnect_carplay_session(active_mac, false, true, 40_470, &mut h.engine, 40.47);
@@ -438,14 +463,11 @@ fn wave10_pair_new_phone_while_phone_a_live_protects_bt_coex_and_blocks_hijack()
     h.subsys.outbox_hal.clear();
     h.subsys.outbox_continuity.clear();
 
-    assert!(
-        !h.bt_event(true, 120, std::slice::from_ref(&phone_a), None, 200, 40_670)
-            .new_phone_paired
-    );
+    h.bt_event(true, 120, std::slice::from_ref(&phone_a), None, 200, 40_670);
 
     let both_phones = vec![phone_a, phone_b_se];
-    let out = h.bt_event(true, 111, &both_phones, None, 8_398, 48_868);
-    assert!(out.new_phone_paired);
+    h.bt_event(true, 111, &both_phones, None, 8_398, 48_868);
+    let out = h.device_bonded("02:00:00:00:00:5E", "iPhone", true, 8_398, 48_868);
     assert_eq!(out.paired_mac.as_deref(), Some("02:00:00:00:00:5E"));
     assert_eq!(out.paired_name.as_deref(), Some("iPhone"));
 

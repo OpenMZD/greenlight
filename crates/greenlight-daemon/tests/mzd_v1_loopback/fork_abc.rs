@@ -20,8 +20,7 @@ use mzd_protocol::{
     GUEST_CAP_REVERSE_RENDER, GuestStorageBacking, GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE,
     HalAck, HalCommand, HalEvent, HalFrame, HalHello, HalServer, INPUT_SOCK_FILE, InputServer,
     MzdFlags, MzdInputEvent, RotaryId, STATE_SHM_FILE, StateShmWriter, StateSnapshot,
-    VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
-    VolumeEventOrigin, VolumeUiEvent,
+    VehicleRegion, VehicleSettingKey, VehicleSettingValue, VolumeEventOrigin, VolumeUiEvent,
 };
 use std::fs;
 use std::os::unix::net::{UnixDatagram, UnixListener};
@@ -53,13 +52,7 @@ fn build_mock_hello(mzd_dir: &Path) -> HalHello {
             default: 0,
             live_tx: true,
         }],
-        vehicle_settings: vec![VehicleSettingDescriptor {
-            key_id: VehicleSettingKey::WalkAwayLock,
-            key: "walk_away_lock".into(),
-            support: CapabilitySupport::Verified,
-            value_kind: 0,
-            live_tx: true,
-        }],
+        vehicle_settings: vec![VehicleSettingKey::WalkAwayLock.verified_descriptor(true)],
         guest_storage: GuestStorageInfo {
             path: mzd_dir.join("guest").to_string_lossy().into_owned(),
             backing: GuestStorageBacking::Memory,

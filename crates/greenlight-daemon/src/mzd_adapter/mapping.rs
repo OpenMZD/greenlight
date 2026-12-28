@@ -3,15 +3,13 @@
 //! state (audio streams, volume taper scaling, Rule-05 capability masks, lifecycle, and USB bundles).
 
 use greenlight_kodo::state::{
-    AUDIO_EQ_UI_ORDER, AudioStream as KodoAudioStream, InterlockBlockReason, KodoInput,
-    KodoVehicleState, LifecycleOpState, StorageMode as KodoStorageMode, SystemLifecycleUiState,
-    UsbOsBundleUi, VEHICLE_BCM_COUNT, VEHICLE_BCM_UI_ORDER, VehicleInterlockState,
-    audio_eq_param_slot, vehicle_setting_key_slot,
+    AudioStream as KodoAudioStream, InterlockBlockReason, KodoInput, KodoVehicleState,
+    LifecycleOpState, StorageMode as KodoStorageMode, SystemLifecycleUiState, UsbOsBundleUi,
+    VehicleInterlockState,
 };
 use mzd_protocol::{
-    AudioStream as MzdAudioStream, CapabilitySupport, GuestStorageBacking, HalCommand, HalHello,
-    InterlockBlock, StateSnapshot, UsbBundleInfo, VehicleSettingKey as MzdVehicleSettingKey,
-    VolumeEventOrigin, VolumeUiEvent,
+    AudioStream as MzdAudioStream, GuestStorageBacking, HalCommand, HalHello, InterlockBlock,
+    StateSnapshot, UsbBundleInfo, VolumeEventOrigin, VolumeUiEvent,
 };
 
 /// Stable, zero-allocation command name for fail-loud HAL send & NACK diagnostics.
@@ -128,40 +126,14 @@ pub const fn mzd_volume_ui_to_kodo_input(ui: VolumeUiEvent) -> KodoInput {
     }
 }
 
-/// Hydrate a strictly Rule-05-compliant [`KodoVehicleState`] from `mzdd`'s [`HalHello`],
-/// preserving live EQ/BCM values from `prev`.
+/// Hydrate a strictly Rule-05-compliant [`KodoVehicleState`] (including per-trim setting bounds)
+/// from `mzdd`'s [`HalHello`], preserving live EQ/BCM values from `prev`.
 pub fn mzd_hello_to_kodo_vehicle_state(
     hello: &HalHello,
     prev: &KodoVehicleState,
 ) -> KodoVehicleState {
     let mut st = *prev;
-    st.bose_amp_present = hello.bose_amp;
-    st.hud_verified = hello.has_hud
-        && hello.hud_support == CapabilitySupport::Verified
-        && hello.hud_live_tx_enabled;
-    st.eq_verified = [false; 7];
-    st.bcm_verified = [false; VEHICLE_BCM_COUNT];
-
-    for &param in &AUDIO_EQ_UI_ORDER {
-        st.eq_verified[audio_eq_param_slot(param)] = hello.is_eq_live(param);
-    }
-
-    for &key in &VEHICLE_BCM_UI_ORDER {
-        if let Some(slot) = vehicle_setting_key_slot(key) {
-            st.bcm_verified[slot] = hello.is_setting_live(key);
-        }
-    }
-    // Preserve string-key descriptor compatibility if a Layer-1 server sends `key_id == Custom`.
-    for desc in &hello.vehicle_settings {
-        if desc.key_id == MzdVehicleSettingKey::Custom
-            && desc.support == CapabilitySupport::Verified
-            && desc.live_tx
-            && let Some(slot) =
-                vehicle_setting_key_slot(MzdVehicleSettingKey::from_key_str(&desc.key))
-        {
-            st.bcm_verified[slot] = true;
-        }
-    }
+    st.apply_hal_hello_capabilities(hello);
     st
 }
 

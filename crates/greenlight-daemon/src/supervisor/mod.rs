@@ -39,7 +39,7 @@ use crate::subsystems::unix_ipc::ContinuityIpcBridge;
 use ctx::SupervisorCtx;
 use greenlight_carplay::ContinuityEvent;
 use greenlight_kodo::state::{KodoAction, Screen};
-use mzd_protocol::{HalFrame, MzdFlags, MzdInputEvent};
+use mzd_protocol::{DisplayPowerMode, HalFrame, MzdFlags, MzdInputEvent};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -198,8 +198,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) -> Result<(), String> {
             ctx.bt.last_active_carplay_mac = None;
         }
 
-        let screen_off =
-            (snap.flags & MzdFlags::SCREEN_OFF) != 0 || (snap.flags & MzdFlags::STEALTH_DARK) != 0;
+        let screen_off = (snap.flags & MzdFlags::SCREEN_OFF) != 0
+            || snap.display_power_mode() == DisplayPowerMode::StealthDark;
         ctx.process_input_and_udp(
             clock,
             screen_off,
