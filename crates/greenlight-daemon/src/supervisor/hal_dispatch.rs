@@ -4,10 +4,6 @@
 //! TimeObservation, Warnings).
 
 use super::FrameClock;
-use super::bt_pairing::{
-    BtDeviceBondedInput, BtEventInput, bt_devices_to_cached, should_preserve_hydrated_bt_cache,
-    should_sync_bt_disk_cache,
-};
 use super::ctx::SupervisorCtx;
 use crate::maps::MapRuntime;
 use crate::mzd_adapter::{
@@ -15,11 +11,11 @@ use crate::mzd_adapter::{
 };
 use crate::pairing::{apply_bt_ssp_to_kodo, clear_bt_ssp_in_kodo};
 use crate::subsystems::GnssMapsAction;
-use greenlight_kodo::state::{KodoEngine, KodoInput, StackStr};
+use greenlight_kodo::state::{KodoEngine, KodoInput};
 use greenlight_maps::{GeoCoord, GpsFix};
 use mzd_protocol::{
-    AudioEqParam, AudioStream as MzdAudioStream, BluetoothDevice, GuestStorageBacking, HalCommand,
-    HalEvent, HalFrame, IgnitionState, InterlockBlock, RadioBand, StateSnapshot,
+    AudioEqParam, AudioStream as MzdAudioStream, GuestStorageBacking, HalCommand, HalEvent,
+    HalFrame, IgnitionState, InterlockBlock, RadioBand, StateSnapshot,
     VehicleSettingKey as MzdVehicleSettingKey,
 };
 use std::collections::BTreeMap;
@@ -224,9 +220,12 @@ impl SupervisorCtx {
                 repaired,
             } => self.handle_hal_bt_device_bonded(&mac, &name, connected, repaired, clock),
             HalEvent::BtPairingEnded { reason } => {
-                self.bt
-                    .pairing
-                    .on_pairing_ended(reason, &mut self.subsys, &mut self.engine);
+                self.bt.pairing.on_pairing_ended(
+                    reason,
+                    clock.now,
+                    &mut self.subsys,
+                    &mut self.engine,
+                );
             }
             HalEvent::Vehicle {
                 speed_kph_x10,
@@ -499,102 +498,5 @@ impl SupervisorCtx {
         if clear_screen_off {
             let _ = self.hal.send_hal(HalCommand::SetScreenOff { off: false });
         }
-    }
-
-    fn handle_hal_bluetooth(
-        &mut self,
-        adapter_name: &str,
-        discoverable: bool,
-        remaining_s: u16,
-        bt_ready: bool,
-        devices: Vec<BluetoothDevice>,
-        fault: Option<&str>,
-        clock: FrameClock,
-    ) {
-        if should_preserve_hydrated_bt_cache(
-            self.bt.hydrating_from_cache,
-            &devices,
-            discoverable,
-            bt_ready,
-            fault,
-        ) {
-            self.engine.set_pairing_state(
-                discoverable,
-                f32::from(remaining_s),
-                false,
-                adapter_name.trim(),
-            );
-            let fault_val = fault.map(StackStr::from_str_trunc);
-            self.engine
-                .handle_input(KodoInput::CarPlayFault(fault_val), clock.elapsed_s);
-            return;
-        }
-        self.bt.hydrating_from_cache = false;
-        self.bt.pairing.on_bt_event(
-            BtEventInput {
-                adapter_name,
-                discoverable,
-                remaining_s,
-                devices: &devices,
-                fault,
-            },
-            clock,
-            &mut self.subsys,
-            &mut self.engine,
-        );
-        self.bt.devices = devices;
-        if !self.boot.acc_on_reveal_emitted
-            && !self.engine.frame().awake
-            && !self.bt.devices.is_empty()
-        {
-            self.engine.arm_boot_veil_for_wake();
-        }
-        let authoritative = should_sync_bt_disk_cache(bt_ready, fault, &self.bt.devices);
-        self.bt.live_devices_authoritative = authoritative;
-        if authoritative {
-            let prev_primary = self
-                .storage
-                .settings()
-                .cached_paired_devices
-                .first()
-                .map(|d| d.name.clone());
-            let next_cached = bt_devices_to_cached(
-                &self.bt.devices,
-                self.subsys.last_carplay_device(),
-                prev_primary.as_deref(),
-            );
-            let _ = self.storage.sync_cached_paired_devices(&next_cached);
-        }
-    }
-
-    fn handle_hal_bt_device_bonded(
-        &mut self,
-        mac: &str,
-        name: &str,
-        connected: bool,
-        repaired: bool,
-        clock: FrameClock,
-    ) {
-        self.bt.hydrating_from_cache = false;
-        let outcome = self.bt.pairing.on_device_bonded(
-            BtDeviceBondedInput {
-                mac,
-                name,
-                connected,
-            },
-            clock,
-            &mut self.subsys,
-            &mut self.engine,
-        );
-        if let Some(ref bonded_mac) = outcome.paired_mac {
-            self.bt.active_connect_mac = Some(bonded_mac.clone());
-        }
-        gl_log!(
-            "BT_NEW_PHONE_PAIRED: mac={} name='{}' connected={} repaired={}",
-            outcome.paired_mac.as_deref().unwrap_or("<unknown>"),
-            outcome.paired_name.as_deref().unwrap_or("<unnamed>"),
-            connected,
-            repaired
-        );
     }
 }

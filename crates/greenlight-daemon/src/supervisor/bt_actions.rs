@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Exhaustively typed Bluetooth pairing & device-management action handlers shared by both
-//! `KodoAction` dispatch and local UDP `glctl` commands (zero duplicate BT state machines).
+//! Exhaustively typed Bluetooth pairing, device-management action, and inbound Layer-1
+//! `HalEvent::Bluetooth` / `HalEvent::BtDeviceBonded` handlers on [`SupervisorCtx`].
 
 use super::FrameClock;
 use super::bt_pairing::{
-    connected_bt_mac, is_forgetting_last_bt_device, resolve_active_carplay_bt_mac,
+    BtDeviceBondedInput, BtEventInput, bt_devices_to_cached, connected_bt_mac,
+    is_forgetting_last_bt_device, resolve_active_carplay_bt_mac, should_preserve_hydrated_bt_cache,
+    should_sync_bt_disk_cache,
 };
 use super::ctx::SupervisorCtx;
-use greenlight_kodo::state::StackStr;
-use mzd_protocol::HalCommand;
+use greenlight_kodo::state::{KodoInput, StackStr};
+use mzd_protocol::{BluetoothDevice, HalCommand};
 
 /// Narrow typed Bluetooth action set guaranteeing compiler-verified exhaustive dispatch.
 pub(super) enum BtAction {
@@ -211,5 +213,102 @@ impl SupervisorCtx {
             );
         }
         let _ = self.hal.send_hal(HalCommand::BtForget { address: addr });
+    }
+
+    pub(super) fn handle_hal_bluetooth(
+        &mut self,
+        adapter_name: &str,
+        discoverable: bool,
+        remaining_s: u16,
+        bt_ready: bool,
+        devices: Vec<BluetoothDevice>,
+        fault: Option<&str>,
+        clock: FrameClock,
+    ) {
+        if should_preserve_hydrated_bt_cache(
+            self.bt.hydrating_from_cache,
+            &devices,
+            discoverable,
+            bt_ready,
+            fault,
+        ) {
+            self.engine.set_pairing_state(
+                discoverable,
+                f32::from(remaining_s),
+                false,
+                adapter_name.trim(),
+            );
+            let fault_val = fault.map(StackStr::from_str_trunc);
+            self.engine
+                .handle_input(KodoInput::CarPlayFault(fault_val), clock.elapsed_s);
+            return;
+        }
+        self.bt.hydrating_from_cache = false;
+        self.bt.pairing.on_bt_event(
+            BtEventInput {
+                adapter_name,
+                discoverable,
+                remaining_s,
+                devices: &devices,
+                fault,
+            },
+            clock,
+            &mut self.subsys,
+            &mut self.engine,
+        );
+        self.bt.devices = devices;
+        if !self.boot.acc_on_reveal_emitted
+            && !self.engine.frame().awake
+            && !self.bt.devices.is_empty()
+        {
+            self.engine.arm_boot_veil_for_wake();
+        }
+        let authoritative = should_sync_bt_disk_cache(bt_ready, fault, &self.bt.devices);
+        self.bt.live_devices_authoritative = authoritative;
+        if authoritative {
+            let prev_primary = self
+                .storage
+                .settings()
+                .cached_paired_devices
+                .first()
+                .map(|d| d.name.clone());
+            let next_cached = bt_devices_to_cached(
+                &self.bt.devices,
+                self.subsys.last_carplay_device(),
+                prev_primary.as_deref(),
+            );
+            let _ = self.storage.sync_cached_paired_devices(&next_cached);
+        }
+    }
+
+    pub(super) fn handle_hal_bt_device_bonded(
+        &mut self,
+        mac: &str,
+        name: &str,
+        connected: bool,
+        repaired: bool,
+        clock: FrameClock,
+    ) {
+        self.bt.hydrating_from_cache = false;
+        let outcome = self.bt.pairing.on_device_bonded(
+            BtDeviceBondedInput {
+                mac,
+                name,
+                connected,
+            },
+            clock,
+            &mut self.subsys,
+            &mut self.engine,
+        );
+        if let Some(ref bonded_mac) = outcome.paired_mac {
+            self.bt.active_connect_mac = Some(bonded_mac.clone());
+        }
+        gl_log!(
+            "BT_NEW_PHONE_PAIRED: mac={} name='{}' connected={} repaired={}",
+            outcome.paired_mac.as_deref().unwrap_or("<unknown>"),
+            outcome.paired_name.as_deref().unwrap_or("<unnamed>"),
+            connected,
+            repaired
+        );
     }
 }

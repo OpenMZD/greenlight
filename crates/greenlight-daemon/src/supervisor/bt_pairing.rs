@@ -201,7 +201,16 @@ impl BtPairingSync {
     pub(super) fn on_start_pairing(&mut self, now: Instant) {
         self.requested_at = Some(now);
         self.cancel_grace_until = None;
+        self.last_discoverable = false;
         self.cancel_kind = PairingCancelKind::None;
+    }
+
+    fn in_pre_ack_grace(&self, now: Instant, subsys: &GuestSubsystems) -> bool {
+        !self.last_discoverable
+            && subsys.is_bt_pairing_active()
+            && self
+                .requested_at
+                .is_some_and(|t| now.saturating_duration_since(t) < PAIRING_ACK_GRACE)
     }
 
     pub(super) fn on_cancel_pairing(&mut self, expired: bool, now: Instant) {
@@ -239,13 +248,8 @@ impl BtPairingSync {
             self.cancel_grace_until = None;
         }
 
-        let pre_ack_grace = !ev.discoverable
-            && ev.fault.is_none()
-            && subsys.is_bt_pairing_active()
-            && !self.last_discoverable
-            && self
-                .requested_at
-                .is_some_and(|t| clock.now.saturating_duration_since(t) < PAIRING_ACK_GRACE);
+        let pre_ack_grace =
+            !ev.discoverable && ev.fault.is_none() && self.in_pre_ack_grace(clock.now, subsys);
 
         if !ev.discoverable && !pre_ack_grace && subsys.is_bt_pairing_active() {
             self.requested_at = None;
@@ -324,9 +328,13 @@ impl BtPairingSync {
     pub(super) fn on_pairing_ended(
         &mut self,
         reason: BtPairingEndReason,
+        now: Instant,
         subsys: &mut GuestSubsystems,
         engine: &mut KodoEngine,
     ) {
+        if reason != BtPairingEndReason::Fault && self.in_pre_ack_grace(now, subsys) {
+            return;
+        }
         self.requested_at = None;
         if subsys.is_bt_pairing_active() {
             subsys.on_set_pairing_mode(false);
@@ -340,7 +348,8 @@ impl BtPairingSync {
                 engine.set_pairing_state(false, 0.0, true, &self.last_adapter_name);
             }
             BtPairingEndReason::Cancelled => {
-                let expired = self.cancel_kind == PairingCancelKind::LocalExpired;
+                let expired =
+                    std::mem::take(&mut self.cancel_kind) == PairingCancelKind::LocalExpired;
                 engine.set_pairing_state(false, 0.0, expired, &self.last_adapter_name);
             }
             BtPairingEndReason::Fault => {

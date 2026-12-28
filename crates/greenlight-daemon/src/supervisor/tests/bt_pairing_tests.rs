@@ -91,9 +91,13 @@ impl BtHarness {
         )
     }
 
-    fn pairing_ended(&mut self, reason: BtPairingEndReason) {
-        self.pairing
-            .on_pairing_ended(reason, &mut self.subsys, &mut self.engine);
+    fn pairing_ended(&mut self, reason: BtPairingEndReason, offset_ms: u64) {
+        self.pairing.on_pairing_ended(
+            reason,
+            self.t0 + Duration::from_millis(offset_ms),
+            &mut self.subsys,
+            &mut self.engine,
+        );
     }
 
     fn connect_session(&mut self, name: &str, now_ms: u64) {
@@ -245,7 +249,7 @@ fn verify_post_bond_coex_shield_and_handoff(h: &mut BtHarness, all_phones: &[Blu
 
     // Authoritative `BtPairingEnded(Bonded)` must neither mark expired nor disturb active handoff.
     h.bt_event(false, 0, all_phones, None, 3_150, 3_150);
-    h.pairing_ended(BtPairingEndReason::Bonded);
+    h.pairing_ended(BtPairingEndReason::Bonded, 3_150);
     assert!(!h.engine.frame().pairing.session.is_expired());
     assert!(h.subsys.is_pairing_handoff_active());
 
@@ -286,7 +290,7 @@ fn bt_pairing_sync_preserves_timeout_expiry_and_never_expires_on_manual_stop() {
         .on_cancel_pairing(false, h.t0 + Duration::from_millis(500));
     h.subsys.on_set_pairing_mode(false);
     h.bt_event(false, 0, &[], None, 600, 600);
-    h.pairing_ended(BtPairingEndReason::Cancelled);
+    h.pairing_ended(BtPairingEndReason::Cancelled, 600);
     assert!(!h.engine.frame().pairing.session.is_active());
     assert!(!h.engine.frame().pairing.session.is_expired());
 
@@ -295,7 +299,7 @@ fn bt_pairing_sync_preserves_timeout_expiry_and_never_expires_on_manual_stop() {
     h.subsys.on_set_pairing_mode(true);
     h.bt_event(true, 120, &[], None, 2_100, 2_100);
     h.bt_event(false, 0, &[], None, 122_000, 122_000);
-    h.pairing_ended(BtPairingEndReason::TimedOut);
+    h.pairing_ended(BtPairingEndReason::TimedOut, 122_000);
     assert!(!h.engine.frame().pairing.session.is_active());
     assert!(h.engine.frame().pairing.session.is_expired());
 
@@ -303,7 +307,8 @@ fn bt_pairing_sync_preserves_timeout_expiry_and_never_expires_on_manual_stop() {
     assert!(h.engine.frame().pairing.session.is_expired());
 
     // 3. Kodo local 120 s timer fires `CancelBtPairing { expired: true }` ahead of Layer-1 timer:
-    //    subsequent `BtPairingEnded(Cancelled)` + idle `Bluetooth` MUST preserve `expired == true`.
+    //    subsequent `BtPairingEnded(Cancelled)` + idle `Bluetooth` MUST preserve `expired == true`,
+    //    and consume `LocalExpired` so a later external `BtPairingEnded(Cancelled)` clears expired.
     h.pairing.on_start_pairing(h.t0 + Duration::from_secs(130));
     h.subsys.on_set_pairing_mode(true);
     h.engine
@@ -312,18 +317,25 @@ fn bt_pairing_sync_preserves_timeout_expiry_and_never_expires_on_manual_stop() {
         .on_cancel_pairing(true, h.t0 + Duration::from_secs(250));
     h.subsys.on_set_pairing_mode(false);
     h.bt_event(false, 0, &[], None, 251_000, 251_000);
-    h.pairing_ended(BtPairingEndReason::Cancelled);
+    h.pairing_ended(BtPairingEndReason::Cancelled, 251_000);
     assert!(!h.engine.frame().pairing.session.is_active());
     assert!(h.engine.frame().pairing.session.is_expired());
     h.bt_event(false, 0, &[], None, 252_000, 252_000);
     assert!(h.engine.frame().pairing.session.is_expired());
+    // External/CLI pairing session closing with `Cancelled` (no Kodo `on_start_pairing`) must
+    // NOT inherit the already-consumed `LocalExpired` flag.
+    h.bt_event(true, 60, &[], None, 253_000, 253_000);
+    h.bt_event(false, 0, &[], None, 254_000, 254_000);
+    h.pairing_ended(BtPairingEndReason::Cancelled, 254_000);
+    assert!(!h.engine.frame().pairing.session.is_active());
+    assert!(!h.engine.frame().pairing.session.is_expired());
 
     // 4. Authoritative `BtPairingEnded(Fault)` clears pairing without marking expired.
     h.pairing.on_start_pairing(h.t0 + Duration::from_secs(260));
     h.subsys.on_set_pairing_mode(true);
     h.bt_event(true, 120, &[], None, 260_100, 260_100);
     h.bt_event(false, 0, &[], Some("BlueZ fault"), 261_000, 261_000);
-    h.pairing_ended(BtPairingEndReason::Fault);
+    h.pairing_ended(BtPairingEndReason::Fault, 261_000);
     assert!(!h.engine.frame().pairing.session.is_active());
     assert!(!h.engine.frame().pairing.session.is_expired());
     assert!(!h.subsys.is_bt_pairing_active());
@@ -413,9 +425,73 @@ fn walkup4_same_phone_repair_exits_pairing_cancels_bt_flushes_coex_and_arms_hold
         10_200,
         10_200,
     );
-    h.pairing_ended(BtPairingEndReason::Fault);
+    h.pairing_ended(BtPairingEndReason::Fault, 10_200);
     assert!(!h.engine.frame().pairing.session.is_active());
     assert!(!h.subsys.is_bt_pairing_active());
+}
+
+#[test]
+fn rapid_cancel_try_again_preserves_pair_coex_1_and_fault_still_aborts_pre_ack_grace() {
+    let mut h = BtHarness::new();
+
+    // Active discoverable pairing session (`last_discoverable == true`).
+    h.pairing.on_start_pairing(h.t0);
+    h.subsys.on_set_pairing_mode(true);
+    h.bt_event(true, 120, &[], None, 100, 100);
+    assert!(h.subsys.is_bt_pairing_active());
+    assert!(h.engine.frame().pairing.session.is_active());
+
+    // Kodo cancels / locally expires, then driver immediately taps "Try Again" BEFORE `mzdd`
+    // replies to the earlier `CmdBtCancelPairing`.
+    h.pairing
+        .on_cancel_pairing(true, h.t0 + Duration::from_millis(500));
+    h.subsys.on_set_pairing_mode(false);
+    h.pairing
+        .on_start_pairing(h.t0 + Duration::from_millis(550));
+    h.subsys.on_set_pairing_mode(true);
+    h.subsys.outbox_continuity.clear();
+    h.subsys.outbox_hal.clear();
+
+    // Stale `Bluetooth(false)` + `BtPairingEnded(Cancelled)` from the earlier cancel arrive inside
+    // `PAIRING_ACK_GRACE`: must NOT drop `subsys.is_bt_pairing_active()` or Kodo's new session.
+    h.bt_event(false, 0, &[], None, 580, 580);
+    h.pairing_ended(BtPairingEndReason::Cancelled, 580);
+    assert!(h.subsys.is_bt_pairing_active());
+    assert!(h.engine.frame().pairing.session.is_active());
+    assert!(!h.engine.frame().pairing.session.is_expired());
+    assert!(
+        !h.subsys
+            .outbox_continuity
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::SetPairingMode { active: false }))
+    );
+
+    // BlueZ confirms the new session 300 ms later: both `subsys` (`PAIR_COEX_1`) and Kodo agree.
+    h.bt_event(true, 120, &[], None, 850, 850);
+    assert!(h.subsys.is_bt_pairing_active());
+    assert!(h.engine.frame().pairing.session.is_active());
+    h.radio_priority(true, 860);
+    assert!(
+        h.subsys.outbox_hal.is_empty(),
+        "PAIR_COEX_1 must remain active (zero Wi-Fi priority leak during confirmed retry)"
+    );
+
+    // Immediate re-pair right after a bond also ignores stale `BtPairingEnded(Bonded)` during grace.
+    let phone = make_bt_device("11:22:33:44:55:66", "Passenger iPhone", true, false);
+    h.device_bonded(&phone.address, &phone.name, true, 1_000, 1_000);
+    h.pairing
+        .on_start_pairing(h.t0 + Duration::from_millis(1_050));
+    h.subsys.on_set_pairing_mode(true);
+    h.bt_event(false, 0, &[phone], None, 1_080, 1_080);
+    h.pairing_ended(BtPairingEndReason::Bonded, 1_080);
+    assert!(h.subsys.is_bt_pairing_active());
+    assert!(h.engine.frame().pairing.session.is_active());
+
+    // Conversely, `BtPairingEnded(Fault)` during `pre_ack_grace` MUST abort immediately.
+    h.pairing_ended(BtPairingEndReason::Fault, 1_200);
+    assert!(!h.subsys.is_bt_pairing_active());
+    assert!(!h.engine.frame().pairing.session.is_active());
+    assert!(!h.engine.frame().pairing.session.is_expired());
 }
 
 #[test]
