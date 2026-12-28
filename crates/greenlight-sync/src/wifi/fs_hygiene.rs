@@ -1,0 +1,267 @@
+//! Secure POSIX file hygiene helpers for `wpa_supplicant.conf` and scoped daemon pidfiles.
+
+use super::WifiError;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+use std::path::Path;
+use std::time::Duration;
+
+/// Create (if needed) and verify a `0700` non-symlink directory atomically via `O_NOFOLLOW | O_DIRECTORY`.
+pub fn ensure_secure_dir(dir: &Path) -> Result<(), WifiError> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(WifiError::WpaConfigFailed(format!(
+                "{} is not a real directory (symlink or non-dir rejected)",
+                dir.display()
+            )));
+        }
+    } else {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| WifiError::WpaConfigFailed(format!("mkdir {}: {e}", dir.display())))?;
+    }
+
+    let dir_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| {
+            WifiError::WpaConfigFailed(format!("open secure dir {}: {e}", dir.display()))
+        })?;
+    dir_fd
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .map_err(|e| WifiError::WpaConfigFailed(format!("chmod 0700 {}: {e}", dir.display())))?;
+    Ok(())
+}
+
+/// Write `wpa_supplicant.conf` safely:
+/// 1. Ensure parent dir is a `0700` non-symlink directory.
+/// 2. Unlink any stale file or symlink at `path` (never following symlinks).
+/// 3. Create brand-new inode with `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` and mode `0600`.
+/// 4. Enforce `0600` via `fchmod`, write bytes, `flush`, and `sync_all`.
+pub fn write_wpa_config_secure(path: &Path, content: &str) -> Result<(), WifiError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_secure_dir(parent)?;
+    }
+
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(WifiError::WpaConfigFailed(format!(
+                "unlink stale {}: {e}",
+                path.display()
+            )));
+        }
+    }
+
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| WifiError::WpaConfigFailed(format!("create {}: {e}", path.display())))?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| WifiError::WpaConfigFailed(format!("fchmod 0600 {}: {e}", path.display())))?;
+    f.write_all(content.as_bytes())
+        .map_err(|e| WifiError::WpaConfigFailed(format!("write {}: {e}", path.display())))?;
+    f.flush()
+        .map_err(|e| WifiError::WpaConfigFailed(format!("flush {}: {e}", path.display())))?;
+    sync_file_strict(&f)
+        .map_err(|e| WifiError::WpaConfigFailed(format!("fsync {}: {e}", path.display())))?;
+    Ok(())
+}
+
+/// Sync a file cleanly across Linux ext4/tmpfs and macOS APFS without silently ignoring real I/O
+/// errors (falls back from macOS `F_FULLFSYNC` to `libc::fsync` only on `EINVAL`/`ENOTSUP`,
+/// retrying on `EINTR`).
+fn sync_file_strict(file: &File) -> io::Result<()> {
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e) if is_fullfsync_unsupported(&e) => loop {
+            // SAFETY: `file.as_raw_fd()` is a valid open descriptor owned by `file`.
+            let rc = unsafe { libc::fsync(file.as_raw_fd()) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        },
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(unreachable_patterns)]
+fn is_fullfsync_unsupported(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EINVAL) | Some(libc::ENOTSUP) | Some(libc::EOPNOTSUPP)
+    )
+}
+
+/// Overwrite `wpa_supplicant.conf` contents with zeros and `fsync` BEFORE unlinking.
+/// Never follows symlinks (`O_NOFOLLOW`).
+pub fn remove_wpa_config_secure(path: &Path) -> Result<(), WifiError> {
+    let mut teardown_err: Option<WifiError> = None;
+    match OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(mut f) => {
+            if let Ok(meta) = f.metadata()
+                && meta.file_type().is_file()
+            {
+                let mut remaining = meta.len();
+                let zeros = [0u8; 4096];
+                while remaining > 0 {
+                    let chunk = remaining.min(zeros.len() as u64) as usize;
+                    if let Err(e) = f.write_all(&zeros[..chunk]) {
+                        teardown_err = Some(WifiError::TeardownFailed(format!(
+                            "zeroize {}: {e}",
+                            path.display()
+                        )));
+                        break;
+                    }
+                    remaining -= chunk as u64;
+                }
+                if teardown_err.is_none() {
+                    if let Err(e) = f.flush() {
+                        teardown_err = Some(WifiError::TeardownFailed(format!(
+                            "flush zeroized {}: {e}",
+                            path.display()
+                        )));
+                    } else if let Err(e) = sync_file_strict(&f) {
+                        teardown_err = Some(WifiError::TeardownFailed(format!(
+                            "fsync zeroized {}: {e}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+            drop(f);
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            // Symlink at path: do not follow, just unlink below.
+        }
+        Err(e) => {
+            return Err(WifiError::TeardownFailed(format!(
+                "open for zeroize {}: {e}",
+                path.display()
+            )));
+        }
+    }
+
+    // Always attempt unlink even if zeroize/flush/fsync failed so secret credentials are never stranded.
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(WifiError::TeardownFailed(format!(
+                "unlink {}: {e}",
+                path.display()
+            )));
+        }
+    }
+
+    if let Some(err) = teardown_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Stop a single daemon tracked by `pid_path` using `SIGTERM` -> poll -> `SIGKILL` escalation,
+/// then unlink the pidfile. Never kills PID `<= 1` and verifies `/proc/<pid>/comm` on Linux
+/// to guard against PID reuse.
+pub fn stop_pidfile(
+    pid_path: &Path,
+    expected_comm: Option<&str>,
+    grace: Duration,
+) -> Result<(), WifiError> {
+    let f = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(pid_path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            let _ = fs::remove_file(pid_path);
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(WifiError::TeardownFailed(format!(
+                "open pidfile {}: {e}",
+                pid_path.display()
+            )));
+        }
+    };
+
+    let mut buf = Vec::new();
+    let _ = f.take(64).read_to_end(&mut buf);
+    let pid_str = String::from_utf8_lossy(&buf);
+    let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() else {
+        let _ = fs::remove_file(pid_path);
+        return Ok(());
+    };
+    if pid <= 1 {
+        let _ = fs::remove_file(pid_path);
+        return Ok(());
+    }
+
+    // On Linux, verify `/proc/<pid>/comm` matches the expected process name before signaling.
+    #[cfg(target_os = "linux")]
+    if let Some(expected) = expected_comm {
+        let comm_path = format!("/proc/{pid}/comm");
+        if let Ok(comm) = fs::read_to_string(&comm_path)
+            && !comm.trim().starts_with(expected)
+        {
+            let _ = fs::remove_file(pid_path);
+            return Ok(());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = expected_comm;
+
+    // SAFETY: `pid > 1` is validated above; sending SIGTERM to our scoped child PID is safe.
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    if rc == 0 {
+        let deadline = std::time::Instant::now() + grace;
+        let mut exited = false;
+        while std::time::Instant::now() < deadline {
+            // SAFETY: signal 0 checks process existence without delivering a signal.
+            let probe = unsafe { libc::kill(pid, 0) };
+            if probe != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !exited {
+            // SAFETY: escalate to SIGKILL if the scoped daemon ignored SIGTERM past grace window.
+            let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+            let kill_deadline = std::time::Instant::now() + Duration::from_millis(250);
+            while std::time::Instant::now() < kill_deadline {
+                // SAFETY: signal 0 checks process existence without delivering a signal.
+                let probe = unsafe { libc::kill(pid, 0) };
+                if probe != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+
+    let _ = fs::remove_file(pid_path);
+    Ok(())
+}

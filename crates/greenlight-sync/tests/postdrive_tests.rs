@@ -359,8 +359,106 @@ fn wifi_sta_fails_closed_cleans_partial_firewall_restores_ap_and_validates_input
     ));
 }
 
+struct SharedMockWifi {
+    ops: Arc<Mutex<Vec<WifiOp>>>,
+}
+
+impl WifiPlatform for SharedMockWifi {
+    fn stop_ap_services(&mut self, iface: &str) -> Result<(), WifiError> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(WifiOp::StopApServices(iface.into()));
+        Ok(())
+    }
+    fn switch_to_managed_mode(&mut self, iface: &str) -> Result<(), WifiError> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(WifiOp::SwitchToManaged(iface.into()));
+        Ok(())
+    }
+    fn apply_sta_firewall_and_drop_ipv6_ra(&mut self, iface: &str) -> Result<(), WifiError> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(WifiOp::ApplyFirewallAndDropIpv6Ra(iface.into()));
+        Ok(())
+    }
+    fn link_up(&mut self, iface: &str) -> Result<(), WifiError> {
+        self.ops.lock().unwrap().push(WifiOp::LinkUp(iface.into()));
+        Ok(())
+    }
+    fn write_wpa_config(&mut self, path: &Path, content: &str) -> Result<(), WifiError> {
+        self.ops.lock().unwrap().push(WifiOp::WriteWpaConfig {
+            path: path.to_path_buf(),
+            content: content.into(),
+        });
+        Ok(())
+    }
+    fn start_wpa_supplicant(&mut self, iface: &str, conf_path: &Path) -> Result<(), WifiError> {
+        self.ops.lock().unwrap().push(WifiOp::StartWpaSupplicant {
+            iface: iface.into(),
+            conf_path: conf_path.to_path_buf(),
+        });
+        Ok(())
+    }
+    fn wait_sta_associated(&mut self, iface: &str, _: Duration) -> Result<(), WifiError> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(WifiOp::WaitAssociated(iface.into()));
+        Ok(())
+    }
+    fn acquire_dhcp_v4(&mut self, iface: &str, _: Duration) -> Result<StaLease, WifiError> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(WifiOp::AcquireDhcpV4(iface.into()));
+        Ok(StaLease {
+            iface: iface.into(),
+            ipv4_addr: "192.168.1.99".into(),
+            gateway: None,
+        })
+    }
+    fn stop_sta_services(&mut self, iface: &str) -> Result<(), WifiError> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(WifiOp::StopStaServices(iface.into()));
+        Ok(())
+    }
+    fn remove_wpa_config(&mut self, path: &Path) -> Result<(), WifiError> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(WifiOp::RemoveWpaConfig(path.to_path_buf()));
+        Ok(())
+    }
+    fn clear_sta_firewall(&mut self, iface: &str) -> Result<(), WifiError> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(WifiOp::ClearFirewall(iface.into()));
+        Ok(())
+    }
+    fn link_down(&mut self, iface: &str) -> Result<(), WifiError> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(WifiOp::LinkDown(iface.into()));
+        Ok(())
+    }
+    fn restore_ap_mode(&mut self, iface: &str) -> Result<(), WifiError> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(WifiOp::RestoreApMode(iface.into()));
+        Ok(())
+    }
+}
+
 #[test]
-#[allow(clippy::too_many_lines)]
 fn wifi_p0_2_secure_wpa_file_zeroize_symlink_defense_and_controller_drop() {
     let tmp = TempDir::new("wpa-sec");
     let run_dir = tmp.path().join("greenlight-run");
@@ -413,107 +511,9 @@ fn wifi_p0_2_secure_wpa_file_zeroize_symlink_defense_and_controller_drop() {
     assert!(ensure_secure_dir(&sym_dir).is_err());
 
     // 5. WifiStaController::drop MUST automatically clean up on early drop without teardown!
-    struct SharedMock {
-        ops: Arc<Mutex<Vec<WifiOp>>>,
-    }
-    impl WifiPlatform for SharedMock {
-        fn stop_ap_services(&mut self, iface: &str) -> Result<(), WifiError> {
-            self.ops
-                .lock()
-                .unwrap()
-                .push(WifiOp::StopApServices(iface.into()));
-            Ok(())
-        }
-        fn switch_to_managed_mode(&mut self, iface: &str) -> Result<(), WifiError> {
-            self.ops
-                .lock()
-                .unwrap()
-                .push(WifiOp::SwitchToManaged(iface.into()));
-            Ok(())
-        }
-        fn apply_sta_firewall_and_drop_ipv6_ra(&mut self, iface: &str) -> Result<(), WifiError> {
-            self.ops
-                .lock()
-                .unwrap()
-                .push(WifiOp::ApplyFirewallAndDropIpv6Ra(iface.into()));
-            Ok(())
-        }
-        fn link_up(&mut self, iface: &str) -> Result<(), WifiError> {
-            self.ops.lock().unwrap().push(WifiOp::LinkUp(iface.into()));
-            Ok(())
-        }
-        fn write_wpa_config(&mut self, path: &Path, content: &str) -> Result<(), WifiError> {
-            self.ops.lock().unwrap().push(WifiOp::WriteWpaConfig {
-                path: path.to_path_buf(),
-                content: content.into(),
-            });
-            Ok(())
-        }
-        fn start_wpa_supplicant(&mut self, iface: &str, conf_path: &Path) -> Result<(), WifiError> {
-            self.ops.lock().unwrap().push(WifiOp::StartWpaSupplicant {
-                iface: iface.into(),
-                conf_path: conf_path.to_path_buf(),
-            });
-            Ok(())
-        }
-        fn wait_sta_associated(&mut self, iface: &str, _: Duration) -> Result<(), WifiError> {
-            self.ops
-                .lock()
-                .unwrap()
-                .push(WifiOp::WaitAssociated(iface.into()));
-            Ok(())
-        }
-        fn acquire_dhcp_v4(&mut self, iface: &str, _: Duration) -> Result<StaLease, WifiError> {
-            self.ops
-                .lock()
-                .unwrap()
-                .push(WifiOp::AcquireDhcpV4(iface.into()));
-            Ok(StaLease {
-                iface: iface.into(),
-                ipv4_addr: "192.168.1.99".into(),
-                gateway: None,
-            })
-        }
-        fn stop_sta_services(&mut self, iface: &str) -> Result<(), WifiError> {
-            self.ops
-                .lock()
-                .unwrap()
-                .push(WifiOp::StopStaServices(iface.into()));
-            Ok(())
-        }
-        fn remove_wpa_config(&mut self, path: &Path) -> Result<(), WifiError> {
-            self.ops
-                .lock()
-                .unwrap()
-                .push(WifiOp::RemoveWpaConfig(path.to_path_buf()));
-            Ok(())
-        }
-        fn clear_sta_firewall(&mut self, iface: &str) -> Result<(), WifiError> {
-            self.ops
-                .lock()
-                .unwrap()
-                .push(WifiOp::ClearFirewall(iface.into()));
-            Ok(())
-        }
-        fn link_down(&mut self, iface: &str) -> Result<(), WifiError> {
-            self.ops
-                .lock()
-                .unwrap()
-                .push(WifiOp::LinkDown(iface.into()));
-            Ok(())
-        }
-        fn restore_ap_mode(&mut self, iface: &str) -> Result<(), WifiError> {
-            self.ops
-                .lock()
-                .unwrap()
-                .push(WifiOp::RestoreApMode(iface.into()));
-            Ok(())
-        }
-    }
-
     let ops_log = Arc::new(Mutex::new(Vec::new()));
     {
-        let mut ctrl = WifiStaController::new(SharedMock {
+        let mut ctrl = WifiStaController::new(SharedMockWifi {
             ops: Arc::clone(&ops_log),
         });
         ctrl.connect_sta(&sample_wifi_profile()).unwrap();
@@ -531,9 +531,7 @@ fn wifi_p0_2_secure_wpa_file_zeroize_symlink_defense_and_controller_drop() {
 
 // ── 5. Ed25519-Signed OTA Manifest, Streaming RAM Staging & A/B Commit (P0-4/P1-3/P1-4) ──
 
-#[test]
-#[allow(clippy::too_many_lines)]
-fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
+fn build_signed_v2_release_transport() -> (TrustedKeyring, MockOtaTransport, Vec<u8>) {
     let sk = Ed25519SigningKey::from_seed([0x42u8; 32]);
     let mut keyring = TrustedKeyring::new();
     keyring.add_key("release-2026", sk.public_key());
@@ -600,10 +598,9 @@ fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
     transport
         .responses
         .insert("https://ota.example.com/v2/manifest.json".into(), env_json);
-    transport.responses.insert(
-        "https://ota.example.com/v2/oc_kexec.ko".into(),
-        kexec_bytes.clone(),
-    );
+    transport
+        .responses
+        .insert("https://ota.example.com/v2/oc_kexec.ko".into(), kexec_bytes);
     transport.responses.insert(
         "https://ota.example.com/v2/zImage".into(),
         kernel_bytes.clone(),
@@ -619,6 +616,12 @@ fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
         "https://ota.example.com/v2/fm-stations.json".into(),
         fm_db_bytes,
     );
+    (keyring, transport, kernel_bytes)
+}
+
+#[test]
+fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
+    let (keyring, mut transport, kernel_bytes) = build_signed_v2_release_transport();
 
     let ram_stage = TempDir::new("ram-stage");
     let cmuboot = TempDir::new("cmuboot-sd");
@@ -722,8 +725,118 @@ fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
     );
 }
 
+fn assert_ota_injection_clock_and_duplicate_guards(
+    sk: &Ed25519SigningKey,
+    keyring: &TrustedKeyring,
+    base: &OtaManifest,
+    valid_asset: &OtaAsset,
+    policy: &OtaVerifyPolicy,
+    env_ok: &SignedOtaEnvelope,
+) {
+    // P0-4: Reject newline / CR / NUL control chars in release_id, board, and cmdline!
+    for bad_rel in [
+        "rel-1\ndefer_on_reverse = false",
+        "rel\r1",
+        "rel\0null",
+        "   ",
+    ] {
+        let mut m = base.clone();
+        m.release_id = bad_rel.into();
+        let env = SignedOtaEnvelope::sign("rel", sk, &m).unwrap();
+        assert!(matches!(
+            verify_signed_envelope(&env, keyring, policy),
+            Err(OtaError::InvalidManifestField { ref field, .. }) if field == "release_id"
+        ));
+    }
+    let mut bad_cmd = base.clone();
+    bad_cmd.cmdline = Some("root=/dev/sda3\n[safety]\ndefer_on_reverse = false".into());
+    let env_cmd = SignedOtaEnvelope::sign("rel", sk, &bad_cmd).unwrap();
+    assert!(matches!(
+        verify_signed_envelope(&env_cmd, keyring, policy),
+        Err(OtaError::InvalidManifestField { ref field, .. }) if field == "cmdline"
+    ));
+
+    // P1-3: Oversized manifest_json rejected inside verify_signed_envelope
+    let oversized_env = SignedOtaEnvelope {
+        key_id: "rel".into(),
+        signature_hex: env_ok.signature_hex.clone(),
+        manifest_json: "x".repeat((MAX_MANIFEST_ENVELOPE_BYTES + 1) as usize),
+    };
+    assert!(matches!(
+        verify_signed_envelope(&oversized_env, keyring, policy),
+        Err(OtaError::BudgetExceeded { .. })
+    ));
+
+    // P1-4: Default now_epoch_s=0 MUST fail closed with UnverifiedClock unless explicitly allowed!
+    let mut p_zero = policy.clone();
+    p_zero.now_epoch_s = 0;
+    p_zero.allow_unverified_clock = false;
+    assert_eq!(
+        verify_signed_envelope(env_ok, keyring, &p_zero),
+        Err(OtaError::UnverifiedClock)
+    );
+    p_zero.allow_unverified_clock = true;
+    assert!(verify_signed_envelope(env_ok, keyring, &p_zero).is_ok());
+
+    // P1-4: Invalid validity window (expires < issued or issued == 0) rejected even with allow_unverified_clock
+    let mut bad_window = base.clone();
+    bad_window.issued_epoch_s = 600;
+    bad_window.expires_epoch_s = 500;
+    let env_win = SignedOtaEnvelope::sign("rel", sk, &bad_window).unwrap();
+    assert!(matches!(
+        verify_signed_envelope(&env_win, keyring, &p_zero),
+        Err(OtaError::InvalidManifestField { .. })
+    ));
+
+    // P1-4: Reject duplicate rel_path, duplicate boot AssetKind, and colliding boot basenames!
+    let mut dup_rel = base.clone();
+    dup_rel.assets.push(valid_asset.clone());
+    let env_dup_rel = SignedOtaEnvelope::sign("rel", sk, &dup_rel).unwrap();
+    assert!(matches!(
+        verify_signed_envelope(&env_dup_rel, keyring, policy),
+        Err(OtaError::DuplicateAsset(_))
+    ));
+
+    let mut dup_kind = base.clone();
+    dup_kind.assets = vec![
+        OtaAsset {
+            kind: OtaAssetKind::Kernel,
+            rel_path: "k1.bin".into(),
+            ..valid_asset.clone()
+        },
+        OtaAsset {
+            kind: OtaAssetKind::Kernel,
+            rel_path: "k2.bin".into(),
+            ..valid_asset.clone()
+        },
+    ];
+    let env_dup_kind = SignedOtaEnvelope::sign("rel", sk, &dup_kind).unwrap();
+    assert!(matches!(
+        verify_signed_envelope(&env_dup_kind, keyring, policy),
+        Err(OtaError::DuplicateAsset(_))
+    ));
+
+    let mut collide_base = base.clone();
+    collide_base.assets = vec![
+        OtaAsset {
+            kind: OtaAssetKind::Kernel,
+            rel_path: "a/payload.bin".into(),
+            ..valid_asset.clone()
+        },
+        OtaAsset {
+            kind: OtaAssetKind::Dtb,
+            rel_path: "b/payload.bin".into(),
+            ..valid_asset.clone()
+        },
+    ];
+    let env_collide = SignedOtaEnvelope::sign("rel", sk, &collide_base).unwrap();
+    assert!(matches!(
+        verify_signed_envelope(&env_collide, keyring, policy),
+        Err(OtaError::DuplicateAsset(_))
+    ));
+}
+
 #[test]
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn signed_ota_p0_4_p1_3_p1_4_rejects_toml_injection_unverified_clock_duplicates_and_bad_urls() {
     let sk = Ed25519SigningKey::from_seed([0x77u8; 32]);
     let mut keyring = TrustedKeyring::new();
@@ -756,107 +869,14 @@ fn signed_ota_p0_4_p1_3_p1_4_rejects_toml_injection_unverified_clock_duplicates_
     let env_ok = SignedOtaEnvelope::sign("rel", &sk, &base).unwrap();
     assert!(verify_signed_envelope(&env_ok, &keyring, &policy).is_ok());
 
-    // P0-4: Reject newline / CR / NUL control chars in release_id, board, and cmdline!
-    for bad_rel in [
-        "rel-1\ndefer_on_reverse = false",
-        "rel\r1",
-        "rel\0null",
-        "   ",
-    ] {
-        let mut m = base.clone();
-        m.release_id = bad_rel.into();
-        let env = SignedOtaEnvelope::sign("rel", &sk, &m).unwrap();
-        assert!(matches!(
-            verify_signed_envelope(&env, &keyring, &policy),
-            Err(OtaError::InvalidManifestField { ref field, .. }) if field == "release_id"
-        ));
-    }
-    let mut bad_cmd = base.clone();
-    bad_cmd.cmdline = Some("root=/dev/sda3\n[safety]\ndefer_on_reverse = false".into());
-    let env_cmd = SignedOtaEnvelope::sign("rel", &sk, &bad_cmd).unwrap();
-    assert!(matches!(
-        verify_signed_envelope(&env_cmd, &keyring, &policy),
-        Err(OtaError::InvalidManifestField { ref field, .. }) if field == "cmdline"
-    ));
-
-    // P1-3: Oversized manifest_json rejected inside verify_signed_envelope
-    let oversized_env = SignedOtaEnvelope {
-        key_id: "rel".into(),
-        signature_hex: env_ok.signature_hex.clone(),
-        manifest_json: "x".repeat((MAX_MANIFEST_ENVELOPE_BYTES + 1) as usize),
-    };
-    assert!(matches!(
-        verify_signed_envelope(&oversized_env, &keyring, &policy),
-        Err(OtaError::BudgetExceeded { .. })
-    ));
-
-    // P1-4: Default now_epoch_s=0 MUST fail closed with UnverifiedClock unless explicitly allowed!
-    let mut p_zero = policy.clone();
-    p_zero.now_epoch_s = 0;
-    p_zero.allow_unverified_clock = false;
-    assert_eq!(
-        verify_signed_envelope(&env_ok, &keyring, &p_zero),
-        Err(OtaError::UnverifiedClock)
+    assert_ota_injection_clock_and_duplicate_guards(
+        &sk,
+        &keyring,
+        &base,
+        &valid_asset,
+        &policy,
+        &env_ok,
     );
-    p_zero.allow_unverified_clock = true;
-    assert!(verify_signed_envelope(&env_ok, &keyring, &p_zero).is_ok());
-
-    // P1-4: Invalid validity window (expires < issued or issued == 0) rejected even with allow_unverified_clock
-    let mut bad_window = base.clone();
-    bad_window.issued_epoch_s = 600;
-    bad_window.expires_epoch_s = 500;
-    let env_win = SignedOtaEnvelope::sign("rel", &sk, &bad_window).unwrap();
-    assert!(matches!(
-        verify_signed_envelope(&env_win, &keyring, &p_zero),
-        Err(OtaError::InvalidManifestField { .. })
-    ));
-
-    // P1-4: Reject duplicate rel_path, duplicate boot AssetKind, and colliding boot basenames!
-    let mut dup_rel = base.clone();
-    dup_rel.assets.push(valid_asset.clone());
-    let env_dup_rel = SignedOtaEnvelope::sign("rel", &sk, &dup_rel).unwrap();
-    assert!(matches!(
-        verify_signed_envelope(&env_dup_rel, &keyring, &policy),
-        Err(OtaError::DuplicateAsset(_))
-    ));
-
-    let mut dup_kind = base.clone();
-    dup_kind.assets = vec![
-        OtaAsset {
-            kind: OtaAssetKind::Kernel,
-            rel_path: "k1.bin".into(),
-            ..valid_asset.clone()
-        },
-        OtaAsset {
-            kind: OtaAssetKind::Kernel,
-            rel_path: "k2.bin".into(),
-            ..valid_asset.clone()
-        },
-    ];
-    let env_dup_kind = SignedOtaEnvelope::sign("rel", &sk, &dup_kind).unwrap();
-    assert!(matches!(
-        verify_signed_envelope(&env_dup_kind, &keyring, &policy),
-        Err(OtaError::DuplicateAsset(_))
-    ));
-
-    let mut collide_base = base.clone();
-    collide_base.assets = vec![
-        OtaAsset {
-            kind: OtaAssetKind::Kernel,
-            rel_path: "a/payload.bin".into(),
-            ..valid_asset.clone()
-        },
-        OtaAsset {
-            kind: OtaAssetKind::Dtb,
-            rel_path: "b/payload.bin".into(),
-            ..valid_asset
-        },
-    ];
-    let env_collide = SignedOtaEnvelope::sign("rel", &sk, &collide_base).unwrap();
-    assert!(matches!(
-        verify_signed_envelope(&env_collide, &keyring, &policy),
-        Err(OtaError::DuplicateAsset(_))
-    ));
 
     // P1-4: URL validation rejects malformed hosts, userinfo, whitespace, control chars, http://
     for bad_url in [
@@ -1088,19 +1108,9 @@ fn write_exec_script(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-#[test]
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
-fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_validation() {
-    let dir = TempDir::new("curl-ota");
-    let ca_bundle = dir.path().join("ca-certificates.crt");
-    fs::write(
-        &ca_bundle,
-        "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
-    )
-    .unwrap();
-
+fn assert_curl_hardened_argv_and_prespawn_rejections(dir: &Path, ca_bundle: &Path) {
     // 1. Verify exact hardened argv vector + timeout/redir clamping + `--` before URL
-    let cfg = CurlOtaConfig::new(&ca_bundle)
+    let cfg = CurlOtaConfig::new(ca_bundle)
         .with_interface("wlan0")
         .with_timeouts(999, 999)
         .with_max_redirs(99);
@@ -1138,7 +1148,7 @@ fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_vali
     assert_eq!(args[args.len() - 1], url);
 
     // max_redirs = 0 omits --location while preserving --proto-redir =https
-    let no_redir_tr = CurlOtaTransport::new(CurlOtaConfig::new(&ca_bundle).with_max_redirs(0));
+    let no_redir_tr = CurlOtaTransport::new(CurlOtaConfig::new(ca_bundle).with_max_redirs(0));
     let no_redir_args = no_redir_tr.build_curl_args(url, 0).unwrap();
     assert!(!no_redir_args.contains(&"--location".to_string()));
     assert!(no_redir_args.contains(&"--proto-redir".to_string()));
@@ -1159,21 +1169,21 @@ fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_vali
         Err(OtaError::InsecureUrl(_))
     ));
 
-    let missing_ca = dir.path().join("nope.crt");
+    let missing_ca = dir.join("nope.crt");
     assert!(matches!(
         CurlOtaTransport::new(CurlOtaConfig::new(&missing_ca)).build_curl_args(url, 1024),
         Err(OtaError::Transport(_))
     ));
 
-    let empty_ca = dir.path().join("empty.crt");
+    let empty_ca = dir.join("empty.crt");
     fs::write(&empty_ca, b"").unwrap();
     assert!(matches!(
         CurlOtaTransport::new(CurlOtaConfig::new(&empty_ca)).build_curl_args(url, 1024),
         Err(OtaError::Transport(_))
     ));
 
-    let sym_ca = dir.path().join("ca-symlink.crt");
-    symlink(&ca_bundle, &sym_ca).unwrap();
+    let sym_ca = dir.join("ca-symlink.crt");
+    symlink(ca_bundle, &sym_ca).unwrap();
     assert!(matches!(
         CurlOtaTransport::new(CurlOtaConfig::new(&sym_ca)).build_curl_args(url, 1024),
         Err(OtaError::Transport(_))
@@ -1186,12 +1196,107 @@ fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_vali
 
     for bad_iface in ["", "-k", "wlan0\n", "123eth", "interface_name_way_too_long"] {
         assert!(
-            CurlOtaTransport::new(CurlOtaConfig::new(&ca_bundle).with_interface(bad_iface))
+            CurlOtaTransport::new(CurlOtaConfig::new(ca_bundle).with_interface(bad_iface))
                 .build_curl_args(url, 1024)
                 .is_err(),
             "expected bad iface {bad_iface:?} to be rejected"
         );
     }
+}
+
+fn assert_curl_streaming_errors_and_cancel(
+    transport: &mut CurlOtaTransport,
+    ca_bundle: &Path,
+    mock_curl: &Path,
+) {
+    // 4. Mid-stream chunked oversize abort: 256 KiB stream against 32 KiB limit -> BudgetExceeded!
+    let mut sink = Vec::new();
+    let over_err = transport
+        .fetch_to_writer("https://ota.example.com/v3/oversize.bin", 32_768, &mut sink)
+        .unwrap_err();
+    assert!(
+        matches!(over_err, OtaError::BudgetExceeded { limit: 32_768, .. }),
+        "expected BudgetExceeded, got {over_err:?}"
+    );
+    assert!(sink.len() <= 32_768);
+
+    // 5. curl exit code 63 (CURLE_FILESIZE_EXCEEDED) -> BudgetExceeded!
+    let err63 = transport
+        .fetch_bytes("https://ota.example.com/v3/filesize63.bin", 4_096)
+        .unwrap_err();
+    assert!(matches!(
+        err63,
+        OtaError::BudgetExceeded { limit: 4_096, .. }
+    ));
+
+    // 6. TLS verification failure (exit 60) -> Transport with stderr detail
+    let err60 = transport
+        .fetch_bytes("https://ota.example.com/v3/tls-fail.bin", 4_096)
+        .unwrap_err();
+    match err60 {
+        OtaError::Transport(msg) => {
+            assert!(msg.contains("60"));
+            assert!(msg.contains("SSL certificate problem"));
+        }
+        other => panic!("expected Transport error, got {other:?}"),
+    }
+
+    // 7. Loud > 16 KiB stderr never deadlocks and error diagnostic stays bounded!
+    let loud_err = transport
+        .fetch_bytes("https://ota.example.com/v3/loud-err.bin", 4_096)
+        .unwrap_err();
+    match loud_err {
+        OtaError::Transport(msg) => {
+            assert!(msg.contains("22"));
+            assert!(
+                msg.len() <= 4_200,
+                "stderr capture must be bounded, got {} bytes",
+                msg.len()
+            );
+        }
+        other => panic!("expected Transport error, got {other:?}"),
+    }
+
+    // 8. Cooperative cancel_flag aborts a stalled download within < 1.5 s (vs 10 s sleep)!
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut cancel_tr = CurlOtaTransport::new(
+        CurlOtaConfig::new(ca_bundle)
+            .with_curl_bin(mock_curl)
+            .with_interface("wlan0"),
+    )
+    .with_cancel_flag(Arc::clone(&cancel_flag));
+    let bg_cancel = Arc::clone(&cancel_flag);
+    let flipper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        bg_cancel.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let t0 = std::time::Instant::now();
+    let cancel_err = cancel_tr
+        .fetch_bytes("https://ota.example.com/v3/stall.bin", 4_096)
+        .unwrap_err();
+    let elapsed = t0.elapsed();
+    flipper.join().unwrap();
+    assert!(
+        matches!(cancel_err, OtaError::Transport(ref m) if m.contains("cancelled")),
+        "expected cancelled Transport error, got {cancel_err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cancel_flag must abort stalled curl promptly, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_validation() {
+    let dir = TempDir::new("curl-ota");
+    let ca_bundle = dir.path().join("ca-certificates.crt");
+    fs::write(
+        &ca_bundle,
+        "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+
+    assert_curl_hardened_argv_and_prespawn_rejections(dir.path(), &ca_bundle);
 
     // 3. End-to-end streaming multi-chunk (> 64 KiB) download + Ed25519 manifest staging via mock curl!
     let sk = Ed25519SigningKey::from_seed([0x42u8; 32]);
@@ -1275,81 +1380,7 @@ fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_vali
         "https://ota.example.com/v3/test-region.mvt"
     );
 
-    // 4. Mid-stream chunked oversize abort: 256 KiB stream against 32 KiB limit -> BudgetExceeded!
-    let mut sink = Vec::new();
-    let over_err = transport
-        .fetch_to_writer("https://ota.example.com/v3/oversize.bin", 32_768, &mut sink)
-        .unwrap_err();
-    assert!(
-        matches!(over_err, OtaError::BudgetExceeded { limit: 32_768, .. }),
-        "expected BudgetExceeded, got {over_err:?}"
-    );
-    assert!(sink.len() <= 32_768);
-
-    // 5. curl exit code 63 (CURLE_FILESIZE_EXCEEDED) -> BudgetExceeded!
-    let err63 = transport
-        .fetch_bytes("https://ota.example.com/v3/filesize63.bin", 4_096)
-        .unwrap_err();
-    assert!(matches!(
-        err63,
-        OtaError::BudgetExceeded { limit: 4_096, .. }
-    ));
-
-    // 6. TLS verification failure (exit 60) -> Transport with stderr detail
-    let err60 = transport
-        .fetch_bytes("https://ota.example.com/v3/tls-fail.bin", 4_096)
-        .unwrap_err();
-    match err60 {
-        OtaError::Transport(msg) => {
-            assert!(msg.contains("60"));
-            assert!(msg.contains("SSL certificate problem"));
-        }
-        other => panic!("expected Transport error, got {other:?}"),
-    }
-
-    // 7. Loud > 16 KiB stderr never deadlocks and error diagnostic stays bounded!
-    let loud_err = transport
-        .fetch_bytes("https://ota.example.com/v3/loud-err.bin", 4_096)
-        .unwrap_err();
-    match loud_err {
-        OtaError::Transport(msg) => {
-            assert!(msg.contains("22"));
-            assert!(
-                msg.len() <= 4_200,
-                "stderr capture must be bounded, got {} bytes",
-                msg.len()
-            );
-        }
-        other => panic!("expected Transport error, got {other:?}"),
-    }
-
-    // 8. Cooperative cancel_flag aborts a stalled download within < 1.5 s (vs 10 s sleep)!
-    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut cancel_tr = CurlOtaTransport::new(
-        CurlOtaConfig::new(&ca_bundle)
-            .with_curl_bin(&mock_curl)
-            .with_interface("wlan0"),
-    )
-    .with_cancel_flag(Arc::clone(&cancel_flag));
-    let bg_cancel = Arc::clone(&cancel_flag);
-    let flipper = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(120));
-        bg_cancel.store(true, std::sync::atomic::Ordering::Release);
-    });
-    let t0 = std::time::Instant::now();
-    let cancel_err = cancel_tr
-        .fetch_bytes("https://ota.example.com/v3/stall.bin", 4_096)
-        .unwrap_err();
-    let elapsed = t0.elapsed();
-    flipper.join().unwrap();
-    assert!(
-        matches!(cancel_err, OtaError::Transport(ref m) if m.contains("cancelled")),
-        "expected cancelled Transport error, got {cancel_err:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "cancel_flag must abort stalled curl promptly, took {elapsed:?}"
-    );
+    assert_curl_streaming_errors_and_cancel(&mut transport, &ca_bundle, &mock_curl);
 }
 
 #[test]

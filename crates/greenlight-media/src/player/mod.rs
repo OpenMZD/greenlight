@@ -12,6 +12,14 @@
 //!   ONLY for `AudioStream::Media` that USB actually owns — never killing CarPlay/Android Auto's
 //!   focus after `yield_to_projection()`, and never leaking focus on sink error or hot-unmount.
 
+mod focus;
+mod types;
+
+pub use types::{
+    MAX_HAL_COMMAND_QUEUE, MAX_POLITE_DUCK_DB, MediaError, MediaFocusState, MediaLibrary,
+    PlaybackSnapshot, PlaybackState, PumpOutcome, RepeatMode, SMART_PREV_RESTART_MS,
+};
+
 use crate::metadata::TrackMetadata;
 use crate::pcm::{
     BuiltinWavDecoder, DEFAULT_CHUNK_FRAMES, PcmSourceFactory, ResamplingPcmStage, TARGET_CHANNELS,
@@ -20,212 +28,10 @@ use crate::pcm::{
 use crate::rms::{RmsConfig, SilkRmsAnalyzer};
 use crate::scanner::ScannerConfig;
 use crate::sink::AudioOutSink;
-use mzd_protocol::{AudioStream, HalCommand};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
-use std::fmt;
-use std::io;
+use mzd_protocol::HalCommand;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-
-/// Pressing Previous when elapsed position exceeds 3 seconds restarts the active track.
-pub const SMART_PREV_RESTART_MS: u64 = 3_000;
-/// Bounded queue depth for emitted HAL audio focus commands.
-pub const MAX_HAL_COMMAND_QUEUE: usize = 64;
-/// Maximum software polite-ducking attenuation (60 dB = silence).
-pub const MAX_POLITE_DUCK_DB: u8 = 60;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PlaybackState {
-    Stopped,
-    Playing,
-    Paused,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RepeatMode {
-    Off,
-    All,
-    One,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MediaFocusState {
-    /// USB media does not hold `AudioStream::Media` focus.
-    Idle,
-    /// USB media actively owns `AudioStream::Media` at full level.
-    Owned,
-    /// USB media owns `AudioStream::Media` while politely ducked in software (Nav/Alerts active).
-    Ducked { duck_db: u8 },
-    /// USB media paused temporarily for a transient stream (e.g. HFP phone call) and may resume.
-    YieldedTransient,
-    /// USB media yielded `AudioStream::Media` to a projection provider (CarPlay / Android Auto).
-    YieldedToProjection,
-}
-
-/// Result of pumping one 20 ms audio chunk through the pipeline.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum PumpOutcome {
-    /// Controller is stopped, paused, or yielded; no PCM written to hardware sink.
-    Silent { rms_level: Option<f32> },
-    /// One 48 kHz stereo PCM chunk was decoded, optionally ducked, analyzed, and written to sink.
-    Rendered {
-        frames_written: usize,
-        rms_level: f32,
-        position_ms: u64,
-    },
-    /// Current track reached EOF; reports the newly active track index if auto-advanced.
-    TrackEnded { advanced_to: Option<usize> },
-}
-
-#[derive(Debug)]
-pub enum MediaError {
-    EmptyLibrary,
-    InvalidTrackIndex(usize),
-    Decoder(io::Error),
-    Sink(io::Error),
-}
-
-impl fmt::Display for MediaError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyLibrary => write!(f, "USB media library is empty"),
-            Self::InvalidTrackIndex(i) => write!(f, "track index {i} out of bounds"),
-            Self::Decoder(e) => write!(f, "audio decoder error: {e}"),
-            Self::Sink(e) => write!(f, "ALSA audio sink error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for MediaError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Decoder(e) | Self::Sink(e) => Some(e),
-            Self::EmptyLibrary | Self::InvalidTrackIndex(_) => None,
-        }
-    }
-}
-
-/// UI-ready immutable snapshot of playback state & smoothed silk-wave RMS level.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PlaybackSnapshot {
-    pub state: PlaybackState,
-    pub focus_state: MediaFocusState,
-    pub track_index: Option<usize>,
-    pub track: Option<TrackMetadata>,
-    pub position_ms: u64,
-    pub duration_ms: u64,
-    pub progress: f32,
-    /// Finite `0.0..=1.0` envelope for `KodoInput::ExternalAudioRms`, or `None` when inactive.
-    pub rms_level: Option<f32>,
-    pub repeat: RepeatMode,
-    pub shuffle: bool,
-    pub duck_db: u8,
-    pub library_len: usize,
-}
-
-/// Multi-mount USB audio track library with deterministic ordering.
-#[derive(Debug, Clone, Default)]
-pub struct MediaLibrary {
-    mounts: BTreeMap<PathBuf, Vec<TrackMetadata>>,
-    flat: Vec<TrackMetadata>,
-}
-
-impl MediaLibrary {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Replace all tracks indexed for a specific removable USB mount root.
-    pub fn upsert_mount(&mut self, mount_root: PathBuf, tracks: Vec<TrackMetadata>) {
-        self.mounts.insert(mount_root, tracks);
-        self.rebuild_flat();
-    }
-
-    /// Remove all tracks belonging to an unmounted USB root. Returns `true` if any existed.
-    pub fn remove_mount(&mut self, mount_root: &Path) -> bool {
-        let removed = self.mounts.remove(mount_root).is_some();
-        if removed {
-            self.rebuild_flat();
-        }
-        removed
-    }
-
-    /// Replace the entire library with a flat track list (convenience for single-USB / tests).
-    pub fn set_tracks(&mut self, tracks: Vec<TrackMetadata>) {
-        self.mounts.clear();
-        if !tracks.is_empty() {
-            self.mounts.insert(PathBuf::from("/mnt/usb"), tracks);
-        }
-        self.rebuild_flat();
-    }
-
-    pub fn clear(&mut self) {
-        self.mounts.clear();
-        self.flat.clear();
-    }
-
-    pub fn tracks(&self) -> &[TrackMetadata] {
-        &self.flat
-    }
-
-    pub fn len(&self) -> usize {
-        self.flat.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.flat.is_empty()
-    }
-
-    pub fn get(&self, index: usize) -> Option<&TrackMetadata> {
-        self.flat.get(index)
-    }
-
-    pub fn find_by_path(&self, path: &Path) -> Option<usize> {
-        self.flat.iter().position(|t| t.path == path)
-    }
-
-    fn rebuild_flat(&mut self) {
-        self.flat.clear();
-        for tracks in self.mounts.values() {
-            self.flat.extend(tracks.iter().cloned());
-        }
-        self.flat.sort_by(|a, b| {
-            a.album
-                .to_ascii_lowercase()
-                .cmp(&b.album.to_ascii_lowercase())
-                .then_with(|| {
-                    a.track_number
-                        .unwrap_or(u16::MAX)
-                        .cmp(&b.track_number.unwrap_or(u16::MAX))
-                })
-                .then_with(|| {
-                    a.title
-                        .to_ascii_lowercase()
-                        .cmp(&b.title.to_ascii_lowercase())
-                })
-                .then_with(|| {
-                    a.file_name
-                        .to_ascii_lowercase()
-                        .cmp(&b.file_name.to_ascii_lowercase())
-                })
-                .then_with(|| a.path.cmp(&b.path))
-        });
-    }
-}
-
-/// Deterministic xorshift64 PRNG for zero-dependency repeatable Fisher-Yates shuffle.
-fn xorshift64(state: &mut u64) -> u64 {
-    let mut x = if *state == 0 {
-        0x9E37_79B9_7F4A_7C15
-    } else {
-        *state
-    };
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    *state = x;
-    x
-}
+use types::xorshift64;
 
 /// Full native USB audio playback controller behind pluggable [`AudioOutSink`] and
 /// [`PcmSourceFactory`] seams.
@@ -503,7 +309,6 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
 
     /// Smart Previous: if elapsed position exceeds [`SMART_PREV_RESTART_MS`] (3 s), restart
     /// the current track at 0 ms; otherwise jump to the previous track in the play order.
-    #[allow(clippy::match_same_arms)]
     pub fn prev_track(&mut self) -> Result<Option<usize>, MediaError> {
         if self.library.is_empty() {
             return Err(MediaError::EmptyLibrary);
@@ -527,8 +332,7 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
         let prev_pos = match self.order_pos {
             Some(pos) if pos > 0 => pos - 1,
             Some(_) if self.repeat == RepeatMode::All => len - 1,
-            Some(_) => 0,
-            None => 0,
+            Some(_) | None => 0,
         };
 
         self.order_pos = Some(prev_pos);
@@ -597,63 +401,6 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
         self.shuffle = enabled;
         self.shuffle_seed = seed;
         self.rebuild_play_order(current);
-    }
-
-    /// Configure software polite-ducking attenuation (`0..=60` dB) applied strictly to the USB
-    /// media PCM buffer (e.g. `-14` dB during turn-by-turn Nav prompts). Never alters hardware DAC.
-    pub fn set_polite_duck_db(&mut self, duck_db: u8) {
-        let clamped = duck_db.min(MAX_POLITE_DUCK_DB);
-        self.duck_db = clamped;
-        if self.owns_media_focus() {
-            self.focus_state = if clamped > 0 {
-                MediaFocusState::Ducked { duck_db: clamped }
-            } else {
-                MediaFocusState::Owned
-            };
-        }
-    }
-
-    /// Pause USB media cleanly when a transient audio stream (Bluetooth HFP call / voice) preempts.
-    pub fn on_transient_focus_lost(&mut self) {
-        if self.state == PlaybackState::Playing {
-            self.pause_sink_logged("on_transient_focus_lost");
-            self.state = PlaybackState::Paused;
-            self.resume_after_transient = true;
-            self.release_media_focus_if_owned();
-            self.focus_state = MediaFocusState::YieldedTransient;
-            self.rms.reset();
-        } else if self.owns_media_focus() {
-            self.release_media_focus_if_owned();
-            self.focus_state = MediaFocusState::YieldedTransient;
-        }
-    }
-
-    /// Resume USB media automatically when a transient interruption ends (only if USB was playing).
-    pub fn on_transient_focus_regained(&mut self) -> Result<(), MediaError> {
-        if self.focus_state != MediaFocusState::YieldedTransient {
-            return Ok(());
-        }
-        let should_resume = self.resume_after_transient;
-        self.resume_after_transient = false;
-        self.focus_state = MediaFocusState::Idle;
-        if should_resume && !self.library.is_empty() {
-            self.play()?;
-        }
-        Ok(())
-    }
-
-    /// Yield `AudioStream::Media` cleanly to CarPlay or Wireless Android Auto.
-    ///
-    /// Closes the hardware ALSA sink immediately and pauses USB media WITHOUT emitting
-    /// `ReleaseFocus(AudioStream::Media)` so the incoming projection session's focus is never killed.
-    pub fn yield_to_projection(&mut self) {
-        self.resume_after_transient = false;
-        self.close_sink_logged("yield_to_projection");
-        if self.state == PlaybackState::Playing {
-            self.state = PlaybackState::Paused;
-        }
-        self.rms.reset();
-        self.focus_state = MediaFocusState::YieldedToProjection;
     }
 
     /// Pump one 20 ms 48 kHz stereo audio frame chunk through decode -> resample -> software duck
@@ -761,210 +508,6 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
             shuffle: self.shuffle,
             duck_db: self.duck_db,
             library_len: self.library.len(),
-        }
-    }
-
-    // ── Internal Helpers ─────────────────────────────────────────────────────
-
-    fn owns_media_focus(&self) -> bool {
-        matches!(
-            self.focus_state,
-            MediaFocusState::Owned | MediaFocusState::Ducked { .. }
-        )
-    }
-
-    fn push_hal_cmd(&mut self, cmd: HalCommand) {
-        if self.hal_commands.len() >= MAX_HAL_COMMAND_QUEUE {
-            self.hal_commands.pop_front();
-        }
-        self.hal_commands.push_back(cmd);
-    }
-
-    fn ensure_media_focus(&mut self) {
-        if !self.owns_media_focus() {
-            self.push_hal_cmd(HalCommand::SetAudioFocus {
-                stream: AudioStream::Media,
-                active: true,
-            });
-        }
-        self.focus_state = if self.duck_db > 0 {
-            MediaFocusState::Ducked {
-                duck_db: self.duck_db,
-            }
-        } else {
-            MediaFocusState::Owned
-        };
-    }
-
-    fn release_media_focus_if_owned(&mut self) {
-        if self.owns_media_focus() {
-            self.push_hal_cmd(HalCommand::SetAudioFocus {
-                stream: AudioStream::Media,
-                active: false,
-            });
-            self.focus_state = MediaFocusState::Idle;
-        }
-    }
-
-    fn close_sink_logged(&mut self, context: &str) {
-        if let Err(err) = self.sink.close() {
-            self.sink_error_count = self.sink_error_count.saturating_add(1);
-            let msg = format!("close ({context}): {err}");
-            eprintln!("[greenlight-media] sink {msg}");
-            self.last_sink_error = Some(msg);
-        }
-    }
-
-    fn pause_sink_logged(&mut self, context: &str) {
-        if let Err(err) = self.sink.pause() {
-            self.sink_error_count = self.sink_error_count.saturating_add(1);
-            let msg = format!("pause ({context}): {err}");
-            eprintln!("[greenlight-media] sink {msg}");
-            self.last_sink_error = Some(msg);
-        }
-    }
-
-    fn abort_playback_and_release_focus(&mut self) {
-        self.resume_after_transient = false;
-        self.active_stage = None;
-        self.close_sink_logged("abort_playback");
-        self.rms.reset();
-        self.state = PlaybackState::Stopped;
-        if self.focus_state == MediaFocusState::YieldedTransient {
-            self.focus_state = MediaFocusState::Idle;
-        } else {
-            self.release_media_focus_if_owned();
-        }
-    }
-
-    fn open_current_and_start(&mut self) -> Result<(), MediaError> {
-        let idx = self.current_track_index().ok_or(MediaError::EmptyLibrary)?;
-        let track = self
-            .library
-            .get(idx)
-            .ok_or(MediaError::InvalidTrackIndex(idx))?
-            .clone();
-
-        // Fail-closed ordering: open decoder and ALSA sink BEFORE claiming audio focus or Playing.
-        let source = match self.factory.open(&track) {
-            Ok(s) => s,
-            Err(err) => {
-                self.abort_playback_and_release_focus();
-                return Err(MediaError::Decoder(err));
-            }
-        };
-        let stage = match ResamplingPcmStage::new(source) {
-            Ok(st) => st,
-            Err(err) => {
-                self.abort_playback_and_release_focus();
-                return Err(MediaError::Decoder(err));
-            }
-        };
-        if !self.sink.is_open()
-            && let Err(err) = self.sink.open(TARGET_SAMPLE_RATE_HZ, TARGET_CHANNELS)
-        {
-            self.abort_playback_and_release_focus();
-            return Err(MediaError::Sink(err));
-        }
-
-        self.active_stage = Some(stage);
-        self.ensure_media_focus();
-        self.state = PlaybackState::Playing;
-        Ok(())
-    }
-
-    fn handle_track_eof(&mut self) -> Result<PumpOutcome, MediaError> {
-        match self.compute_next_order_pos(true) {
-            Some(next_pos) => {
-                self.order_pos = Some(next_pos);
-                self.active_stage = None;
-                self.open_current_and_start()?;
-                Ok(PumpOutcome::TrackEnded {
-                    advanced_to: self.current_track_index(),
-                })
-            }
-            None => {
-                self.abort_playback_and_release_focus();
-                Ok(PumpOutcome::TrackEnded { advanced_to: None })
-            }
-        }
-    }
-
-    fn compute_next_order_pos(&self, is_eof: bool) -> Option<usize> {
-        let len = self.play_order.len();
-        if len == 0 {
-            return None;
-        }
-        let cur = self.order_pos?;
-        if is_eof && self.repeat == RepeatMode::One {
-            return Some(cur);
-        }
-        if cur + 1 < len {
-            Some(cur + 1)
-        } else {
-            match self.repeat {
-                RepeatMode::All => Some(0),
-                RepeatMode::One if !is_eof => Some(0),
-                RepeatMode::Off | RepeatMode::One => None,
-            }
-        }
-    }
-
-    fn set_order_pos_for_track(&mut self, track_index: usize) {
-        if self.play_order.len() != self.library.len() {
-            self.rebuild_play_order(Some(track_index));
-            return;
-        }
-        if let Some(pos) = self.play_order.iter().position(|&i| i == track_index) {
-            self.order_pos = Some(pos);
-        } else {
-            self.rebuild_play_order(Some(track_index));
-        }
-    }
-
-    fn rebuild_play_order(&mut self, anchor_track: Option<usize>) {
-        let len = self.library.len();
-        if len == 0 {
-            self.play_order.clear();
-            self.order_pos = None;
-            return;
-        }
-
-        let mut order: Vec<usize> = (0..len).collect();
-        if self.shuffle && len > 1 {
-            let mut rng = self.shuffle_seed;
-            for i in (1..len).rev() {
-                let j = (xorshift64(&mut rng) as usize) % (i + 1);
-                order.swap(i, j);
-            }
-            if let Some(anchor) = anchor_track.filter(|&a| a < len)
-                && let Some(pos) = order.iter().position(|&i| i == anchor)
-            {
-                order.swap(0, pos);
-            }
-        }
-
-        self.play_order = order;
-        self.order_pos = match anchor_track.filter(|&a| a < len) {
-            Some(anchor) => self.play_order.iter().position(|&i| i == anchor),
-            None => Some(0),
-        };
-    }
-
-    fn reconcile_after_library_change(&mut self, active_path: Option<&Path>) {
-        if self.library.is_empty() {
-            self.abort_playback_and_release_focus();
-            self.rebuild_play_order(None);
-            return;
-        }
-        match active_path.and_then(|p| self.library.find_by_path(p)) {
-            Some(new_idx) => self.rebuild_play_order(Some(new_idx)),
-            None => {
-                if self.state != PlaybackState::Stopped {
-                    self.abort_playback_and_release_focus();
-                }
-                self.rebuild_play_order(None);
-            }
         }
     }
 }

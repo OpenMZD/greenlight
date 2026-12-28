@@ -332,26 +332,12 @@ sysfs /sys sysfs rw,nosuid,nodev,noexec 0 0
 
 // ── 2. Real Filesystem Scanner Security, Symlinks, FIFO & Bounds ─────────────
 
-#[test]
-#[allow(clippy::too_many_lines)]
-fn test_scanner_symlinks_dotfiles_fifo_bounds_and_sorting() {
-    let tmp = TempDir::new("scanner");
-    let usb_root = tmp.path().join("usb_stick");
-    let outside = tmp.path().join("outside_secret");
+fn seed_scanner_fixture_tree(usb_root: &Path, outside: &Path) -> PathBuf {
     fs::create_dir_all(usb_root.join("AlbumB")).unwrap();
     fs::create_dir_all(usb_root.join("deep/a/b/c")).unwrap();
     fs::create_dir_all(usb_root.join(".Spotlight-V100")).unwrap();
     fs::create_dir_all(usb_root.join("System Volume Information")).unwrap();
-    fs::create_dir_all(&outside).unwrap();
-
-    // Production Mazda config MUST refuse arbitrary host temp paths!
-    let prod_err = scan_mount_root(&usb_root, &ScannerConfig::mazda_default()).unwrap_err();
-    assert_eq!(prod_err.kind(), io::ErrorKind::PermissionDenied);
-
-    // Reject '..' traversal
-    let trav = usb_root.join("..").join("usb_stick");
-    let trav_err = scan_mount_root(&trav, &ScannerConfig::for_test_root(&usb_root)).unwrap_err();
-    assert_eq!(trav_err.kind(), io::ErrorKind::InvalidInput);
+    fs::create_dir_all(outside).unwrap();
 
     // Write valid WAV, FLAC, and corrupt MP3
     let wav_bytes = build_wav_pcm16_with_info(
@@ -397,66 +383,48 @@ fn test_scanner_symlinks_dotfiles_fifo_bounds_and_sorting() {
     // External file targeted by symlink escape
     let secret_wav = outside.join("secret.wav");
     fs::write(&secret_wav, &wav_bytes).unwrap();
+    secret_wav
+}
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-        symlink(&secret_wav, usb_root.join("escape.wav")).unwrap();
-        symlink(&usb_root, usb_root.join("loop_dir")).unwrap();
+#[cfg(unix)]
+fn install_and_check_unix_scanner_traps(usb_root: &Path, outside: &Path, secret_wav: &Path) {
+    use std::os::unix::fs::symlink;
+    symlink(secret_wav, usb_root.join("escape.wav")).unwrap();
+    symlink(usb_root, usb_root.join("loop_dir")).unwrap();
 
-        // Create a live FIFO named `trap.wav` to verify O_NONBLOCK + fstat never hangs!
-        let fifo_path = usb_root.join("trap.wav");
-        let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
-        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
-        assert_eq!(rc, 0, "mkfifo should succeed");
+    // Create a live FIFO named `trap.wav` to verify O_NONBLOCK + fstat never hangs!
+    let fifo_path = usb_root.join("trap.wav");
+    let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo should succeed");
 
-        // Direct open_file_nofollow_regular checks
-        assert_eq!(
-            open_file_nofollow_regular(&usb_root.join("escape.wav"), None, 1024 * 1024)
-                .unwrap()
-                .unwrap_err(),
-            OpenRejectReason::Symlink
-        );
-        assert_eq!(
-            open_file_nofollow_regular(&fifo_path, None, 1024 * 1024)
-                .unwrap()
-                .unwrap_err(),
-            OpenRejectReason::NonRegular
-        );
+    // Direct open_file_nofollow_regular checks
+    assert_eq!(
+        open_file_nofollow_regular(&usb_root.join("escape.wav"), None, 1024 * 1024)
+            .unwrap()
+            .unwrap_err(),
+        OpenRejectReason::Symlink
+    );
+    assert_eq!(
+        open_file_nofollow_regular(&fifo_path, None, 1024 * 1024)
+            .unwrap()
+            .unwrap_err(),
+        OpenRejectReason::NonRegular
+    );
 
-        // Intermediate symlink beneath an allowed mount prefix must be refused by scan_mount_root
-        let outside_sub = outside.join("nested");
-        fs::create_dir_all(&outside_sub).unwrap();
-        symlink(&outside, usb_root.join("escape_dir")).unwrap();
-        let intermediate_err = scan_mount_root(
-            &usb_root.join("escape_dir/nested"),
-            &ScannerConfig::for_test_root(&usb_root),
-        )
-        .unwrap_err();
-        assert_eq!(intermediate_err.kind(), io::ErrorKind::PermissionDenied);
-    }
+    // Intermediate symlink beneath an allowed mount prefix must be refused by scan_mount_root
+    let outside_sub = outside.join("nested");
+    fs::create_dir_all(&outside_sub).unwrap();
+    symlink(outside, usb_root.join("escape_dir")).unwrap();
+    let intermediate_err = scan_mount_root(
+        &usb_root.join("escape_dir/nested"),
+        &ScannerConfig::for_test_root(usb_root),
+    )
+    .unwrap_err();
+    assert_eq!(intermediate_err.kind(), io::ErrorKind::PermissionDenied);
+}
 
-    let mut cfg = ScannerConfig::for_test_root(&usb_root);
-    cfg.max_depth = 2;
-    let report = scan_mount_root(&usb_root, &cfg).expect("scan usb root");
-
-    assert_eq!(report.tracks.len(), 2);
-    // Deterministic sorting: same album "Night", Track 1 before Track 2
-    assert_eq!(report.tracks[0].title, "Alpha Dawn");
-    assert_eq!(report.tracks[0].format, AudioFormat::Flac);
-    assert_eq!(report.tracks[0].format_badge, "24-BIT · FLAC");
-    assert_eq!(report.tracks[1].title, "Zeta Drive");
-    assert_eq!(report.tracks[1].format, AudioFormat::Wav);
-    assert_eq!(report.tracks[1].format_badge, "16-BIT · WAV");
-
-    assert!(report.truncated, "deep/a/b/c exceeds max_depth=2");
-    assert_eq!(report.parse_errors, 1, "corrupt.mp3 counted cleanly");
-    #[cfg(unix)]
-    {
-        assert!(report.skipped_symlinks >= 2);
-        assert!(report.skipped_non_regular >= 1);
-    }
-
+fn assert_builtin_wav_decoder_security(usb_root: &Path, report: &greenlight_media::ScanReport) {
     // Verify BuiltinWavDecoder::default() (production config) rejects host temp paths (P0-4)
     let prod_dec = BuiltinWavDecoder::default();
     let out_of_prefix_err = prod_dec
@@ -466,7 +434,7 @@ fn test_scanner_symlinks_dotfiles_fifo_bounds_and_sorting() {
     assert_eq!(out_of_prefix_err.kind(), io::ErrorKind::PermissionDenied);
 
     // Verify BuiltinWavDecoder::with_config returns Unsupported cleanly for FLAC metadata tracks
-    let dec = BuiltinWavDecoder::with_config(ScannerConfig::for_test_root(&usb_root));
+    let dec = BuiltinWavDecoder::with_config(ScannerConfig::for_test_root(usb_root));
     let flac_err = dec
         .open(&report.tracks[0])
         .err()
@@ -492,6 +460,51 @@ fn test_scanner_symlinks_dotfiles_fifo_bounds_and_sorting() {
             .expect("intermediate-dir symlink WAV must fail");
         assert_eq!(inter_err.kind(), io::ErrorKind::PermissionDenied);
     }
+}
+
+#[test]
+fn test_scanner_symlinks_dotfiles_fifo_bounds_and_sorting() {
+    let tmp = TempDir::new("scanner");
+    let usb_root = tmp.path().join("usb_stick");
+    let outside = tmp.path().join("outside_secret");
+    let secret_wav = seed_scanner_fixture_tree(&usb_root, &outside);
+
+    // Production Mazda config MUST refuse arbitrary host temp paths!
+    let prod_err = scan_mount_root(&usb_root, &ScannerConfig::mazda_default()).unwrap_err();
+    assert_eq!(prod_err.kind(), io::ErrorKind::PermissionDenied);
+
+    // Reject '..' traversal
+    let trav = usb_root.join("..").join("usb_stick");
+    let trav_err = scan_mount_root(&trav, &ScannerConfig::for_test_root(&usb_root)).unwrap_err();
+    assert_eq!(trav_err.kind(), io::ErrorKind::InvalidInput);
+
+    #[cfg(unix)]
+    install_and_check_unix_scanner_traps(&usb_root, &outside, &secret_wav);
+    #[cfg(not(unix))]
+    let _ = secret_wav;
+
+    let mut cfg = ScannerConfig::for_test_root(&usb_root);
+    cfg.max_depth = 2;
+    let report = scan_mount_root(&usb_root, &cfg).expect("scan usb root");
+
+    assert_eq!(report.tracks.len(), 2);
+    // Deterministic sorting: same album "Night", Track 1 before Track 2
+    assert_eq!(report.tracks[0].title, "Alpha Dawn");
+    assert_eq!(report.tracks[0].format, AudioFormat::Flac);
+    assert_eq!(report.tracks[0].format_badge, "24-BIT · FLAC");
+    assert_eq!(report.tracks[1].title, "Zeta Drive");
+    assert_eq!(report.tracks[1].format, AudioFormat::Wav);
+    assert_eq!(report.tracks[1].format_badge, "16-BIT · WAV");
+
+    assert!(report.truncated, "deep/a/b/c exceeds max_depth=2");
+    assert_eq!(report.parse_errors, 1, "corrupt.mp3 counted cleanly");
+    #[cfg(unix)]
+    {
+        assert!(report.skipped_symlinks >= 2);
+        assert!(report.skipped_non_regular >= 1);
+    }
+
+    assert_builtin_wav_decoder_security(&usb_root, &report);
 
     // Verify P1-1 require_distinct_mount_dev rejects a non-mounted host directory sharing parent st_dev
     #[cfg(unix)]
@@ -888,8 +901,66 @@ impl PcmSourceFactory for StaticTestFactory {
     }
 }
 
+fn assert_focus_duck_transient_and_projection_yield(
+    ctrl: &mut PlaybackController<MockAudioSink, BuiltinWavDecoder>,
+    peak_full: u16,
+) {
+    // 2. Polite software ducking (-18 dB for Nav prompt) -> lowers PCM amplitude without HAL churn
+    ctrl.sink_mut().clear_captured();
+    ctrl.set_polite_duck_db(18);
+    assert_eq!(ctrl.focus_state(), MediaFocusState::Ducked { duck_db: 18 });
+    assert!(ctrl.drain_hal_commands().is_empty());
+    ctrl.pump_chunk().unwrap();
+    let peak_ducked = ctrl.sink().peak_abs_sample();
+    assert!(
+        peak_ducked < peak_full / 4,
+        "expected ducked peak < {}/4, got {peak_ducked}",
+        peak_full
+    );
+    ctrl.set_polite_duck_db(0);
+    assert_eq!(ctrl.focus_state(), MediaFocusState::Owned);
+
+    // 3. Transient focus loss (HFP call) -> pauses + releases owned focus, then auto-resumes!
+    ctrl.on_transient_focus_lost();
+    assert_eq!(ctrl.state(), PlaybackState::Paused);
+    assert_eq!(ctrl.focus_state(), MediaFocusState::YieldedTransient);
+    assert!(!ctrl.sink().is_open());
+    assert_eq!(
+        ctrl.drain_hal_commands(),
+        vec![HalCommand::SetAudioFocus {
+            stream: AudioStream::Media,
+            active: false,
+        }]
+    );
+
+    ctrl.on_transient_focus_regained().unwrap();
+    assert_eq!(ctrl.state(), PlaybackState::Playing);
+    assert_eq!(ctrl.focus_state(), MediaFocusState::Owned);
+    assert!(ctrl.sink().is_open());
+    assert_eq!(
+        ctrl.drain_hal_commands(),
+        vec![HalCommand::SetAudioFocus {
+            stream: AudioStream::Media,
+            active: true,
+        }]
+    );
+
+    // 4. Yield to CarPlay / Android Auto -> closes sink, zeros RMS, NEVER emits ReleaseFocus!
+    ctrl.yield_to_projection();
+    assert_eq!(ctrl.state(), PlaybackState::Paused);
+    assert_eq!(ctrl.focus_state(), MediaFocusState::YieldedToProjection);
+    assert!(!ctrl.sink().is_open());
+    assert_eq!(ctrl.snapshot().rms_level, None);
+    assert!(
+        ctrl.drain_hal_commands().is_empty(),
+        "must NOT kill CarPlay/AA focus!"
+    );
+    // Calling stop() while yielded must ALSO not emit ReleaseFocus!
+    ctrl.stop();
+    assert!(ctrl.drain_hal_commands().is_empty());
+}
+
 #[test]
-#[allow(clippy::cognitive_complexity)]
 fn test_playback_controller_full_automotive_lifecycle() {
     let tmp = TempDir::new("e2e_player");
     let usb_a = tmp.path().join("usb_port_a");
@@ -965,61 +1036,9 @@ fn test_playback_controller_full_automotive_lifecycle() {
     };
     let peak_full = ctrl.sink().peak_abs_sample();
     assert!(peak_full > 20_000);
-
-    // 2. Polite software ducking (-18 dB for Nav prompt) -> lowers PCM amplitude without HAL churn
-    ctrl.sink_mut().clear_captured();
-    ctrl.set_polite_duck_db(18);
-    assert_eq!(ctrl.focus_state(), MediaFocusState::Ducked { duck_db: 18 });
-    assert!(ctrl.drain_hal_commands().is_empty());
-    ctrl.pump_chunk().unwrap();
-    let peak_ducked = ctrl.sink().peak_abs_sample();
-    assert!(
-        peak_ducked < peak_full / 4,
-        "expected ducked peak < {}/4, got {peak_ducked}",
-        peak_full
-    );
     assert!(rms_full > 0.0);
-    ctrl.set_polite_duck_db(0);
-    assert_eq!(ctrl.focus_state(), MediaFocusState::Owned);
 
-    // 3. Transient focus loss (HFP call) -> pauses + releases owned focus, then auto-resumes!
-    ctrl.on_transient_focus_lost();
-    assert_eq!(ctrl.state(), PlaybackState::Paused);
-    assert_eq!(ctrl.focus_state(), MediaFocusState::YieldedTransient);
-    assert!(!ctrl.sink().is_open());
-    assert_eq!(
-        ctrl.drain_hal_commands(),
-        vec![HalCommand::SetAudioFocus {
-            stream: AudioStream::Media,
-            active: false,
-        }]
-    );
-
-    ctrl.on_transient_focus_regained().unwrap();
-    assert_eq!(ctrl.state(), PlaybackState::Playing);
-    assert_eq!(ctrl.focus_state(), MediaFocusState::Owned);
-    assert!(ctrl.sink().is_open());
-    assert_eq!(
-        ctrl.drain_hal_commands(),
-        vec![HalCommand::SetAudioFocus {
-            stream: AudioStream::Media,
-            active: true,
-        }]
-    );
-
-    // 4. Yield to CarPlay / Android Auto -> closes sink, zeros RMS, NEVER emits ReleaseFocus!
-    ctrl.yield_to_projection();
-    assert_eq!(ctrl.state(), PlaybackState::Paused);
-    assert_eq!(ctrl.focus_state(), MediaFocusState::YieldedToProjection);
-    assert!(!ctrl.sink().is_open());
-    assert_eq!(ctrl.snapshot().rms_level, None);
-    assert!(
-        ctrl.drain_hal_commands().is_empty(),
-        "must NOT kill CarPlay/AA focus!"
-    );
-    // Calling stop() while yielded must ALSO not emit ReleaseFocus!
-    ctrl.stop();
-    assert!(ctrl.drain_hal_commands().is_empty());
+    assert_focus_duck_transient_and_projection_yield(&mut ctrl, peak_full);
 
     // 5. Multi-port hot-unmount: play Port B track, unplug Port A -> Port B stays uninterrupted!
     ctrl.select_track(2, true).expect("play Port B track");
@@ -1045,8 +1064,77 @@ fn test_playback_controller_full_automotive_lifecycle() {
     );
 }
 
+fn assert_sink_fault_and_flush_recovery(
+    ctrl: &mut PlaybackController<MockAudioSink, StaticTestFactory>,
+) {
+    // Sink open failure must NOT leak audio focus
+    ctrl.sink_mut()
+        .inject_next_open_error(io::ErrorKind::PermissionDenied);
+    assert!(matches!(ctrl.play(), Err(MediaError::Sink(_))));
+    assert_eq!(ctrl.state(), PlaybackState::Stopped);
+    assert_eq!(ctrl.focus_state(), MediaFocusState::Idle);
+    assert!(ctrl.drain_hal_commands().is_empty());
+
+    // Sink write error mid-playback cleanly stops, releases focus, and recovers on next play()
+    ctrl.play().unwrap();
+    assert_eq!(
+        ctrl.drain_hal_commands(),
+        vec![HalCommand::SetAudioFocus {
+            stream: AudioStream::Media,
+            active: true,
+        }]
+    );
+    ctrl.sink_mut()
+        .inject_next_write_error(io::ErrorKind::BrokenPipe);
+    assert!(matches!(ctrl.pump_chunk(), Err(MediaError::Sink(_))));
+    assert_eq!(ctrl.state(), PlaybackState::Stopped);
+    assert_eq!(ctrl.focus_state(), MediaFocusState::Idle);
+    assert_eq!(
+        ctrl.drain_hal_commands(),
+        vec![HalCommand::SetAudioFocus {
+            stream: AudioStream::Media,
+            active: false,
+        }]
+    );
+
+    // Clean recovery after transient ALSA fault
+    ctrl.play().unwrap();
+    assert!(matches!(
+        ctrl.pump_chunk().unwrap(),
+        PumpOutcome::Rendered { .. }
+    ));
+
+    // P0-1 regression: seek_ms() and >3s smart prev_track() keep sink open and keep rendering;
+    // flush errors propagate fail-closed and release focus without leaking!
+    assert_eq!(ctrl.seek_ms(4_100).unwrap(), 4_100);
+    assert!(ctrl.sink().is_open());
+    assert!(matches!(
+        ctrl.pump_chunk().unwrap(),
+        PumpOutcome::Rendered { .. }
+    ));
+    assert_eq!(ctrl.prev_track().unwrap(), Some(3)); // restarted >3s track cleanly
+    assert!(ctrl.sink().is_open());
+    assert!(matches!(
+        ctrl.pump_chunk().unwrap(),
+        PumpOutcome::Rendered { .. }
+    ));
+
+    ctrl.drain_hal_commands();
+    ctrl.sink_mut()
+        .inject_next_flush_error(io::ErrorKind::BrokenPipe);
+    assert!(matches!(ctrl.seek_ms(1_000), Err(MediaError::Sink(_))));
+    assert_eq!(ctrl.state(), PlaybackState::Stopped);
+    assert_eq!(ctrl.focus_state(), MediaFocusState::Idle);
+    assert_eq!(
+        ctrl.drain_hal_commands(),
+        vec![HalCommand::SetAudioFocus {
+            stream: AudioStream::Media,
+            active: false,
+        }]
+    );
+}
+
 #[test]
-#[allow(clippy::cognitive_complexity)]
 fn test_transport_smart_prev_repeat_shuffle_eof_and_sink_fault_recovery() {
     let factory = StaticTestFactory {
         duration_ms: 5_000,
@@ -1133,71 +1221,7 @@ fn test_transport_smart_prev_repeat_shuffle_eof_and_sink_fault_recovery() {
         }]
     );
 
-    // Sink open failure must NOT leak audio focus
-    ctrl.sink_mut()
-        .inject_next_open_error(io::ErrorKind::PermissionDenied);
-    assert!(matches!(ctrl.play(), Err(MediaError::Sink(_))));
-    assert_eq!(ctrl.state(), PlaybackState::Stopped);
-    assert_eq!(ctrl.focus_state(), MediaFocusState::Idle);
-    assert!(ctrl.drain_hal_commands().is_empty());
-
-    // Sink write error mid-playback cleanly stops, releases focus, and recovers on next play()
-    ctrl.play().unwrap();
-    assert_eq!(
-        ctrl.drain_hal_commands(),
-        vec![HalCommand::SetAudioFocus {
-            stream: AudioStream::Media,
-            active: true,
-        }]
-    );
-    ctrl.sink_mut()
-        .inject_next_write_error(io::ErrorKind::BrokenPipe);
-    assert!(matches!(ctrl.pump_chunk(), Err(MediaError::Sink(_))));
-    assert_eq!(ctrl.state(), PlaybackState::Stopped);
-    assert_eq!(ctrl.focus_state(), MediaFocusState::Idle);
-    assert_eq!(
-        ctrl.drain_hal_commands(),
-        vec![HalCommand::SetAudioFocus {
-            stream: AudioStream::Media,
-            active: false,
-        }]
-    );
-
-    // Clean recovery after transient ALSA fault
-    ctrl.play().unwrap();
-    assert!(matches!(
-        ctrl.pump_chunk().unwrap(),
-        PumpOutcome::Rendered { .. }
-    ));
-
-    // P0-1 regression: seek_ms() and >3s smart prev_track() keep sink open and keep rendering;
-    // flush errors propagate fail-closed and release focus without leaking!
-    assert_eq!(ctrl.seek_ms(4_100).unwrap(), 4_100);
-    assert!(ctrl.sink().is_open());
-    assert!(matches!(
-        ctrl.pump_chunk().unwrap(),
-        PumpOutcome::Rendered { .. }
-    ));
-    assert_eq!(ctrl.prev_track().unwrap(), Some(3)); // restarted >3s track cleanly
-    assert!(ctrl.sink().is_open());
-    assert!(matches!(
-        ctrl.pump_chunk().unwrap(),
-        PumpOutcome::Rendered { .. }
-    ));
-
-    ctrl.drain_hal_commands();
-    ctrl.sink_mut()
-        .inject_next_flush_error(io::ErrorKind::BrokenPipe);
-    assert!(matches!(ctrl.seek_ms(1_000), Err(MediaError::Sink(_))));
-    assert_eq!(ctrl.state(), PlaybackState::Stopped);
-    assert_eq!(ctrl.focus_state(), MediaFocusState::Idle);
-    assert_eq!(
-        ctrl.drain_hal_commands(),
-        vec![HalCommand::SetAudioFocus {
-            stream: AudioStream::Media,
-            active: false,
-        }]
-    );
+    assert_sink_fault_and_flush_recovery(&mut ctrl);
 }
 
 #[test]

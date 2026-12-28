@@ -7,29 +7,16 @@
     "crates/greenlight-kodo/src/renderer/shaders.rs",
     "crates/greenlight-kodo/src/state/data.rs"
   ],
-  "legacy_prod_file_caps": {
-    "crates/greenlight-media/src/metadata.rs": 909,
-    "crates/greenlight-media/src/pcm.rs": 648,
-    "crates/greenlight-media/src/player.rs": 970,
-    "crates/greenlight-media/src/scanner.rs": 974,
-    "crates/greenlight-recorder/src/bin/greenlight-recorder.rs": 1249,
-    "crates/greenlight-recorder/src/lib.rs": 772,
-    "crates/greenlight-sync/src/crypto.rs": 1214,
-    "crates/greenlight-sync/src/ota.rs": 1640,
-    "crates/greenlight-sync/src/wifi.rs": 1286
-  },
-  "legacy_inline_test_caps": {
-    "crates/greenlight-recorder/src/bin/greenlight-recorder.rs": 208,
-    "crates/greenlight-recorder/src/lib.rs": 407
-  },
+  "legacy_prod_file_caps": {},
+  "legacy_inline_test_caps": {},
   "max_clippy_allows": {
     "clippy::too_many_arguments": 0,
-    "clippy::too_many_lines": 8,
+    "clippy::too_many_lines": 0,
     "clippy::struct_excessive_bools": 0,
     "clippy::fn_params_excessive_bools": 0,
-    "clippy::cognitive_complexity": 4,
-    "clippy::match_same_arms": 3,
-    "clippy::redundant_else": 1
+    "clippy::cognitive_complexity": 0,
+    "clippy::match_same_arms": 0,
+    "clippy::redundant_else": 0
   }
 }
 
