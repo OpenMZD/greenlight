@@ -106,7 +106,7 @@ fn stack_str_handles_utf8_truncation_safely() {
 
 #[test]
 fn map_cartography_ear_clipping_polylines_and_maneuvers_zero_alloc() {
-    use greenlight_compositor::HudManeuver;
+    use greenlight_maps::HudManeuver;
     let mut batch = RibbonBatcher::new(MAX_RIBBON_VERTS);
     // Concave L-shaped lake polygon (must ear-clip cleanly into exactly 4 triangles = 12 verts)
     let concave_lake = [

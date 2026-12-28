@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Display backend abstraction (`KodoGles` / `CpuDrm`) and cooperative DRM-master yield/reclaim
+//! Vivante GC2000 GLES2 display open/warm helpers and cooperative DRM-master yield/reclaim
 //! state machine.
 
-use crate::display::{CpuDrmDisplay, CpuPresentArgs};
-use crate::kodo_host::PacedDmabufClient;
 use crate::kodo_host::linux_gles::KodoGlesHost;
 use greenlight_kodo::state::KodoEngine;
 use mzd_protocol::{
@@ -130,120 +128,43 @@ impl DrmYieldTracker {
     }
 }
 
-pub(super) enum DisplayBackend {
-    KodoGles(Box<KodoGlesHost>),
-    CpuDrm(Box<CpuDrmDisplay>),
-}
-
-impl DisplayBackend {
-    pub(super) fn open(engine: &mut KodoEngine, init_rev: bool, paint_home_frame1: bool) -> Self {
-        match KodoGlesHost::try_open() {
-            Ok(mut host) => {
-                if init_rev {
-                    host.warm_reverse_path();
-                    if let Err(e) = host.render_and_swap_with_camera(engine, true, None, None, None)
-                    {
-                        gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=init_rev err={e}");
-                    }
-                } else if paint_home_frame1 && engine.is_boot_veil_active() {
-                    host.warm_boot_veil_fast_path();
-                    engine.step(1.0 / 60.0, 0.016);
-                    if let Err(e) =
-                        host.render_and_swap_with_camera(engine, false, None, None, None)
-                    {
-                        gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=boot_veil_frame1 err={e}");
-                    }
-                } else if paint_home_frame1 {
-                    if let Err(e) =
-                        host.render_and_swap_with_camera(engine, false, None, None, None)
-                    {
-                        gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=home_frame0 err={e}");
-                    }
-                    host.warm_home_fast_path();
-                    if engine.is_cold_boot_reveal_armed() {
-                        engine.begin_cold_boot_reveal();
-                    }
-                    engine.step(1.0 / 60.0, 0.016);
-                    if let Err(e) =
-                        host.render_and_swap_with_camera(engine, false, None, None, None)
-                    {
-                        gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=home_frame1 err={e}");
-                    }
-                } else if let Err(e) =
-                    host.render_and_swap_with_camera(engine, false, None, None, None)
-                {
-                    gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=dark_frame0 err={e}");
-                }
-                gl_log!("GREENLIGHT_DISPLAY_BACKEND: kodo_gles2");
-                Self::KodoGles(Box::new(host))
-            }
-            Err(e) => {
-                gl_warn!("GREENLIGHT_KODO_GLES_FALLBACK: {e} (using CPU DRM)");
-                let mut cpu = CpuDrmDisplay::open();
-                let _ = cpu.present_frame(CpuPresentArgs {
-                    engine,
-                    rev_hw: init_rev,
-                    carplay_frame: None,
-                    camera_frame: None,
-                    frame_start: Instant::now(),
-                });
-                Self::CpuDrm(Box::new(cpu))
-            }
+/// Open Kodo's Vivante GC2000 GLES2/GL host and paint the initial cold-boot frame.
+///
+/// Fails loudly (`Err(...)`) if GLES2 initialization fails so `greenlightd` exits cleanly and
+/// hands DRM ownership immediately to Layer-1 `mzdd`'s FMVSS 111 failover controller instead of
+/// holding DRM master with a blank CPU framebuffer.
+pub(super) fn open_kodo_gles_host(
+    engine: &mut KodoEngine,
+    init_rev: bool,
+    paint_home_frame1: bool,
+) -> Result<Box<KodoGlesHost>, String> {
+    let mut host = KodoGlesHost::try_open()?;
+    if init_rev {
+        host.warm_reverse_path();
+        if let Err(e) = host.render_and_swap_with_camera(engine, true, None, None, None) {
+            gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=init_rev err={e}");
         }
-    }
-
-    pub(super) fn is_kodo_gles(&self) -> bool {
-        matches!(self, Self::KodoGles(_))
-    }
-
-    pub(super) fn has_display(&self) -> bool {
-        match self {
-            Self::KodoGles(_) => true,
-            Self::CpuDrm(c) => c.has_display(),
+    } else if paint_home_frame1 && engine.is_boot_veil_active() {
+        host.warm_boot_veil_fast_path();
+        engine.step(1.0 / 60.0, 0.016);
+        if let Err(e) = host.render_and_swap_with_camera(engine, false, None, None, None) {
+            gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=boot_veil_frame1 err={e}");
         }
-    }
-
-    pub(super) fn drop_master(&mut self) -> Result<(), String> {
-        match self {
-            Self::KodoGles(h) => h.drop_master(),
-            Self::CpuDrm(c) => c.drop_master(),
+    } else if paint_home_frame1 {
+        if let Err(e) = host.render_and_swap_with_camera(engine, false, None, None, None) {
+            gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=home_frame0 err={e}");
         }
-    }
-
-    pub(super) fn reclaim_master(&mut self) -> Result<(), String> {
-        match self {
-            Self::KodoGles(h) => h.reclaim_master(),
-            Self::CpuDrm(c) => c.reclaim_master(),
+        host.warm_home_fast_path();
+        if engine.is_cold_boot_reveal_armed() {
+            engine.begin_cold_boot_reveal();
         }
-    }
-
-    pub(super) fn guest_ready_caps(&self) -> u32 {
-        guest_ready_caps_for_display(self.has_display())
-    }
-
-    pub(super) fn dmabuf_stream_live(&self) -> bool {
-        match self {
-            Self::KodoGles(h) => h.dmabuf_stream_live(),
-            Self::CpuDrm(_) => false,
+        engine.step(1.0 / 60.0, 0.016);
+        if let Err(e) = host.render_and_swap_with_camera(engine, false, None, None, None) {
+            gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=home_frame1 err={e}");
         }
+    } else if let Err(e) = host.render_and_swap_with_camera(engine, false, None, None, None) {
+        gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=dark_frame0 err={e}");
     }
-
-    pub(super) fn camera_dmabuf_stream_live(&self) -> bool {
-        match self {
-            Self::KodoGles(h) => h.camera_dmabuf_stream_live(),
-            Self::CpuDrm(_) => false,
-        }
-    }
-
-    pub(super) fn reset_carplay_to_black(&mut self) {
-        if let Self::KodoGles(h) = self {
-            h.reset_carplay_to_black();
-        }
-    }
-
-    pub(super) fn clear_carplay_video(&mut self, video_ipc: Option<&PacedDmabufClient>) {
-        if let Self::KodoGles(h) = self {
-            let _ = h.clear_dmabufs(video_ipc);
-        }
-    }
+    gl_log!("GREENLIGHT_DISPLAY_BACKEND: kodo_gles2");
+    Ok(Box::new(host))
 }

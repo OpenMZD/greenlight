@@ -16,8 +16,8 @@ use crate::format::{
 };
 use crate::geo::{GeoCoord, TILE_EXTENT, TileId, geo_to_fractional_tile, geo_to_tile};
 use crate::guidance::{RoutePlan, RouteStep};
+use crate::hud::HudManeuver;
 use crate::store::{DEFAULT_MAX_CACHED_TILES, TileStore};
-use greenlight_compositor::HudManeuver;
 use std::collections::BTreeMap;
 
 /// Wisconsin State Capitol dome center coordinate (Madison, WI).

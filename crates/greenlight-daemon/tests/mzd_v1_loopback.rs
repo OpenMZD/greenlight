@@ -29,10 +29,6 @@ use greenlight_carplay::{
     ButtonRouterConfig, ContinuityCommand, ContinuityEnvelope, ContinuityEvent, ContinuityMessage,
     ContinuityUnixConn, Entity, format_nmea_sentence,
 };
-use greenlight_compositor::projection_shm::{
-    PROJECTION_H, PROJECTION_HEADER_BYTES, PROJECTION_MAGIC, PROJECTION_SHM_TOTAL_BYTES,
-    PROJECTION_W, ProjectionHeader,
-};
 use greenlight_daemon::carplay_hid::CarPlayHidSender;
 use greenlight_daemon::mzd_adapter::{
     MzdGuestClient, mzd_hello_to_kodo_vehicle_state, mzd_vol_to_kodo, mzd_volume_ui_to_kodo_input,
@@ -55,7 +51,7 @@ use mzd_protocol::{
     VolumeUiEvent, WARN_OIL_PRESSURE, WARN_SRC_0143, WARN_SRC_0157, WARN_TPMS,
 };
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -2076,54 +2072,6 @@ fn mzd_vm_live_greenlightd_post_usb_dismiss_multi_detent_home_and_settings_scrol
     assert!(!injector.read_state().is_drm_failover());
 }
 
-fn write_projection_shm_frame(file: &mut fs::File, seq: u32, bgra_pixel: u32) {
-    let hdr = ProjectionHeader {
-        magic: PROJECTION_MAGIC,
-        active: 1,
-        frame_seq: seq,
-        width: PROJECTION_W as u32,
-        height: PROJECTION_H as u32,
-        fps_x10: 600,
-        provider_kind: 1,
-        reserved: [0; 9],
-    };
-    let mut hdr_bytes = [0u8; PROJECTION_HEADER_BYTES];
-    let fields = [
-        hdr.magic,
-        hdr.active,
-        hdr.frame_seq,
-        hdr.width,
-        hdr.height,
-        hdr.fps_x10,
-        hdr.provider_kind,
-        hdr.reserved[0],
-        hdr.reserved[1],
-        hdr.reserved[2],
-        hdr.reserved[3],
-        hdr.reserved[4],
-        hdr.reserved[5],
-        hdr.reserved[6],
-        hdr.reserved[7],
-        hdr.reserved[8],
-    ];
-    for (idx, word) in fields.iter().enumerate() {
-        hdr_bytes[idx * 4..(idx + 1) * 4].copy_from_slice(&word.to_le_bytes());
-    }
-    let px_bytes = bgra_pixel.to_le_bytes();
-    let mut row = [0u8; PROJECTION_W * 4];
-    for chunk in row.as_chunks_mut::<4>().0 {
-        *chunk = px_bytes;
-    }
-    file.seek(SeekFrom::Start(PROJECTION_HEADER_BYTES as u64))
-        .expect("seek proj.shm pixels");
-    for _ in 0..PROJECTION_H {
-        file.write_all(&row).expect("write proj.shm row");
-    }
-    file.seek(SeekFrom::Start(0)).expect("seek proj.shm header");
-    file.write_all(&hdr_bytes).expect("write proj.shm header");
-    file.flush().expect("flush proj.shm");
-}
-
 fn read_exact_until_stop(stream: &mut impl Read, buf: &mut [u8], stop: &AtomicBool) -> bool {
     let mut filled = 0usize;
     while filled < buf.len() && !stop.load(Ordering::Acquire) {
@@ -2176,41 +2124,18 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
     fs::create_dir_all(&data_dir).unwrap();
     fs::create_dir_all(&cprx_dir).unwrap();
 
-    // 0. Bind real `--vpu-sock` stream listener + create `MZD_PROJECTION_SHM` file so synthetic
-    //    H.264 Annex-B IDR frames written by real `cprxd --sim` publish real decoded frames into
-    //    `greenlightd`'s projection surface (with a test-controlled gate to verify post-IDR reveal!).
+    // 0. Bind real `--vpu-sock` stream listener so synthetic H.264 Annex-B IDR frames written by
+    //    real `cprxd --sim` are validated end-to-end.
     let vpu_sock_path = tmp.path().join("vpu-stream.sock");
-    let proj_shm_path = tmp.path().join("carplay-proj.shm");
-    {
-        let f = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&proj_shm_path)
-            .expect("create proj.shm");
-        f.set_len(PROJECTION_SHM_TOTAL_BYTES as u64)
-            .expect("size proj.shm");
-    }
-
     let vpu_listener = UnixListener::bind(&vpu_sock_path).expect("bind vpu-stream.sock");
     vpu_listener
         .set_nonblocking(true)
         .expect("vpu listener nonblocking");
     let vpu_stop = Arc::new(AtomicBool::new(false));
-    let vpu_hold_publish = Arc::new(AtomicBool::new(false));
     let vpu_idr_count = Arc::new(AtomicU64::new(0));
     let vpu_stop_bg = Arc::clone(&vpu_stop);
-    let vpu_hold_bg = Arc::clone(&vpu_hold_publish);
     let vpu_idr_bg = Arc::clone(&vpu_idr_count);
-    let proj_shm_bg = proj_shm_path.clone();
     let vpu_thread = thread::spawn(move || {
-        let mut proj_file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&proj_shm_bg)
-            .expect("open proj.shm writer");
-        let mut seq = 0u32;
         while !vpu_stop_bg.load(Ordering::Acquire) {
             match vpu_listener.accept() {
                 Ok((mut stream, _)) => {
@@ -2239,21 +2164,6 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
                             "expected Annex-B H.264 start code on --vpu-sock"
                         );
                         vpu_idr_bg.fetch_add(1, Ordering::SeqCst);
-                        while vpu_hold_bg.load(Ordering::Acquire)
-                            && !vpu_stop_bg.load(Ordering::Acquire)
-                        {
-                            thread::sleep(Duration::from_millis(10));
-                        }
-                        if vpu_stop_bg.load(Ordering::Acquire) {
-                            break;
-                        }
-                        seq = seq.saturating_add(1);
-                        let color = if seq % 2 == 1 {
-                            0xFF20_70C0
-                        } else {
-                            0xFF30_A060
-                        };
-                        write_projection_shm_frame(&mut proj_file, seq, color);
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2362,7 +2272,7 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
         }
     });
 
-    // 3. Spawn Process 3: real `greenlightd --cmu --exit-on-shutdown` with lazy Take Screen = 1 s!
+    // 3. Spawn Process 3: real `greenlightd --cmu --exit-on-shutdown`.
     let gl_log_path = tmp.path().join("greenlightd.log");
     let gl_log_out = fs::File::create(&gl_log_path).expect("create greenlightd.log");
     let gl_log_err = gl_log_out.try_clone().expect("clone greenlightd.log");
@@ -2375,8 +2285,6 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
         .env("MZD_DRM_DEVICE", "virtual:800x480@60")
         .env("MZD_SIM_DISPLAY_SHM", mzd_dir.join(DISPLAY_SHM_FILE))
         .env("CPRX_RUN_DIR", &cprx_dir)
-        .env("MZD_PROJECTION_SHM", &proj_shm_path)
-        .env("GREENLIGHT_LAZY_TAKE_SCREEN_SECS", "1")
         .stdout(Stdio::from(gl_log_out))
         .stderr(Stdio::from(gl_log_err));
     let mut gl_guard =
@@ -2419,8 +2327,10 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
             .lock()
             .map(|g| format!("{:?}", &g[min_idx.min(g.len())..]))
             .unwrap_or_default();
+        let gl_tail = fs::read_to_string(&gl_log_path).unwrap_or_default();
+        let cprx_tail = fs::read_to_string(&cprxd_log_path).unwrap_or_default();
         panic!(
-            "timed out waiting for cprxd --sim ModesChanged screen_owner={target:?}, got: {dump}"
+            "timed out waiting for cprxd --sim ModesChanged screen_owner={target:?}, got: {dump}\n--- greenlightd.log ---\n{gl_tail}\n--- cprxd.log ---\n{cprx_tail}"
         );
     };
 
@@ -2466,6 +2376,34 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
     assert!(
         vpu_idr_count.load(Ordering::SeqCst) >= 1,
         "expected real cprxd --sim to write first H.264 IDR on --vpu-sock"
+    );
+    wait_file_contains(
+        &gl_log_path,
+        "CARPLAY_SESSION: live=true",
+        Duration::from_secs(4),
+    );
+    // Focus CarPlay immediately via physical Nav button (simulator has no CODA960 video.sock DMABUF).
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            900,
+            CarKey::Nav,
+            true,
+            100,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            920,
+            CarKey::Nav,
+            false,
+            101,
+        ))),
+        AckStatus::Ok,
+        &mut events,
     );
     wait_file_contains(&gl_log_path, "-> CarPlay (", Duration::from_secs(4));
 
@@ -2985,12 +2923,10 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
         fs::read_to_string(&gl_log_path).unwrap_or_default()
     );
 
-    // Phase 3: Lazy `Take Screen` idle timeout (`GREENLIGHT_LAZY_TAKE_SCREEN_SECS=1`) -> real
-    //          `Take(Accessory)` on `cprxd --sim`, then return to CarPlay -> real `Take(Controller)`
-    //          + fresh IDR over `--vpu-sock` clearing post-IDR reveal gate cleanly!
+    // Phase 3: Hot `CarPlay -> Home -> CarPlay` toggle via `CarKey::Favorites`, verifying real
+    //          `ModesChanged` `Accessory -> Controller` ownership transitions + fresh H.264 IDR
+    //          over `--vpu-sock` on `cprxd --sim`!
     let obs_mark_away = obs_events.lock().map(|g| g.len()).unwrap_or(0);
-    // Tap Favorites (default ToggleCarPlayGreenlight) to leave CarPlay -> Home (hot Screen TCP
-    // initially; lazy Take Screen fires after 1 s continuous idle).
     send_cmd_expect_ack(
         &mut injector,
         HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
@@ -3018,29 +2954,12 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
         "UI_SCREEN: Some(CarPlay) -> Home",
         Duration::from_secs(4),
     );
-    // Verify lazy Take Screen does NOT fire prematurely before the 1 s threshold.
-    thread::sleep(Duration::from_millis(150));
-    let gl_early = fs::read_to_string(&gl_log_path).unwrap_or_default();
-    assert!(
-        !gl_early.contains("CARPLAY_LAZY_TAKE_SCREEN: action=take_accessory"),
-        "lazy Take Screen fired prematurely before 1 s threshold:\n{gl_early}"
-    );
-
-    // After >= 1 s continuous idle on Home, greenlightd emits Take(Accessory) and real cprxd --sim
-    // broadcasts ModesChanged { screen_owner: Accessory, screen_permanent_owner: Accessory }!
-    wait_file_contains(
-        &gl_log_path,
-        "CARPLAY_LAZY_TAKE_SCREEN: action=take_accessory",
-        Duration::from_secs(4),
-    );
     let obs_mark_taken =
         wait_obs_screen_owner(Entity::Accessory, obs_mark_away, Duration::from_secs(4));
 
-    // Hold publishing IDR #2 to proj.shm briefly so we verify post-IDR reveal gate holds cleanly
-    // until the fresh IDR arrives, and immediately releases once published!
-    vpu_hold_publish.store(true, Ordering::SeqCst);
-    let idr_before_reclaim = vpu_idr_count.load(Ordering::SeqCst);
+    // Clear `BUTTON_DEBOUNCE_MS` (40 ms) before injecting the second physical `Favorites` press.
     thread::sleep(Duration::from_millis(60));
+    let idr_before_reclaim = vpu_idr_count.load(Ordering::SeqCst);
     send_cmd_expect_ack(
         &mut injector,
         HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
@@ -3063,11 +2982,6 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
         AckStatus::Ok,
         &mut events,
     );
-    wait_file_contains(
-        &gl_log_path,
-        "CARPLAY_POST_IDR_REVEAL: status=armed",
-        Duration::from_secs(4),
-    );
     let _ = wait_obs_screen_owner(Entity::Controller, obs_mark_taken, Duration::from_secs(4));
     let idr2_dl = Instant::now() + Duration::from_secs(4);
     while Instant::now() < idr2_dl && vpu_idr_count.load(Ordering::SeqCst) <= idr_before_reclaim {
@@ -3076,19 +2990,6 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
     assert!(
         vpu_idr_count.load(Ordering::SeqCst) > idr_before_reclaim,
         "expected fresh H.264 IDR on --vpu-sock after Take(Controller) + RequestKeyframe"
-    );
-    thread::sleep(Duration::from_millis(150));
-    let gl_gated = fs::read_to_string(&gl_log_path).unwrap_or_default();
-    assert!(
-        !gl_gated.contains("CARPLAY_POST_IDR_REVEAL: status=fresh_frame"),
-        "post-IDR reveal gate must stay held while only stale pre-take frame is present:\n{gl_gated}"
-    );
-    // Release fresh IDR #2 into proj.shm -> reveal gate clears immediately into CarPlay!
-    vpu_hold_publish.store(false, Ordering::SeqCst);
-    wait_file_contains(
-        &gl_log_path,
-        "CARPLAY_POST_IDR_REVEAL: status=fresh_frame",
-        Duration::from_secs(4),
     );
     let gl_post_reveal = wait_file_contains(
         &gl_log_path,
@@ -3100,7 +3001,7 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
             .matches("UI_SCREEN: Some(Home) -> CarPlay")
             .count()
             >= 2,
-        "expected second Home -> CarPlay transition after post-IDR reveal:\n{gl_post_reveal}"
+        "expected second Home -> CarPlay transition after Favorites toggle:\n{gl_post_reveal}"
     );
 
     // Phase 4: FMVSS 111 Reverse engage/disengage preemption (`camera.shm`, zero L1 failover)

@@ -2,7 +2,7 @@
 //! Wake-for-Nav Triggers (`#1`), and CarPlay `turnByTurn` Mutual-Exclusion Arbitration (`#2`).
 //!
 //! Safety & Integration Invariants:
-//! - Emits `greenlight_compositor::HudCommand::SetNavGuidance { ... }` directly for
+//! - Emits `crate::hud::HudCommand::SetNavGuidance { ... }` directly for
 //!   Mazda Gen-1's Active Driving Display / HUD and Kodo turn-by-turn banners.
 //! - Emits one-shot-per-step `WakeForNavTrigger` carrying `WakeReason::NavigationManeuver` at
 //!   configurable approach thresholds (default 500 m, 150 m, 40 m), step advances, off-route
@@ -15,7 +15,7 @@
 
 use crate::format::{MapError, sanitize_label};
 use crate::geo::{GeoCoord, haversine_distance_m, project_point_to_segment_m};
-use greenlight_compositor::{HudCommand, HudManeuver, ResourceOwner, WakeReason};
+use crate::hud::{HudCommand, HudManeuver, ResourceOwner, WakeReason};
 use serde::{Deserialize, Serialize};
 
 /// Hard ceiling on polyline vertices in a single active guidance route.

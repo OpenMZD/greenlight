@@ -54,9 +54,9 @@ pub use data::{
     vehicle_setting_default_i32, vehicle_setting_key_slot, vehicle_setting_ui_label,
 };
 pub use glyph::{GlyphShape, morph_glyph_into, sample_all_glyphs, sample_glyph};
-pub use greenlight_compositor::HudManeuver;
 pub use greenlight_maps::{
-    GeoCoord, PIXELS_PER_TILE, ViewportCamera, fractional_tile_to_geo, geo_to_fractional_tile,
+    GeoCoord, HudManeuver, PIXELS_PER_TILE, ViewportCamera, fractional_tile_to_geo,
+    geo_to_fractional_tile,
 };
 pub use horizon::{BtPairingSession, HorizonState, PairingExitTarget, PairingOrigin};
 pub use modal_stack::{ModalOpenOutcome, ModalScope, ModalStack, modal_scope};
@@ -134,10 +134,6 @@ pub struct KodoEngine {
     /// Set `true` when live CarPlay should foreground cleanly upon first bound video IDR frame
     /// (`CarPlayVideoReady(true)`), keeping Settings/Home crisp at `1.0` alpha with zero blank/dim pause.
     pub(crate) pending_carplay_foreground: bool,
-    /// True while lazy `Take Screen` has yielded `Take(Accessory)` (or is awaiting a fresh
-    /// post-IDR frame), instructing user-initiated CarPlay re-entries to hold the active native
-    /// screen crisp and emit `KodoAction::FocusCarPlay` rather than switching onto the stale frame.
-    pub(crate) carplay_post_idr_gate: bool,
     /// One-shot Sculpted Low-Profile Mazda Crest Boot Veil state machine.
     pub(crate) boot_veil: BootVeilState,
 
@@ -351,7 +347,6 @@ impl KodoEngine {
             boot_auto_launch_armed: true,
             explicit_launch_pending: false,
             pending_carplay_foreground: false,
-            carplay_post_idr_gate: false,
             boot_veil: BootVeilState::Unarmed,
             home_idx: 0,
             home_dragging: false,
@@ -707,15 +702,6 @@ impl KodoEngine {
 
     pub fn is_pending_carplay_foreground(&self) -> bool {
         self.pending_carplay_foreground
-    }
-
-    /// Synchronize lazy `Take Screen` post-IDR reveal gate state from `greenlight-daemon`.
-    pub fn set_carplay_post_idr_gate(&mut self, active: bool) {
-        self.carplay_post_idr_gate = active;
-    }
-
-    pub fn carplay_post_idr_gate(&self) -> bool {
-        self.carplay_post_idr_gate
     }
 
     /// Returns the currently latched Volume HUD stream while the slider is visible

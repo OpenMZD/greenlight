@@ -552,9 +552,6 @@ impl KodoEngine {
                     self.set_zone = SettingsZone::Pane;
                 }
             }
-            KodoInput::SetCarPlayPostIdrGate(active) => {
-                self.carplay_post_idr_gate = active;
-            }
             KodoInput::VehicleWarningsUpdated(ev) => {
                 self.apply_vehicle_warnings(ev);
             }

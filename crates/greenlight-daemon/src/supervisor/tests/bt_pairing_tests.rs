@@ -7,9 +7,9 @@ use crate::guest_storage::{CachedPairedDevice, GuestSettings};
 use crate::pairing::{apply_bt_event_to_kodo, apply_bt_ssp_to_kodo};
 use crate::subsystems::GuestSubsystems;
 use crate::supervisor::bt_pairing::{
-    BootBtCacheState, BtEventInput, BtPairEventOutcome, BtPairingSync, bt_devices_to_cached,
-    connected_bt_mac, is_forgetting_last_bt_device, pairing_has_new_device,
-    resolve_active_carplay_bt_mac, snapshot_bt_devices,
+    BtEventInput, BtPairEventOutcome, BtPairingSync, bt_devices_to_cached, connected_bt_mac,
+    is_forgetting_last_bt_device, pairing_has_new_device, resolve_active_carplay_bt_mac,
+    should_preserve_hydrated_bt_cache, should_sync_bt_disk_cache, snapshot_bt_devices,
 };
 use crate::supervisor::settings_maint::hydrate_kodo_and_subsys_from_settings;
 use greenlight_carplay::{ButtonRouterConfig, ContinuityCommand, ContinuityEvent};
@@ -531,81 +531,8 @@ fn wave10_hotswap_resolves_live_phone_mac_when_bt_acl_off_and_target_bt_on() {
     );
 }
 
-fn verify_boot_bt_cache_edge_cases() {
-    let mut instant_wipe = BootBtCacheState::new(true);
-    assert!(!instant_wipe.should_preserve_cached_on_bt_event(
-        &[],
-        false,
-        true,
-        None,
-        Duration::ZERO,
-        false,
-    ));
-    assert!(instant_wipe.should_sync_disk_cache(true, None, &[]));
-
-    let mut deferred_wipe = BootBtCacheState::new(true);
-    assert!(deferred_wipe.should_preserve_cached_on_bt_event(
-        &[],
-        false,
-        true,
-        None,
-        Duration::from_millis(500),
-        true,
-    ));
-    assert!(!deferred_wipe.should_expire_grace(Duration::from_secs(2), true));
-    assert!(deferred_wipe.should_expire_grace(Duration::from_secs(2), false));
-    assert!(!deferred_wipe.should_expire_grace(Duration::from_secs(3), false));
-
-    let mut uninit = BootBtCacheState::new(true);
-    assert!(!uninit.should_expire_grace(Duration::from_secs(12), false));
-
-    let mut faulted = BootBtCacheState::new(true);
-    assert!(faulted.should_preserve_cached_on_bt_event(
-        &[],
-        false,
-        false,
-        None,
-        Duration::from_secs(2),
-        false,
-    ));
-    assert!(faulted.should_preserve_cached_on_bt_event(
-        &[],
-        false,
-        false,
-        Some("Bluetooth initializing"),
-        Duration::from_secs(3),
-        false,
-    ));
-    assert!(!faulted.should_expire_grace(Duration::from_secs(10), false));
-
-    let mut wiped = BootBtCacheState::new(true);
-    assert!(wiped.should_preserve_cached_on_bt_event(
-        &[],
-        false,
-        false,
-        None,
-        Duration::from_secs(2),
-        false,
-    ));
-    assert!(!wiped.should_expire_grace(Duration::from_secs(9), true));
-    assert!(wiped.should_expire_grace(Duration::from_secs(8), false));
-    assert!(!wiped.should_expire_grace(Duration::from_secs(9), false));
-    assert!(wiped.should_sync_disk_cache(false, None, &[]));
-
-    let mut mutated = BootBtCacheState::new(true);
-    mutated.on_user_mutation();
-    assert!(!mutated.should_preserve_cached_on_bt_event(
-        &[],
-        false,
-        false,
-        None,
-        Duration::from_secs(1),
-        false,
-    ));
-}
-
 #[test]
-fn wave20c_boot_cached_paired_phone_hydrates_frame0_and_reconciles_bluez() {
+fn boot_cached_paired_phone_hydrates_frame0_and_reconciles_on_bt_ready() {
     let settings = GuestSettings {
         cached_paired_devices: vec![CachedPairedDevice {
             name: "Alexander's iPhone".into(),
@@ -628,64 +555,69 @@ fn wave20c_boot_cached_paired_phone_hydrates_frame0_and_reconciles_bluez() {
     );
     assert_eq!(engine.frame().carplay_status, CarPlayLinkStatus::Connecting);
 
-    let mut cache_state = BootBtCacheState::new(true);
-    assert!(cache_state.should_preserve_cached_on_bt_event(
+    // Early non-ready or faulted empty BlueZ snapshots preserve Frame-0 hydrated phones.
+    assert!(should_preserve_hydrated_bt_cache(
+        true,
         &[],
         false,
         false,
-        None,
-        Duration::from_millis(1_850),
-        false,
+        None
     ));
-    assert!(cache_state.should_preserve_cached_on_bt_event(
+    assert!(should_preserve_hydrated_bt_cache(
+        true,
         &[],
         false,
         false,
-        Some("Bluetooth initializing"),
-        Duration::from_secs(10),
-        false,
+        Some("Bluetooth initializing")
     ));
-    assert!(cache_state.should_preserve_cached_on_bt_event(
+    assert!(should_preserve_hydrated_bt_cache(
+        true,
         &[],
         false,
         true,
-        Some("BlueZ adapter fault"),
-        Duration::from_secs(10),
-        false,
+        Some("BlueZ adapter fault")
     ));
-    assert!(!cache_state.should_expire_grace(Duration::from_secs(4), false));
+
+    // Authoritative `bt_ready == true && fault.is_none()` reconciles immediately (even when empty).
+    assert!(!should_preserve_hydrated_bt_cache(
+        true,
+        &[],
+        false,
+        true,
+        None
+    ));
+    assert!(!should_preserve_hydrated_bt_cache(
+        false,
+        &[],
+        false,
+        false,
+        None
+    ));
+    assert!(!should_preserve_hydrated_bt_cache(
+        true,
+        &[],
+        true,
+        false,
+        None
+    ));
 
     let live_devs = vec![
         make_bt_device("02:00:00:00:00:BB", "Passenger iPhone", false, false),
         make_bt_device("02:00:00:00:00:aa", "Alexander's iPhone", true, false),
     ];
-    assert!(!cache_state.should_preserve_cached_on_bt_event(
-        &live_devs,
-        false,
-        true,
-        None,
-        Duration::from_millis(4_420),
-        false,
+    assert!(!should_preserve_hydrated_bt_cache(
+        true, &live_devs, false, true, None
     ));
-    assert!(cache_state.should_sync_disk_cache(true, None, &live_devs));
+    assert!(should_sync_bt_disk_cache(true, None, &live_devs));
     let cached_out = bt_devices_to_cached(&live_devs, None, None);
     assert_eq!(cached_out.len(), 2);
     assert_eq!(cached_out[0].name, "Alexander's iPhone");
     assert_eq!(cached_out[0].address, "02:00:00:00:00:AA");
 
-    assert!(!cache_state.should_preserve_cached_on_bt_event(
-        &[],
-        false,
-        false,
-        None,
-        Duration::from_secs(5),
-        false,
-    ));
-    assert!(!cache_state.should_sync_disk_cache(false, None, &[]));
-    assert!(cache_state.should_sync_disk_cache(true, None, &[]));
-    assert!(!cache_state.should_sync_disk_cache(true, Some("fault"), &[]));
-
-    verify_boot_bt_cache_edge_cases();
+    assert!(!should_sync_bt_disk_cache(false, None, &[]));
+    assert!(should_sync_bt_disk_cache(true, None, &[]));
+    assert!(!should_sync_bt_disk_cache(true, Some("fault"), &[]));
+    assert!(should_sync_bt_disk_cache(false, None, &live_devs));
 }
 
 #[test]

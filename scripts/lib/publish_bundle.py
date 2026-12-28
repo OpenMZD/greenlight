@@ -56,12 +56,21 @@ def cmd_render_index(argv: list[str]) -> int:
     e_zip_sha = html.escape(zip_sha, quote=True)
     e_zst_sha = html.escape(zst_sha, quote=True)
 
+    diag_armed = "MZD_DRIVE_DIAG" in embedded
+    diag_banner = (
+        '  <div class="diag-banner"><strong>MZD_DRIVE_DIAG armed</strong> &mdash; '
+        "opt-in USB drive diagnostic capture enabled (local debug bundle only)</div>\n"
+        if diag_armed
+        else ""
+    )
+
     rows = [
         f"<tr><td>{e_zip}</td><td><code>{e_zip_sha}</code></td></tr>",
         f"<tr><td>{e_zst}</td><td><code>{e_zst_sha}</code></td></tr>",
     ]
     for key in sorted(embedded):
-        ek = html.escape(key, quote=True)
+        label = "MZD_DRIVE_DIAG (armed, 0 bytes)" if key == "MZD_DRIVE_DIAG" else key
+        ek = html.escape(label, quote=True)
         ev = html.escape(embedded[key], quote=True)
         rows.append(f"<tr><td>{ek}</td><td><code>{ev}</code></td></tr>")
 
@@ -74,6 +83,7 @@ def cmd_render_index(argv: list[str]) -> int:
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background:#0b0f17; color:#e5ecf6; max-width:860px; margin:32px auto; padding:0 20px; line-height:1.5; }}
   .card {{ background:#131b29; border:1px solid #243248; border-radius:12px; padding:18px 20px; margin:16px 0; }}
+  .diag-banner {{ background:#2a1d0b; border:1px solid #d97706; color:#fde68a; border-radius:10px; padding:12px 16px; margin:14px 0; }}
   .btn {{ display:inline-block; background:#2563eb; color:#fff; text-decoration:none; font-weight:600; padding:10px 16px; border-radius:8px; margin-right:10px; margin-top:6px; }}
   .btn.sec {{ background:#1e293b; border:1px solid #334155; }}
   code, pre {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:0.86rem; background:#0a0e16; border:1px solid #1f2b3e; border-radius:6px; }}
@@ -85,7 +95,7 @@ def cmd_render_index(argv: list[str]) -> int:
 <body>
   <h1>Greenlight OS {e_ver} &mdash; Verified Live-USB Bundle</h1>
   <p>mzd-check 4/4 PASS &middot; mzd-pack verify PASS &middot; 6/6 embedded SHA-256 verified (initramfs + rootfs.tar) &middot; DRI hardlink preserved</p>
-  <div class="card">
+{diag_banner}  <div class="card">
     <h2 style="margin-top:0">Direct Downloads</h2>
     <a class="btn" href="{e_zip}" download>Download ZIP ({zip_mb:.1f} MiB)</a>
     <a class="btn sec" href="{e_zst}" download>Download .tar.zst ({zst_mb:.1f} MiB)</a>

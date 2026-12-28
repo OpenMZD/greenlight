@@ -467,7 +467,7 @@ impl KodoRenderer {
                         96.0,
                         104.0,
                         36.0,
-                        greenlight_compositor::HudManeuver::Arrive,
+                        greenlight_maps::HudManeuver::Arrive,
                         [0.204, 0.827, 0.600, alpha],
                     );
                     self.text.push_text(

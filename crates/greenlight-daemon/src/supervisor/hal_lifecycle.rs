@@ -5,14 +5,11 @@
 use super::boot_waterfall::flush_guest_storage_barrier;
 use super::bt_pairing::cached_paired_devices_to_bt;
 use super::ctx::SupervisorCtx;
-use super::display_backend::DisplayBackend;
 use super::power::{handle_hal_hello_guest_ready, send_shutdown_carplay_disconnect};
 use super::settings_maint::{
-    apply_user_maint_action_ack, enter_boot_menu_ack_error_notice,
-    hydrate_kodo_and_subsys_from_settings, push_display_prefs_to_mzdd,
-    reboot_stock_ack_error_notice,
+    apply_user_maint_action_ack, hydrate_kodo_and_subsys_from_settings, push_display_prefs_to_mzdd,
 };
-use super::vehicle_echo::{send_hal_cmd_tracked, vehicle_setting_ack_error_notice};
+use super::vehicle_echo::vehicle_setting_ack_error_notice;
 use super::{FrameClock, STOP_REQUESTED};
 use crate::mzd_adapter::mzd_hello_to_kodo_vehicle_state;
 use greenlight_kodo::state::KodoInput;
@@ -41,7 +38,7 @@ impl SupervisorCtx {
             {
                 self.bt.devices =
                     cached_paired_devices_to_bt(&self.storage.settings().cached_paired_devices);
-                self.bt.boot_cache.arm_cached_devices();
+                self.bt.hydrating_from_cache = true;
                 if !self.boot.acc_on_reveal_emitted && !self.engine.frame().awake {
                     self.engine.arm_boot_veil_for_wake();
                 }
@@ -49,10 +46,10 @@ impl SupervisorCtx {
             self.last_1hz_sec = u64::MAX;
         }
         self.display_cache.last_max_vol = hello.max_volume.max(1);
-        let was_not_guest_ready = !self.mzd.is_guest_ready_sent();
+        let was_not_guest_ready = !self.hal.is_guest_ready_sent();
         if was_not_guest_ready {
             self.vehicle_echo_guard.clear_pending();
-            self.hal.ack_tracker.clear();
+            self.hal.clear_ack_tracker();
             self.maint_sync.pending_cmds.clear();
             self.maint_sync.last_synced_plan = None;
             self.motion.ignition_observed = false;
@@ -69,25 +66,21 @@ impl SupervisorCtx {
                 clock.elapsed_s,
             );
         }
-        let caps = self
-            .backend
-            .as_ref()
-            .map_or(0, DisplayBackend::guest_ready_caps);
-        handle_hal_hello_guest_ready(
-            &mut self.mzd,
-            &mut self.hal.ack_tracker,
-            &mut self.backlight_scale,
-            self.engine.frame(),
-            self.motion.rev_hw,
-            self.display_cache.last_night,
-            caps,
-        );
-        if was_not_guest_ready || (adopted_storage && self.boot.deferred_boot_started) {
-            push_display_prefs_to_mzdd(
-                self.storage.settings(),
-                &mut self.mzd,
-                &mut self.hal.ack_tracker,
+        let caps = self.video.guest_ready_caps();
+        {
+            let (mzd, ack_tracker) = self.hal.parts_mut();
+            handle_hal_hello_guest_ready(
+                mzd,
+                ack_tracker,
+                &mut self.backlight_scale,
+                self.engine.frame(),
+                self.motion.rev_hw,
+                caps,
             );
+        }
+        if was_not_guest_ready || (adopted_storage && self.boot.deferred_boot_started) {
+            let (mzd, ack_tracker) = self.hal.parts_mut();
+            push_display_prefs_to_mzdd(self.storage.settings(), mzd, ack_tracker);
         }
     }
 
@@ -100,19 +93,18 @@ impl SupervisorCtx {
         gl_warn!(
             "MZD_YIELD_DRM_MASTER: reason={reason:?} deadline_ms={deadline_ms} -> dropping DRM master"
         );
-        self.settle_for_drm_yield();
-        if let Some(ref mut b) = self.backend
-            && let Err(e) = b.drop_master()
-        {
-            gl_warn!("MZD_DROP_MASTER_FALLBACK_CLOSE: {e}");
-            self.backend = None;
-        }
-        let yield_cmd_id = send_hal_cmd_tracked(
-            &mut self.mzd,
-            &mut self.hal.ack_tracker,
-            HalCommand::DrmYielded,
-        );
-        self.drm_yield.begin_yield(reason, yield_cmd_id, now);
+        let ext = super::video::VideoExternalRefs {
+            engine: &self.engine,
+            rev_hw: self.motion.rev_hw,
+            run_dir: self.hal.run_dir(),
+            waterfall: &self.waterfall,
+            ui_rec: &self.ui_rec,
+        };
+        // Settle pending flips and drop DRM master strictly BEFORE acknowledging `DrmYielded`
+        // so Layer-1 `mzdd` never races our KMS FD when taking DRM master.
+        self.video.prepare_and_drop_drm_master(ext);
+        let yield_cmd_id = self.hal.send_hal(HalCommand::DrmYielded);
+        self.video.begin_drm_yield(reason, yield_cmd_id, now);
     }
 
     pub(super) fn handle_hal_shutdown(
@@ -126,12 +118,10 @@ impl SupervisorCtx {
         );
         self.power_sync.on_shutdown_requested();
         self.subsys.set_audio_output_ready(false);
-        self.subsys.on_sleep_or_dark();
-        self.subsys.sync_post_idr_gate_to_engine(&mut self.engine);
         self.engine
             .handle_input(KodoInput::WakeSleep { awake: false }, clock.elapsed_s);
         if let Some(cmd) = self.backlight_scale.on_shutdown_reset() {
-            let _ = send_hal_cmd_tracked(&mut self.mzd, &mut self.hal.ack_tracker, cmd);
+            let _ = self.hal.send_hal(cmd);
         }
         let disc = send_shutdown_carplay_disconnect(self.continuity_bridge.as_mut(), clock.now_ms);
         self.subsys
@@ -157,7 +147,7 @@ impl SupervisorCtx {
         if let Err(e) = flush_guest_storage_barrier(&mut self.async_storage, &mut self.storage) {
             gl_warn!("MZD_GUEST_STORAGE_QUIESCE_ERR: {e}");
         }
-        self.mzd.handle_shutdown_quiesce(&mut self.storage);
+        self.hal.handle_shutdown_quiesce(&mut self.storage);
         if self.boot.exit_on_shutdown {
             STOP_REQUESTED.store(true, Ordering::SeqCst);
         }
@@ -170,7 +160,7 @@ impl SupervisorCtx {
         snap: &StateSnapshot,
         clock: FrameClock,
     ) {
-        let ack_cmd_label = self.hal.ack_tracker.take(id);
+        let ack_cmd_label = self.hal.take_ack_label(id);
         if ack.status != AckStatus::Ok {
             gl_warn!(
                 "MZD_HAL_CMD_NACK: id={id} cmd={} status={:?} detail={}",
@@ -179,7 +169,7 @@ impl SupervisorCtx {
                 ack.detail
             );
         }
-        self.drm_yield.on_hal_ack(id, snap, clock.now);
+        self.video.on_hal_ack(id, snap, clock.now);
         if let Some((key, status, state_changed)) =
             self.vehicle_echo_guard
                 .on_bcm_ack(&mut self.vehicle_state, id, ack.status)
@@ -223,56 +213,7 @@ impl SupervisorCtx {
                 self.sync_maint_cluster();
             }
         }
-        self.handle_lifecycle_cmd_ack(id, ack);
-    }
-
-    fn handle_lifecycle_cmd_ack(&mut self, id: u32, ack: &HalAck) {
-        if self.hal.pending_usb_update_cmd_id == Some(id) {
-            self.hal.pending_usb_update_cmd_id = None;
-            gl_log!(
-                "MZD_USB_UPDATE_ACK: id={id} status={:?} detail={}",
-                ack.status,
-                ack.detail
-            );
-            if ack.status != AckStatus::Ok && !self.motion.rev_hw {
-                let msg = if ack.status == AckStatus::BlockedByInterlock {
-                    "Shift to Park to Update"
-                } else if !ack.detail.is_empty() {
-                    ack.detail.as_str()
-                } else {
-                    "USB action unavailable"
-                };
-                self.engine.set_status_notice_for(msg, 3.0);
-            }
-        }
-        if self.hal.pending_boot_menu_cmd_id == Some(id) {
-            self.hal.pending_boot_menu_cmd_id = None;
-            gl_log!(
-                "MZD_ENTER_BOOT_MENU_ACK: id={id} status={:?} detail={}",
-                ack.status,
-                ack.detail
-            );
-            if let Some(msg) = enter_boot_menu_ack_error_notice(ack.status, &ack.detail)
-                && !self.motion.rev_hw
-            {
-                self.engine.set_status_notice_for(msg, 3.0);
-            }
-        }
-        if self.hal.pending_reboot_stock_cmd_id == Some(id) {
-            self.hal.pending_reboot_stock_cmd_id = None;
-            gl_log!(
-                "MZD_REBOOT_STOCK_ACK: id={id} status={:?} detail={}",
-                ack.status,
-                ack.detail
-            );
-            if let Some(msg) = reboot_stock_ack_error_notice(
-                ack.status,
-                &ack.detail,
-                self.engine.system_lifecycle().live_usb_try,
-            ) && !self.motion.rev_hw
-            {
-                self.engine.set_status_notice_for(msg, 3.0);
-            }
-        }
+        self.hal
+            .handle_lifecycle_ack(id, ack, self.motion.rev_hw, &mut self.engine);
     }
 }

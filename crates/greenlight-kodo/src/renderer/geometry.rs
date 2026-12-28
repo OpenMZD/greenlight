@@ -7,7 +7,7 @@
 use core::fmt::{self, Write};
 use std::f32::consts::PI;
 
-use greenlight_compositor::HudManeuver;
+use greenlight_maps::HudManeuver;
 
 use crate::state::{
     AudioStream, KodoFrameState, MORPH_N, VOL_ARC_CX, VOL_ARC_CY, VOL_ARC_HALF_ANGLE,

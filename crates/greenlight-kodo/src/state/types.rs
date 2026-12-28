@@ -1,6 +1,6 @@
 //! Public data types, inputs, actions, and frame snapshot structures for the Kodo state engine.
 
-use greenlight_compositor::HudManeuver;
+use greenlight_maps::HudManeuver;
 use mzd_protocol::{
     AudioEqParam, BodyLightingWipersEvent, EnergyEconomyEvent, IgnitionState, MaintenanceAction,
     MaintenanceEvent, PowertrainTelemetry, SafetyAdasEvent, UsbUpdateMode, VehicleGear,
@@ -1080,11 +1080,6 @@ pub enum KodoInput {
     /// Roll back optimistic `oil_flexible` toggle in `KodoEngine` when `mzdd` rejects
     /// `MAINT_ACTION_SET_OIL_MONITOR_MODE` or HAL is disconnected.
     OilMonitorModeReverted(bool),
-    /// Synchronize lazy `Take Screen` post-IDR reveal gate (`true` while iOS owns `Take(Accessory)`
-    /// or while awaiting a fresh post-IDR frame) so user-initiated CarPlay re-entries in Kodo
-    /// hold the outgoing native screen crisp and emit `KodoAction::FocusCarPlay` instead of
-    /// flashing the stale pre-take texture.
-    SetCarPlayPostIdrGate(bool),
     /// Normalized read-only vehicle telltale aggregation (`EvtVehicleWarnings`, `0x0022`).
     VehicleWarningsUpdated(VehicleWarningsEvent),
     /// Normalized restraint, BSM/RCTA, ABS/DSC, and ADAS status (`EvtSafetyAndAdas`, `0x001B`).

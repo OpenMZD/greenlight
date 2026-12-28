@@ -1,23 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unit tests for Layer-1 `/run/mzd/input.sock` HID forwarding, 100 Hz LVDS touch timestamping,
-//! `RealtimeInputBridge` Reverse handoff, `UiEvent::SetView` gating, and CriticalWarning modal
-//! input/touch interception over live CarPlay.
+//! Unit tests for Layer-1 `/run/mzd/input.sock` HID forwarding via `InputPipeline`
+//! (`RealtimeInputBridge`), 100 Hz LVDS touch timestamping, Reverse handoff, and
+//! CriticalWarning modal input/touch interception over live CarPlay.
 
 use super::make_clock;
-use crate::carplay_hid::{CarPlayHidSender, CarPlayHidState};
+use crate::carplay_hid::CarPlayHidSender;
 use crate::media::UsbAudioPlayer;
 use crate::subsystems::GuestSubsystems;
-use crate::supervisor::input_dispatch::{
-    InputDispatchCtx, dispatch_mzd_input_batch, dispatch_mzd_input_event, sync_carplay_hid_live,
-};
-use crate::supervisor::udp_control::apply_ui_set_view;
-use greenlight_carplay::{
-    ButtonRouterConfig, ContinuityCommand, ContinuityEvent, Entity, FavoritesMapping,
-    LazyTakeScreenConfig, ModeTransferType,
-};
-use greenlight_compositor::ui::ActiveView;
-use greenlight_daemon::multitouch::{MultiTouchRouter, TouchTimestampClock};
-use greenlight_daemon::realtime_input::RealtimeInputBridge;
+use crate::supervisor::input_dispatch::{InputPipeline, InputTargets};
+use greenlight_carplay::{ButtonRouterConfig, ContinuityEvent, Entity, FavoritesMapping};
 use greenlight_kodo::layout::confirm_action_hit_rect;
 use greenlight_kodo::state::{
     ConfirmKind, KodoAction, KodoEngine, KodoInput, LifecycleOpState, NavRoute, Screen, WarningId,
@@ -34,22 +25,34 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+fn short_tmp_dir(tag: &str) -> PathBuf {
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = PathBuf::from(format!("/tmp/gl-inp-{tag}-{}-{ns}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 struct InputHarness {
     engine: KodoEngine,
     subsys: GuestSubsystems,
-    hid_sender: CarPlayHidSender,
-    carplay_hid: CarPlayHidState,
-    multitouch: MultiTouchRouter,
-    touch_clock: TouchTimestampClock,
+    hid_sender: Arc<CarPlayHidSender>,
+    input: InputPipeline,
     ui_rec: FlightEmitter,
     audio_player: Option<UsbAudioPlayer>,
     in_live_carplay: bool,
-    native_touch_down: bool,
     now: Instant,
 }
 
 impl InputHarness {
-    fn new_live_carplay(cfg: ButtonRouterConfig, sock_path: PathBuf, with_audio: bool) -> Self {
+    fn new_live_carplay(
+        cfg: ButtonRouterConfig,
+        run_dir: PathBuf,
+        sock_path: PathBuf,
+        with_audio: bool,
+    ) -> Self {
         let mut engine = KodoEngine::new_live();
         let mut subsys = GuestSubsystems::new(cfg, None);
         subsys.on_continuity_connected();
@@ -68,52 +71,42 @@ impl InputHarness {
         engine.step(1.0 / 60.0, 1.016);
         let _ = engine.drain_actions().count();
         let in_live_carplay = compute_modal_aware_live(&engine);
+        let hid_sender = Arc::new(CarPlayHidSender::open_at(sock_path));
+        let input = InputPipeline::spawn_with_hid(run_dir, None, Arc::clone(&hid_sender))
+            .expect("spawn InputPipeline");
+        let ui_rec = FlightEmitter::new("test-input");
+        input.sync_carplay_hid_live(in_live_carplay, &ui_rec);
         Self {
             engine,
             subsys,
-            hid_sender: CarPlayHidSender::open_at(sock_path),
-            carplay_hid: CarPlayHidState::default(),
-            multitouch: MultiTouchRouter::new(),
-            touch_clock: TouchTimestampClock::new(),
-            ui_rec: FlightEmitter::new("test-input"),
+            hid_sender,
+            input,
+            ui_rec,
             audio_player: with_audio.then(UsbAudioPlayer::new),
             in_live_carplay,
-            native_touch_down: false,
             now: Instant::now(),
         }
     }
 
     fn dispatch_event(&mut self, ev: MzdInputEvent, now_ms: u64, elapsed_s: f64) {
-        let mut ctx = InputDispatchCtx {
-            in_live_carplay: &mut self.in_live_carplay,
-            touch_clock: &mut self.touch_clock,
-            multitouch: &mut self.multitouch,
-            input_bridge: None,
-            native_touch_down: &mut self.native_touch_down,
-            carplay_hid: &mut self.carplay_hid,
-            hid_sender: &self.hid_sender,
+        let mut targets = InputTargets {
             ui_rec: &self.ui_rec,
             subsys: &mut self.subsys,
             audio_player: self.audio_player.as_mut(),
             engine: &mut self.engine,
         };
-        dispatch_mzd_input_event(
+        self.input.dispatch_l1_event(
             ev,
             make_clock(self.now, now_ms, elapsed_s),
-            &mut ctx,
+            &mut self.in_live_carplay,
+            &mut targets,
             &compute_modal_aware_live,
         );
     }
 
     fn sync_hid(&mut self, live: bool) {
-        sync_carplay_hid_live(
-            live,
-            &mut self.carplay_hid,
-            &mut self.multitouch,
-            None,
-            &self.hid_sender,
-            &self.ui_rec,
-        );
+        self.in_live_carplay = live;
+        self.input.sync_carplay_hid_live(live, &self.ui_rec);
     }
 }
 
@@ -134,21 +127,16 @@ fn drain_hid_dgrams(rx: &UnixDatagram) -> Vec<String> {
 
 #[test]
 fn carplay_hid_single_frame_fling_commander_knobs_and_mid_touch_exit_over_unix_sock() {
-    let ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = PathBuf::from(format!("/tmp/gl-cp-hid-e2e-{}-{ns}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = short_tmp_dir("hid");
     let sock_path = dir.join("hid.sock");
     let rx = UnixDatagram::bind(&sock_path).unwrap();
     rx.set_read_timeout(Some(Duration::from_millis(50)))
         .unwrap();
 
-    let mut h = InputHarness::new_live_carplay(ButtonRouterConfig::default(), sock_path, true);
+    let mut h =
+        InputHarness::new_live_carplay(ButtonRouterConfig::default(), dir.clone(), sock_path, true);
     assert_eq!(h.engine.frame().screen, Screen::CarPlay);
     assert!(h.in_live_carplay);
-    h.sync_hid(true);
 
     let fling_events = [
         MzdInputEvent::touch(1_000, 0, InputPhase::Down, 200, 240, 1),
@@ -219,7 +207,6 @@ fn carplay_hid_single_frame_fling_commander_knobs_and_mid_touch_exit_over_unix_s
         5_000,
         5.0,
     );
-    assert!(h.multitouch.any_down());
     assert_eq!(drain_hid_dgrams(&rx), vec!["T 1 310 220"]);
 
     h.dispatch_event(
@@ -228,38 +215,36 @@ fn carplay_hid_single_frame_fling_commander_knobs_and_mid_touch_exit_over_unix_s
         5.05,
     );
     assert!(!h.in_live_carplay);
-    assert!(!h.multitouch.any_down());
     assert_eq!(drain_hid_dgrams(&rx), vec!["T 0 310 220"]);
 
     h.engine
         .handle_input(KodoInput::GoScreen(Screen::CarPlay), 5.1);
-    h.in_live_carplay = compute_modal_aware_live(&h.engine);
-    h.sync_hid(h.in_live_carplay);
+    let live = compute_modal_aware_live(&h.engine);
+    h.sync_hid(live);
     for ev in [
         MzdInputEvent::touch(1_300, 0, InputPhase::Down, 240, 240, 21),
         MzdInputEvent::touch(1_310, 1, InputPhase::Down, 560, 240, 22),
     ] {
         h.dispatch_event(ev, 5_100, 5.1);
     }
-    assert!(h.multitouch.any_down());
-    let _ = drain_hid_dgrams(&rx);
+    assert_eq!(
+        drain_hid_dgrams(&rx),
+        vec!["T 1 240 240", "MT 2 0 1 240 240 1 1 560 240"]
+    );
     h.sync_hid(false);
-    assert!(!h.multitouch.any_down());
     assert_eq!(drain_hid_dgrams(&rx), vec!["MT 2 0 0 240 240 1 0 560 240"]);
     assert_eq!(h.hid_sender.send_err_count(), 0);
 
+    drop(h);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn wave14_native_touch_preserves_100hz_hardware_evdev_timestamps_within_single_frame() {
-    let dir = std::env::temp_dir().join(format!(
-        "gl-w14-native-touch-ts-test-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let hid_sender = CarPlayHidSender::open_at(dir.join("hid.sock"));
+    let dir = short_tmp_dir("w14");
+    let hid_sender = Arc::new(CarPlayHidSender::open_at(dir.join("hid.sock")));
+    let mut input =
+        InputPipeline::spawn_with_hid(dir.clone(), None, hid_sender).expect("spawn InputPipeline");
     let ui_rec = FlightEmitter::new("w14-test");
     let mut engine = KodoEngine::new_live();
     engine.step(0.6, 1.0);
@@ -268,11 +253,7 @@ fn wave14_native_touch_preserves_100hz_hardware_evdev_timestamps_within_single_f
     engine.step(0.016, 1.04);
 
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
-    let mut carplay_hid = CarPlayHidState::default();
-    let mut multitouch = MultiTouchRouter::new();
-    let mut touch_clock = TouchTimestampClock::new();
     let mut in_live_carplay = false;
-    let mut native_touch_down = false;
     let compute_live = |e: &KodoEngine| e.frame().screen == Screen::CarPlay;
 
     let events = [
@@ -282,23 +263,17 @@ fn wave14_native_touch_preserves_100hz_hardware_evdev_timestamps_within_single_f
         MzdInputEvent::touch(5_030, 0, InputPhase::Move, 320, 344, 4),
         MzdInputEvent::touch(5_040, 0, InputPhase::Up, 320, 344, 5),
     ];
-    let mut ctx = InputDispatchCtx {
-        in_live_carplay: &mut in_live_carplay,
-        touch_clock: &mut touch_clock,
-        multitouch: &mut multitouch,
-        input_bridge: None,
-        native_touch_down: &mut native_touch_down,
-        carplay_hid: &mut carplay_hid,
-        hid_sender: &hid_sender,
+    let mut targets = InputTargets {
         ui_rec: &ui_rec,
         subsys: &mut subsys,
         audio_player: None,
         engine: &mut engine,
     };
-    dispatch_mzd_input_batch(
+    input.dispatch_l1_batch(
         &events,
         make_clock(Instant::now(), 5_040, 5.0),
-        &mut ctx,
+        &mut in_live_carplay,
+        &mut targets,
         &compute_live,
     );
     let y_at_release = engine.frame().set_scroll_y;
@@ -307,14 +282,13 @@ fn wave14_native_touch_preserves_100hz_hardware_evdev_timestamps_within_single_f
         engine.step(1.0 / 60.0, 5.0 + (i as f64) / 60.0);
     }
     assert!(engine.frame().set_scroll_y > y_at_release + 100.0);
+    drop(input);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn wave16b_sync_carplay_hid_live_bridge_handoff_zero_double_release_on_reverse() {
-    let dir = std::env::temp_dir().join(format!("gl-w16b-bridge-handoff-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = short_tmp_dir("w16b");
     let input_sock = dir.join(INPUT_SOCK_FILE);
     let hid_sock = dir.join("hid.sock");
 
@@ -324,9 +298,8 @@ fn wave16b_sync_carplay_hid_live_bridge_handoff_zero_double_release_on_reverse()
 
     let hid_sender = Arc::new(CarPlayHidSender::open_at(hid_sock));
     let client = InputClient::connect(&input_sock).unwrap();
-    let bridge =
-        RealtimeInputBridge::spawn(dir.clone(), Some(client), Arc::clone(&hid_sender), false)
-            .unwrap_or_else(|(e, _)| panic!("spawn failed: {e}"));
+    let input = InputPipeline::spawn_with_hid(dir.clone(), Some(client), hid_sender)
+        .expect("spawn InputPipeline");
     let wait_dl = Instant::now() + Duration::from_secs(1);
     while server.client_count() == 0 && Instant::now() < wait_dl {
         server.accept_ready();
@@ -334,18 +307,8 @@ fn wave16b_sync_carplay_hid_live_bridge_handoff_zero_double_release_on_reverse()
     }
     assert_eq!(server.client_count(), 1);
 
-    let mut carplay_hid = CarPlayHidState::default();
-    let mut multitouch = MultiTouchRouter::new();
     let ui_rec = FlightEmitter::new("w16b-test");
-
-    sync_carplay_hid_live(
-        true,
-        &mut carplay_hid,
-        &mut multitouch,
-        Some(&bridge),
-        &hid_sender,
-        &ui_rec,
-    );
+    input.sync_carplay_hid_live(true, &ui_rec);
 
     server.broadcast(&MzdInputEvent::button(
         1_000,
@@ -367,14 +330,7 @@ fn wave16b_sync_carplay_hid_live_bridge_handoff_zero_double_release_on_reverse()
     }
     assert_eq!(pkts, vec!["K 1 0 0 0 0 0"]);
 
-    sync_carplay_hid_live(
-        false,
-        &mut carplay_hid,
-        &mut multitouch,
-        Some(&bridge),
-        &hid_sender,
-        &ui_rec,
-    );
+    input.sync_carplay_hid_live(false, &ui_rec);
     pkts.clear();
     let dl = Instant::now() + Duration::from_millis(40);
     while Instant::now() < dl {
@@ -388,96 +344,17 @@ fn wave16b_sync_carplay_hid_live_bridge_handoff_zero_double_release_on_reverse()
     }
     assert_eq!(pkts, vec!["K 0 0 0 0 0 0"]);
 
-    drop(bridge);
+    drop(input);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn ui_set_view_carplay_preserves_post_idr_reveal_gate_and_reverse_priority() {
-    let mut engine = KodoEngine::new_live();
-    let mut subsys = GuestSubsystems::new_with_lazy_take(
-        ButtonRouterConfig::default(),
-        None,
-        LazyTakeScreenConfig {
-            idle_timeout_secs: 2,
-            post_idr_reveal_timeout_ms: 1_500,
-        },
-    );
-    let now = Instant::now();
-    subsys.on_continuity_connected();
-    engine.handle_input(KodoInput::CarPlayVideoReady(true), 0.1);
-    let _ = subsys.on_carplay_video_frame(1, 100, &mut engine, 0.1);
-    subsys.on_continuity_event(
-        ContinuityEvent::SessionState {
-            connected: true,
-            device_name: Some("Driver iPhone".into()),
-            wireless: true,
-        },
-        100,
-        &mut engine,
-        0.1,
-    );
-
-    apply_ui_set_view(
-        ActiveView::Entertainment,
-        false,
-        make_clock(now, 1_000, 1.0),
-        &mut engine,
-        &mut subsys,
-    );
-    assert_eq!(engine.frame().screen, Screen::Fm);
-    subsys.tick(3_000, &mut engine, 3.0);
-    assert!(subsys.is_screen_taken_by_accessory());
-
-    subsys.outbox_continuity.clear();
-    apply_ui_set_view(
-        ActiveView::CarPlay,
-        false,
-        make_clock(now, 3_500, 3.5),
-        &mut engine,
-        &mut subsys,
-    );
-    assert_eq!(engine.frame().screen, Screen::Fm);
-    assert!(subsys.is_awaiting_post_idr_reveal());
-    assert!(engine.is_pending_carplay_foreground());
-    assert!(subsys.outbox_continuity.iter().any(|c| matches!(
-        c,
-        ContinuityCommand::ChangeModes { request }
-            if request.screen.is_some_and(|s| s.transfer == ModeTransferType::Take && s.entity == Entity::Controller)
-    )));
-
-    assert!(subsys.on_carplay_video_frame(2, 3_650, &mut engine, 3.65));
-    assert_eq!(engine.frame().screen, Screen::CarPlay);
-    assert!(!subsys.is_awaiting_post_idr_reveal());
-    assert!(!engine.is_pending_carplay_foreground());
-
-    apply_ui_set_view(
-        ActiveView::Entertainment,
-        false,
-        make_clock(now, 10_000, 10.0),
-        &mut engine,
-        &mut subsys,
-    );
-    subsys.tick(12_000, &mut engine, 12.0);
-    assert!(subsys.is_screen_taken_by_accessory());
-    subsys.sync_reverse_state(true, 12_500, &mut engine, 12.5);
-    assert_eq!(engine.frame().screen, Screen::Reverse);
-    apply_ui_set_view(
-        ActiveView::CarPlay,
-        true,
-        make_clock(now, 12_600, 12.6),
-        &mut engine,
-        &mut subsys,
-    );
-    assert_eq!(engine.frame().screen, Screen::Reverse);
-    assert!(!subsys.is_awaiting_post_idr_reveal());
-}
-
-#[test]
 fn critical_warning_modal_over_live_carplay_intercepts_input_ok_and_details_cleanly() {
+    let dir = short_tmp_dir("crit1");
     let mut h = InputHarness::new_live_carplay(
         ButtonRouterConfig::default(),
-        PathBuf::from("/tmp/gl-crit-warn-unused.sock"),
+        dir.clone(),
+        dir.join("unused.sock"),
         false,
     );
     assert!(h.in_live_carplay);
@@ -495,7 +372,8 @@ fn critical_warning_modal_over_live_carplay_intercepts_input_ok_and_details_clea
             id: WarningId::OilPressure
         })
     );
-    h.in_live_carplay = compute_modal_aware_live(&h.engine);
+    let live = compute_modal_aware_live(&h.engine);
+    h.sync_hid(live);
     assert!(!h.in_live_carplay);
 
     h.dispatch_event(
@@ -510,7 +388,8 @@ fn critical_warning_modal_over_live_carplay_intercepts_input_ok_and_details_clea
     h.engine.handle_input(KodoInput::ClearVehicleWarnings, 1.3);
     h.engine
         .handle_input(KodoInput::VehicleWarningsUpdated(oil_ev), 1.4);
-    h.in_live_carplay = compute_modal_aware_live(&h.engine);
+    let live = compute_modal_aware_live(&h.engine);
+    h.sync_hid(live);
     assert!(!h.in_live_carplay);
 
     h.dispatch_event(
@@ -542,10 +421,13 @@ fn critical_warning_modal_over_live_carplay_intercepts_input_ok_and_details_clea
         NavRoute::VehicleWarningDetail(WarningId::OilPressure)
     );
     assert!(h.subsys.modes.carplay_connected());
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn critical_warning_modal_intercepts_favorites_and_cancels_inflight_home_hold() {
+    let dir = short_tmp_dir("crit2");
     let crit_oil = VehicleWarningsEvent {
         valid_mask: WARN_SRC_0157,
         warning_bits_lo: WARN_OIL_PRESSURE,
@@ -560,11 +442,8 @@ fn critical_warning_modal_intercepts_favorites_and_cancels_inflight_home_hold() 
             favorites_mapping: fav_map,
             ..ButtonRouterConfig::default()
         };
-        let mut h = InputHarness::new_live_carplay(
-            cfg,
-            PathBuf::from("/tmp/gl-crit-warn-fav-unused.sock"),
-            false,
-        );
+        let mut h =
+            InputHarness::new_live_carplay(cfg, dir.clone(), dir.join("fav-unused.sock"), false);
         h.engine
             .handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.1);
         h.engine.handle_input(
@@ -575,7 +454,8 @@ fn critical_warning_modal_intercepts_favorites_and_cancels_inflight_home_hold() 
             }),
             1.12,
         );
-        h.in_live_carplay = compute_modal_aware_live(&h.engine);
+        let live = compute_modal_aware_live(&h.engine);
+        h.sync_hid(live);
         assert!(!h.in_live_carplay);
 
         h.dispatch_event(
@@ -605,7 +485,8 @@ fn critical_warning_modal_intercepts_favorites_and_cancels_inflight_home_hold() 
 
     let mut h = InputHarness::new_live_carplay(
         ButtonRouterConfig::default(),
-        PathBuf::from("/tmp/gl-crit-warn-home-unused.sock"),
+        dir.clone(),
+        dir.join("home-unused.sock"),
         false,
     );
     h.subsys
@@ -641,13 +522,17 @@ fn critical_warning_modal_intercepts_favorites_and_cancels_inflight_home_hold() 
             id: WarningId::OilPressure
         })
     );
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn carplay_active_finger_drag_never_fabricates_touch_down_on_critical_warning_modal() {
+    let dir = short_tmp_dir("crit3");
     let mut h = InputHarness::new_live_carplay(
         ButtonRouterConfig::default(),
-        PathBuf::from("/tmp/gl-crit-warn-touch-unused.sock"),
+        dir.clone(),
+        dir.join("touch-unused.sock"),
         false,
     );
     assert!(h.in_live_carplay);
@@ -665,7 +550,7 @@ fn carplay_active_finger_drag_never_fabricates_touch_down_on_critical_warning_mo
             f64::from(ts_ms) * 1e-3,
         );
     }
-    assert!(!h.native_touch_down);
+    assert!(!h.input.native_touch_down());
 
     h.engine.handle_input(
         KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
@@ -675,7 +560,8 @@ fn carplay_active_finger_drag_never_fabricates_touch_down_on_critical_warning_mo
         }),
         1.115,
     );
-    h.in_live_carplay = compute_modal_aware_live(&h.engine);
+    let live = compute_modal_aware_live(&h.engine);
+    h.sync_hid(live);
     assert!(!h.in_live_carplay);
     assert_eq!(
         h.engine.frame().confirm_active,
@@ -695,7 +581,7 @@ fn carplay_active_finger_drag_never_fabricates_touch_down_on_critical_warning_mo
             f64::from(ts_ms) * 1e-3,
         );
     }
-    assert!(!h.native_touch_down);
+    assert!(!h.input.native_touch_down());
     assert_eq!(
         h.engine.frame().confirm_active,
         Some(ConfirmKind::CriticalWarning {
@@ -713,7 +599,7 @@ fn carplay_active_finger_drag_never_fabricates_touch_down_on_critical_warning_mo
             f64::from(ts_ms) * 1e-3,
         );
     }
-    assert!(!h.native_touch_down);
+    assert!(!h.input.native_touch_down());
     assert_eq!(
         h.engine.frame().confirm_active,
         Some(ConfirmKind::CriticalWarning {
@@ -734,4 +620,6 @@ fn carplay_active_finger_drag_never_fabricates_touch_down_on_critical_warning_mo
     assert_eq!(h.engine.frame().confirm_active, None);
     assert_eq!(h.engine.frame().screen, Screen::CarPlay);
     assert!(h.in_live_carplay);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
 }

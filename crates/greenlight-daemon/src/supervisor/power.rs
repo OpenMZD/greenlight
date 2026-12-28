@@ -18,7 +18,6 @@ pub(super) struct ColdBootBacklightConfig {
     pub(super) boot_veil_active: bool,
     pub(super) init_rev: bool,
     pub(super) stealth_prewake_boot: bool,
-    pub(super) night_mode: bool,
 }
 
 /// Hardware TN-LVDS PWM backlight choreography (`CmdSetBacklightScale = 0x0119`).
@@ -61,7 +60,7 @@ impl BacklightScaleSync {
         }
     }
 
-    const fn veil_scale_pct(_night_mode: bool) -> u8 {
+    const fn veil_scale_pct() -> u8 {
         Self::VEIL_SCALE_PCT
     }
 
@@ -112,7 +111,7 @@ impl BacklightScaleSync {
             });
         }
         if cfg.boot_veil_active {
-            let scale_pct = Self::veil_scale_pct(cfg.night_mode);
+            let scale_pct = Self::veil_scale_pct();
             self.last_sent_scale_pct = Some(scale_pct);
             Some(HalCommand::SetBacklightScale {
                 scale_pct,
@@ -132,7 +131,6 @@ impl BacklightScaleSync {
         &mut self,
         ef: &KodoFrameState,
         rev_hw: bool,
-        night_mode: bool,
     ) -> Option<HalCommand> {
         let in_rev = rev_hw || ef.screen == Screen::Reverse;
         if !in_rev && !ef.awake && matches!(self.last_sent_scale_pct, None | Some(0)) {
@@ -145,7 +143,7 @@ impl BacklightScaleSync {
             return None;
         }
         let desired = if Self::is_in_veil_dim(ef, in_rev) {
-            Self::veil_scale_pct(night_mode)
+            Self::veil_scale_pct()
         } else {
             Self::FULL_SCALE_PCT
         };
@@ -185,7 +183,6 @@ impl BacklightScaleSync {
         &mut self,
         ef: &KodoFrameState,
         rev_hw: bool,
-        night_mode: bool,
     ) -> Option<HalCommand> {
         let in_rev = rev_hw || ef.screen == Screen::Reverse;
         if !in_rev && !ef.awake {
@@ -205,7 +202,7 @@ impl BacklightScaleSync {
             });
         }
         let desired = if Self::is_in_veil_dim(ef, in_rev) {
-            Self::veil_scale_pct(night_mode)
+            Self::veil_scale_pct()
         } else {
             Self::FULL_SCALE_PCT
         };
@@ -242,11 +239,10 @@ pub(super) fn handle_hal_hello_guest_ready(
     backlight_scale: &mut BacklightScaleSync,
     ef: &KodoFrameState,
     rev_hw: bool,
-    night_mode: bool,
     caps: u32,
 ) {
     if !mzd.is_guest_ready_sent() {
-        if let Some(cmd) = backlight_scale.on_hal_reconnect(ef, rev_hw, night_mode)
+        if let Some(cmd) = backlight_scale.on_hal_reconnect(ef, rev_hw)
             && send_hal_cmd_tracked(mzd, tracker, cmd).is_none()
         {
             gl_warn!("MZD_BACKLIGHT_SCALE_RECONNECT_SEND_ERR: hal disconnected");
@@ -286,9 +282,6 @@ pub(super) fn apply_power_wake_sleep(
     if input.awake {
         subsys.set_audio_output_ready(true);
         subsys.maybe_recover_carplay_after_cancelled_quiesce(engine.frame().pairing_active);
-    } else {
-        subsys.on_sleep_or_dark();
-        subsys.sync_post_idr_gate_to_engine(engine);
     }
     if input.awake && !was_awake {
         subsys.on_wake_from_sleep(input.clock.now_ms, engine, input.clock.elapsed_s);

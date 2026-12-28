@@ -1,0 +1,642 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Unit tests for `MzdGuestClient` (`hal.sock` resilience, unknown-opcode skipping, transient
+//! `WouldBlock` preservation, dead-session buffer purge) and Layer-1 -> Kodo state mappings.
+
+use super::*;
+use greenlight_kodo::state::{
+    AUDIO_EQ_UI_ORDER, AudioStream as KodoAudioStream, KodoInput, KodoVehicleState,
+    VEHICLE_BCM_COUNT, VEHICLE_BCM_UI_ORDER, audio_eq_param_slot, vehicle_setting_key_slot,
+};
+use mzd_protocol::{
+    AudioEqDescriptor, AudioStream as MzdAudioStream, CapabilitySupport, GUEST_CAP_REVERSE_RENDER,
+    GuestStorageBacking, GuestStorageInfo, HalAck, HalConn, HalEvent, HalFlags, HalServer,
+    InputKind, InputServer, InterlockBlock, MzdFlags, MzdHalHdr, RotaryId, StateShmWriter,
+    UsbBundleInfo, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VolumeEventOrigin,
+    VolumeUiEvent,
+};
+use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn tmp_run_dir(tag: &str) -> PathBuf {
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let d = PathBuf::from(format!("/tmp/gl-mzd-{tag}-{}-{ns}", std::process::id()));
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn send_raw_hal_frame(conn: &HalConn, op: u16, payload: &[u8]) {
+    let hdr = MzdHalHdr::new(op, HalFlags::EVENT, 0, 0, payload.len() as u32).to_le_bytes();
+    let mut frame = Vec::with_capacity(hdr.len() + payload.len());
+    frame.extend_from_slice(&hdr);
+    frame.extend_from_slice(payload);
+    let rc = unsafe { libc::send(conn.raw_fd(), frame.as_ptr().cast(), frame.len(), 0) };
+    assert_eq!(rc as usize, frame.len(), "raw hal frame send failed");
+}
+
+fn accept_hal_conn(hal_srv: &HalServer, max_wait: Duration) -> HalConn {
+    let dl = Instant::now() + max_wait;
+    while Instant::now() < dl {
+        if let Ok(Some(c)) = hal_srv.accept_nonblocking() {
+            return c;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    panic!("timed out waiting for HalServer accept");
+}
+
+#[test]
+fn guest_client_reads_shm_claims_drm_and_sends_fork_c_caps_without_writing_healthy() {
+    let dir = tmp_run_dir("loop");
+    let init = StateSnapshot {
+        flags: MzdFlags::REVERSE_ACTIVE | MzdFlags::DRM_FAILOVER | MzdFlags::HAL_READY,
+        backlight_pct: 65,
+        volume: 24,
+        max_volume: 63,
+        ..Default::default()
+    };
+    let mut shm_w = StateShmWriter::create(&dir.join(STATE_SHM_FILE), &init).unwrap();
+
+    let mut inp_srv = InputServer::bind(&dir.join(INPUT_SOCK_FILE)).unwrap();
+    let hal_srv = HalServer::bind(&dir.join(HAL_SOCK_FILE)).unwrap();
+
+    let dir_bg = dir.clone();
+    let srv_thread = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut hal_conn = None;
+        let mut saw_ready_caps = None;
+        while Instant::now() < deadline {
+            let _ = inp_srv.accept_ready();
+            if hal_conn.is_none()
+                && let Ok(Some(c)) = hal_srv.accept_nonblocking()
+            {
+                hal_conn = Some(c);
+            }
+            if let Some(ref mut c) = hal_conn {
+                match c.try_recv() {
+                    Ok(Some(HalFrame::Command { id, cmd, .. })) => match cmd {
+                        HalCommand::ClaimDrmMaster => {
+                            let mut cleared = init;
+                            cleared.flags &= !MzdFlags::DRM_FAILOVER;
+                            shm_w.publish(&cleared);
+                            let _ = c.send_ack(
+                                id,
+                                HalAck {
+                                    status: AckStatus::Ok,
+                                    detail: "yielded".into(),
+                                    persisted: false,
+                                },
+                            );
+                            inp_srv.broadcast(&MzdInputEvent::rotary(
+                                100,
+                                RotaryId::Commander,
+                                2,
+                                1,
+                            ));
+                        }
+                        HalCommand::GuestReady { caps } => {
+                            saw_ready_caps = Some(caps);
+                            let _ = fs::write(dir_bg.join(HEALTHY_FILE), b"ready\n");
+                            let mut ready = init;
+                            ready.flags =
+                                (ready.flags & !MzdFlags::DRM_FAILOVER) | MzdFlags::GUEST_READY;
+                            shm_w.publish(&ready);
+                            let _ = c.send_ack(
+                                id,
+                                HalAck {
+                                    status: AckStatus::Ok,
+                                    detail: "ready".into(),
+                                    persisted: false,
+                                },
+                            );
+                            let _ = c.send_event(HalEvent::VolumeUi(VolumeUiEvent {
+                                display_stream: MzdAudioStream::Media,
+                                latched_stream: MzdAudioStream::Nav,
+                                level: 20,
+                                max_level: 63,
+                                music_muted: true,
+                                user_initiated: true,
+                                event_origin: VolumeEventOrigin::UserMute,
+                            }));
+                            break;
+                        }
+                        _ => {}
+                    },
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        saw_ready_caps
+    });
+
+    let mut client = MzdGuestClient::new(&dir);
+    assert!(client.connect_with_wait(Duration::from_secs(1)));
+    assert!(client.read_state().is_drm_failover());
+    assert!(client.claim_drm_master_if_failover(Duration::from_secs(1)));
+    assert!(!client.read_state().is_drm_failover());
+    assert!(client.read_state().is_reverse());
+
+    let mut inputs = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        client.drain_input(&mut inputs);
+        if !inputs.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].kind, InputKind::Rotary as u8);
+    assert_eq!(inputs[0].x, 2);
+
+    assert!(!dir.join(HEALTHY_FILE).exists());
+    assert!(client.signal_guest_ready(GUEST_CAP_REVERSE_RENDER));
+
+    let mut frames = Vec::new();
+    let mut got_vol_ui = None;
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        client.drain_hal(&mut frames);
+        for f in frames.drain(..) {
+            if let HalFrame::Event(HalEvent::VolumeUi(ui)) = f {
+                got_vol_ui = Some(ui);
+            }
+        }
+        if got_vol_ui.is_some() && client.read_state().is_guest_ready() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(client.read_state().is_guest_ready());
+    assert!(dir.join(HEALTHY_FILE).is_file());
+    let ui = got_vol_ui.expect("EvtVolumeUi received");
+    assert_eq!(
+        mzd_volume_ui_to_kodo_input(ui),
+        KodoInput::VolumeUiSync {
+            display_stream: KodoAudioStream::Music,
+            latched_stream: KodoAudioStream::Nav,
+            level: mzd_vol_to_kodo(20, 63),
+            music_muted: true,
+            show_overlay: true,
+            is_user_mute: true,
+        }
+    );
+
+    let saw_caps = srv_thread.join().unwrap();
+    assert_eq!(saw_caps, Some(GUEST_CAP_REVERSE_RENDER));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unknown_opcode_skips_frame_without_dropping_hal_connection() {
+    let dir = tmp_run_dir("unk");
+    let _shm =
+        StateShmWriter::create(&dir.join(STATE_SHM_FILE), &StateSnapshot::default()).unwrap();
+    let _inp = InputServer::bind(&dir.join(INPUT_SOCK_FILE)).unwrap();
+    let hal_srv = HalServer::bind(&dir.join(HAL_SOCK_FILE)).unwrap();
+
+    let mut client = MzdGuestClient::new(&dir);
+    assert!(client.connect_with_wait(Duration::from_secs(1)));
+    let mut conn = accept_hal_conn(&hal_srv, Duration::from_secs(1));
+
+    // Send two distinct unknown additive opcodes + a duplicate, then a known heartbeat event.
+    send_raw_hal_frame(&conn, 0x00EE, &[1, 2, 3, 4]);
+    send_raw_hal_frame(&conn, 0x00ED, &[]);
+    send_raw_hal_frame(&conn, 0x00EE, &[5, 6, 7, 8]);
+    conn.send_event(HalEvent::WatchdogHeartbeat {
+        seq: 42,
+        uptime_ms: 1_000,
+    })
+    .unwrap();
+
+    let mut frames = Vec::new();
+    let mut got_hb = false;
+    let dl = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < dl && !got_hb {
+        client.drain_hal(&mut frames);
+        for f in frames.drain(..) {
+            if matches!(
+                f,
+                HalFrame::Event(HalEvent::WatchdogHeartbeat { seq: 42, .. })
+            ) {
+                got_hb = true;
+            }
+        }
+        if !got_hb {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert!(
+        got_hb,
+        "valid frame after unknown opcodes must still arrive"
+    );
+    assert!(
+        client.is_connected(),
+        "unknown additive opcode must never drop hal.sock"
+    );
+    assert_eq!(client.seen_unknown_opcode_len, 2);
+
+    // Also verify `claim_drm_master()` skips an unknown opcode arriving before its Ack.
+    let claim_thread = thread::spawn(move || {
+        let dl = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < dl {
+            if let Ok(Some(HalFrame::Command {
+                id,
+                cmd: HalCommand::ClaimDrmMaster,
+                ..
+            })) = conn.try_recv()
+            {
+                send_raw_hal_frame(&conn, 0x00EC, &[9, 9, 9, 9]);
+                conn.send_ack(
+                    id,
+                    HalAck {
+                        status: AckStatus::Ok,
+                        detail: "ok".into(),
+                        persisted: false,
+                    },
+                )
+                .unwrap();
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!("server did not receive ClaimDrmMaster");
+    });
+
+    assert!(client.claim_drm_master(Duration::from_secs(1)));
+    assert!(client.is_connected());
+    assert_eq!(client.seen_unknown_opcode_len, 3);
+    claim_thread.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn transient_send_wouldblock_preserves_hal_connection_and_recovers() {
+    let dir = tmp_run_dir("wb");
+    let _shm =
+        StateShmWriter::create(&dir.join(STATE_SHM_FILE), &StateSnapshot::default()).unwrap();
+    let _inp = InputServer::bind(&dir.join(INPUT_SOCK_FILE)).unwrap();
+    let hal_srv = HalServer::bind(&dir.join(HAL_SOCK_FILE)).unwrap();
+
+    let mut client = MzdGuestClient::new(&dir);
+    assert!(client.connect_with_wait(Duration::from_secs(1)));
+    let mut conn = accept_hal_conn(&hal_srv, Duration::from_secs(1));
+
+    // Shrink socket buffers so an unread peer reliably triggers `ErrorKind::WouldBlock`.
+    let small: libc::c_int = 4096;
+    let client_fd = client.hal_raw_fd().expect("connected hal fd");
+    unsafe {
+        let _ = libc::setsockopt(
+            client_fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw const small).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            conn.raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw const small).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+
+    let mut hit_wouldblock = false;
+    for seq in 1..=32_768u32 {
+        if client
+            .send_cmd(HalCommand::GuestHeartbeat { seq })
+            .is_none()
+        {
+            hit_wouldblock = true;
+            break;
+        }
+    }
+    assert!(
+        hit_wouldblock,
+        "expected non-blocking hal.sock to hit WouldBlock"
+    );
+    assert!(
+        client.is_connected(),
+        "transient WouldBlock MUST preserve the live hal.sock connection"
+    );
+
+    // Drain the unread peer queue, then verify the exact same connection recovers cleanly.
+    let mut drained = 0usize;
+    while matches!(conn.try_recv(), Ok(Some(_))) {
+        drained += 1;
+    }
+    assert!(drained > 0);
+
+    let sent_id = client
+        .send_cmd(HalCommand::GuestHeartbeat { seq: 99_999 })
+        .expect("send must succeed once peer drains queue");
+    assert!(client.is_connected());
+
+    let mut got_recovery = false;
+    let dl = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < dl {
+        match conn.try_recv() {
+            Ok(Some(HalFrame::Command {
+                id,
+                cmd: HalCommand::GuestHeartbeat { seq: 99_999 },
+                ..
+            })) => {
+                assert_eq!(id, sent_id);
+                got_recovery = true;
+                break;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => thread::sleep(Duration::from_millis(2)),
+            Err(e) => panic!("unexpected peer recv error: {e}"),
+        }
+    }
+    assert!(
+        got_recovery,
+        "recovered command must arrive on preserved connection"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claim_drm_master_eof_discards_dead_session_buffered_frames() {
+    let dir = tmp_run_dir("eof");
+    let _shm =
+        StateShmWriter::create(&dir.join(STATE_SHM_FILE), &StateSnapshot::default()).unwrap();
+    let _inp = InputServer::bind(&dir.join(INPUT_SOCK_FILE)).unwrap();
+    let hal_srv = HalServer::bind(&dir.join(HAL_SOCK_FILE)).unwrap();
+
+    let mut client = MzdGuestClient::new(&dir);
+    assert!(client.connect_with_wait(Duration::from_secs(1)));
+    let conn1 = accept_hal_conn(&hal_srv, Duration::from_secs(1));
+
+    // Peer #1 emits an event (which `claim_drm_master` buffers) and then drops the socket (EOF)
+    // without acking `ClaimDrmMaster`.
+    conn1
+        .send_event(HalEvent::WatchdogHeartbeat {
+            seq: 777,
+            uptime_ms: 100,
+        })
+        .unwrap();
+    drop(conn1);
+
+    assert!(!client.claim_drm_master(Duration::from_millis(500)));
+    assert!(!client.is_connected());
+    assert!(!client.is_guest_ready_sent());
+    assert!(client.hello().is_none());
+
+    // Dead-session buffered frame `seq: 777` must already be purged.
+    let mut frames = Vec::new();
+    client.drain_hal(&mut frames);
+    assert!(
+        frames.is_empty(),
+        "dead-session buffered frames must never survive hal EOF"
+    );
+
+    // Reconnect and verify only fresh session #2 frames arrive.
+    assert!(client.connect_with_wait(Duration::from_secs(1)));
+    let conn2 = accept_hal_conn(&hal_srv, Duration::from_secs(1));
+    conn2
+        .send_event(HalEvent::WatchdogHeartbeat {
+            seq: 888,
+            uptime_ms: 200,
+        })
+        .unwrap();
+    let mut seqs = Vec::new();
+    let dl = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < dl && seqs.is_empty() {
+        client.drain_hal(&mut frames);
+        for f in frames.drain(..) {
+            if let HalFrame::Event(HalEvent::WatchdogHeartbeat { seq, .. }) = f {
+                seqs.push(seq);
+            }
+        }
+        if seqs.is_empty() {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert_eq!(seqs, vec![888]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn typed_vehicle_setting_key_roundtrip_is_complete() {
+    for &mzd_k in &VEHICLE_BCM_UI_ORDER {
+        assert_ne!(mzd_k, VehicleSettingKey::Custom);
+        assert!(vehicle_setting_key_slot(mzd_k).is_some());
+        assert_eq!(VehicleSettingKey::from_key_str(mzd_k.as_str()), mzd_k);
+    }
+}
+
+#[test]
+fn usb_bundle_maps_present_unnamed_and_absent() {
+    assert_eq!(mzd_usb_bundle_to_kodo_ui(&UsbBundleInfo::absent()), None);
+
+    let named = UsbBundleInfo {
+        present: true,
+        can_install: true,
+        name: "Demo OS".into(),
+        version: "1.2.3".into(),
+        sha256: "abc123def456".into(),
+        bundle_dir: "/run/mzd/usb-bundle/sda1".into(),
+        ..Default::default()
+    };
+    let ui = mzd_usb_bundle_to_kodo_ui(&named).expect("present bundle");
+    assert_eq!(ui.label.as_str(), "Demo OS 1.2.3");
+    assert_eq!(ui.name.as_str(), "Demo OS");
+    assert_eq!(ui.version.as_str(), "1.2.3");
+    assert_eq!(ui.fingerprint.as_str(), "abc123def456");
+    assert!(ui.can_install);
+
+    let dup_ver = UsbBundleInfo {
+        present: true,
+        can_install: true,
+        name: "Greenlight 2.1.0".into(),
+        version: "2.1.0".into(),
+        sha256: "fp-gl-210".into(),
+        ..Default::default()
+    };
+    let ui_dup = mzd_usb_bundle_to_kodo_ui(&dup_ver).expect("dup ver bundle");
+    assert_eq!(ui_dup.name.as_str(), "Greenlight");
+    assert_eq!(ui_dup.version.as_str(), "2.1.0");
+    assert_eq!(ui_dup.label.as_str(), "Greenlight 2.1.0");
+
+    let unnamed = UsbBundleInfo {
+        present: true,
+        can_install: false,
+        bundle_dir: "/run/mzd/usb-bundle/sdb1".into(),
+        ..Default::default()
+    };
+    let ui_u = mzd_usb_bundle_to_kodo_ui(&unnamed).expect("unnamed bundle");
+    assert_eq!(ui_u.label.as_str(), "<unnamed>");
+    assert_eq!(ui_u.name.as_str(), "<unnamed>");
+    assert_eq!(ui_u.version.as_str(), "");
+    assert!(!ui_u.can_install);
+    assert!(
+        ui_u.fingerprint
+            .as_str()
+            .contains("/run/mzd/usb-bundle/sdb1")
+    );
+}
+
+#[test]
+fn lifecycle_ui_maps_live_usb_flag_bit_21() {
+    let mut snap = StateSnapshot::default();
+    let normal = mzd_lifecycle_to_kodo_ui(
+        &snap,
+        GuestStorageBacking::Boot1,
+        true,
+        false,
+        InterlockBlock::None,
+    );
+    assert!(!normal.live_usb_try);
+    assert!(!snap.is_live_usb());
+
+    snap.flags |= MzdFlags::LIVE_USB;
+    let live_usb = mzd_lifecycle_to_kodo_ui(
+        &snap,
+        GuestStorageBacking::Memory,
+        false,
+        false,
+        InterlockBlock::None,
+    );
+    assert!(live_usb.live_usb_try);
+    assert!(snap.is_live_usb());
+}
+
+#[test]
+fn wave29_hello_maps_all_31_bcm_settings_and_mask_bits() {
+    let all_mask = VEHICLE_BCM_UI_ORDER
+        .iter()
+        .fold(0u32, |acc, &k| acc | k.mask_bit());
+    let hello = HalHello {
+        board_id: "mazda-gen1-imx6q".into(),
+        display: [800, 480],
+        has_backup_camera: true,
+        has_carplay: true,
+        has_tuner: true,
+        has_hud: true,
+        hud_support: CapabilitySupport::Verified,
+        hud_live_tx_enabled: true,
+        bose_amp: true,
+        max_volume: 63,
+        region: VehicleRegion::NorthAmerica,
+        boot1_bytes: 0,
+        verified_eq_mask: 0,
+        verified_bcm_mask: all_mask,
+        audio_eq: Vec::new(),
+        vehicle_settings: VEHICLE_BCM_UI_ORDER
+            .iter()
+            .map(|&k| VehicleSettingDescriptor {
+                key_id: k,
+                key: k.as_str().to_string(),
+                support: CapabilitySupport::Verified,
+                value_kind: u8::from(!k.is_bool()),
+                live_tx: true,
+            })
+            .collect(),
+        guest_storage: GuestStorageInfo {
+            path: "/var/lib/mzd/guest/greenlight".into(),
+            backing: GuestStorageBacking::Memory,
+            quota_bytes: 0,
+        },
+    };
+
+    let st = mzd_hello_to_kodo_vehicle_state(&hello, &KodoVehicleState::default());
+    assert_eq!(st.bcm_verified.len(), VEHICLE_BCM_COUNT);
+    for &key in &VEHICLE_BCM_UI_ORDER {
+        let slot = vehicle_setting_key_slot(key).expect("slot");
+        assert!(
+            st.bcm_verified[slot],
+            "Wave 29 key {key:?} (slot {slot}) must be verified"
+        );
+    }
+    assert!(
+        st.bcm_verified[vehicle_setting_key_slot(VehicleSettingKey::DistanceUnitMiles).unwrap()]
+    );
+    assert!(
+        st.bcm_verified[vehicle_setting_key_slot(VehicleSettingKey::TempUnitFahrenheit).unwrap()]
+    );
+    assert!(st.bcm_verified[vehicle_setting_key_slot(VehicleSettingKey::HudCalibration).unwrap()]);
+    assert!(st.bcm_verified[vehicle_setting_key_slot(VehicleSettingKey::AfsEnabled).unwrap()]);
+}
+
+#[test]
+fn wave29_hello_respects_live_tx_false_kill_switches_despite_nonzero_masks() {
+    let all_eq_mask = AUDIO_EQ_UI_ORDER
+        .iter()
+        .fold(0u32, |acc, &p| acc | p.mask_bit());
+    let all_bcm_mask = VEHICLE_BCM_UI_ORDER
+        .iter()
+        .fold(0u32, |acc, &k| acc | k.mask_bit());
+
+    let hello_disabled = HalHello {
+        board_id: "mazda-gen1-imx6q".into(),
+        display: [800, 480],
+        has_backup_camera: true,
+        has_carplay: true,
+        has_tuner: true,
+        has_hud: true,
+        hud_support: CapabilitySupport::Verified,
+        hud_live_tx_enabled: false,
+        bose_amp: true,
+        max_volume: 63,
+        region: VehicleRegion::NorthAmerica,
+        boot1_bytes: 0,
+        verified_eq_mask: all_eq_mask,
+        verified_bcm_mask: all_bcm_mask,
+        audio_eq: AUDIO_EQ_UI_ORDER
+            .iter()
+            .map(|&p| AudioEqDescriptor {
+                param: p,
+                support: CapabilitySupport::Verified,
+                min: -6,
+                max: 6,
+                default: 0,
+                live_tx: false,
+            })
+            .collect(),
+        vehicle_settings: VEHICLE_BCM_UI_ORDER
+            .iter()
+            .map(|&k| VehicleSettingDescriptor {
+                key_id: k,
+                key: k.as_str().to_string(),
+                support: CapabilitySupport::Verified,
+                value_kind: u8::from(!k.is_bool()),
+                live_tx: false,
+            })
+            .collect(),
+        guest_storage: GuestStorageInfo {
+            path: "/var/lib/mzd/guest/greenlight".into(),
+            backing: GuestStorageBacking::Memory,
+            quota_bytes: 0,
+        },
+    };
+    let st_off = mzd_hello_to_kodo_vehicle_state(&hello_disabled, &KodoVehicleState::default());
+    assert!(!st_off.hud_verified);
+    assert!(
+        st_off.eq_verified.iter().all(|&v| !v),
+        "MZD_EQ_LIVE_TX=0 must keep all eq_verified=false despite non-zero verified_eq_mask"
+    );
+    assert!(
+        st_off.bcm_verified.iter().all(|&v| !v),
+        "MZD_BCM_LIVE_TX=0 must keep all bcm_verified=false despite non-zero verified_bcm_mask"
+    );
+
+    let hello_legacy = HalHello {
+        audio_eq: Vec::new(),
+        vehicle_settings: Vec::new(),
+        ..hello_disabled
+    };
+    let st_legacy = mzd_hello_to_kodo_vehicle_state(&hello_legacy, &KodoVehicleState::default());
+    for &p in &AUDIO_EQ_UI_ORDER {
+        assert!(st_legacy.eq_verified[audio_eq_param_slot(p)]);
+    }
+    for &k in &VEHICLE_BCM_UI_ORDER {
+        assert!(st_legacy.bcm_verified[vehicle_setting_key_slot(k).unwrap()]);
+    }
+}

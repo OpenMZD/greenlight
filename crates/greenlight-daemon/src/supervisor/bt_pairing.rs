@@ -14,136 +14,28 @@ use std::time::{Duration, Instant};
 /// retries before `mzdd` emits `discoverable=true` or `fault=Some(...)`), plus post-cancel grace.
 pub(super) const PAIRING_ACK_GRACE: Duration = Duration::from_secs(4);
 
-/// Legacy cold-boot grace fallback for older `mzdd` builds that do not signal `bt_ready=true`
-/// (`MZD_BT_FLAG_READY`), preventing pre-`bluetoothd` empty `HalEvent::Bluetooth` replays
-/// (`t ~ 1.8 s`) from flashing `"Pair Phone"` before BlueZ finishes loading. On `bt_ready`-capable
-/// `mzdd`, `bt_ready=true && fault=None` reconciles deterministically at `T+0 ms` with zero wait.
-pub(super) const BOOT_BT_CACHE_GRACE: Duration = Duration::from_secs(8);
-
-#[derive(Debug, Default, Clone, Copy)]
-pub(super) struct BootBtCacheState {
-    /// `true` while cold-boot UI is displaying persisted `cached_paired_devices` awaiting
-    /// authoritative BlueZ startup (or user forget/clear/pairing action).
-    active: bool,
-    /// `true` once Layer-1 `mzdd` has ever signaled `bt_ready=true` (`MZD_BT_FLAG_READY`,
-    /// `fault=None`), distinguishing deterministic `bt_ready`-capable `mzdd` from legacy daemons.
-    saw_bt_ready: bool,
-    /// `true` if a non-ready empty `HalEvent::Bluetooth` (`bt_ready=false, fault=None`) arrived
-    /// while `active`, arming the bounded 8 s legacy fallback.
-    observed_empty_hal_bt: bool,
-    /// `true` if an authoritative empty `HalEvent::Bluetooth` (`bt_ready=true, fault=None`)
-    /// arrived while CarPlay was already live, deferring empty-list reconciliation until CarPlay
-    /// disconnects (no 8 s delay).
-    observed_ready_empty_hal_bt: bool,
+/// Returns `true` when an early non-ready or faulted empty `HalEvent::Bluetooth` snapshot should
+/// preserve Frame-0 hydrated paired phones until BlueZ reports `bt_ready == true && fault.is_none()`.
+#[inline]
+pub(super) fn should_preserve_hydrated_bt_cache(
+    hydrating_from_cache: bool,
+    devices: &[BluetoothDevice],
+    discoverable: bool,
+    bt_ready: bool,
+    fault: Option<&str>,
+) -> bool {
+    hydrating_from_cache && devices.is_empty() && !discoverable && (!bt_ready || fault.is_some())
 }
 
-impl BootBtCacheState {
-    pub(super) const fn new(has_cached_devices: bool) -> Self {
-        Self {
-            active: has_cached_devices,
-            saw_bt_ready: false,
-            observed_empty_hal_bt: false,
-            observed_ready_empty_hal_bt: false,
-        }
-    }
-
-    pub(super) fn arm_cached_devices(&mut self) {
-        self.active = true;
-        self.observed_empty_hal_bt = false;
-        self.observed_ready_empty_hal_bt = false;
-    }
-
-    pub(super) fn on_user_mutation(&mut self) {
-        self.active = false;
-        self.observed_empty_hal_bt = false;
-        self.observed_ready_empty_hal_bt = false;
-    }
-
-    /// Returns `true` when an early/non-ready/faulted empty `HalEvent::Bluetooth` should preserve
-    /// the hydrated paired-phone cache instead of flashing `"Pair Phone"` before BlueZ is ready.
-    pub(super) fn should_preserve_cached_on_bt_event(
-        &mut self,
-        devices: &[BluetoothDevice],
-        discoverable: bool,
-        bt_ready: bool,
-        fault: Option<&str>,
-        boot_elapsed: Duration,
-        carplay_live: bool,
-    ) -> bool {
-        if bt_ready && fault.is_none() {
-            self.saw_bt_ready = true;
-        }
-        if !self.active {
-            return false;
-        }
-        if !devices.is_empty() || discoverable {
-            self.active = false;
-            self.observed_empty_hal_bt = false;
-            self.observed_ready_empty_hal_bt = false;
-            return false;
-        }
-        if fault.is_some() {
-            self.observed_empty_hal_bt = false;
-            self.observed_ready_empty_hal_bt = false;
-            return true;
-        }
-        if bt_ready {
-            if carplay_live {
-                self.observed_empty_hal_bt = false;
-                self.observed_ready_empty_hal_bt = true;
-                return true;
-            }
-            self.active = false;
-            self.observed_empty_hal_bt = false;
-            self.observed_ready_empty_hal_bt = false;
-            return false;
-        }
-        self.observed_ready_empty_hal_bt = false;
-        self.observed_empty_hal_bt = true;
-        if boot_elapsed < BOOT_BT_CACHE_GRACE || carplay_live {
-            true
-        } else {
-            self.active = false;
-            self.observed_empty_hal_bt = false;
-            false
-        }
-    }
-
-    /// Reconcile back to empty `[]` on the 1 Hz tick when `!carplay_live` and EITHER:
-    /// - `mzdd` already sent an authoritative `bt_ready=true, fault=None, devices=[]` snapshot
-    ///   while CarPlay was live (`T+0 ms` reconciliation upon disconnect), OR
-    /// - a legacy `mzdd` sent `bt_ready=false, fault=None, devices=[]` and `BOOT_BT_CACHE_GRACE`
-    ///   (8 s) elapsed.
-    pub(super) fn should_expire_grace(
-        &mut self,
-        boot_elapsed: Duration,
-        carplay_live: bool,
-    ) -> bool {
-        if !self.active || carplay_live {
-            return false;
-        }
-        if self.observed_ready_empty_hal_bt
-            || (self.observed_empty_hal_bt && boot_elapsed >= BOOT_BT_CACHE_GRACE)
-        {
-            self.active = false;
-            self.observed_empty_hal_bt = false;
-            self.observed_ready_empty_hal_bt = false;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Returns `true` when an accepted `HalEvent::Bluetooth` snapshot is authoritative enough to
-    /// update persisted `cached_paired_devices` in `$MZD_GUEST_DIR/settings.json`.
-    pub(super) const fn should_sync_disk_cache(
-        &self,
-        bt_ready: bool,
-        fault: Option<&str>,
-        devices: &[BluetoothDevice],
-    ) -> bool {
-        fault.is_none() && (bt_ready || !devices.is_empty() || !self.saw_bt_ready)
-    }
+/// Returns `true` when a `HalEvent::Bluetooth` snapshot is authoritative enough to update
+/// persisted `cached_paired_devices` in `$MZD_GUEST_DIR/settings.json`.
+#[inline]
+pub(super) const fn should_sync_bt_disk_cache(
+    bt_ready: bool,
+    fault: Option<&str>,
+    devices: &[BluetoothDevice],
+) -> bool {
+    fault.is_none() && (bt_ready || !devices.is_empty())
 }
 
 pub(super) fn cached_paired_devices_to_ui(cached: &[CachedPairedDevice]) -> Vec<PairedDeviceUi> {

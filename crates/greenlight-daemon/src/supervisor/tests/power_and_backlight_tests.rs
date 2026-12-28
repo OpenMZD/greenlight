@@ -10,7 +10,6 @@ use crate::supervisor::boot_waterfall::{
     BootRevealMode, BootWaterfall, ColdBootEngineConfig, classify_boot_reveal_mode,
     prepare_cold_boot_engine,
 };
-use crate::supervisor::camera_video::resolve_reverse_camera_signal;
 use crate::supervisor::power::{
     BacklightScaleSync, ColdBootBacklightConfig, DisplayPowerSync, PowerDisplayState,
     PowerWakeInput, ShutdownDisconnectOutcome, apply_power_wake_sleep,
@@ -19,6 +18,7 @@ use crate::supervisor::power::{
 use crate::supervisor::vehicle_echo::{
     PendingHalAckTracker, send_hal_cmd_tracked, signal_guest_ready_tracked,
 };
+use crate::supervisor::video::camera::resolve_reverse_camera_signal;
 use greenlight_carplay::{
     ButtonRouterConfig, ContinuityCommand, ContinuityEvent, ContinuityMessage, ContinuityUnixConn,
 };
@@ -57,7 +57,6 @@ fn bl_cfg(
         boot_veil_active,
         init_rev,
         stealth_prewake_boot,
-        night_mode: false,
     }
 }
 
@@ -310,9 +309,9 @@ fn verify_stealth_prewake_backlight_ramps() {
             ramp_ms: 0,
         })
     );
-    assert_eq!(bl_pw.sync_for_frame(eng_pw.frame(), false, false), None);
+    assert_eq!(bl_pw.sync_for_frame(eng_pw.frame(), false), None);
     assert_eq!(
-        bl_pw.on_hal_reconnect(eng_pw.frame(), false, false),
+        bl_pw.on_hal_reconnect(eng_pw.frame(), false),
         Some(HalCommand::SetBacklightScale {
             scale_pct: 0,
             ramp_ms: 0,
@@ -320,7 +319,7 @@ fn verify_stealth_prewake_backlight_ramps() {
     );
     eng_pw.handle_input(KodoInput::WakeSleep { awake: true }, 2.0);
     assert_eq!(
-        bl_pw.sync_for_frame(eng_pw.frame(), false, false),
+        bl_pw.sync_for_frame(eng_pw.frame(), false),
         Some(HalCommand::SetBacklightScale {
             scale_pct: 50,
             ramp_ms: 380,
@@ -340,10 +339,7 @@ fn verify_stealth_prewake_backlight_ramps() {
             ramp_ms: 0,
         })
     );
-    assert_eq!(
-        bl_pw_home.sync_for_frame(eng_pw_home.frame(), false, false),
-        None
-    );
+    assert_eq!(bl_pw_home.sync_for_frame(eng_pw_home.frame(), false), None);
 
     let mut bl_pw_timeout = BacklightScaleSync::new();
     assert_eq!(
@@ -363,7 +359,7 @@ fn verify_stealth_prewake_backlight_ramps() {
 
     eng_pw_home.handle_input(KodoInput::WakeSleep { awake: true }, 2.0);
     assert_eq!(
-        bl_pw_home.sync_for_frame(eng_pw_home.frame(), false, false),
+        bl_pw_home.sync_for_frame(eng_pw_home.frame(), false),
         Some(HalCommand::SetBacklightScale {
             scale_pct: 100,
             ramp_ms: 280,
@@ -393,7 +389,7 @@ fn wave22c_backlight_scale_choreography_cold_boot_veil_exit_night_reverse_and_pr
     let mut eng = KodoEngine::new_live();
     eng.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
     assert!(eng.try_arm_boot_veil());
-    assert_eq!(bl_day.sync_for_frame(eng.frame(), false, false), None);
+    assert_eq!(bl_day.sync_for_frame(eng.frame(), false), None);
 
     eng.handle_input(
         KodoInput::VolumeUiSync {
@@ -406,14 +402,11 @@ fn wave22c_backlight_scale_choreography_cold_boot_veil_exit_night_reverse_and_pr
         },
         0.5,
     );
-    assert_eq!(bl_day.sync_for_frame(eng.frame(), false, false), None);
-    assert_eq!(bl_day.sync_for_frame(eng.frame(), false, true), None);
-    assert_eq!(bl_day.sync_for_frame(eng.frame(), false, false), None);
-    assert_eq!(bl_day.sync_for_frame(eng.frame(), false, true), None);
+    assert_eq!(bl_day.sync_for_frame(eng.frame(), false), None);
 
     eng.handle_input(KodoInput::ReverseChanged { engaged: true }, 1.0);
     assert_eq!(
-        bl_day.sync_for_frame(eng.frame(), true, true),
+        bl_day.sync_for_frame(eng.frame(), true),
         Some(HalCommand::SetBacklightScale {
             scale_pct: 100,
             ramp_ms: 0,
@@ -421,7 +414,7 @@ fn wave22c_backlight_scale_choreography_cold_boot_veil_exit_night_reverse_and_pr
     );
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, 2.0);
     assert_eq!(
-        bl_day.sync_for_frame(eng.frame(), false, true),
+        bl_day.sync_for_frame(eng.frame(), false),
         Some(HalCommand::SetBacklightScale {
             scale_pct: 50,
             ramp_ms: 240,
@@ -432,7 +425,7 @@ fn wave22c_backlight_scale_choreography_cold_boot_veil_exit_night_reverse_and_pr
     eng.handle_input(KodoInput::CarPlayVideoReady(true), 2.6);
     assert_eq!(eng.boot_veil_phase(), BootVeilPhase::ExitingToCarPlay);
     assert_eq!(
-        bl_day.sync_for_frame(eng.frame(), false, true),
+        bl_day.sync_for_frame(eng.frame(), false),
         None,
         "Stage A ExitingToCarPlay must hold 50% steady until crest finishes fading to black"
     );
@@ -441,13 +434,13 @@ fn wave22c_backlight_scale_choreography_cold_boot_veil_exit_night_reverse_and_pr
     }
     assert_eq!(eng.boot_veil_phase(), BootVeilPhase::Inactive);
     assert_eq!(
-        bl_day.sync_for_frame(eng.frame(), false, true),
+        bl_day.sync_for_frame(eng.frame(), false),
         Some(HalCommand::SetBacklightScale {
             scale_pct: 100,
             ramp_ms: 320,
         })
     );
-    assert_eq!(bl_day.sync_for_frame(eng.frame(), false, true), None);
+    assert_eq!(bl_day.sync_for_frame(eng.frame(), false), None);
 
     let mut bl_home = BacklightScaleSync::new();
     assert_eq!(
@@ -524,7 +517,6 @@ fn verify_cold_boot_veil_hal_wire(
         &mut bl,
         eng.frame(),
         false,
-        false,
         GUEST_CAP_REVERSE_RENDER,
     );
     assert!(
@@ -552,7 +544,6 @@ fn verify_cold_boot_veil_hal_wire(
         &mut tracker,
         &mut bl,
         eng.frame(),
-        false,
         false,
         GUEST_CAP_REVERSE_RENDER,
     );
@@ -623,15 +614,14 @@ fn verify_stealth_prewake_hal_wire(
         &mut bl_pw,
         eng_pw.frame(),
         false,
-        false,
         GUEST_CAP_REVERSE_RENDER,
     );
     assert!(matches!(srv_pw.try_recv(), Ok(None)));
-    assert_eq!(bl_pw.sync_for_frame(eng_pw.frame(), false, false), None);
+    assert_eq!(bl_pw.sync_for_frame(eng_pw.frame(), false), None);
 
     eng_pw.handle_input(KodoInput::WakeSleep { awake: true }, 2.0);
     let wake_cmd = bl_pw
-        .sync_for_frame(eng_pw.frame(), false, false)
+        .sync_for_frame(eng_pw.frame(), false)
         .expect("ACC ON from stealth pre-wake ramps UP to 50%");
     assert!(mzd_pw.send_cmd(wake_cmd).is_some());
     assert_eq!(
@@ -644,12 +634,12 @@ fn verify_stealth_prewake_hal_wire(
 
     eng_pw.handle_input(KodoInput::CarPlayConnected(true), 4.0);
     eng_pw.handle_input(KodoInput::CarPlayVideoReady(true), 4.1);
-    assert_eq!(bl_pw.sync_for_frame(eng_pw.frame(), false, false), None);
+    assert_eq!(bl_pw.sync_for_frame(eng_pw.frame(), false), None);
     for i in 0..10 {
         eng_pw.step(1.0 / 60.0, 4.1 + f64::from(i + 1) / 60.0);
     }
     let exit_cmd = bl_pw
-        .sync_for_frame(eng_pw.frame(), false, false)
+        .sync_for_frame(eng_pw.frame(), false)
         .expect("Stage B CarPlay lift ramps Veil exit to 100%");
     assert!(mzd_pw.send_cmd(exit_cmd).is_some());
     assert_eq!(
@@ -727,7 +717,7 @@ fn wave23b_prewake_direct_carplay_pwm_320ms_and_boot_reveal_classifier() {
     let waterfall = BootWaterfall::new(FlightEmitter::new("w23b-test"));
 
     let (mut eng, mut bl, mut subsys) = setup_prewake_carplay_session(true);
-    assert_eq!(bl.sync_for_frame(eng.frame(), false, false), None);
+    assert_eq!(bl.sync_for_frame(eng.frame(), false), None);
 
     let mut acc_emitted = false;
     apply_power_wake_sleep(
@@ -744,7 +734,7 @@ fn wave23b_prewake_direct_carplay_pwm_320ms_and_boot_reveal_classifier() {
         BootRevealMode::PrewakeDirectCarPlay
     );
     assert_eq!(
-        bl.sync_for_frame(eng.frame(), false, false),
+        bl.sync_for_frame(eng.frame(), false),
         Some(HalCommand::SetBacklightScale {
             scale_pct: 100,
             ramp_ms: 320,
@@ -769,12 +759,12 @@ fn wave23b_prewake_direct_carplay_pwm_320ms_and_boot_reveal_classifier() {
         BootRevealMode::PrewakeDirectCarPlay
     );
     assert_eq!(
-        bl_wait.sync_for_frame(eng_wait.frame(), false, false),
+        bl_wait.sync_for_frame(eng_wait.frame(), false),
         None,
         "Pre-wake direct CarPlay must hold 0% PWM while first IDR is still arriving"
     );
     assert_eq!(
-        bl_wait.on_hal_reconnect(eng_wait.frame(), false, false),
+        bl_wait.on_hal_reconnect(eng_wait.frame(), false),
         Some(HalCommand::SetBacklightScale {
             scale_pct: 0,
             ramp_ms: 0,
@@ -783,7 +773,7 @@ fn wave23b_prewake_direct_carplay_pwm_320ms_and_boot_reveal_classifier() {
     eng_wait.handle_input(KodoInput::CarPlayVideoReady(true), 6.1);
     assert_eq!(eng_wait.frame().screen, Screen::CarPlay);
     assert_eq!(
-        bl_wait.sync_for_frame(eng_wait.frame(), false, false),
+        bl_wait.sync_for_frame(eng_wait.frame(), false),
         Some(HalCommand::SetBacklightScale {
             scale_pct: 100,
             ramp_ms: 320,
@@ -842,7 +832,7 @@ fn wave25_cam_sig1_warmup_and_prewake_dark_idr_timeout_ramps_to_100pct() {
     eng.handle_input(KodoInput::CarPlayConnected(true), 5.0);
     eng.handle_input(KodoInput::WakeSleep { awake: true }, 6.0);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
-    assert_eq!(bl.sync_for_frame(eng.frame(), false, false), None);
+    assert_eq!(bl.sync_for_frame(eng.frame(), false), None);
 
     let mut t = 6.0;
     for _ in 0..250 {
@@ -851,7 +841,7 @@ fn wave25_cam_sig1_warmup_and_prewake_dark_idr_timeout_ramps_to_100pct() {
     }
     assert_eq!(eng.frame().screen, Screen::Home);
     assert_eq!(
-        bl.sync_for_frame(eng.frame(), false, false),
+        bl.sync_for_frame(eng.frame(), false),
         Some(HalCommand::SetBacklightScale {
             scale_pct: 100,
             ramp_ms: 280,
@@ -1160,7 +1150,6 @@ fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
 
     rev_sync.on_shutdown_requested();
     rev_subsys.set_audio_output_ready(false);
-    rev_subsys.on_sleep_or_dark();
     rev_engine.handle_input(KodoInput::WakeSleep { awake: false }, 10.1);
     assert!(rev_engine.frame().awake);
     assert!(!rev_subsys.is_audio_output_ready());
@@ -1233,7 +1222,6 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
 
     power_sync.on_shutdown_requested();
     subsys.set_audio_output_ready(false);
-    subsys.on_sleep_or_dark();
     engine.handle_input(KodoInput::WakeSleep { awake: false }, 2.0);
     subsys.on_shutdown_carplay_disconnect_sent(true);
     subsys.outbox_continuity.clear();

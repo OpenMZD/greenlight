@@ -7,7 +7,7 @@ description = "Greenlight OS CarPlay Continuity & iAP2 bridge: Modes resource ar
 
 [dependencies]
 mzd-protocol.workspace = true
-greenlight-compositor.workspace = true
+greenlight-maps.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

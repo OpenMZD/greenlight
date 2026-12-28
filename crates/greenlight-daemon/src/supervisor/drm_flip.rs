@@ -248,13 +248,12 @@ impl InFlightDemandFlip {
     pub(super) fn into_completed_meta(
         self,
         metrics: KodoSwapMetrics,
-    ) -> super::frame_telemetry::CompletedGlesFrameMeta {
-        super::frame_telemetry::CompletedGlesFrameMeta {
+    ) -> super::video::telemetry::CompletedGlesFrameMeta {
+        super::video::telemetry::CompletedGlesFrameMeta {
             flip_t0: self.pending.submit_t0,
             frame_us: metrics.render_us.saturating_add(metrics.swap_us),
             scene: self.scene,
             bound_dmabuf_idx: self.bound_dmabuf_idx,
-            proj_frame_updated: false,
             flip_mode: self.flip_mode,
             was_idle_parked: self.was_idle_parked,
             present_rx_us: self.present_rx_us,
@@ -386,8 +385,7 @@ impl DemandFlipState {
     #[inline]
     pub(super) fn on_video_reset(&mut self) {
         self.settled_rendered = false;
-        self.pending_present_rx_us = [0; mzd_dmabuf_egl::MAX_PENDING_DMABUFS];
-        self.pending_present_rx_len = 0;
+        self.clear_pending_present_rx();
     }
 
     #[inline]

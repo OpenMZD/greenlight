@@ -5,14 +5,14 @@
 //! 2. `SetNightMode(bool)` synchronization from Mazda VIP `0x00e0` headlights (`#1`).
 //! 3. Brushed-silver Mazda OEM Return Icon provider metadata, loader, and strict PNG header/IHDR
 //!    CRC-32 validator (`120` / `180` / `256` px).
-//! 4. CarPlay Turn-by-Turn route guidance -> `greenlight_compositor::HudCommand` / `HudManeuver` mapper
+//! 4. CarPlay Turn-by-Turn route guidance -> `greenlight_maps::HudCommand` / `HudManeuver` mapper
 //!    for Mazda's pop-up windshield HUD (`car.hud`).
 //! 5. Active phone-call state + monotonic start timestamp -> `MM:SS` duration feed for Kodo's
 //!    centered `(400, 34)` top-bar mid-call timer.
 
 use crate::location::{GnssFix, NmeaSentenceMask};
 use crate::modes::{CarPlayHidAction, ModeChangeRequest, ModeStateSnapshot};
-use greenlight_compositor::{HudCommand, HudManeuver};
+use greenlight_maps::{HudCommand, HudManeuver};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{self, Read, Write};

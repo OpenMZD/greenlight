@@ -1,4 +1,3 @@
-use greenlight_compositor::{HudCommand, HudManeuver, ResourceOwner, WakeReason};
 use greenlight_maps::{
     FeatureLayer, GeoCoord, GeometryKind, GpsFix, GuidanceConfig, GuidanceEngine, GuidanceState,
     MADISON_CAPITOL_COORD, MAX_TILES_PER_PACK, MAX_VISIBLE_TILES_PER_FRAME, MapError, MapPack,
@@ -10,6 +9,7 @@ use greenlight_maps::{
     initial_bearing_deg, madison_isthmus_sample_route, project_point_to_segment_m,
     read_pack_file_secure, signed_angle_delta_deg, tile_local_to_geo,
 };
+use greenlight_maps::{HudCommand, HudManeuver, ResourceOwner, WakeReason};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -5,10 +5,9 @@
 //! `mzd-dmabuf-egl` + display surface via `mzd-display::GlDisplay`) with `greenlight-kodo`
 //! (`KodoRenderer`, `KodoEngine`).
 
-use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab};
+use crate::input::UiViewTarget;
 use greenlight_kodo::state::{
-    AudioSource, CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM, HOME_STOP_CARPLAY, HOME_STOP_FM,
-    HOME_STOP_MAPS, HOME_STOP_SETTINGS, HOME_STOP_VEHICLE, KodoEngine, KodoInput, ReverseExitPhase,
+    AudioSource, CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM, KodoEngine, KodoInput, ReverseExitPhase,
     Screen, SettingCategoryId, SettingsZone,
 };
 use mzd_dmabuf_egl::{DmabufIpcClient, DmabufIpcEvent};
@@ -127,8 +126,8 @@ impl PacedDmabufClient {
 
 /// Returns `true` when GL DMABUF rebinding can safely be skipped on a settled native screen
 /// (`has_bound_frame && renderer_skip_bg_bind`), EXCEPT when `force_bind` is requested (e.g.,
-/// while awaiting a fresh post-IDR CarPlay frame or once `engine.frame().screen == Screen::CarPlay`,
-/// where `renderer.should_skip_bg_carplay_bind()` still reflects the previous native frame).
+/// once `engine.frame().screen == Screen::CarPlay`, where `renderer.should_skip_bg_carplay_bind()`
+/// still reflects the previous native frame).
 #[inline]
 pub const fn should_skip_dmabuf_rebind(
     has_bound_frame: bool,
@@ -138,82 +137,28 @@ pub const fn should_skip_dmabuf_rebind(
     has_bound_frame && renderer_skip_bg_bind && !force_bind
 }
 
-/// Discard and release all queued unpresented DMABUF slots from `ring` while leaving the pinned
-/// displayed slot untouched. Used on the rising edge of `AwaitingPostIdrReveal` so stale pre-take
-/// frames buffered while `should_skip_bg_carplay_bind()` was active can never satisfy post-IDR
-/// reveal gating at `waited_ms = 0`.
-pub fn discard_pending_dmabufs_ring(
-    ring: &mut mzd_dmabuf_egl::DmabufSlotRing,
-    mut on_release: impl FnMut(u32),
-) -> usize {
-    let mut discarded = 0usize;
-    while let Some(pending) = ring.peek_pending() {
-        let slot_idx = pending.slot_index;
-        if let Some(release_idx) = ring.reject_pending(slot_idx) {
-            on_release(release_idx);
-        }
-        discarded += 1;
-    }
-    discarded
-}
-
-/// Apply a `glctl` / UDP `UiEvent::SetView(ActiveView)` command directly onto `KodoEngine`.
+/// Apply a `glctl` / UDP `UiEvent::SetView(UiViewTarget)` command directly onto `KodoEngine`.
 ///
 /// Strictly bounded and guarded against FMVSS 111 hardware Reverse preemption:
 /// if `KodoEngine` refuses to leave `Screen::Reverse`, no stepping loop executes.
-pub fn apply_daemon_view_to_kodo(engine: &mut KodoEngine, view: ActiveView, now_s: f64) {
+pub fn apply_daemon_view_to_kodo(engine: &mut KodoEngine, view: UiViewTarget, now_s: f64) {
     match view {
-        ActiveView::Home(tile) => {
-            engine.handle_input(KodoInput::GoScreen(Screen::Home), now_s);
-            if engine.frame().screen != Screen::Home {
-                return;
-            }
-            let target_idx = match tile {
-                HomeTile::CarPlay | HomeTile::Camera => HOME_STOP_CARPLAY,
-                HomeTile::Entertainment => HOME_STOP_FM,
-                HomeTile::Navigation => HOME_STOP_MAPS,
-                HomeTile::Settings => HOME_STOP_SETTINGS,
-            };
-            let cur_idx = engine.frame().home_idx;
-            let step = if target_idx > cur_idx { 1 } else { -1 };
-            for _ in 0..cur_idx.abs_diff(target_idx).min(4) {
-                if engine.frame().screen != Screen::Home {
-                    break;
-                }
-                engine.handle_input(KodoInput::CommanderRotate(step), now_s);
-            }
+        UiViewTarget::Screen(screen) => {
+            engine.handle_input(KodoInput::GoScreen(screen), now_s);
         }
-        ActiveView::CarPlay => {
-            engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
-        }
-        ActiveView::Navigation => {
-            engine.handle_input(KodoInput::GoScreen(Screen::Maps), now_s);
-        }
-        ActiveView::Entertainment => {
-            engine.handle_input(KodoInput::GoScreen(Screen::Fm), now_s);
-        }
-        ActiveView::Settings(tab) => {
+        UiViewTarget::Settings(cat_id) => {
             engine.handle_input(KodoInput::GoScreen(Screen::Settings), now_s);
             if engine.frame().screen != Screen::Settings
                 || engine.frame().set_zone != SettingsZone::Rail
             {
                 return;
             }
-            let target_cat = match tab {
-                SettingsTab::Display => engine
-                    .category_index(SettingCategoryId::Display)
-                    .unwrap_or(CAT_DISPLAY),
-                SettingsTab::Connectivity => engine
-                    .category_index(SettingCategoryId::CarPlay)
-                    .unwrap_or(CAT_CARPLAY),
-                SettingsTab::MazdaVehicle => engine
-                    .category_index(SettingCategoryId::Vehicle)
-                    .or_else(|| engine.category_index(SettingCategoryId::CarPlay))
-                    .unwrap_or(CAT_CARPLAY),
-                SettingsTab::System => engine
-                    .category_index(SettingCategoryId::System)
-                    .unwrap_or(CAT_SYSTEM),
+            let fallback = match cat_id {
+                SettingCategoryId::Display => CAT_DISPLAY,
+                SettingCategoryId::System => CAT_SYSTEM,
+                _ => CAT_CARPLAY,
             };
+            let target_cat = engine.category_index(cat_id).unwrap_or(fallback);
             let cur_cat = engine.frame().set_cat_idx;
             let step = if target_cat > cur_cat { 1 } else { -1 };
             for _ in 0..cur_cat.abs_diff(target_cat).min(6) {
@@ -224,9 +169,6 @@ pub fn apply_daemon_view_to_kodo(engine: &mut KodoEngine, view: ActiveView, now_
                 }
                 engine.handle_input(KodoInput::CommanderRotate(step), now_s);
             }
-        }
-        ActiveView::BackupCamera => {
-            engine.handle_input(KodoInput::GoScreen(Screen::Reverse), now_s);
         }
     }
 }
@@ -242,41 +184,6 @@ pub fn apply_radio_mode_to_kodo(engine: &mut KodoEngine, radio_on: bool, now_s: 
         }),
         now_s,
     );
-}
-
-/// Map live `KodoEngine` state onto the shared `ActiveView` enum so both GLES2 and CPU
-/// DRM backends share one unified supervisor/event loop with zero duplicated view state.
-#[allow(clippy::match_same_arms)]
-pub fn kodo_frame_to_active_view(engine: &KodoEngine, rev_hw: bool) -> ActiveView {
-    let frame = engine.frame();
-    if rev_hw || frame.screen == Screen::Reverse {
-        return ActiveView::BackupCamera;
-    }
-    match frame.screen {
-        Screen::Home => ActiveView::Home(match frame.home_idx {
-            HOME_STOP_CARPLAY => HomeTile::CarPlay,
-            HOME_STOP_FM => HomeTile::Entertainment,
-            HOME_STOP_MAPS => HomeTile::Navigation,
-            HOME_STOP_VEHICLE | HOME_STOP_SETTINGS => HomeTile::Settings,
-            _ => HomeTile::CarPlay,
-        }),
-        Screen::CarPlay | Screen::CarPlayStandby => ActiveView::CarPlay,
-        Screen::Fm => ActiveView::Entertainment,
-        Screen::Maps => ActiveView::Navigation,
-        Screen::Vehicle => ActiveView::Settings(SettingsTab::MazdaVehicle),
-        Screen::Settings => {
-            let tab = match engine.settings_cats().get(frame.set_cat_idx).map(|c| c.id) {
-                Some(SettingCategoryId::Display) => SettingsTab::Display,
-                Some(SettingCategoryId::CarPlay) => SettingsTab::Connectivity,
-                Some(SettingCategoryId::System) => SettingsTab::System,
-                Some(SettingCategoryId::Vehicle | SettingCategoryId::Audio) | None => {
-                    SettingsTab::MazdaVehicle
-                }
-            };
-            ActiveView::Settings(tab)
-        }
-        Screen::Reverse => ActiveView::BackupCamera,
-    }
 }
 
 // ============================================================================
@@ -477,17 +384,12 @@ pub mod linux_gles {
     impl KodoGlesHost {
         /// Open the active GLES2/GL display surface via `mzd_display::GlDisplay::open()`.
         ///
-        /// Returns `Err(...)` if `GREENLIGHT_UI=cpu`, if real Mazda Linux has no `renderD128`
-        /// within 500 ms (outside `mzd-vm`), or if `GlDisplay::open()` fails (triggering CPU fallback).
+        /// Returns `Err(...)` if real Mazda Linux has no `renderD128` within 500 ms (outside
+        /// `mzd-vm`) or if `GlDisplay::open()` fails so `greenlightd` fails loudly and yields
+        /// DRM ownership cleanly to Layer-1 `mzdd`.
         pub fn try_open() -> Result<Self, String> {
             let profile = std::env::var_os("GREENLIGHT_KODO_PROFILE_INIT").is_some();
             let t_open = Instant::now();
-            if std::env::var("GREENLIGHT_UI")
-                .map(|v| v.eq_ignore_ascii_case("cpu"))
-                .unwrap_or(false)
-            {
-                return Err("GREENLIGHT_UI=cpu requested".to_string());
-            }
 
             let wait_ms: f64 = {
                 #[cfg(target_os = "linux")]
@@ -1007,24 +909,12 @@ pub mod linux_gles {
             }
         }
 
-        /// Flush any stale pre-take DMABUF frames queued in `dmabuf_ring.pending` back to
-        /// `mzd-vpu`, keeping the pinned displayed slot untouched so post-IDR reveal gating waits
-        /// strictly for a genuinely new post-reclaim `Present`.
-        pub fn discard_pending_dmabufs(&mut self, ipc: Option<&PacedDmabufClient>) -> usize {
-            super::discard_pending_dmabufs_ring(&mut self.dmabuf_ring, |slot_idx| {
-                if let Some(ipc) = ipc {
-                    ipc.send_release(slot_idx);
-                }
-            })
-        }
-
         /// Bind the latest pending CODA960 DMABUF frame to `GL_TEXTURE_EXTERNAL_OES` before rendering.
         /// Two-phase commit: mutates ring ownership ONLY after `bind_frame()` returns `Ok(_)`;
         /// on `Err`, preserves the displayed frame and releases the bad slot immediately.
         ///
-        /// Pass `force_bind = true` whenever post-IDR reveal gating is waiting for a fresh CarPlay
-        /// frame or `engine.frame().screen == Screen::CarPlay` so a settled native screen's cached
-        /// `should_skip_bg_carplay_bind()` never starves the reveal gate or renders a stale slot.
+        /// Pass `force_bind = true` whenever `engine.frame().screen == Screen::CarPlay` so a
+        /// settled native screen's cached `should_skip_bg_carplay_bind()` never renders a stale slot.
         pub fn bind_pending_dmabuf(
             &mut self,
             ipc: Option<&PacedDmabufClient>,
@@ -1194,12 +1084,6 @@ pub mod linux_gles {
                     None
                 }
             }
-        }
-
-        /// Upload a fallback SW-decoded CarPlay BGRA frame when CODA960 DMABUF is inactive.
-        pub fn upload_projection_bgra(&mut self, words: &[u32]) {
-            self.renderer.set_external_carplay_texture(None);
-            self.renderer.upload_carplay_bgra_words(words);
         }
 
         /// Upload a fallback backup camera BGRA frame via `GL_EXT_texture_format_BGRA8888`.
@@ -1648,23 +1532,22 @@ mod tests {
     fn apply_daemon_view_maps_bench_e2e_views_onto_kodo() {
         let mut eng = KodoEngine::new_live();
         eng.step(1.0 / 60.0, 0.1);
-        apply_daemon_view_to_kodo(&mut eng, ActiveView::Settings(SettingsTab::Display), 0.2);
+        apply_daemon_view_to_kodo(
+            &mut eng,
+            UiViewTarget::Settings(SettingCategoryId::Display),
+            0.2,
+        );
         assert_eq!(eng.frame().screen, Screen::Settings);
         assert_eq!(eng.frame().set_cat_idx, CAT_DISPLAY);
 
-        apply_daemon_view_to_kodo(&mut eng, ActiveView::CarPlay, 0.3);
+        apply_daemon_view_to_kodo(&mut eng, UiViewTarget::Screen(Screen::CarPlay), 0.3);
         assert_eq!(eng.frame().screen, Screen::CarPlay);
 
-        apply_daemon_view_to_kodo(&mut eng, ActiveView::Navigation, 0.35);
+        apply_daemon_view_to_kodo(&mut eng, UiViewTarget::Screen(Screen::Maps), 0.35);
         assert_eq!(eng.frame().screen, Screen::Maps);
 
-        apply_daemon_view_to_kodo(&mut eng, ActiveView::Home(HomeTile::Entertainment), 0.4);
+        apply_daemon_view_to_kodo(&mut eng, UiViewTarget::Screen(Screen::Home), 0.4);
         assert_eq!(eng.frame().screen, Screen::Home);
-        assert_eq!(eng.frame().home_idx, HOME_STOP_FM);
-
-        apply_daemon_view_to_kodo(&mut eng, ActiveView::Home(HomeTile::Navigation), 0.45);
-        assert_eq!(eng.frame().screen, Screen::Home);
-        assert_eq!(eng.frame().home_idx, HOME_STOP_MAPS);
 
         apply_radio_mode_to_kodo(&mut eng, true, 0.5);
         assert_eq!(eng.frame().screen, Screen::Fm);
@@ -1678,52 +1561,25 @@ mod tests {
         assert_eq!(eng.frame().screen, Screen::Reverse);
         assert_eq!(eng.frame().home_idx, 0);
 
-        apply_daemon_view_to_kodo(&mut eng, ActiveView::Home(HomeTile::Settings), 0.2);
+        apply_daemon_view_to_kodo(&mut eng, UiViewTarget::Screen(Screen::Home), 0.2);
         assert_eq!(eng.frame().screen, Screen::Reverse);
         assert_eq!(eng.frame().home_idx, 0);
 
-        apply_daemon_view_to_kodo(&mut eng, ActiveView::Settings(SettingsTab::System), 0.3);
+        apply_daemon_view_to_kodo(
+            &mut eng,
+            UiViewTarget::Settings(SettingCategoryId::System),
+            0.3,
+        );
         assert_eq!(eng.frame().screen, Screen::Reverse);
 
         eng.handle_input(KodoInput::ReverseChanged { engaged: false }, 0.4);
-        apply_daemon_view_to_kodo(&mut eng, ActiveView::Settings(SettingsTab::System), 0.5);
+        apply_daemon_view_to_kodo(
+            &mut eng,
+            UiViewTarget::Settings(SettingCategoryId::System),
+            0.5,
+        );
         assert_eq!(eng.frame().screen, Screen::Settings);
         assert_eq!(eng.frame().set_cat_idx, CAT_SYSTEM);
-    }
-
-    #[test]
-    fn kodo_frame_maps_cleanly_to_cpu_fallback_views_and_reverse_wins() {
-        let mut eng = KodoEngine::new_live();
-        eng.step(1.0 / 60.0, 0.1);
-        assert_eq!(
-            kodo_frame_to_active_view(&eng, false),
-            ActiveView::Home(HomeTile::CarPlay)
-        );
-        assert_eq!(
-            kodo_frame_to_active_view(&eng, true),
-            ActiveView::BackupCamera
-        );
-
-        apply_daemon_view_to_kodo(&mut eng, ActiveView::Entertainment, 0.2);
-        assert_eq!(
-            kodo_frame_to_active_view(&eng, false),
-            ActiveView::Entertainment
-        );
-        apply_daemon_view_to_kodo(&mut eng, ActiveView::Navigation, 0.3);
-        assert_eq!(
-            kodo_frame_to_active_view(&eng, false),
-            ActiveView::Navigation
-        );
-        apply_daemon_view_to_kodo(&mut eng, ActiveView::Settings(SettingsTab::Display), 0.4);
-        assert_eq!(
-            kodo_frame_to_active_view(&eng, false),
-            ActiveView::Settings(SettingsTab::Display)
-        );
-        apply_daemon_view_to_kodo(&mut eng, ActiveView::Settings(SettingsTab::System), 0.5);
-        assert_eq!(
-            kodo_frame_to_active_view(&eng, false),
-            ActiveView::Settings(SettingsTab::System)
-        );
     }
 
     #[test]
@@ -1811,82 +1667,6 @@ mod tests {
         let latest = ring.peek_pending().unwrap();
         assert_eq!(latest.slot_index, 7);
         ring.commit_bound(latest.slot_index);
-        let (retired, n) = ring.on_post_vsync_swap();
-        assert_eq!(&retired[..n], &[0]);
-    }
-
-    #[test]
-    fn discard_pending_dmabufs_flushes_pre_take_queue_without_disturbing_displayed_slot() {
-        use mzd_dmabuf_egl::{DmabufGeometry, DmabufSlotRing};
-        use mzd_protocol::DmabufPresent;
-        use mzd_protocol::dmabuf::DMABUF_CMD_PRESENT;
-        use std::fs::File;
-        use std::os::fd::OwnedFd;
-
-        // Exercise the exact CarPlay depth-2 elastic FIFO configuration used on real silicon.
-        let mut ring = DmabufSlotRing::with_max_pending(2);
-        let fds: Vec<OwnedFd> = (0..8)
-            .map(|_| File::open("/dev/null").unwrap().into())
-            .collect();
-        let geom = DmabufGeometry::nv12(800, 480, 800, 800 * 480, 800);
-        assert!(ring.register(geom, fds).old_fds.is_empty());
-
-        // Bind displayed pre-take slot 0.
-        assert_eq!(
-            ring.enqueue_present(DmabufPresent {
-                cmd: DMABUF_CMD_PRESENT,
-                buf_idx: 0,
-                seq: 1,
-                fps_x10: 600,
-                meta_word: 0,
-            }),
-            None
-        );
-        ring.commit_bound(0);
-        assert!(ring.has_bound_frame());
-
-        // Simulate 20 skipped background frames arriving during `AwayCounting` while settled on
-        // native Home (`should_skip_bg_carplay_bind() == true`), leaving 2 stale pre-take slots
-        // queued in `ring.pending`.
-        for step in 1u32..=20 {
-            let buf_idx = 1 + (step % 7);
-            let _ = ring.enqueue_present(DmabufPresent {
-                cmd: DMABUF_CMD_PRESENT,
-                buf_idx,
-                seq: step + 1,
-                fps_x10: 600,
-                meta_word: 0,
-            });
-        }
-        assert!(ring.peek_pending().is_some());
-
-        // Arming `AwaitingPostIdrReveal` flushes every stale pre-take slot cleanly back to
-        // `mzd-vpu` while preserving the pinned displayed slot (slot 0) untouched.
-        let mut released = Vec::new();
-        let discarded = discard_pending_dmabufs_ring(&mut ring, |idx| released.push(idx));
-        assert_eq!(discarded, 2);
-        assert_eq!(released.len(), 2);
-        assert!(
-            !released.contains(&0),
-            "pinned displayed slot 0 must never be released"
-        );
-        assert!(ring.has_bound_frame());
-        assert!(ring.peek_pending().is_none());
-
-        // Only a genuinely new post-reclaim `Present` (slot 3) is queued and bound afterwards.
-        assert_eq!(
-            ring.enqueue_present(DmabufPresent {
-                cmd: DMABUF_CMD_PRESENT,
-                buf_idx: 3,
-                seq: 22,
-                fps_x10: 600,
-                meta_word: 0,
-            }),
-            None
-        );
-        let fresh = ring.peek_pending().expect("fresh post-IDR frame pending");
-        assert_eq!(fresh.slot_index, 3);
-        ring.commit_bound(3);
         let (retired, n) = ring.on_post_vsync_swap();
         assert_eq!(&retired[..n], &[0]);
     }

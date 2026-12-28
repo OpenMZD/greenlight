@@ -11,7 +11,6 @@ use crate::supervisor::boot_waterfall::{
     should_start_deferred_boot_subsystems, should_start_deferred_boot_subsystems_for_frame,
     stamp_guest_warmed_marker,
 };
-use crate::supervisor::camera_video::resolve_reverse_camera_signal;
 use crate::supervisor::display_backend::{DrmYieldTracker, guest_ready_caps_for_display};
 use crate::supervisor::drm_flip::{
     DemandFlipState, DemandHostReadiness, DemandSceneState, FlipPacing, classify_gles_missed_vsync,
@@ -19,6 +18,7 @@ use crate::supervisor::drm_flip::{
     is_direct_overlay_carplay_eligible, wait_for_demand_events,
 };
 use crate::supervisor::hal_dispatch::apply_gnss_maps_action;
+use crate::supervisor::video::camera::resolve_reverse_camera_signal;
 use greenlight_kodo::state::{
     KodoEngine, KodoFrameState, KodoInput, LifecycleOpKind, LifecycleOpState, PairedDeviceUi,
     ReverseExitPhase, Screen, VolHudPhase,

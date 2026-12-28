@@ -16,7 +16,6 @@ path = "src/bin/glctl.rs"
 mzd-protocol.workspace = true
 mzd-dmabuf-egl.workspace = true
 mzd-display.workspace = true
-greenlight-compositor.workspace = true
 greenlight-kodo.workspace = true
 greenlight-carplay.workspace = true
 greenlight-maps.workspace = true

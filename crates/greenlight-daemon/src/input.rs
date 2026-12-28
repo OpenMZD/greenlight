@@ -6,8 +6,7 @@
 //! UDP bench control compatibility with zero Layer-1 hardware access.
 
 use greenlight_carplay::{CommanderHomeMapping, FavoritesMapping, NightModeOverride};
-use greenlight_compositor::AutoScreenOffTimeout;
-use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab};
+use greenlight_kodo::state::{Screen, SettingCategoryId};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
 use mzd_protocol::CarKey;
 use std::collections::VecDeque;
@@ -19,6 +18,13 @@ use std::time::{Duration, Instant};
 
 pub const GREENLIGHT_CTL_ADDR: &str = "127.0.0.1:49875";
 const CTL_AUTO_RELEASE_DELAY: Duration = Duration::from_millis(50);
+
+/// Target Kodo screen or Settings category for local UDP `glctl` bench commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiViewTarget {
+    Screen(Screen),
+    Settings(SettingCategoryId),
+}
 
 #[derive(Debug, Clone)]
 pub enum UiEvent {
@@ -34,12 +40,12 @@ pub enum UiEvent {
         x: u16,
         y: u16,
     },
-    SetView(ActiveView),
+    SetView(UiViewTarget),
     SetBrightnessPct(u8),
     SetReverseOverride(bool),
     SetRadioMode(bool),
     SetNightOverride(NightModeOverride),
-    SetAutoScreenOff(AutoScreenOffTimeout),
+    SetAutoScreenOffSecs(u16),
     SetWakeForNav(bool),
     SetCommanderMapping {
         home: CommanderHomeMapping,
@@ -159,17 +165,17 @@ fn parse_udp_line(
         return;
     }
     match parts[0] {
-        "home" => push_event(q, UiEvent::SetView(ActiveView::Home(HomeTile::CarPlay))),
+        "home" => push_event(q, UiEvent::SetView(UiViewTarget::Screen(Screen::Home))),
         "view" if parts.len() >= 2 => {
             let view = match parts[1] {
-                "carplay" => ActiveView::CarPlay,
-                "camera" | "reverse" => ActiveView::BackupCamera,
-                "radio" | "fm" | "entertainment" => ActiveView::Entertainment,
-                "maps" | "nav" | "navigation" => ActiveView::Navigation,
-                "settings" => ActiveView::Settings(SettingsTab::MazdaVehicle),
-                "display" => ActiveView::Settings(SettingsTab::Display),
-                "system" => ActiveView::Settings(SettingsTab::System),
-                _ => ActiveView::Home(HomeTile::CarPlay),
+                "carplay" => UiViewTarget::Screen(Screen::CarPlay),
+                "camera" | "reverse" => UiViewTarget::Screen(Screen::Reverse),
+                "radio" | "fm" | "entertainment" => UiViewTarget::Screen(Screen::Fm),
+                "maps" | "nav" | "navigation" => UiViewTarget::Screen(Screen::Maps),
+                "settings" => UiViewTarget::Settings(SettingCategoryId::Vehicle),
+                "display" => UiViewTarget::Settings(SettingCategoryId::Display),
+                "system" => UiViewTarget::Settings(SettingCategoryId::System),
+                _ => UiViewTarget::Screen(Screen::Home),
             };
             push_event(q, UiEvent::SetView(view));
         }
@@ -251,14 +257,14 @@ fn parse_udp_line(
             push_event(q, UiEvent::SetNightOverride(ov));
         }
         "screenoff" if parts.len() >= 2 => {
-            let t = match parts[1] {
-                "15" => AutoScreenOffTimeout::Sec15,
-                "30" => AutoScreenOffTimeout::Sec30,
-                "60" => AutoScreenOffTimeout::Sec60,
-                "120" => AutoScreenOffTimeout::Sec120,
-                _ => AutoScreenOffTimeout::Off,
+            let secs = match parts[1] {
+                "15" => 15,
+                "30" => 30,
+                "60" => 60,
+                "120" => 120,
+                _ => 0,
             };
-            push_event(q, UiEvent::SetAutoScreenOff(t));
+            push_event(q, UiEvent::SetAutoScreenOffSecs(secs));
         }
         "wake-nav" if parts.len() >= 2 => {
             push_event(

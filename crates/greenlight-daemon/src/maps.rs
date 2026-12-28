@@ -16,12 +16,12 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use greenlight_compositor::{HudCommand, HudManeuver};
 use greenlight_kodo::state::{KodoEngine, KodoInput, MapGuidanceUiState, StackStr};
 use greenlight_maps::{
     DEFAULT_ALLOWED_MAP_ROOTS, GeoCoord, GpsFix, GuidanceConfig, GuidanceEngine, GuidanceState,
-    GuidanceUpdate, MADISON_CAPITOL_COORD, MapError, RoutePlan, TileStore, TileStoreConfig,
-    ViewportFrame, build_madison_isthmus_store, cull_into_viewport, madison_isthmus_sample_route,
+    GuidanceUpdate, HudCommand, HudManeuver, MADISON_CAPITOL_COORD, MapError, RoutePlan, TileStore,
+    TileStoreConfig, ViewportFrame, build_madison_isthmus_store, cull_into_viewport,
+    madison_isthmus_sample_route,
 };
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;

@@ -18,6 +18,7 @@ pub mod cull;
 pub mod format;
 pub mod geo;
 pub mod guidance;
+pub mod hud;
 pub mod madison;
 pub mod store;
 
@@ -45,6 +46,7 @@ pub use guidance::{
     GuidanceUpdate, MAX_ROUTE_POINTS, MAX_ROUTE_STEPS, NavWakeKind, RoutePlan, RouteStep,
     WakeForNavTrigger,
 };
+pub use hud::{HudCommand, HudManeuver, ResourceOwner, WakeReason};
 pub use madison::{
     MADISON_CAPITOL_COORD, build_madison_isthmus_pack, build_madison_isthmus_store,
     madison_isthmus_sample_route,

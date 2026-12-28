@@ -216,34 +216,12 @@ impl ModalStack {
     /// from both `active` and `paused` (suppressing `CriticalWarning` without acknowledging it).
     pub fn dismiss_on_reverse(&mut self) {
         self.visual = None;
-        if self
-            .active
-            .is_some_and(|k| modal_scope(k) != ModalScope::BluetoothHandshake)
-        {
-            self.active = None;
-        }
-        if self
-            .paused
-            .is_some_and(|k| modal_scope(k) != ModalScope::BluetoothHandshake)
-        {
-            self.paused = None;
-        }
+        self.dismiss_matching(|k| modal_scope(k) != ModalScope::BluetoothHandshake);
     }
 
     /// Step-3 lifecycle op screen preempts all non-SSP overlays in both `active` and `paused`.
     pub fn dismiss_on_lifecycle_op(&mut self) {
-        if self
-            .active
-            .is_some_and(|k| modal_scope(k) != ModalScope::BluetoothHandshake)
-        {
-            self.active = None;
-        }
-        if self
-            .paused
-            .is_some_and(|k| modal_scope(k) != ModalScope::BluetoothHandshake)
-        {
-            self.paused = None;
-        }
+        self.dismiss_matching(|k| modal_scope(k) != ModalScope::BluetoothHandshake);
     }
 
     /// ACC-off / sleep dismisses stationary USB prompts (`ModalScope::GlobalPrompt`).

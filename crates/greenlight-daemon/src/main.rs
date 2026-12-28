@@ -22,10 +22,11 @@ macro_rules! gl_warn {
     };
 }
 
-use greenlight_daemon::{carplay_hid, clock_sync, guest_storage, log_ts, mzd_adapter, subsystems};
+use greenlight_daemon::{
+    camera_shm, carplay_hid, clock_sync, guest_storage, log_ts, mzd_adapter, subsystems,
+};
 use std::path::PathBuf;
 
-mod display;
 mod input;
 mod kodo_host;
 mod maps;
@@ -58,7 +59,10 @@ fn main() {
     }
     if args.iter().any(|a| a == "--cmu") {
         let exit_on_shutdown = args.iter().any(|a| a == "--exit-on-shutdown");
-        supervisor::run_cmu_supervisor(exit_on_shutdown);
+        if let Err(e) = supervisor::run_cmu_supervisor(exit_on_shutdown) {
+            gl_warn!("GREENLIGHT_CMU_FATAL: {e}");
+            std::process::exit(1);
+        }
         return;
     }
     eprintln!("Usage: greenlightd --cmu [--exit-on-shutdown] | --mzd-smoke [run_dir]");

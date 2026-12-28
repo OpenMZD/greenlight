@@ -268,6 +268,11 @@ run_pack_pass() {
       exit 1
     fi
 
+    if [ "${DIAG_MODE:-0}" = "1" ]; then
+      : > "${dist_dir}/live-usb/MZD_DRIVE_DIAG"
+      chmod 0644 "${dist_dir}/live-usb/MZD_DRIVE_DIAG"
+    fi
+
     mzd-pack verify --dir "${dist_dir}/live-usb"
 
     if [ "$run_checks" = "1" ]; then
@@ -278,12 +283,17 @@ run_pack_pass() {
           exit 1
         }
       done
+      local verify_extra=()
+      if [ "${DIAG_MODE:-0}" = "1" ]; then
+        verify_extra+=(--expect-diag)
+      fi
       python3 -B /src/scripts/lib/verify_bundle.py \
         "$EFF_BASE_PATH" \
         "$EFF_CPRXD_PATH" \
         "${dist_dir}/greenlightd-armhf" \
         "${dist_dir}/live-usb" \
-        "${dist_dir}/embedded-sha256.json"
+        "${dist_dir}/embedded-sha256.json" \
+        ${verify_extra[@]+"${verify_extra[@]}"}
     fi
 
     # Deterministic USTAR + single-threaded zstd archive (bit-identical across local & CI)
@@ -301,6 +311,17 @@ run_pack_pass() {
       mkdir -p /tmp/rt-tar
       zstd -dc "${dist_dir}/greenlight-${RELEASE_VERSION}-live-usb.tar.zst" | tar -xf - -C /tmp/rt-tar
       (cd /tmp/rt-tar && sha256sum -c SHA256SUMS >/dev/null)
+      if [ "${DIAG_MODE:-0}" = "1" ]; then
+        if [ ! -f /tmp/rt-tar/MZD_DRIVE_DIAG ] || [ -L /tmp/rt-tar/MZD_DRIVE_DIAG ] || [ -s /tmp/rt-tar/MZD_DRIVE_DIAG ]; then
+          echo "ERROR: round-trip .tar.zst missing empty regular file MZD_DRIVE_DIAG" >&2
+          exit 1
+        fi
+      else
+        if [ -e /tmp/rt-tar/MZD_DRIVE_DIAG ] || [ -L /tmp/rt-tar/MZD_DRIVE_DIAG ]; then
+          echo "ERROR: unexpected MZD_DRIVE_DIAG in non-diag .tar.zst" >&2
+          exit 1
+        fi
+      fi
       rm -rf /tmp/rt-tar
       echo "[PASS] Round-trip greenlight-${RELEASE_VERSION}-live-usb.tar.zst SHA256SUMS verified"
     fi
@@ -314,6 +335,17 @@ run_pack_pass() {
       python3 -B -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
         "${dist_dir}/greenlight-${RELEASE_VERSION}-live-usb.zip" /tmp/rt-zip
       (cd /tmp/rt-zip && sha256sum -c SHA256SUMS >/dev/null)
+      if [ "${DIAG_MODE:-0}" = "1" ]; then
+        if [ ! -f /tmp/rt-zip/MZD_DRIVE_DIAG ] || [ -L /tmp/rt-zip/MZD_DRIVE_DIAG ] || [ -s /tmp/rt-zip/MZD_DRIVE_DIAG ]; then
+          echo "ERROR: round-trip .zip missing empty regular file MZD_DRIVE_DIAG" >&2
+          exit 1
+        fi
+      else
+        if [ -e /tmp/rt-zip/MZD_DRIVE_DIAG ] || [ -L /tmp/rt-zip/MZD_DRIVE_DIAG ]; then
+          echo "ERROR: unexpected MZD_DRIVE_DIAG in non-diag .zip" >&2
+          exit 1
+        fi
+      fi
       rm -rf /tmp/rt-zip
       echo "[PASS] Round-trip greenlight-${RELEASE_VERSION}-live-usb.zip SHA256SUMS verified"
     fi

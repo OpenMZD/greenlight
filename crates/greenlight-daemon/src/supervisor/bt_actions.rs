@@ -1,23 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Bluetooth pairing/device-management `KodoAction` handlers (`StartBtPairing`, `CancelBtPairing`,
-//! `ConnectPairedDevice`, `DisconnectPairedDevice`, `CancelBtConnect`, `ForgetPairedDevice`,
-//! `RespondSspConfirm`, `RequestClearPairings`).
+//! Exhaustively typed Bluetooth pairing & device-management action handlers shared by both
+//! `KodoAction` dispatch and local UDP `glctl` commands (zero duplicate BT state machines).
 
 use super::FrameClock;
 use super::bt_pairing::{
     connected_bt_mac, is_forgetting_last_bt_device, resolve_active_carplay_bt_mac,
 };
 use super::ctx::SupervisorCtx;
-use super::vehicle_echo::send_hal_cmd_tracked;
-use greenlight_kodo::state::KodoAction;
+use greenlight_kodo::state::StackStr;
 use mzd_protocol::HalCommand;
 
+/// Narrow typed Bluetooth action set guaranteeing compiler-verified exhaustive dispatch.
+pub(super) enum BtAction {
+    StartPairing,
+    CancelPairing { expired: bool },
+    ConnectDevice(usize),
+    DisconnectDevice { index: usize, name: StackStr<32> },
+    CancelConnect,
+    ForgetDevice { index: usize, name: StackStr<32> },
+    RespondSspConfirm { accepted: bool },
+    ClearAll,
+}
+
 impl SupervisorCtx {
-    pub(super) fn dispatch_bt_action(&mut self, act: KodoAction, clock: FrameClock) {
-        let carplay_live = self.cp_video.last_carplay_live;
+    pub(super) fn dispatch_bt_action(&mut self, act: BtAction, clock: FrameClock) {
+        let carplay_live = self.video.is_carplay_live();
         match act {
-            KodoAction::StartBtPairing => {
-                self.bt.boot_cache.on_user_mutation();
+            BtAction::StartPairing => {
+                self.bt.hydrating_from_cache = false;
                 self.bt.active_connect_mac = None;
                 self.bt
                     .pairing
@@ -43,15 +53,15 @@ impl SupervisorCtx {
                 );
                 self.subsys.push_hal(HalCommand::BtStartPairing);
             }
-            KodoAction::CancelBtPairing { expired } => {
+            BtAction::CancelPairing { expired } => {
                 self.bt.pairing.on_cancel_pairing(expired, clock.now);
                 self.subsys.on_set_pairing_mode(false);
                 self.subsys.push_hal(HalCommand::BtCancelPairing);
             }
-            KodoAction::ConnectPairedDevice(idx) => {
+            BtAction::ConnectDevice(idx) => {
                 self.handle_connect_paired_device(idx, carplay_live, clock);
             }
-            KodoAction::DisconnectPairedDevice { index, name } => {
+            BtAction::DisconnectDevice { index, name } => {
                 if let Some(dev) = self
                     .bt
                     .devices
@@ -71,14 +81,12 @@ impl SupervisorCtx {
                         &mut self.engine,
                         clock.elapsed_s,
                     );
-                    let _ = send_hal_cmd_tracked(
-                        &mut self.mzd,
-                        &mut self.hal.ack_tracker,
-                        HalCommand::BtDisconnect { address: addr },
-                    );
+                    let _ = self
+                        .hal
+                        .send_hal(HalCommand::BtDisconnect { address: addr });
                 }
             }
-            KodoAction::CancelBtConnect => {
+            BtAction::CancelConnect => {
                 let pending_mac = self.bt.active_connect_mac.take();
                 let cancel_mac = if carplay_live {
                     pending_mac
@@ -88,33 +96,27 @@ impl SupervisorCtx {
                 self.subsys
                     .on_cancel_carplay_connect_session(cancel_mac.clone(), carplay_live);
                 if let Some(addr) = cancel_mac {
-                    let _ = send_hal_cmd_tracked(
-                        &mut self.mzd,
-                        &mut self.hal.ack_tracker,
-                        HalCommand::BtDisconnect { address: addr },
-                    );
+                    let _ = self
+                        .hal
+                        .send_hal(HalCommand::BtDisconnect { address: addr });
                 }
             }
-            KodoAction::ForgetPairedDevice { index, name } => {
+            BtAction::ForgetDevice { index, name } => {
                 self.handle_forget_paired_device(index, name.as_str(), carplay_live, clock);
             }
-            KodoAction::RespondSspConfirm { accepted } => {
+            BtAction::RespondSspConfirm { accepted } => {
                 if let Some(addr) = self.bt.pending_ssp_addr.take() {
                     if accepted {
                         self.bt.pairing.on_ssp_accepted(&addr);
                     }
-                    let _ = send_hal_cmd_tracked(
-                        &mut self.mzd,
-                        &mut self.hal.ack_tracker,
-                        HalCommand::BtRespondSsp {
-                            address: addr,
-                            accepted,
-                        },
-                    );
+                    let _ = self.hal.send_hal(HalCommand::BtRespondSsp {
+                        address: addr,
+                        accepted,
+                    });
                 }
             }
-            KodoAction::RequestClearPairings => {
-                self.bt.boot_cache.on_user_mutation();
+            BtAction::ClearAll => {
+                self.bt.hydrating_from_cache = false;
                 let _ = self.storage.clear_cached_paired_devices();
                 self.bt.active_connect_mac = None;
                 if carplay_live {
@@ -126,13 +128,8 @@ impl SupervisorCtx {
                     &mut self.engine,
                     clock.elapsed_s,
                 );
-                let _ = send_hal_cmd_tracked(
-                    &mut self.mzd,
-                    &mut self.hal.ack_tracker,
-                    HalCommand::BtClearAll,
-                );
+                let _ = self.hal.send_hal(HalCommand::BtClearAll);
             }
-            _ => {}
         }
     }
 
@@ -172,11 +169,9 @@ impl SupervisorCtx {
                 .iter()
                 .any(|d| d.address.eq_ignore_ascii_case(&old_mac) && d.connected)
         {
-            let _ = send_hal_cmd_tracked(
-                &mut self.mzd,
-                &mut self.hal.ack_tracker,
-                HalCommand::BtDisconnect { address: old_mac },
-            );
+            let _ = self
+                .hal
+                .send_hal(HalCommand::BtDisconnect { address: old_mac });
         }
     }
 
@@ -187,7 +182,7 @@ impl SupervisorCtx {
         carplay_live: bool,
         clock: FrameClock,
     ) {
-        self.bt.boot_cache.on_user_mutation();
+        self.bt.hydrating_from_cache = false;
         let Some(dev) = self.bt.devices.get(index).filter(|d| d.name == name) else {
             let _ = self.storage.remove_cached_paired_device(None, Some(name));
             return;
@@ -218,10 +213,6 @@ impl SupervisorCtx {
                 clock.elapsed_s,
             );
         }
-        let _ = send_hal_cmd_tracked(
-            &mut self.mzd,
-            &mut self.hal.ack_tracker,
-            HalCommand::BtForget { address: addr },
-        );
+        let _ = self.hal.send_hal(HalCommand::BtForget { address: addr });
     }
 }

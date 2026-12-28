@@ -1,47 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Layer-1 `/run/mzd/state.shm` 60 Hz seqlock polling, DRM master failover reclaim, FMVSS 111
-//! Reverse level/edge synchronization, and shared power-wake / maintenance-cluster helpers.
+//! Reverse level/edge synchronization, Continuity IPC polling, and shared power-wake helpers.
 
 use super::ctx::SupervisorCtx;
-use super::display_backend::DisplayBackend;
 use super::power::{PowerWakeInput, apply_power_wake_sleep};
 use super::settings_maint::maybe_sync_maint_cluster_plan;
-use super::vehicle_echo::send_hal_cmd_tracked;
 use super::{FrameClock, screen_label};
-use crate::kodo_host::PacedDmabufClient;
+use crate::clock_sync::PhoneTimeUpdate;
+use greenlight_carplay::ContinuityEvent;
 use greenlight_kodo::state::{KodoInput, Screen};
-use mzd_dmabuf_egl::resolve_camera_sock_path;
 use mzd_protocol::{HalCommand, MzdFlags, StateSnapshot};
+use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
 impl SupervisorCtx {
     pub(super) fn sync_maint_cluster(&mut self) {
         let motion = self.motion_gate();
-        maybe_sync_maint_cluster_plan(
-            &mut self.mzd,
-            &mut self.hal.ack_tracker,
-            &self.engine,
-            motion,
-            &mut self.maint_sync,
-        );
+        let (mzd, ack_tracker) = self.hal.parts_mut();
+        maybe_sync_maint_cluster_plan(mzd, ack_tracker, &self.engine, motion, &mut self.maint_sync);
     }
 
     /// Step 5a: 150 ms-paced auto-reconnect for `mzdd` & L1-bound DMABUF producers.
     pub(super) fn reconnect_channels(&mut self) {
-        self.mzd.maybe_reconnect();
-        self.mzd.tick_heartbeat();
-        if let Some(ref mut vipc) = self.video_ipc {
-            vipc.maybe_reconnect();
-        }
-        if let Some(ref mut cipc) = self.camera_ipc {
-            cipc.maybe_reconnect();
-        }
+        self.hal.maybe_reconnect_and_heartbeat();
+        self.video.reconnect_ipc();
     }
 
     /// Step 5b: `< 50 ns` zero-syscall `state.shm` seqlock read, DRM master reclaim after yield,
     /// FMVSS 111 Reverse edge/desync synchronization, and SHM telemetry mirror.
     pub(super) fn poll_shm_and_drm_reclaim(&mut self, clock: FrameClock) -> StateSnapshot {
-        let snap = self.mzd.read_state();
+        let snap = self.hal.read_state();
         if snap.max_volume > 0 {
             self.display_cache.last_max_vol = snap.max_volume;
         }
@@ -51,49 +39,83 @@ impl SupervisorCtx {
         snap
     }
 
+    /// Step 5d: Poll deferred OEM icon loader & CarPlay Continuity Unix client IPC
+    /// (`/run/cprxd/control.sock`) plus phone wall-clock updates.
+    pub(super) fn poll_continuity_and_icons(
+        &mut self,
+        clock: FrameClock,
+        cont_batch: &mut Vec<ContinuityEvent>,
+    ) {
+        if let Some(ref rx) = self.oem_icons_rx {
+            match rx.try_recv() {
+                Ok(icons) => {
+                    self.subsys.set_oem_icons(icons);
+                    self.oem_icons_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.subsys.set_oem_icons(None);
+                    self.oem_icons_rx = None;
+                }
+            }
+        }
+        cont_batch.clear();
+        let mut connected = false;
+        let mut unix_disconnected = false;
+        if let Some(ref mut cb) = self.continuity_bridge {
+            let cont_poll = cb.poll_events(cont_batch, 32);
+            connected = cont_poll.connected;
+            unix_disconnected = cont_poll.unix_disconnected;
+        }
+        if connected {
+            self.subsys.on_continuity_connected();
+        }
+        if unix_disconnected {
+            if self.video.is_carplay_live() {
+                self.teardown_local_carplay_video(clock.elapsed_s);
+            }
+            self.subsys
+                .on_continuity_disconnected(clock.now_ms, &mut self.engine, clock.elapsed_s);
+        }
+        for cev in cont_batch.drain(..) {
+            self.subsys
+                .on_continuity_event(cev, clock.now_ms, &mut self.engine, clock.elapsed_s);
+        }
+        let mut phone_time_changed = false;
+        for pt in self.subsys.drain_phone_time_updates() {
+            phone_time_changed = true;
+            match pt {
+                PhoneTimeUpdate::Observation(obs) => {
+                    self.clock_sync.on_phone_time_observation(obs, clock.now_ms);
+                }
+                PhoneTimeUpdate::Disconnected => {
+                    self.clock_sync.on_phone_disconnected(clock.now_ms);
+                }
+            }
+        }
+        if phone_time_changed {
+            self.clock_sync.sync_if_needed(clock.now_ms);
+        }
+    }
+
     fn reclaim_drm_master_if_ready(&mut self, snap: &StateSnapshot, clock: FrameClock) {
-        if !self.drm_yield.poll_ready_to_reclaim(snap, clock.now) {
+        if !self.video.poll_ready_to_reclaim(snap, clock.now) {
             return;
         }
-        if !(self.mzd.claim_drm_master(Duration::from_millis(250))
-            || !self.mzd.read_state().is_drm_failover())
+        if !(self.hal.claim_drm_master(Duration::from_millis(250))
+            || !self.hal.read_state().is_drm_failover())
         {
             return;
         }
-        let post_snap = self.mzd.read_state();
+        let post_snap = self.hal.read_state();
         let rev_after = post_snap.is_reverse() || self.motion.rev_override;
-        if rev_after {
-            let locked_now = post_snap.camera_sig_state == 2
-                || self.cam_video.last_cam_ipc_sig == Some(2)
-                || self.cam_video.last_cam_signal.is_some_and(|(l, _)| l);
-            let warming_now = !locked_now;
-            self.engine.enter_cold_reverse_boot(locked_now, warming_now);
-            self.cam_video.last_cam_signal = Some((locked_now, warming_now));
-        }
+        let (reclaimed_in_place, caps) =
+            self.video
+                .reclaim_or_reopen_drm(&mut self.engine, rev_after, &post_snap);
         self.subsys
             .sync_reverse_state(rev_after, clock.now_ms, &mut self.engine, clock.elapsed_s);
         self.motion.rev_hw = rev_after;
-        let reclaimed_in_place = self
-            .backend
-            .as_mut()
-            .is_some_and(|b| b.reclaim_master().is_ok());
-        if !reclaimed_in_place {
-            let reopened = DisplayBackend::open(&mut self.engine, rev_after, false);
-            if reopened.is_kodo_gles() && self.camera_ipc.is_none() {
-                self.camera_ipc = Some(PacedDmabufClient::new(resolve_camera_sock_path()));
-            }
-            self.backend = Some(reopened);
-        }
-        let caps = self
-            .backend
-            .as_ref()
-            .map_or(0, DisplayBackend::guest_ready_caps);
-        self.drm_yield.mark_reclaimed();
-        let _ = send_hal_cmd_tracked(
-            &mut self.mzd,
-            &mut self.hal.ack_tracker,
-            HalCommand::GuestReady { caps },
-        );
+        let _ = self.hal.send_hal(HalCommand::GuestReady { caps });
         gl_log!(
             "MZD_DRM_MASTER_RECLAIMED_AFTER_YIELD: caps=0x{caps:x} in_place={reclaimed_in_place}"
         );
@@ -209,10 +231,7 @@ impl SupervisorCtx {
         snap: &StateSnapshot,
         clock: FrameClock,
     ) {
-        let dmabuf_live = self
-            .backend
-            .as_ref()
-            .is_some_and(DisplayBackend::dmabuf_stream_live);
+        let dmabuf_live = self.video.dmabuf_stream_live();
         apply_power_wake_sleep(
             PowerWakeInput {
                 awake,

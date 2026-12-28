@@ -2,16 +2,14 @@
 //! Zero-copy IPU2 `camera.sock` DMABUF draining & binding, read-only `/run/mzd/camera.shm`
 //! fallback, Reverse camera signal arbitration, and Auto Pearl/Night right-edge luma sampling.
 
-use super::FrameClock;
-use super::carplay_video::sample_bgra_right_edge_luma;
-use super::ctx::SupervisorCtx;
-use super::display_backend::DisplayBackend;
-use super::screen_label;
+use super::{VideoDrainRefs, VideoPresentationPipeline};
+use crate::camera_shm::{
+    CAMERA_MAX_H, CAMERA_MAX_W, CameraShmHeader, CameraShmReader, ShmPixelFormat,
+};
 use crate::kodo_host::PacedDmabufClient;
-use greenlight_compositor::projection_shm::{self, ProjectionHeader, ShmPixelFormat};
-use greenlight_compositor::ui::{SCREEN_H, SCREEN_W};
-use greenlight_kodo::state::{KodoInput, ReverseExitPhase, Screen};
-use greenlight_recorder::FlightEvent;
+use crate::supervisor::{FrameClock, screen_label};
+use greenlight_kodo::state::{KodoEngine, KodoInput, ReverseExitPhase, Screen};
+use greenlight_recorder::{FlightEmitter, FlightEvent};
 use mzd_dmabuf_egl::DmabufIpcEvent;
 use mzd_protocol::StateSnapshot;
 use std::path::PathBuf;
@@ -20,7 +18,7 @@ use std::time::{Duration, Instant};
 pub(super) const CAM_SHM_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Resolve `(locked, warming_up)` for Reverse camera presentation across DMABUF and SHM paths.
-pub(super) const fn resolve_reverse_camera_signal(
+pub(in crate::supervisor) const fn resolve_reverse_camera_signal(
     last_cam_ipc_sig: Option<u8>,
     snap_camera_sig_state: u8,
     cam_ipc_connected: bool,
@@ -47,11 +45,27 @@ pub(super) const fn resolve_reverse_camera_signal(
     (locked, warming)
 }
 
-pub(super) fn sample_rgb565_right_edge_luma(
-    src_w: u32,
-    src_h: u32,
-    rgb565_bytes: &[u8],
-) -> Option<u8> {
+fn sample_bgra_right_edge_luma(buf: &[u32], width: usize, height: usize) -> Option<u8> {
+    if buf.len() < width.saturating_mul(height) || width < 780 || height < 340 {
+        return None;
+    }
+    let mut sum: u64 = 0;
+    let mut cnt: u64 = 0;
+    for y in (140..340).step_by(4) {
+        let row = y * width;
+        for x in (680..780).step_by(4) {
+            let px = buf[row + x];
+            let r = (px >> 16) & 0xff;
+            let g = (px >> 8) & 0xff;
+            let b = px & 0xff;
+            sum += u64::from((r * 77 + g * 150 + b * 29) >> 8);
+            cnt += 1;
+        }
+    }
+    (cnt > 0).then(|| (sum / cnt).min(255) as u8)
+}
+
+fn sample_rgb565_right_edge_luma(src_w: u32, src_h: u32, rgb565_bytes: &[u8]) -> Option<u8> {
     let w = src_w as usize;
     let h = src_h as usize;
     if w < 16 || h < 16 || rgb565_bytes.len() < w * h * 2 {
@@ -78,70 +92,57 @@ pub(super) fn sample_rgb565_right_edge_luma(
     (cnt > 0).then(|| (sum / cnt).min(255) as u8)
 }
 
-pub(super) fn rgb565_to_bgra8888_nearest(
-    src_w: u32,
-    src_h: u32,
-    rgb565_bytes: &[u8],
-    dst: &mut [u32],
-) {
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    if sw == 0 || sh == 0 || rgb565_bytes.len() < sw * sh * 2 || dst.len() < SCREEN_W * SCREEN_H {
-        return;
-    }
-    for y in 0..SCREEN_H {
-        let sy = (y * sh) / SCREEN_H;
-        let srow = sy * sw * 2;
-        let drow = y * SCREEN_W;
-        for x in 0..SCREEN_W {
-            let sx = (x * sw) / SCREEN_W;
-            let off = srow + sx * 2;
-            let p565 = u16::from_le_bytes([rgb565_bytes[off], rgb565_bytes[off + 1]]);
-            let r = u32::from((p565 >> 11) & 0x1f) * 255 / 31;
-            let g = u32::from((p565 >> 5) & 0x3f) * 255 / 63;
-            let b = u32::from(p565 & 0x1f) * 255 / 31;
-            dst[drow + x] = 0xff00_0000 | (r << 16) | (g << 8) | b;
-        }
-    }
-}
-
-/// Persistent Reverse camera surface & signal state held across ticks inside [`SupervisorCtx`].
+/// Persistent Reverse camera surface & signal state held privately inside [`VideoPresentationPipeline`].
 pub(super) struct CameraVideoState {
     pub(super) shm_path: PathBuf,
-    pub(super) last_shm_retry: Option<Instant>,
-    pub(super) last_cam_seq: u32,
-    pub(super) cam_has_frame: bool,
+    last_shm_retry: Option<Instant>,
+    last_cam_seq: u32,
+    cam_has_frame: bool,
     pub(super) last_cam_ipc_sig: Option<u8>,
     pub(super) last_cam_signal: Option<(bool, bool)>,
-    pub(super) last_reverse_edge_luma: Option<u8>,
+    last_reverse_edge_luma: Option<u8>,
+}
+
+impl CameraVideoState {
+    pub(super) fn new(shm_path: PathBuf, last_cam_signal: Option<(bool, bool)>) -> Self {
+        Self {
+            shm_path,
+            last_shm_retry: None,
+            last_cam_seq: 0,
+            cam_has_frame: false,
+            last_cam_ipc_sig: None,
+            last_cam_signal,
+            last_reverse_edge_luma: None,
+        }
+    }
 }
 
 /// Debounced right-edge luminance push tracker for Auto Pearl/Night pill contrast.
 #[derive(Debug, Default)]
 pub(super) struct EdgeLumaState {
-    pub(super) last_pushed: Option<u8>,
-    pub(super) initialized: bool,
-    pub(super) last_presented_screen: Option<Screen>,
+    last_pushed: Option<u8>,
+    initialized: bool,
+    last_presented_screen: Option<Screen>,
 }
 
-/// Per-tick Reverse camera signal snapshot passed from Step 5e into Step 5k and presentation.
+/// Per-tick Reverse camera signal snapshot passed from Step 5e into Step 5k.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct TickCameraVideo {
+pub(in crate::supervisor) struct TickCameraVideo {
     pub(super) cam_locked: bool,
     pub(super) cam_dmabuf_live: bool,
-    pub(super) cam_hdr: Option<ProjectionHeader>,
+    pub(super) cam_hdr: Option<CameraShmHeader>,
 }
 
-impl SupervisorCtx {
+impl VideoPresentationPipeline {
     pub(super) fn drain_camera_dmabuf_events(&mut self) {
-        let Some(mut cipc) = self.camera_ipc.take() else {
+        let Some(ref mut cipc) = self.camera_ipc else {
             return;
         };
         while let Some(cev) = cipc.try_recv() {
             match cev {
                 DmabufIpcEvent::Registered { info, fds } => {
-                    if let Some(DisplayBackend::KodoGles(ref mut host)) = self.backend {
-                        host.register_camera_dmabufs(info, fds, Some(&cipc));
+                    if let Some(ref mut host) = self.host {
+                        host.register_camera_dmabufs(info, fds, Some(&*cipc));
                     }
                 }
                 DmabufIpcEvent::Present(present) => {
@@ -151,34 +152,34 @@ impl SupervisorCtx {
                     }
                     if cam_sig == Some(1) {
                         cipc.send_release(present.buf_idx);
-                        if let Some(DisplayBackend::KodoGles(ref mut host)) = self.backend {
-                            host.release_active_camera_dmabufs(Some(&cipc));
+                        if let Some(ref mut host) = self.host {
+                            host.release_active_camera_dmabufs(Some(&*cipc));
                         }
-                    } else if let Some(DisplayBackend::KodoGles(ref mut host)) = self.backend {
-                        host.enqueue_camera_dmabuf_present(present, Some(&cipc));
+                    } else if let Some(ref mut host) = self.host {
+                        host.enqueue_camera_dmabuf_present(present, Some(&*cipc));
                     } else {
                         cipc.send_release(present.buf_idx);
                     }
                 }
                 DmabufIpcEvent::Stopped => {
                     self.cam_video.last_cam_ipc_sig = None;
-                    if let Some(DisplayBackend::KodoGles(ref mut host)) = self.backend {
-                        let _ = host.clear_camera_dmabufs(Some(&cipc));
+                    if let Some(ref mut host) = self.host {
+                        let _ = host.clear_camera_dmabufs(Some(&*cipc));
                     }
                 }
             }
         }
-        self.camera_ipc = Some(cipc);
     }
 
     pub(super) fn bind_camera_dmabuf_and_signal(
         &mut self,
         clock: FrameClock,
         snap: &StateSnapshot,
+        refs: &mut VideoDrainRefs<'_>,
     ) -> TickCameraVideo {
-        let cam_visible_pre = self.motion.rev_hw || self.engine.frame().screen == Screen::Reverse;
+        let cam_visible_pre = refs.rev_hw || refs.engine.frame().screen == Screen::Reverse;
         if cam_visible_pre && self.demand_flip.is_in_flight() {
-            self.settle_in_flight_blocking();
+            self.settle_in_flight_blocking(refs.as_external());
             self.demand_flip.on_leave_demand_mode();
         }
         let cam_ipc_connected = self
@@ -193,13 +194,11 @@ impl SupervisorCtx {
                 .is_none_or(|t| t.elapsed() >= CAM_SHM_RETRY_INTERVAL)
         {
             self.cam_video.last_shm_retry = Some(Instant::now());
-            self.cam_reader =
-                projection_shm::linux::ProjectionShmReader::open_readonly(&self.cam_video.shm_path)
-                    .ok();
+            self.cam_reader = CameraShmReader::open_readonly(&self.cam_video.shm_path).ok();
         }
         if cam_visible_pre
             && !self.demand_flip.is_in_flight()
-            && let Some(DisplayBackend::KodoGles(ref mut host)) = self.backend
+            && let Some(ref mut host) = self.host
             && !host.is_flip_pending()
         {
             let _ = host.bind_pending_camera_dmabuf(self.camera_ipc.as_ref());
@@ -214,9 +213,9 @@ impl SupervisorCtx {
             .as_ref()
             .is_some_and(PacedDmabufClient::is_connected);
         let cam_dmabuf_live = self
-            .backend
+            .host
             .as_ref()
-            .is_some_and(DisplayBackend::camera_dmabuf_stream_live);
+            .is_some_and(|h| h.camera_dmabuf_stream_live());
         let cam_hdr = self.cam_reader.as_ref().map(|r| r.header());
         let cam_shm_active_locked = cam_hdr
             .map(|h| h.active != 0 && h.reserved[2] != 1)
@@ -235,9 +234,9 @@ impl SupervisorCtx {
                 cam_signal.0,
                 cam_signal.1,
                 cam_dmabuf_live,
-                self.motion.rev_hw
+                refs.rev_hw
             );
-            self.engine.handle_input(
+            refs.engine.handle_input(
                 KodoInput::ReverseCameraSignal {
                     locked: cam_signal.0,
                     warming_up: cam_signal.1,
@@ -254,30 +253,33 @@ impl SupervisorCtx {
 
     /// Step 5k: Update SHM fallback camera texture, Auto Pearl/Night right-edge luma, and screen
     /// transition telemetry.
-    pub(super) fn update_camera_shm_and_edge_luma(
+    pub(in crate::supervisor) fn update_camera_shm_and_edge_luma(
         &mut self,
         clock: FrameClock,
         cam: TickCameraVideo,
+        rev_hw: bool,
         in_live_carplay: bool,
+        engine: &mut KodoEngine,
+        ui_rec: &FlightEmitter,
     ) {
-        let screen_now = self.engine.frame().screen;
-        let cam_visible = self.motion.rev_hw || screen_now == Screen::Reverse;
-        let exit_blur_captured = match self.backend {
-            Some(DisplayBackend::KodoGles(ref host)) => host.has_captured_reverse_exit_blur(),
-            _ => false,
-        };
+        let screen_now = engine.frame().screen;
+        let cam_visible = rev_hw || screen_now == Screen::Reverse;
+        let exit_blur_captured = self
+            .host
+            .as_ref()
+            .is_some_and(|h| h.has_captured_reverse_exit_blur());
         let keep_cam_for_exit_blur = !cam_visible
-            && self.engine.frame().reverse_exit_phase != ReverseExitPhase::Idle
+            && engine.frame().reverse_exit_phase != ReverseExitPhase::Idle
             && !exit_blur_captured;
         if !cam_visible && !keep_cam_for_exit_blur {
-            if let Some(DisplayBackend::KodoGles(ref mut host)) = self.backend {
+            if let Some(ref mut host) = self.host {
                 host.release_active_camera_dmabufs(self.camera_ipc.as_ref());
             }
             self.cam_video.last_cam_ipc_sig = None;
         }
         self.update_camera_surface(cam, cam_visible, keep_cam_for_exit_blur);
-        self.sync_right_edge_luma(screen_now, cam.cam_locked, clock.elapsed_s);
-        self.record_screen_transition(screen_now, in_live_carplay);
+        self.sync_right_edge_luma(screen_now, cam.cam_locked, clock.elapsed_s, engine);
+        self.record_screen_transition(screen_now, rev_hw, in_live_carplay, ui_rec);
     }
 
     fn update_camera_surface(
@@ -291,7 +293,7 @@ impl SupervisorCtx {
                 self.cam_video.cam_has_frame = false;
                 self.cam_video.last_reverse_edge_luma = None;
             } else if cam_visible && !cam.cam_locked {
-                if let Some(DisplayBackend::KodoGles(ref mut host)) = self.backend {
+                if let Some(ref mut host) = self.host {
                     host.release_active_camera_dmabufs(self.camera_ipc.as_ref());
                 }
                 self.cam_video.cam_has_frame = false;
@@ -303,7 +305,7 @@ impl SupervisorCtx {
         }
         if !cam.cam_locked {
             if self.cam_video.cam_has_frame && !keep_cam_for_exit_blur {
-                if let Some(DisplayBackend::KodoGles(ref mut host)) = self.backend {
+                if let Some(ref mut host) = self.host {
                     host.clear_camera_to_black();
                 }
                 self.cam_video.cam_has_frame = false;
@@ -315,57 +317,43 @@ impl SupervisorCtx {
         if !cam_visible {
             return;
         }
-        let Some(r) = self.cam_reader.as_ref() else {
-            return;
-        };
-        let Some(hdr) = cam.cam_hdr else {
+        let (Some(r), Some(hdr), Some(ref mut host)) =
+            (self.cam_reader.as_ref(), cam.cam_hdr, self.host.as_mut())
+        else {
             return;
         };
         if hdr.frame_seq == self.cam_video.last_cam_seq {
             return;
         }
         if hdr.pixel_format() == Some(ShmPixelFormat::PingPongRgb565) {
-            let uploaded = match self.backend {
-                Some(DisplayBackend::KodoGles(ref mut host)) => {
-                    r.with_rgb565_slot_if_active(|w, h, bytes| {
-                        self.cam_video.last_reverse_edge_luma =
-                            sample_rgb565_right_edge_luma(w, h, bytes);
-                        host.upload_camera_rgb565(w, h, bytes);
-                    })
-                }
-                Some(DisplayBackend::CpuDrm(_)) => {
-                    if self.scratch.cam_buf.len() < SCREEN_W * SCREEN_H {
-                        self.scratch.cam_buf.resize(SCREEN_W * SCREEN_H, 0);
-                    }
-                    r.with_rgb565_slot_if_active(|w, h, bytes| {
-                        self.cam_video.last_reverse_edge_luma =
-                            sample_rgb565_right_edge_luma(w, h, bytes);
-                        rgb565_to_bgra8888_nearest(w, h, bytes, &mut self.scratch.cam_buf);
-                    })
-                }
-                None => None,
-            };
-            if let Some(seq) = uploaded {
+            if let Some(seq) = r.with_rgb565_slot_if_active(|w, h, bytes| {
+                self.cam_video.last_reverse_edge_luma = sample_rgb565_right_edge_luma(w, h, bytes);
+                host.upload_camera_rgb565(w, h, bytes);
+            }) {
                 self.cam_video.last_cam_seq = seq;
                 self.cam_video.cam_has_frame = true;
             }
         } else {
-            if self.scratch.cam_buf.len() < SCREEN_W * SCREEN_H {
-                self.scratch.cam_buf.resize(SCREEN_W * SCREEN_H, 0);
+            if self.cam_buf.len() < CAMERA_MAX_W * CAMERA_MAX_H {
+                self.cam_buf.resize(CAMERA_MAX_W * CAMERA_MAX_H, 0);
             }
-            if let Some(seq) = r.copy_frame_if_active(&mut self.scratch.cam_buf) {
+            if let Some(seq) = r.copy_frame_if_active(&mut self.cam_buf) {
                 self.cam_video.last_cam_seq = seq;
                 self.cam_video.last_reverse_edge_luma =
-                    sample_bgra_right_edge_luma(&self.scratch.cam_buf, SCREEN_W, SCREEN_H);
-                if let Some(DisplayBackend::KodoGles(ref mut host)) = self.backend {
-                    host.upload_camera_bgra(&self.scratch.cam_buf);
-                }
+                    sample_bgra_right_edge_luma(&self.cam_buf, CAMERA_MAX_W, CAMERA_MAX_H);
+                host.upload_camera_bgra(&self.cam_buf);
                 self.cam_video.cam_has_frame = true;
             }
         }
     }
 
-    fn sync_right_edge_luma(&mut self, screen_now: Screen, cam_locked: bool, elapsed_s: f64) {
+    fn sync_right_edge_luma(
+        &mut self,
+        screen_now: Screen,
+        cam_locked: bool,
+        elapsed_s: f64,
+        engine: &mut KodoEngine,
+    ) {
         let desired_edge_luma = if screen_now == Screen::Reverse && cam_locked {
             self.cam_video.last_reverse_edge_luma
         } else if screen_now == Screen::CarPlay {
@@ -381,12 +369,17 @@ impl SupervisorCtx {
         if edge_changed {
             self.edge_luma.initialized = true;
             self.edge_luma.last_pushed = desired_edge_luma;
-            self.engine
-                .handle_input(KodoInput::RightEdgeLuma(desired_edge_luma), elapsed_s);
+            engine.handle_input(KodoInput::RightEdgeLuma(desired_edge_luma), elapsed_s);
         }
     }
 
-    fn record_screen_transition(&mut self, screen_now: Screen, in_live_carplay: bool) {
+    fn record_screen_transition(
+        &mut self,
+        screen_now: Screen,
+        rev_hw: bool,
+        in_live_carplay: bool,
+        ui_rec: &FlightEmitter,
+    ) {
         if self.edge_luma.last_presented_screen == Some(screen_now) {
             return;
         }
@@ -395,11 +388,11 @@ impl SupervisorCtx {
             self.edge_luma.last_presented_screen,
             screen_now,
             self.cp_video.last_carplay_live,
-            self.motion.rev_hw
+            rev_hw
         );
-        self.ui_rec.emit(FlightEvent::UiState {
+        ui_rec.emit(FlightEvent::UiState {
             view: screen_label(screen_now).into(),
-            reason: if self.motion.rev_hw {
+            reason: if rev_hw {
                 "reverse"
             } else if in_live_carplay {
                 "carplay"

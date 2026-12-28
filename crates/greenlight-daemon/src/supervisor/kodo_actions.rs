@@ -1,26 +1,50 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! 60 Hz `KodoEngine::step()` semantic action dispatch (`KodoAction` -> `mzdd` / `cprxd` /
-//! storage), post-step outbox flushing, and 1 Hz housekeeping (clock, UTC day, USB library, flush).
+//! 60 Hz `KodoEngine::step()` exhaustive semantic action dispatch (`KodoAction` -> `mzdd` /
+//! `cprxd` / storage), post-step outbox flushing, and 1 Hz housekeeping (clock, UTC day,
+//! USB library, storage flush).
 
 use super::FrameClock;
 use super::boot_waterfall::flush_guest_storage_barrier;
+use super::bt_actions::BtAction;
 use super::ctx::SupervisorCtx;
 use super::input_dispatch::compute_in_live_carplay_state;
 use super::settings_maint::{apply_canonical_setting_change, volume_action_to_hal_cmds};
-use super::vehicle_echo::send_hal_cmd_tracked;
 use crate::guest_storage::AsyncGuestStorageFlusher;
-use crate::kodo_host::PacedDmabufClient;
 use crate::media;
 use crate::pairing::{TimezoneChoice, format_local_clock_and_date};
 use greenlight_carplay::ContinuityCommand;
 use greenlight_kodo::state::{
-    AudioSource, AudioStream as KodoAudioStream, ConfirmKind, KodoAction, KodoInput,
+    AudioSource, AudioStream as KodoAudioStream, KodoAction, KodoInput, KodoMaintenanceSchedules,
     KodoSettingValue, VolHudPhase,
 };
 use mzd_protocol::{
-    HalCommand, MAINT_ACTION_SET_OIL_MONITOR_MODE, RadioBand, UsbUpdateMode, VehicleSettingValue,
+    AudioEqParam, HalCommand, MAINT_ACTION_SET_OIL_MONITOR_MODE, MaintenanceAction, RadioBand,
+    UsbUpdateMode, VehicleSettingKey, VehicleSettingValue,
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+enum VehicleAction {
+    SetAudioEq {
+        param: AudioEqParam,
+        value: i8,
+    },
+    SetVehicleSetting {
+        key: VehicleSettingKey,
+        value: KodoSettingValue,
+    },
+    SetHudBrightness {
+        percent: u8,
+    },
+    MaintenanceAction(MaintenanceAction),
+    MaintenanceSchedulesUpdated(KodoMaintenanceSchedules),
+}
+
+enum SystemAction {
+    RebootToStock,
+    EnterBootMenu,
+    UsbUpdate(UsbUpdateMode),
+    DeepSleep,
+}
 
 impl SupervisorCtx {
     /// Step 5j: Step 60 Hz Kodo spring physics, dispatch all semantic `KodoAction`s, flush
@@ -30,17 +54,14 @@ impl SupervisorCtx {
         dt: f32,
         clock: FrameClock,
         screen_off: bool,
+        kodo_actions: &mut Vec<KodoAction>,
     ) -> bool {
         self.engine.step(dt, clock.elapsed_s);
-        self.scratch.kodo_actions.clear();
-        self.scratch
-            .kodo_actions
-            .extend(self.engine.drain_actions());
-        let mut actions = std::mem::take(&mut self.scratch.kodo_actions);
-        for act in actions.drain(..) {
+        kodo_actions.clear();
+        kodo_actions.extend(self.engine.drain_actions());
+        for act in kodo_actions.drain(..) {
             self.dispatch_kodo_action(act, clock);
         }
-        self.scratch.kodo_actions = actions;
         self.flush_post_step_outboxes(clock);
 
         let carplay_live_post = self.subsys.modes.carplay_connected();
@@ -52,6 +73,22 @@ impl SupervisorCtx {
         );
         self.sync_hid_live_now(in_live_carplay);
         in_live_carplay
+    }
+
+    pub(super) fn dispatch_setting_change(&mut self, cat_idx: usize, row_idx: usize, value: i32) {
+        let (hal_cmd, force_clock) = apply_canonical_setting_change(
+            cat_idx,
+            row_idx,
+            value,
+            &mut self.storage,
+            &mut self.subsys,
+        );
+        if let Some(cmd) = hal_cmd {
+            let _ = self.hal.send_hal(cmd);
+        }
+        if force_clock {
+            self.last_1hz_sec = u64::MAX;
+        }
     }
 
     fn dispatch_kodo_action(&mut self, act: KodoAction, clock: FrameClock) {
@@ -69,14 +106,10 @@ impl SupervisorCtx {
                     .return_from_carplay(clock.now_ms, &mut self.engine, clock.elapsed_s);
             }
             KodoAction::SetFmFrequencyKhz(freq_khz) => {
-                let _ = send_hal_cmd_tracked(
-                    &mut self.mzd,
-                    &mut self.hal.ack_tracker,
-                    HalCommand::TuneRadio {
-                        band: RadioBand::Fm,
-                        freq_khz,
-                    },
-                );
+                let _ = self.hal.send_hal(HalCommand::TuneRadio {
+                    band: RadioBand::Fm,
+                    freq_khz,
+                });
             }
             KodoAction::SetAudioSource(src) => {
                 if src != AudioSource::Usb
@@ -112,98 +145,106 @@ impl SupervisorCtx {
                     self.display_cache.last_max_vol,
                     self.display_cache.last_latched_mzd_stream,
                 );
-                let _ = send_hal_cmd_tracked(&mut self.mzd, &mut self.hal.ack_tracker, vol_cmd);
+                let _ = self.hal.send_hal(vol_cmd);
                 if let Some(mc) = mute_cmd {
-                    let _ = send_hal_cmd_tracked(&mut self.mzd, &mut self.hal.ack_tracker, mc);
+                    let _ = self.hal.send_hal(mc);
                 }
             }
             KodoAction::SetNightTrim(step) => {
                 let clamped = step.clamp(-5, 5);
                 self.storage.settings_mut().night_trim_step = clamped;
-                let _ = send_hal_cmd_tracked(
-                    &mut self.mzd,
-                    &mut self.hal.ack_tracker,
-                    HalCommand::SetNightTrimStep { step: clamped },
-                );
+                let _ = self
+                    .hal
+                    .send_hal(HalCommand::SetNightTrimStep { step: clamped });
             }
             KodoAction::SettingChanged {
                 cat_idx,
                 row_idx,
                 value,
-            } => {
-                let (hal_cmd, force_clock) = apply_canonical_setting_change(
-                    cat_idx,
-                    row_idx,
-                    value,
-                    &mut self.storage,
-                    &mut self.subsys,
-                );
-                if let Some(cmd) = hal_cmd {
-                    let _ = send_hal_cmd_tracked(&mut self.mzd, &mut self.hal.ack_tracker, cmd);
-                }
-                if force_clock {
-                    self.last_1hz_sec = u64::MAX;
-                }
-            }
+            } => self.dispatch_setting_change(cat_idx, row_idx, value),
             KodoAction::RetryCarPlay => {
                 self.subsys
                     .push_continuity(ContinuityCommand::RequestKeyframe);
             }
-            KodoAction::StartBtPairing
-            | KodoAction::CancelBtPairing { .. }
-            | KodoAction::ConnectPairedDevice(_)
-            | KodoAction::DisconnectPairedDevice { .. }
-            | KodoAction::CancelBtConnect
-            | KodoAction::ForgetPairedDevice { .. }
-            | KodoAction::RespondSspConfirm { .. }
-            | KodoAction::RequestClearPairings => self.dispatch_bt_action(act, clock),
-            KodoAction::SetAudioEq { .. }
-            | KodoAction::SetVehicleSetting { .. }
-            | KodoAction::SetHudBrightness { .. }
-            | KodoAction::MaintenanceAction(_)
-            | KodoAction::MaintenanceSchedulesUpdated(_) => {
-                self.dispatch_vehicle_action(act, clock);
+            KodoAction::StartBtPairing => self.dispatch_bt_action(BtAction::StartPairing, clock),
+            KodoAction::CancelBtPairing { expired } => {
+                self.dispatch_bt_action(BtAction::CancelPairing { expired }, clock);
             }
-            KodoAction::RequestRebootToStock
-            | KodoAction::RequestEnterBootMenu
-            | KodoAction::RequestUsbUpdate
-            | KodoAction::RequestUsbOsUpdate { .. }
-            | KodoAction::RequestDeepSleep => self.dispatch_system_action(act),
+            KodoAction::ConnectPairedDevice(idx) => {
+                self.dispatch_bt_action(BtAction::ConnectDevice(idx), clock);
+            }
+            KodoAction::DisconnectPairedDevice { index, name } => {
+                self.dispatch_bt_action(BtAction::DisconnectDevice { index, name }, clock);
+            }
+            KodoAction::CancelBtConnect => self.dispatch_bt_action(BtAction::CancelConnect, clock),
+            KodoAction::ForgetPairedDevice { index, name } => {
+                self.dispatch_bt_action(BtAction::ForgetDevice { index, name }, clock);
+            }
+            KodoAction::RespondSspConfirm { accepted } => {
+                self.dispatch_bt_action(BtAction::RespondSspConfirm { accepted }, clock);
+            }
+            KodoAction::RequestClearPairings => self.dispatch_bt_action(BtAction::ClearAll, clock),
+            KodoAction::SetAudioEq { param, value } => {
+                self.dispatch_vehicle_action(VehicleAction::SetAudioEq { param, value }, clock);
+            }
+            KodoAction::SetVehicleSetting { key, value } => {
+                self.dispatch_vehicle_action(
+                    VehicleAction::SetVehicleSetting { key, value },
+                    clock,
+                );
+            }
+            KodoAction::SetHudBrightness { percent } => {
+                self.dispatch_vehicle_action(VehicleAction::SetHudBrightness { percent }, clock);
+            }
+            KodoAction::MaintenanceAction(action) => {
+                self.dispatch_vehicle_action(VehicleAction::MaintenanceAction(action), clock);
+            }
+            KodoAction::MaintenanceSchedulesUpdated(sched) => {
+                self.dispatch_vehicle_action(
+                    VehicleAction::MaintenanceSchedulesUpdated(sched),
+                    clock,
+                );
+            }
+            KodoAction::RequestRebootToStock => {
+                self.dispatch_system_action(SystemAction::RebootToStock);
+            }
+            KodoAction::RequestEnterBootMenu => {
+                self.dispatch_system_action(SystemAction::EnterBootMenu);
+            }
+            KodoAction::RequestUsbUpdate => {
+                self.dispatch_system_action(SystemAction::UsbUpdate(UsbUpdateMode::Install));
+            }
+            KodoAction::RequestUsbOsUpdate { mode } => {
+                self.dispatch_system_action(SystemAction::UsbUpdate(mode));
+            }
+            KodoAction::RequestDeepSleep => self.dispatch_system_action(SystemAction::DeepSleep),
             KodoAction::SetDayMode(_)
             | KodoAction::DismissFirstBootNotice
             | KodoAction::DismissLifecycleFailure => {}
         }
     }
 
-    fn dispatch_vehicle_action(&mut self, act: KodoAction, clock: FrameClock) {
+    fn dispatch_vehicle_action(&mut self, act: VehicleAction, clock: FrameClock) {
         match act {
-            KodoAction::SetAudioEq { param, value } => {
+            VehicleAction::SetAudioEq { param, value } => {
                 self.vehicle_echo_guard.on_local_eq(
                     &mut self.vehicle_state,
                     param,
                     value,
                     Instant::now(),
                 );
-                let _ = send_hal_cmd_tracked(
-                    &mut self.mzd,
-                    &mut self.hal.ack_tracker,
-                    HalCommand::SetEq { param, value },
-                );
+                let _ = self.hal.send_hal(HalCommand::SetEq { param, value });
             }
-            KodoAction::SetVehicleSetting { key, value } => {
+            VehicleAction::SetVehicleSetting { key, value } => {
                 let v = match value {
                     KodoSettingValue::Bool(b) => VehicleSettingValue::Bool(b),
                     KodoSettingValue::Int(i) => VehicleSettingValue::Int(i),
                 };
-                if let Some(cmd_id) = send_hal_cmd_tracked(
-                    &mut self.mzd,
-                    &mut self.hal.ack_tracker,
-                    HalCommand::SetVehicleSetting {
-                        key_id: key,
-                        key: key.as_str().to_string(),
-                        value: v,
-                    },
-                ) {
+                if let Some(cmd_id) = self.hal.send_hal(HalCommand::SetVehicleSetting {
+                    key_id: key,
+                    key: key.as_str().to_string(),
+                    value: v,
+                }) {
                     self.vehicle_echo_guard.on_local_bcm_tracked(
                         &mut self.vehicle_state,
                         cmd_id,
@@ -222,24 +263,16 @@ impl SupervisorCtx {
                     }
                 }
             }
-            KodoAction::SetHudBrightness { percent } => {
+            VehicleAction::SetHudBrightness { percent } => {
                 self.vehicle_echo_guard.on_local_hud_brightness(
                     &mut self.vehicle_state,
                     percent,
                     Instant::now(),
                 );
-                let _ = send_hal_cmd_tracked(
-                    &mut self.mzd,
-                    &mut self.hal.ack_tracker,
-                    HalCommand::SetHudBrightness { percent },
-                );
+                let _ = self.hal.send_hal(HalCommand::SetHudBrightness { percent });
             }
-            KodoAction::MaintenanceAction(action) => {
-                let cmd_id = send_hal_cmd_tracked(
-                    &mut self.mzd,
-                    &mut self.hal.ack_tracker,
-                    HalCommand::MaintenanceAction(action),
-                );
+            VehicleAction::MaintenanceAction(action) => {
+                let cmd_id = self.hal.send_hal(HalCommand::MaintenanceAction(action));
                 gl_log!(
                     "MZD_MAINT_ACTION_REQ: id={:?} action={} val={} dist={}",
                     cmd_id,
@@ -269,95 +302,62 @@ impl SupervisorCtx {
                     }
                 }
             }
-            KodoAction::MaintenanceSchedulesUpdated(sched) => {
+            VehicleAction::MaintenanceSchedulesUpdated(sched) => {
                 let _ = self.storage.set_maintenance_schedules(sched);
                 self.sync_maint_cluster();
             }
-            _ => {}
         }
     }
 
-    fn dispatch_system_action(&mut self, act: KodoAction) {
+    fn dispatch_system_action(&mut self, act: SystemAction) {
         match act {
-            KodoAction::RequestRebootToStock => {
+            SystemAction::RebootToStock => {
                 if let Err(e) =
                     flush_guest_storage_barrier(&mut self.async_storage, &mut self.storage)
                 {
                     gl_warn!("MZD_REBOOT_STOCK_STORAGE_FLUSH_ERR: {e}");
                 }
-                self.hal.pending_reboot_stock_cmd_id = send_hal_cmd_tracked(
-                    &mut self.mzd,
-                    &mut self.hal.ack_tracker,
-                    HalCommand::RebootStock,
-                );
+                let id = self.hal.send_reboot_stock();
                 gl_log!(
                     "MZD_REBOOT_STOCK_REQ: id={:?} live_usb_try={}",
-                    self.hal.pending_reboot_stock_cmd_id,
+                    id,
                     self.engine.system_lifecycle().live_usb_try
                 );
-                if self.hal.pending_reboot_stock_cmd_id.is_none() && !self.motion.rev_hw {
+                if id.is_none() && !self.motion.rev_hw {
                     self.engine
                         .set_status_notice_for("Mazda HAL unavailable", 3.0);
                 }
             }
-            KodoAction::RequestEnterBootMenu => {
+            SystemAction::EnterBootMenu => {
                 if let Err(e) =
                     flush_guest_storage_barrier(&mut self.async_storage, &mut self.storage)
                 {
                     gl_warn!("MZD_ENTER_BOOT_MENU_STORAGE_FLUSH_ERR: {e}");
                 }
-                self.hal.pending_boot_menu_cmd_id = send_hal_cmd_tracked(
-                    &mut self.mzd,
-                    &mut self.hal.ack_tracker,
-                    HalCommand::EnterBootMenu,
-                );
-                gl_log!(
-                    "MZD_ENTER_BOOT_MENU_REQ: id={:?}",
-                    self.hal.pending_boot_menu_cmd_id
-                );
-                if self.hal.pending_boot_menu_cmd_id.is_none() && !self.motion.rev_hw {
+                let id = self.hal.send_boot_menu();
+                gl_log!("MZD_ENTER_BOOT_MENU_REQ: id={:?}", id);
+                if id.is_none() && !self.motion.rev_hw {
                     self.engine
                         .set_status_notice_for("Mazda HAL unavailable", 3.0);
                 }
             }
-            KodoAction::RequestUsbUpdate => {
+            SystemAction::UsbUpdate(mode) => {
                 if let Err(e) =
                     flush_guest_storage_barrier(&mut self.async_storage, &mut self.storage)
                 {
                     gl_warn!("MZD_USB_UPDATE_STORAGE_FLUSH_ERR: {e}");
                 }
-                self.hal.pending_usb_update_cmd_id = send_hal_cmd_tracked(
-                    &mut self.mzd,
-                    &mut self.hal.ack_tracker,
-                    HalCommand::UsbUpdate {
-                        mode: UsbUpdateMode::Install,
-                    },
-                );
-            }
-            KodoAction::RequestUsbOsUpdate { mode } => {
-                if let Err(e) =
-                    flush_guest_storage_barrier(&mut self.async_storage, &mut self.storage)
-                {
-                    gl_warn!("MZD_USB_OS_UPDATE_STORAGE_FLUSH_ERR: {e}");
-                }
-                self.hal.pending_usb_update_cmd_id = send_hal_cmd_tracked(
-                    &mut self.mzd,
-                    &mut self.hal.ack_tracker,
-                    HalCommand::UsbUpdate { mode },
-                );
-                if self.hal.pending_usb_update_cmd_id.is_none() && !self.motion.rev_hw {
+                let id = self.hal.send_usb_update(mode);
+                if id.is_none() && !self.motion.rev_hw {
                     self.engine
                         .set_status_notice_for("Mazda HAL unavailable", 3.0);
                 }
             }
-            KodoAction::RequestDeepSleep if !self.engine.frame().awake && !self.motion.rev_hw => {
-                let _ = send_hal_cmd_tracked(
-                    &mut self.mzd,
-                    &mut self.hal.ack_tracker,
-                    HalCommand::SetScreenOff { off: true },
-                );
+            SystemAction::DeepSleep => {
+                if !self.engine.frame().awake && !self.motion.rev_hw {
+                    let _ = self.hal.send_hal(HalCommand::SetScreenOff { off: true });
+                }
             }
-            _ => {}
         }
     }
 
@@ -369,20 +369,17 @@ impl SupervisorCtx {
                 || self.engine.latched_vol_stream() == Some(KodoAudioStream::Nav));
         if hud_hold != self.display_cache.last_hud_hold {
             self.display_cache.last_hud_hold = hud_hold;
-            let _ = send_hal_cmd_tracked(
-                &mut self.mzd,
-                &mut self.hal.ack_tracker,
-                HalCommand::SetVolumeHudHold { active: hud_hold },
-            );
+            let _ = self
+                .hal
+                .send_hal(HalCommand::SetVolumeHudHold { active: hud_hold });
         }
         self.subsys.sync_nav_hud_hold(nav_hud_hold, clock.now_ms);
 
-        if let Some(cmd) = self.backlight_scale.sync_for_frame(
-            self.engine.frame(),
-            self.motion.rev_hw,
-            self.display_cache.last_night,
-        ) {
-            let _ = send_hal_cmd_tracked(&mut self.mzd, &mut self.hal.ack_tracker, cmd);
+        if let Some(cmd) = self
+            .backlight_scale
+            .sync_for_frame(self.engine.frame(), self.motion.rev_hw)
+        {
+            let _ = self.hal.send_hal(cmd);
         }
 
         if let Some(ref mut cb) = self.continuity_bridge {
@@ -398,46 +395,21 @@ impl SupervisorCtx {
         }
         if let Some(ref mut ap) = self.usb_audio.player {
             for acmd in ap.drain_hal_commands() {
-                let _ = send_hal_cmd_tracked(&mut self.mzd, &mut self.hal.ack_tracker, acmd);
+                let _ = self.hal.send_hal(acmd);
             }
         }
         while let Some(cmd) = self.subsys.outbox_hal.pop_front() {
-            let _ = send_hal_cmd_tracked(&mut self.mzd, &mut self.hal.ack_tracker, cmd);
+            let _ = self.hal.send_hal(cmd);
         }
-
-        let warn_sig = (
-            self.engine.frame().warnings.active_mask,
-            matches!(
-                self.engine.frame().confirm_active,
-                Some(ConfirmKind::CriticalWarning { .. })
-            ),
-        );
-        if warn_sig != self.hal.last_warnings_log_sig {
-            self.hal.last_warnings_log_sig = warn_sig;
-            gl_log!(
-                "MZD_VEHICLE_WARNINGS: active={} mask=0x{:x} critical_modal={}",
-                self.engine.frame().warnings.count(),
-                warn_sig.0,
-                warn_sig.1,
-            );
-        }
+        self.hal.log_warnings_if_changed(&self.engine);
     }
 
-    /// 1 Hz clock, USB library sync, BT cache grace expiry, debounced storage flush, and async
+    /// 1 Hz clock, UTC day, USB library sync, debounced storage flush, and async
     /// `SyncGuestStorage` acknowledgement trigger.
     pub(super) fn tick_1hz_housekeeping(&mut self, clock: FrameClock) {
         let sec = clock.elapsed_s as u64;
         if sec != self.last_1hz_sec {
             self.last_1hz_sec = sec;
-            if self
-                .bt
-                .boot_cache
-                .should_expire_grace(self.boot.boot_t.elapsed(), self.cp_video.last_carplay_live)
-            {
-                self.bt.devices.clear();
-                self.engine.set_paired_devices(&[]);
-                let _ = self.storage.clear_cached_paired_devices();
-            }
             self.clock_sync.sync_if_needed(clock.now_ms);
             let unix_s = self
                 .clock_sync
@@ -481,23 +453,10 @@ impl SupervisorCtx {
             } else if self.storage.is_dirty() {
                 match self.storage.flush() {
                     Ok(true) => {
-                        let _ = send_hal_cmd_tracked(
-                            &mut self.mzd,
-                            &mut self.hal.ack_tracker,
-                            HalCommand::SyncGuestStorage,
-                        );
+                        let _ = self.hal.send_hal(HalCommand::SyncGuestStorage);
                     }
                     Ok(false) => {}
                     Err(e) => gl_warn!("GREENLIGHT_GUEST_STORAGE_FLUSH_ERR: {e}"),
-                }
-            }
-            if let Ok(mut st) = self.hw_status.try_lock() {
-                st.vpu_coda_ok = self
-                    .video_ipc
-                    .as_ref()
-                    .is_some_and(PacedDmabufClient::is_connected);
-                if self.mzd.is_connected() {
-                    st.vip_acks = st.vip_acks.saturating_add(1);
                 }
             }
         }
@@ -507,11 +466,7 @@ impl SupervisorCtx {
             .as_mut()
             .is_some_and(AsyncGuestStorageFlusher::take_sync_ready)
         {
-            let _ = send_hal_cmd_tracked(
-                &mut self.mzd,
-                &mut self.hal.ack_tracker,
-                HalCommand::SyncGuestStorage,
-            );
+            let _ = self.hal.send_hal(HalCommand::SyncGuestStorage);
         }
     }
 }

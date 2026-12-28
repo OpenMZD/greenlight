@@ -14,6 +14,7 @@
 #   --out-dir <dir>          Output directory (default: <repo>/dist; never /tmp on macOS)
 #   --meta-out <file>        Optional path to write KEY=VALUE metadata (KIT_VERSION, CPRXD_VERSION)
 #   --zip                    Also build flat .zip + round-trip verify SHA256SUMS
+#   --diag                   Arm empty MZD_DRIVE_DIAG sentinel at Live-USB root (forbidden with --ci / --elf-only)
 #   --serve [dir]            Publish .zip, .tar.zst, SHA256SUMS.txt & index.html (implies --zip)
 #   --local-mzd-kit <dir>    Patch local mzd-kit ARMv7 mzdd+mzdctl+drive-diag.sh into base
 #   --local-cprxd <dir>      Build & bundle local cprxd ARMv7 layer (packaged inside Linux Docker)
@@ -33,6 +34,7 @@ CI_MODE=0
 ELF_ONLY=0
 REPRO_MODE=0
 MAKE_ZIP=0
+DIAG_MODE=0
 SERVE_MODE=0
 SERVE_DIR=""
 CLEAN_TARGET=0
@@ -82,6 +84,10 @@ while [[ $# -gt 0 ]]; do
       MAKE_ZIP=1
       shift
       ;;
+    --diag)
+      DIAG_MODE=1
+      shift
+      ;;
     --serve)
       SERVE_MODE=1
       MAKE_ZIP=1
@@ -118,14 +124,14 @@ done
 
 # Fail-closed flag invariants
 if [[ "$CI_MODE" -eq 1 ]]; then
-  if [[ -n "$LOCAL_MZD_KIT" || -n "$LOCAL_CPRXD" || "$SERVE_MODE" -eq 1 ]]; then
-    echo "ERROR: --ci forbids --local-mzd-kit, --local-cprxd, and --serve" >&2
+  if [[ -n "$LOCAL_MZD_KIT" || -n "$LOCAL_CPRXD" || "$SERVE_MODE" -eq 1 || "$DIAG_MODE" -eq 1 ]]; then
+    echo "ERROR: --ci forbids --local-mzd-kit, --local-cprxd, --serve, and --diag" >&2
     exit 2
   fi
 fi
 if [[ "$ELF_ONLY" -eq 1 ]]; then
-  if [[ "$MAKE_ZIP" -eq 1 || "$SERVE_MODE" -eq 1 || -n "$LOCAL_MZD_KIT" || -n "$LOCAL_CPRXD" || "$REPRO_MODE" -eq 1 ]]; then
-    echo "ERROR: --elf-only cannot be combined with --zip, --serve, --local-*, or --repro" >&2
+  if [[ "$MAKE_ZIP" -eq 1 || "$SERVE_MODE" -eq 1 || -n "$LOCAL_MZD_KIT" || -n "$LOCAL_CPRXD" || "$REPRO_MODE" -eq 1 || "$DIAG_MODE" -eq 1 ]]; then
+    echo "ERROR: --elf-only cannot be combined with --zip, --serve, --local-*, --repro, or --diag" >&2
     exit 2
   fi
 fi
@@ -339,6 +345,7 @@ DOCKER_ARGS=(
   -e "ELF_ONLY=${ELF_ONLY}"
   -e "REPRO_MODE=${REPRO_MODE}"
   -e "MAKE_ZIP=${MAKE_ZIP}"
+  -e "DIAG_MODE=${DIAG_MODE}"
   -e "RELEASE_VERSION=${VERSION}"
   -e "MAX_BINARY_BYTES=${MAX_BINARY_BYTES}"
   -e "KIT_VERSION=${KIT_VERSION}"

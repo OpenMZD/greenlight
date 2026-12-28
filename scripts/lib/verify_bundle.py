@@ -53,6 +53,7 @@ def verify_bundle(
     guest_bin: str,
     live_usb_dir: str,
     receipt_json: str,
+    expect_diag: bool = False,
 ) -> int:
     usb = pathlib.Path(live_usb_dir)
     final_ir = usb / "guest-initramfs-hw11-fastboot.cpio.zst"
@@ -221,17 +222,41 @@ def verify_bundle(
         )
 
     verified["rootfs.tar"] = rf_sha
+
+    diag_sentinel = usb / "MZD_DRIVE_DIAG"
+    if expect_diag:
+        if diag_sentinel.is_symlink() or not diag_sentinel.is_file():
+            raise RuntimeError(f"Expected regular file MZD_DRIVE_DIAG in {live_usb_dir}")
+        if diag_sentinel.stat().st_size != 0:
+            raise RuntimeError(
+                f"Expected empty (0-byte) MZD_DRIVE_DIAG in {live_usb_dir}, got {diag_sentinel.stat().st_size} bytes"
+            )
+        diag_sha = sha256_file(diag_sentinel)
+        verified["MZD_DRIVE_DIAG"] = diag_sha
+        print(f"  [PASS] Live-USB diag sentinel armed: MZD_DRIVE_DIAG bytes=0 sha256={diag_sha}")
+    elif diag_sentinel.exists() or diag_sentinel.is_symlink():
+        raise RuntimeError(
+            f"Unexpected MZD_DRIVE_DIAG present in non-diag Live-USB directory {live_usb_dir}"
+        )
+
     if receipt_json:
         pathlib.Path(receipt_json).write_text(json.dumps(verified, indent=2, sort_keys=True) + "\n")
     return 0
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 6:
+    expect_diag = False
+    pos: list[str] = []
+    for arg in argv[1:]:
+        if arg == "--expect-diag":
+            expect_diag = True
+        else:
+            pos.append(arg)
+    if len(pos) != 5:
         raise SystemExit(
-            "Usage: verify_bundle.py <base_tar> <cprxd_tar> <guest_bin> <live_usb_dir> <receipt_json>"
+            "Usage: verify_bundle.py <base_tar> <cprxd_tar> <guest_bin> <live_usb_dir> <receipt_json> [--expect-diag]"
         )
-    return verify_bundle(*argv[1:6])
+    return verify_bundle(*pos, expect_diag=expect_diag)
 
 
 if __name__ == "__main__":
