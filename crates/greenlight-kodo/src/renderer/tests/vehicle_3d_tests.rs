@@ -21,9 +21,10 @@ use crate::renderer::vehicle_3d::shaders::{
     CAR_FRAG, CAR_GHOST_FRAG, CAR_SSAA_BLIT_FRAG, CAR_SSAA_BLIT_VERT,
 };
 use crate::renderer::vehicle_3d::{
-    Aabb3, SSAA_FBO_H, SSAA_FBO_W, SSAA_MAX_LOGICAL_H, SSAA_MAX_LOGICAL_W, Vehicle3dCameraParams,
-    build_camera_mvp, build_camera_mvp_for_subrect, build_conservative_mesh_aabbs,
-    compute_ssaa_logical_rect, project_world_to_screen,
+    Aabb3, SSAA_COMPACT_FBO_H, SSAA_COMPACT_FBO_W, SSAA_SCALE_DEN, SSAA_SCALE_NUM, SSAA_WIDE_FBO_H,
+    SSAA_WIDE_FBO_W, Vehicle3dCameraParams, build_camera_mvp, build_camera_mvp_for_subrect,
+    build_conservative_mesh_aabbs, compute_ssaa_logical_rect, project_world_to_screen,
+    select_ssaa_bucket_dims,
 };
 use crate::state::{
     Direct12vSub, HOME_STOP_VEHICLE, HardKey, IeloopElectricalState, IgnitionState, KodoInput,
@@ -163,7 +164,8 @@ fn vehicle_3d_lazy_upload_never_runs_on_boot_veil_reverse_or_economy_and_restore
     assert_eq!(mock_gl::DRAW_ELEMENTS_CALLS.load(Ordering::SeqCst), 0);
     assert_eq!(mock_gl::DEPTH_CLEAR_CALLS.load(Ordering::SeqCst), 0);
 
-    // 4. Home Stop 3 Mode B Horizon Ghost compiles depth+ghost shaders + uploads VBO/IBO ONCE and runs 2-pass Z-prepass!
+    // 4. Home Stop 3 Mode B Horizon Ghost compiles ghost+blit shaders, allocates the shape-matched
+    //    SSAA pool, uploads VBO/IBO ONCE, and runs a single 1-pass opaque draw inside SSAA Wide FBO!
     h.engine
         .handle_input(KodoInput::GoScreen(Screen::Home), h.now);
     while h.engine.frame().home_idx < HOME_STOP_VEHICLE {
@@ -172,10 +174,13 @@ fn vehicle_3d_lazy_upload_never_runs_on_boot_veil_reverse_or_economy_and_restore
     h.step_only(90);
     mock_gl::reset_counters();
     h.renderer.render_frame(&h.engine, 0);
-    assert!(h.renderer.is_vehicle_3d_depth_program_ready());
-    assert!(h.renderer.is_vehicle_3d_ghost_program_ready());
-    assert!(!h.renderer.is_vehicle_3d_program_ready());
-    assert!(h.renderer.is_vehicle_3d_mesh_uploaded());
+    assert!(
+        !h.renderer.is_vehicle_3d_depth_program_ready()
+            && !h.renderer.is_vehicle_3d_program_ready()
+            && h.renderer.is_vehicle_3d_ghost_program_ready()
+            && h.renderer.is_vehicle_3d_ssaa_fbo_ready()
+            && h.renderer.is_vehicle_3d_mesh_uploaded()
+    );
     assert_eq!(
         mock_gl::ELEMENT_BUFFER_DATA_CALLS.load(Ordering::SeqCst),
         1,
@@ -183,8 +188,8 @@ fn vehicle_3d_lazy_upload_never_runs_on_boot_veil_reverse_or_economy_and_restore
     );
     assert_eq!(
         mock_gl::DRAW_ELEMENTS_CALLS.load(Ordering::SeqCst),
-        2,
-        "Mode B Horizon Ghost must execute 2-pass Z-prepass + premultiplied front pass"
+        1,
+        "Mode B Horizon Ghost inside clean SSAA FBO must execute 1 single opaque pass"
     );
     assert_eq!(mock_gl::DEPTH_CLEAR_CALLS.load(Ordering::SeqCst), 1);
     assert_eq!(mock_gl::DEPTH_TEST_ENABLED.load(Ordering::SeqCst), 0);
@@ -609,12 +614,28 @@ fn assert_two_pass_car_draw(
     assert_eq!(log[1].count, log[0].count);
 }
 
+fn assert_single_pass_ssaa_draw(
+    log: &[mock_gl::DrawElementsCall],
+    expected_fbo: GLuint,
+    expected_prog: GLuint,
+    label: &str,
+) {
+    assert_eq!(log.len(), 1, "{label}: SSAA must execute 1 single pass");
+    assert_eq!(log[0].fbo, expected_fbo, "{label}: wrong SSAA FBO bucket");
+    assert_eq!(log[0].prog, expected_prog, "{label}: wrong 3D shader prog");
+    assert_eq!(log[0].vaa_mask, 0b1111, "{label}: expected full VAA mask");
+    assert!(
+        log[0].color_mask_r && log[0].depth_mask && !log[0].blend(),
+        "{label}: SSAA pass must write color+depth with GL_BLEND disabled"
+    );
+}
+
 #[test]
 fn vehicle_3d_depth_prepass_uses_minimal_depth_and_ghost_programs_and_drop_frees_all_three() {
     let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     mock_gl::reset_counters();
-    let (main_prog_id, depth_prog_id, ghost_prog_id, blit_prog_id);
-    let (ssaa_fbo_id, ssaa_tex_id, ssaa_rbo_id);
+    let (main_prog_id, ghost_prog_id, blit_prog_id);
+    let (wide_fbo, wide_tex, wide_rbo, compact_fbo, compact_tex, compact_rbo);
     {
         let mut h = Gc2000TestHarness::new();
         seed_ieloop_3d_engine(&mut h, Some(780));
@@ -625,88 +646,144 @@ fn vehicle_3d_depth_prepass_uses_minimal_depth_and_ghost_programs_and_drop_frees
         }
         h.step_only(90);
 
-        // 1. Steady Mode B Ghost (ghost >= 0.995): Pass A depth-only + Pass B CAR_GHOST_FRAG in SSAA FBO.
+        // 1. Steady Mode B Ghost (ghost >= 0.995) inside clean transparent SSAA Wide FBO uses
+        //    single-pass OpaqueGhost (1 glDrawElements, GL_BLEND OFF, depthMask=TRUE) + 1 blit.
         mock_gl::reset_counters();
         h.renderer.render_frame(&h.engine, 0);
-        assert!(h.renderer.is_vehicle_3d_depth_program_ready());
         assert!(h.renderer.is_vehicle_3d_ghost_program_ready());
         assert!(h.renderer.is_vehicle_3d_ssaa_fbo_ready());
         assert!(h.renderer.is_vehicle_3d_ssaa_blit_program_ready());
-        assert!(!h.renderer.is_vehicle_3d_program_ready());
         let (mp, dp, gp) = h.renderer.vehicle_3d_program_ids();
-        assert!(mp.is_none());
-        depth_prog_id = dp.expect("depth-only 3D program ready");
+        assert!(mp.is_none() && dp.is_none());
         ghost_prog_id = gp.expect("dedicated ghost 3D program ready");
         blit_prog_id = h
             .renderer
             .vehicle_3d_ssaa_blit_program_id()
             .expect("SSAA blit program ready");
-        let (sfbo, stex, srbo, sw, sh) = h
+        let ((wf, wt, wr, ww, wh), (cf, ct, cr, cw, ch)) = h
             .renderer
-            .vehicle_3d_ssaa_fbo_ids()
-            .expect("SSAA FBO ready");
-        assert_eq!((sw, sh), (SSAA_FBO_W, SSAA_FBO_H));
-        ssaa_fbo_id = sfbo;
-        ssaa_tex_id = stex;
-        ssaa_rbo_id = srbo;
-        assert_ne!(depth_prog_id, ghost_prog_id);
-        assert_two_pass_car_draw(
+            .vehicle_3d_ssaa_pool_ids()
+            .expect("SSAA pool ready");
+        assert_eq!((ww, wh), (SSAA_WIDE_FBO_W, SSAA_WIDE_FBO_H));
+        assert_eq!((cw, ch), (SSAA_COMPACT_FBO_W, SSAA_COMPACT_FBO_H));
+        wide_fbo = wf;
+        wide_tex = wt;
+        wide_rbo = wr;
+        compact_fbo = cf;
+        compact_tex = ct;
+        compact_rbo = cr;
+        assert_single_pass_ssaa_draw(
             &mock_gl::take_draw_elements_log(),
-            ssaa_fbo_id,
-            depth_prog_id,
+            wide_fbo,
             ghost_prog_id,
-            "mode_b_ghost",
+            "ssaa_mode_b_ghost",
         );
 
-        // 2. Mid-glide Home -> Vehicle (0.01 < ghost < 0.995): Pass A depth-only + Pass B CAR_FRAG.
+        // 2. Mid-glide Home -> Vehicle (0.01 < ghost < 0.995) inside SSAA uses 1-pass CAR_FRAG.
         h.engine
             .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
         h.engine.select_vehicle_tab(VehicleTab::IEloop);
         h.step_only(8);
         let mid_ghost = h.engine.frame().vehicle_3d.ghost;
-        assert!(
-            mid_ghost > 0.01 && mid_ghost < 0.995,
-            "expected mid-glide ghost in (0.01, 0.995), got {mid_ghost}"
-        );
+        assert!(mid_ghost > 0.01 && mid_ghost < 0.995);
         mock_gl::reset_counters();
         h.renderer.render_frame(&h.engine, 0);
         let (mp, _, _) = h.renderer.vehicle_3d_program_ids();
         main_prog_id = mp.expect("main 3D program ready on cross-morph glide");
-        assert_ne!(main_prog_id, depth_prog_id);
         assert_ne!(main_prog_id, ghost_prog_id);
-        assert_two_pass_car_draw(
+        assert_single_pass_ssaa_draw(
             &mock_gl::take_draw_elements_log(),
-            ssaa_fbo_id,
-            depth_prog_id,
+            wide_fbo,
             main_prog_id,
-            "home_to_vehicle_glide",
+            "ssaa_home_to_vehicle_glide",
         );
 
-        // 3. Steady 1-pass opaque i-ELOOP binds ONLY main program with colorMask=TRUE, depthMask=TRUE.
+        // 3. Steady i-ELOOP renders into Wide FBO; Maintenance renders into Compact FBO!
         h.step_only(90);
         mock_gl::reset_counters();
         h.renderer.render_frame(&h.engine, 0);
-        let log_opaque = mock_gl::take_draw_elements_log();
-        assert_eq!(log_opaque.len(), 1);
-        assert_eq!(log_opaque[0].fbo, ssaa_fbo_id);
-        assert_eq!(log_opaque[0].prog, main_prog_id);
-        assert_eq!(log_opaque[0].vaa_mask, 0b1111);
-        assert!(log_opaque[0].color_mask_r && log_opaque[0].depth_mask);
+        assert_single_pass_ssaa_draw(
+            &mock_gl::take_draw_elements_log(),
+            wide_fbo,
+            main_prog_id,
+            "ssaa_ieloop",
+        );
+
+        h.engine.select_vehicle_tab(VehicleTab::Maintenance);
+        h.step_only(90);
+        mock_gl::reset_counters();
+        h.renderer.render_frame(&h.engine, 0);
+        assert_single_pass_ssaa_draw(
+            &mock_gl::take_draw_elements_log(),
+            compact_fbo,
+            main_prog_id,
+            "ssaa_maintenance",
+        );
 
         mock_gl::reset_counters();
     }
 
-    // 4. Dropping KodoRenderer must delete ALL FOUR 3D shader programs AND the SSAA FBO resources.
+    // 4. Dropping KodoRenderer must delete ALL compiled programs AND BOTH Wide + Compact FBOs.
     let deleted = mock_gl::take_deleted_programs();
-    for id in [main_prog_id, depth_prog_id, ghost_prog_id, blit_prog_id] {
-        assert!(
-            deleted.contains(&id),
-            "KodoRenderer::drop must delete 3D program {id}"
+    assert!(
+        [main_prog_id, ghost_prog_id, blit_prog_id]
+            .iter()
+            .all(|id| deleted.contains(id))
+    );
+    let del_fbos = mock_gl::take_deleted_framebuffers();
+    let del_texs = mock_gl::take_deleted_textures();
+    let del_rbos = mock_gl::take_deleted_renderbuffers();
+    assert!(del_fbos.contains(&wide_fbo) && del_fbos.contains(&compact_fbo));
+    assert!(del_texs.contains(&wide_tex) && del_texs.contains(&compact_tex));
+    assert!(del_rbos.contains(&wide_rbo) && del_rbos.contains(&compact_rbo));
+}
+
+#[test]
+fn vehicle_3d_direct_fbo_fallback_preserves_two_pass_ghost_and_glide() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    mock_gl::reset_counters();
+    let depth_prog_id;
+    {
+        let mut h2 = Gc2000TestHarness::new();
+        seed_ieloop_3d_engine(&mut h2, Some(780));
+        h2.engine
+            .handle_input(KodoInput::GoScreen(Screen::Home), h2.now);
+        while h2.engine.frame().home_idx < HOME_STOP_VEHICLE {
+            h2.engine
+                .handle_input(KodoInput::CommanderRotate(1), h2.now);
+        }
+        h2.step_only(90);
+        mock_gl::reset_counters();
+        mock_gl::FORCE_MAX_SURFACE_DIM.store(512, Ordering::SeqCst);
+        h2.renderer.render_frame(&h2.engine, 0);
+        assert!(!h2.renderer.is_vehicle_3d_ssaa_fbo_ready());
+        let (_, dp, gp) = h2.renderer.vehicle_3d_program_ids();
+        depth_prog_id = dp.expect("depth program compiled on direct fallback");
+        assert_two_pass_car_draw(
+            &mock_gl::take_draw_elements_log(),
+            0,
+            depth_prog_id,
+            gp.expect("ghost program ready"),
+            "direct_fallback_mode_b_ghost",
         );
+        h2.engine
+            .handle_input(KodoInput::GoScreen(Screen::Vehicle), h2.now);
+        h2.engine.select_vehicle_tab(VehicleTab::IEloop);
+        h2.step_only(8);
+        mock_gl::reset_counters();
+        h2.renderer.render_frame(&h2.engine, 0);
+        let (mp, _, _) = h2.renderer.vehicle_3d_program_ids();
+        assert_two_pass_car_draw(
+            &mock_gl::take_draw_elements_log(),
+            0,
+            depth_prog_id,
+            mp.expect("main program ready"),
+            "direct_fallback_glide",
+        );
+        mock_gl::reset_counters();
     }
-    assert!(mock_gl::take_deleted_framebuffers().contains(&ssaa_fbo_id));
-    assert!(mock_gl::take_deleted_textures().contains(&ssaa_tex_id));
-    assert!(mock_gl::take_deleted_renderbuffers().contains(&ssaa_rbo_id));
+    assert!(mock_gl::take_deleted_programs().contains(&depth_prog_id));
+    mock_gl::reset_counters();
 }
 
 #[test]
@@ -783,7 +860,7 @@ fn vehicle_3d_post_reveal_prewarm_respects_boot_veil_reverse_and_depth_buffer_ga
     assert!(h.renderer.is_vehicle_3d_mesh_uploaded());
     assert_prewarm_depth_fbo_and_variants(&h);
 
-    // 5. Scrolling to Home Stop 3 now incurs ZERO shader compile and ZERO IBO upload!
+    // 5. Scrolling to Home Stop 3 now incurs ZERO shader compile, ZERO IBO upload, and 1 SSAA pass!
     while h.engine.frame().home_idx < HOME_STOP_VEHICLE {
         h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
     }
@@ -791,18 +868,21 @@ fn vehicle_3d_post_reveal_prewarm_respects_boot_veil_reverse_and_depth_buffer_ga
     mock_gl::reset_counters();
     h.renderer.render_frame(&h.engine, 0);
     assert_eq!(mock_gl::ELEMENT_BUFFER_DATA_CALLS.load(Ordering::SeqCst), 0);
-    assert_eq!(mock_gl::DRAW_ELEMENTS_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(mock_gl::DRAW_ELEMENTS_CALLS.load(Ordering::SeqCst), 1);
 }
 
 fn assert_prewarm_depth_fbo_and_variants(h: &Gc2000TestHarness) {
-    let (sf_fbo, sf_tex, sf_rbo, sf_w, sf_h) = h
+    let ((wf_fbo, _wf_tex, _wf_rbo, wf_w, wf_h), (cf_fbo, cf_tex, cf_rbo, cf_w, cf_h)) = h
         .renderer
-        .vehicle_3d_ssaa_fbo_ids()
-        .expect("offscreen 4x SSAA FBO must be prewarmed");
-    assert_ne!(sf_fbo, 0);
-    assert_eq!((sf_w, sf_h), (SSAA_FBO_W, SSAA_FBO_H));
-    // Normal 4x SSAA path predrawn all 4 mesh ISA variants into `ssaa_fbo` and the downsample blit
-    // directly into window-system FBO 0 (1x1 transparent scissor), so no extra 1x1 scratch FBO is allocated.
+        .vehicle_3d_ssaa_pool_ids()
+        .expect("offscreen shape-matched SSAA FBO pool must be prewarmed");
+    assert_ne!(wf_fbo, 0);
+    assert_ne!(cf_fbo, 0);
+    assert_ne!(wf_fbo, cf_fbo);
+    assert_eq!((wf_w, wf_h), (SSAA_WIDE_FBO_W, SSAA_WIDE_FBO_H));
+    assert_eq!((cf_w, cf_h), (SSAA_COMPACT_FBO_W, SSAA_COMPACT_FBO_H));
+    // Normal SSAA path predraws across BOTH Wide (Steps 7-8) and Compact (Steps 9-10) and the
+    // downsample blit onto window-system FBO 0 (Step 11), so no extra 1x1 scratch FBO is allocated.
     assert!(h.renderer.vehicle_3d_prewarm_fbo_ids().is_none());
     assert_eq!(
         mock_gl::LAST_RBO_INTERNAL_FMT.load(Ordering::SeqCst),
@@ -810,20 +890,20 @@ fn assert_prewarm_depth_fbo_and_variants(h: &Gc2000TestHarness) {
     );
     assert_eq!(
         mock_gl::LAST_RBO_W.load(Ordering::SeqCst),
-        SSAA_FBO_W as usize
+        SSAA_COMPACT_FBO_W as usize
     );
     assert_eq!(
         mock_gl::LAST_RBO_H.load(Ordering::SeqCst),
-        SSAA_FBO_H as usize
+        SSAA_COMPACT_FBO_H as usize
     );
     assert_eq!(
         mock_gl::LAST_DEPTH_ATTACH_RBO.load(Ordering::SeqCst),
-        sf_rbo
+        cf_rbo
     );
     assert_eq!(
         mock_gl::LAST_TEX_FMT.load(Ordering::SeqCst),
         GL_RGBA as usize,
-        "SSAA FBO must allocate GL_RGBA + DEPTH16 matching live offscreen 3D rendering"
+        "SSAA FBO pool must allocate GL_RGBA + DEPTH16 matching live offscreen 3D rendering"
     );
     assert_eq!(mock_gl::DEPTH_CLEAR_FBO0_CALLS.load(Ordering::SeqCst), 0);
     assert_eq!(mock_gl::DEPTH_CLEAR_CALLS.load(Ordering::SeqCst), 4);
@@ -838,22 +918,24 @@ fn assert_prewarm_depth_fbo_and_variants(h: &Gc2000TestHarness) {
     assert_eq!(predraw_log.len(), 4);
     assert_prewarm_4_pipeline_variants(
         &predraw_log,
-        sf_fbo,
+        wf_fbo,
+        cf_fbo,
         depth_prog.unwrap(),
         ghost_prog.unwrap(),
         main_prog.unwrap(),
+        true,
     );
 
-    // Step 11 must clear the 2x2 corner of ssaa_fbo to (0,0,0,0) before scissored 1x1 FBO 0 blit.
+    // Step 11 must clear the 2x2 corner of compact SSAA FBO to (0,0,0,0) before scissored FBO 0 blit.
     let clears = mock_gl::take_clear_log();
     assert!(
         clears.iter().any(|c| {
-            c.fbo == sf_fbo
+            c.fbo == cf_fbo
                 && c.mask == GL_COLOR_BUFFER_BIT
                 && c.rgba_bits == [0, 0, 0, 0]
                 && c.scissor_test
         }),
-        "Step 11 must clear 2x2 corner of ssaa_fbo to transparent (0,0,0,0) before FBO 0 blit"
+        "Step 11 must clear 2x2 corner of compact SSAA FBO to transparent (0,0,0,0) before FBO 0 blit"
     );
     assert!(
         clears.iter().all(|c| c.fbo != 0),
@@ -867,7 +949,7 @@ fn assert_prewarm_depth_fbo_and_variants(h: &Gc2000TestHarness) {
         "SSAA blit ISA prewarm must target window-system FBO 0 for exact etnaviv XRGB8888 key match"
     );
     assert_eq!(arrays_log[0].prog, blit_prog);
-    assert_eq!(arrays_log[0].tex0, sf_tex);
+    assert_eq!(arrays_log[0].tex0, cf_tex);
     assert_eq!((arrays_log[0].vp_w, arrays_log[0].vp_h), (800, 480));
     assert!(arrays_log[0].blend() && arrays_log[0].scissor_test());
     assert!(!arrays_log[0].depth_test() && !arrays_log[0].cull_face());
@@ -882,31 +964,32 @@ fn assert_prewarm_depth_fbo_and_variants(h: &Gc2000TestHarness) {
 
 fn assert_prewarm_4_pipeline_variants(
     log: &[mock_gl::DrawElementsCall],
-    pf_fbo: GLuint,
+    wide_fbo: GLuint,
+    compact_fbo: GLuint,
     depth_prog: GLuint,
     ghost_prog: GLuint,
     main_prog: GLuint,
+    ssaa_opaque_ghost: bool,
 ) {
     // 0: Pass A depth prepass (color_mask=FALSE, depth_mask=TRUE, LESS, blend=OFF, VAA 0..=1)
-    assert_eq!(log[0].fbo, pf_fbo);
+    assert_eq!(log[0].fbo, wide_fbo);
     assert_eq!(log[0].prog, depth_prog);
     assert_eq!(log[0].vaa_mask, 0b0011);
     assert!(!log[0].color_mask_r && log[0].depth_mask && log[0].depth_test() && log[0].cull_face());
     assert!(!log[0].blend() && log[0].depth_func == GL_LESS && log[0].count == 3);
 
-    // 1: Pass B Mode B ghost (color_mask=TRUE, depth_mask=FALSE, LEQUAL, blend=ON ONE/1-SA)
-    assert_eq!(log[1].fbo, pf_fbo);
+    // 1: Mode B ghost (opaque 1-pass inside SSAA; blended Pass B on direct FBO fallback)
+    assert_eq!(log[1].fbo, wide_fbo);
     assert_eq!(log[1].prog, ghost_prog);
     assert_eq!(log[1].vaa_mask, 0b1111);
-    assert!(log[1].color_mask_r && !log[1].depth_mask && log[1].depth_test() && log[1].cull_face());
-    assert!(log[1].blend() && log[1].depth_func == GL_LEQUAL && log[1].count == 3);
-    assert_eq!(
-        (log[1].blend_src, log[1].blend_dst),
-        (GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
-    );
+    assert!(log[1].color_mask_r && log[1].depth_test() && log[1].cull_face());
+    assert_eq!(log[1].depth_mask, ssaa_opaque_ghost);
+    assert_eq!(log[1].blend(), !ssaa_opaque_ghost);
+    assert_eq!(log[1].depth_func, GL_LEQUAL);
+    assert_eq!(log[1].count, 3);
 
-    // 2: Pass B blended main cross-morph (color_mask=TRUE, depth_mask=FALSE, LEQUAL, blend=ON)
-    assert_eq!(log[2].fbo, pf_fbo);
+    // 2: Blended main cross-morph (color_mask=TRUE, depth_mask=FALSE, LEQUAL, blend=ON)
+    assert_eq!(log[2].fbo, compact_fbo);
     assert_eq!(log[2].prog, main_prog);
     assert_eq!(log[2].vaa_mask, 0b1111);
     assert!(log[2].color_mask_r && !log[2].depth_mask && log[2].depth_test() && log[2].cull_face());
@@ -917,7 +1000,7 @@ fn assert_prewarm_4_pipeline_variants(
     );
 
     // 3: Steady opaque main (color_mask=TRUE, depth_mask=TRUE, LEQUAL matching draw.rs, blend=OFF)
-    assert_eq!(log[3].fbo, pf_fbo);
+    assert_eq!(log[3].fbo, compact_fbo);
     assert_eq!(log[3].prog, main_prog);
     assert_eq!(log[3].vaa_mask, 0b1111);
     assert!(log[3].color_mask_r && log[3].depth_mask && log[3].depth_test() && log[3].cull_face());
@@ -1210,7 +1293,7 @@ fn vehicle_3d_prewarm_fbo_bgra_fallback_incomplete_fallback_and_drop_cleanup() {
     h.step_render(90);
     assert!(h.renderer.is_vehicle_3d_warm_allowed());
     mock_gl::reset_counters();
-    mock_gl::FORCE_MAX_SURFACE_DIM.store(1024, Ordering::SeqCst);
+    mock_gl::FORCE_MAX_SURFACE_DIM.store(512, Ordering::SeqCst);
     mock_gl::FORCE_INCOMPLETE_DEPTH_FBO.store(1, Ordering::SeqCst);
     let mut steps = 0usize;
     while h.renderer.warm_next_vehicle_3d_deferred() {
@@ -1218,7 +1301,7 @@ fn vehicle_3d_prewarm_fbo_bgra_fallback_incomplete_fallback_and_drop_cleanup() {
     }
     assert_eq!(steps, 11);
     assert!(h.renderer.is_vehicle_3d_warmed());
-    assert!(h.renderer.vehicle_3d_ssaa_fbo_ids().is_none());
+    assert!(h.renderer.vehicle_3d_ssaa_pool_ids().is_none());
     let (pf_fbo, pf_tex, pf_rbo) = h
         .renderer
         .vehicle_3d_prewarm_fbo_ids()
@@ -1258,7 +1341,7 @@ fn vehicle_3d_prewarm_fbo_bgra_fallback_incomplete_fallback_and_drop_cleanup() {
     }
     assert_eq!(steps_b, 11);
     assert!(h2.renderer.is_vehicle_3d_warmed());
-    assert!(h2.renderer.vehicle_3d_ssaa_fbo_ids().is_none());
+    assert!(h2.renderer.vehicle_3d_ssaa_pool_ids().is_none());
     assert!(h2.renderer.vehicle_3d_prewarm_fbo_ids().is_none());
     assert_eq!(mock_gl::DEPTH_CLEAR_CALLS.load(Ordering::SeqCst), 0);
     let log_b = mock_gl::take_draw_elements_log();
@@ -1322,17 +1405,18 @@ fn vehicle_3d_ssaa_subrect_projection_parity_and_preset_orbit_containment() {
         }
     }
 
-    // 2. All canonical presets fit strictly inside SSAA_MAX_LOGICAL_W x SSAA_MAX_LOGICAL_H with 0.000 px subrect shift.
+    // 2. All canonical presets fit at FULL nominal SSAA scale inside their shape-matched bucket
+    //    with 0.000 px subrect shift (HOME/IELOOP -> Wide; Maintenance/Economy -> Compact).
     let presets = [
-        ("HOME", 0.72f32, 0.13, 5.95, 400.0, 182.0, 620.0),
-        ("IELOOP", FRAC_PI_2, 0.025, 5.45, 400.0, 244.0, 680.0),
-        ("MAINT_OIL", 2.74, 1.06, 8.65, 162.4, 266.0, 640.0),
-        ("MAINT_TIRES", 2.40, 0.42, 8.55, 154.9, 274.0, 640.0),
-        ("MAINT_SCHED", PI, 1.48, 8.80, 172.0, 266.0, 640.0),
-        ("MAINT_WARN", 2.58, 0.34, 8.35, 152.6, 274.0, 640.0),
-        ("ECONOMY", PI, 0.28, 10.6, 400.0, 260.0, 620.0),
+        ("HOME", 0.72f32, 0.13, 5.95, 400.0, 182.0, 620.0, true),
+        ("IELOOP", FRAC_PI_2, 0.025, 5.45, 400.0, 244.0, 680.0, true),
+        ("MAINT_OIL", 2.74, 1.06, 8.65, 162.4, 266.0, 640.0, false),
+        ("MAINT_TIRES", 2.40, 0.42, 8.55, 154.9, 274.0, 640.0, false),
+        ("MAINT_SCHED", PI, 1.48, 8.80, 172.0, 266.0, 640.0, false),
+        ("MAINT_WARN", 2.58, 0.34, 8.35, 152.6, 274.0, 640.0, false),
+        ("ECONOMY", PI, 0.28, 10.6, 400.0, 260.0, 620.0, false),
     ];
-    for (name, yaw, pitch, dist, cx, cy, fov_px) in presets {
+    for (name, yaw, pitch, dist, cx, cy, fov_px, expect_wide) in presets {
         let params = Vehicle3dCameraParams {
             yaw,
             pitch,
@@ -1343,11 +1427,24 @@ fn vehicle_3d_ssaa_subrect_projection_parity_and_preset_orbit_containment() {
             scale_fit: mesh.header.scale_fit,
         };
         let full = build_camera_mvp(params);
-        let rect =
-            compute_ssaa_logical_rect(&aabbs, &full.mvp, SSAA_MAX_LOGICAL_W, SSAA_MAX_LOGICAL_H)
-                .unwrap_or_else(|| {
-                    panic!("{name} must fit inside {SSAA_MAX_LOGICAL_W}x{SSAA_MAX_LOGICAL_H}")
-                });
+        let rect = compute_ssaa_logical_rect(&aabbs, &full.mvp, SSAA_SCALE_DEN, 800, 480)
+            .unwrap_or_else(|| panic!("{name} must produce valid logical rect"));
+        let (fw, fh, vpw, vph) = select_ssaa_bucket_dims(rect)
+            .unwrap_or_else(|| panic!("{name} must fit inside shape-matched SSAA pool"));
+        let expected_bucket = if expect_wide {
+            (SSAA_WIDE_FBO_W, SSAA_WIDE_FBO_H)
+        } else {
+            (SSAA_COMPACT_FBO_W, SSAA_COMPACT_FBO_H)
+        };
+        assert_eq!((fw, fh), expected_bucket, "{name} bucket mismatch");
+        assert_eq!(
+            (vpw, vph),
+            (
+                (rect.w * SSAA_SCALE_NUM) / SSAA_SCALE_DEN,
+                (rect.h * SSAA_SCALE_NUM) / SSAA_SCALE_DEN
+            ),
+            "{name} must run at exact full nominal SSAA scale"
+        );
         let sub = build_camera_mvp_for_subrect(params, rect);
         for pt in [
             [0.0, 0.62, 0.0],
@@ -1399,15 +1496,21 @@ fn vehicle_3d_ssaa_orbit_containment_and_near_plane_fail_closed() {
                     fov_px: 640.0,
                     scale_fit: mesh.header.scale_fit,
                 });
-                let rect = compute_ssaa_logical_rect(
-                    &aabbs,
-                    &full.mvp,
-                    SSAA_MAX_LOGICAL_W,
-                    SSAA_MAX_LOGICAL_H,
-                )
-                .unwrap_or_else(|| panic!("orbit yaw={yaw:.2} pitch={pitch:.2} exceeded SSAA FBO"));
-                assert!(rect.w > 0 && rect.w <= SSAA_MAX_LOGICAL_W);
-                assert!(rect.h > 0 && rect.h <= SSAA_MAX_LOGICAL_H);
+                let rect = compute_ssaa_logical_rect(&aabbs, &full.mvp, SSAA_SCALE_DEN, 800, 480)
+                    .unwrap_or_else(|| {
+                        panic!("orbit yaw={yaw:.2} pitch={pitch:.2} failed logical rect")
+                    });
+                let (fw, fh, vpw, vph) = select_ssaa_bucket_dims(rect).unwrap_or_else(|| {
+                    panic!("orbit yaw={yaw:.2} pitch={pitch:.2} exceeded SSAA pool")
+                });
+                assert_eq!((fw, fh), (SSAA_COMPACT_FBO_W, SSAA_COMPACT_FBO_H));
+                assert_eq!(
+                    (vpw, vph),
+                    (
+                        (rect.w * SSAA_SCALE_NUM) / SSAA_SCALE_DEN,
+                        (rect.h * SSAA_SCALE_NUM) / SSAA_SCALE_DEN
+                    )
+                );
             }
         }
     }
@@ -1422,22 +1525,13 @@ fn vehicle_3d_ssaa_orbit_containment_and_near_plane_fail_closed() {
         fov_px: 680.0,
         scale_fit: 1.0,
     });
-    assert!(
-        compute_ssaa_logical_rect(&[], &cam_ieloop.mvp, SSAA_MAX_LOGICAL_W, SSAA_MAX_LOGICAL_H)
-            .is_none()
-    );
+    assert!(compute_ssaa_logical_rect(&[], &cam_ieloop.mvp, SSAA_SCALE_DEN, 800, 480).is_none());
     let behind = [Aabb3 {
         min: [10.0, 0.0, -1.0],
         max: [12.0, 1.0, 1.0],
     }];
     assert!(
-        compute_ssaa_logical_rect(
-            &behind,
-            &cam_ieloop.mvp,
-            SSAA_MAX_LOGICAL_W,
-            SSAA_MAX_LOGICAL_H
-        )
-        .is_none()
+        compute_ssaa_logical_rect(&behind, &cam_ieloop.mvp, SSAA_SCALE_DEN, 800, 480).is_none()
     );
     // Corner at x = 5.30 (eye is at x ~ 5.448, so cw ~ 0.15 m: strictly in front of eye > 0.001
     // yet strictly inside near clip plane <= NEAR_M = 0.25 m) must fail closed to None.
@@ -1453,15 +1547,10 @@ fn vehicle_3d_ssaa_orbit_containment_and_near_plane_fail_closed() {
         max: [5.30, 0.70, 0.10],
     }];
     assert!(
-        compute_ssaa_logical_rect(
-            &straddling_near,
-            &cam_ieloop.mvp,
-            SSAA_MAX_LOGICAL_W,
-            SSAA_MAX_LOGICAL_H
-        )
-        .is_none()
+        compute_ssaa_logical_rect(&straddling_near, &cam_ieloop.mvp, SSAA_SCALE_DEN, 800, 480)
+            .is_none()
     );
-    assert!(compute_ssaa_logical_rect(&aabbs, &cam_ieloop.mvp, 100, 100).is_none());
+    assert!(compute_ssaa_logical_rect(&aabbs, &cam_ieloop.mvp, SSAA_SCALE_DEN, 100, 100).is_none());
 }
 
 #[test]
@@ -1483,15 +1572,18 @@ fn vehicle_3d_ssaa_fbo_clear_blit_and_gl_state_restore() {
     let custom_target_fbo: GLuint = 77;
     h.renderer.render_frame(&h.engine, custom_target_fbo);
 
-    let (ssaa_fbo, ssaa_tex, _ssaa_rbo, w, h_px) = h
+    let ((wide_fbo, wide_tex, _wide_rbo, ww, wh), (_cf, _ct, _cr, cw, ch)) = h
         .renderer
-        .vehicle_3d_ssaa_fbo_ids()
-        .expect("SSAA FBO must initialize cleanly");
+        .vehicle_3d_ssaa_pool_ids()
+        .expect("SSAA pool must initialize cleanly");
     let blit_prog = h
         .renderer
         .vehicle_3d_ssaa_blit_program_id()
         .expect("SSAA blit program must compile");
-    assert_eq!((w, h_px), (SSAA_FBO_W, SSAA_FBO_H));
+    assert_eq!((ww, wh), (SSAA_WIDE_FBO_W, SSAA_WIDE_FBO_H));
+    assert_eq!((cw, ch), (SSAA_COMPACT_FBO_W, SSAA_COMPACT_FBO_H));
+    let ssaa_fbo = wide_fbo;
+    let ssaa_tex = wide_tex;
     assert_eq!(
         mock_gl::LAST_TEX_FMT.load(Ordering::SeqCst),
         GL_RGBA as usize
@@ -1594,9 +1686,9 @@ fn vehicle_3d_ssaa_fbo_incomplete_max_dim_and_oom_fallbacks_are_leak_free() {
         || mock_gl::FORCE_INCOMPLETE_DEPTH_FBO.store(2, Ordering::SeqCst),
         1,
     );
-    // 2. GPU reports GL_MAX_TEXTURE_SIZE < 1344 -> zero allocations, renders directly onto FBO 0.
+    // 2. GPU reports GL_MAX_TEXTURE_SIZE < Wide/Compact -> zero allocations, renders directly onto FBO 0.
     assert_ssaa_fallback_to_direct_fbo0(
-        || mock_gl::FORCE_MAX_SURFACE_DIM.store(1024, Ordering::SeqCst),
+        || mock_gl::FORCE_MAX_SURFACE_DIM.store(512, Ordering::SeqCst),
         0,
     );
     // 3. Multi-op GL_OUT_OF_MEMORY during FBO storage (2 consecutive queued errors) -> frees
@@ -1635,7 +1727,7 @@ fn vehicle_3d_ssaa_blit_compile_failure_skips_fbo_alloc_in_both_draw_and_prewarm
     h.renderer.render_frame(&h.engine, 0);
     assert!(!h.renderer.is_vehicle_3d_ssaa_blit_program_ready());
     assert!(!h.renderer.is_vehicle_3d_ssaa_fbo_ready());
-    assert!(h.renderer.vehicle_3d_ssaa_fbo_ids().is_none());
+    assert!(h.renderer.vehicle_3d_ssaa_pool_ids().is_none());
     assert_eq!(mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst), 0);
     assert_eq!(mock_gl::LAST_RBO_W.load(Ordering::SeqCst), 0);
     assert_eq!(mock_gl::LAST_TEX_W.load(Ordering::SeqCst), 0);
@@ -1661,7 +1753,7 @@ fn vehicle_3d_ssaa_blit_compile_failure_skips_fbo_alloc_in_both_draw_and_prewarm
     assert_eq!(steps, 11);
     assert!(h2.renderer.is_vehicle_3d_warmed());
     assert!(!h2.renderer.is_vehicle_3d_ssaa_blit_program_ready());
-    assert!(h2.renderer.vehicle_3d_ssaa_fbo_ids().is_none());
+    assert!(h2.renderer.vehicle_3d_ssaa_pool_ids().is_none());
     let (pf_fbo, _, _) = h2
         .renderer
         .vehicle_3d_prewarm_fbo_ids()
@@ -1710,10 +1802,10 @@ fn vehicle_3d_ssaa_blit_prewarm_falls_back_cleanly_when_fbo0_undefined() {
     }
     assert_eq!(steps, 11);
     assert!(h.renderer.is_vehicle_3d_warmed());
-    let (sf_fbo, sf_tex, _, _, _) = h
+    let ((_wf, _wt, _wr, _, _), (sf_fbo, sf_tex, _, _, _)) = h
         .renderer
-        .vehicle_3d_ssaa_fbo_ids()
-        .expect("SSAA FBO must still allocate when FBO 0 is undefined");
+        .vehicle_3d_ssaa_pool_ids()
+        .expect("SSAA pool must still allocate when FBO 0 is undefined");
     let blit_prog = h
         .renderer
         .vehicle_3d_ssaa_blit_program_id()
@@ -1785,4 +1877,71 @@ fn vehicle_3d_ssaa_blit_prewarm_skips_when_both_fbo0_and_fbo_c_incomplete() {
     );
     assert_post_prewarm_gl_state_restored();
     mock_gl::reset_counters();
+}
+
+#[test]
+fn vehicle_3d_ssaa_shape_matched_transitions_never_fallback_and_oversized_fails_closed() {
+    use core::f32::consts::{PI, TAU};
+
+    let mesh = bundled_default_glcar().expect("bundled mazda3 glcar");
+    let aabbs = build_conservative_mesh_aabbs(&mesh);
+    let presets = [
+        (0.72f32, 0.13, 5.95, 400.0, 182.0, 620.0),
+        (FRAC_PI_2, 0.025, 5.45, 400.0, 244.0, 680.0),
+        (2.74, 1.06, 8.65, 162.4, 266.0, 640.0),
+        (2.40, 0.42, 8.55, 154.9, 274.0, 640.0),
+        (PI, 1.48, 8.80, 172.0, 266.0, 640.0),
+        (2.58, 0.34, 8.35, 152.6, 274.0, 640.0),
+        (PI, 0.28, 10.6, 400.0, 260.0, 620.0),
+    ];
+    let wrap = |mut d: f32| {
+        while d > PI {
+            d -= TAU;
+        }
+        while d <= -PI {
+            d += TAU;
+        }
+        d
+    };
+    for i in 0..presets.len() {
+        for j in (i + 1)..presets.len() {
+            let (y1, p1, d1, cx1, cy1, f1) = presets[i];
+            let (y2, p2, d2, cx2, cy2, f2) = presets[j];
+            let dy = wrap(y2 - y1);
+            for step in 1..20 {
+                let t = (step as f32) / 20.0;
+                let full = build_camera_mvp(Vehicle3dCameraParams {
+                    yaw: y1 + dy * t,
+                    pitch: p1 + (p2 - p1) * t,
+                    dist: d1 + (d2 - d1) * t,
+                    cx: cx1 + (cx2 - cx1) * t,
+                    cy: cy1 + (cy2 - cy1) * t,
+                    fov_px: f1 + (f2 - f1) * t,
+                    scale_fit: mesh.header.scale_fit,
+                });
+                let rect = compute_ssaa_logical_rect(&aabbs, &full.mvp, SSAA_SCALE_DEN, 800, 480)
+                    .expect("transition must produce valid logical rect");
+                let (fw, fh, vpw, vph) = select_ssaa_bucket_dims(rect)
+                    .expect("every cross-view transition frame must stay inside SSAA pool");
+                assert!(vpw >= rect.w && vpw <= fw);
+                assert!(vph >= rect.h && vph <= fh);
+                let eff_scale =
+                    ((vpw as f32) / (rect.w as f32)).min((vph as f32) / (rect.h as f32));
+                assert!(
+                    eff_scale >= 1.25,
+                    "expected >= 1.25x adaptive SSAA during transition, got {eff_scale:.2}x for {rect:?}"
+                );
+            }
+        }
+    }
+    // Oversized logical rect wider than Compact and taller than Wide must fail closed to None.
+    assert!(
+        select_ssaa_bucket_dims(crate::renderer::vehicle_3d::SsaaLogicalRect {
+            x: 0,
+            y: 0,
+            w: 790,
+            h: 470,
+        })
+        .is_none()
+    );
 }

@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Offscreen 4x SSAA (`2x2` supersampled `GL_RGBA` + `GL_DEPTH_COMPONENT16` FBO) and exact
-//! 1-tap `GL_LINEAR` premultiplied-alpha downsample blit for the generic 3D vehicle renderer.
+//! Offscreen shape-matched SSAA (`GL_RGBA` + `GL_DEPTH_COMPONENT16` FBO pool) and exact 1-tap
+//! `GL_LINEAR` premultiplied-alpha downsample blit for the generic 3D vehicle renderer.
 //!
-//! Sized tightly to `1344x832` (`21x13` Vivante GC2000 64-px super-tiles = `672x416` max logical
-//! screen rect, 27.2% smaller than full-screen `1600x960`) so every preset, cross-morph glide, and
-//! full 360 deg Maintenance orbit renders with zero clipping while only blitting the tight active
-//! vehicle bounding rect back onto `target_fbo`.
+//! On Vivante GC2000 (`etnaviv`), sampling an FBO color texture triggers a full-surface hardware
+//! RS resolve across the entire `width x height` texture regardless of active viewport size.
+//! Splitting the pool into two tight, 64-px super-tile-aligned buckets (`Wide` for Home Stop 3 +
+//! `i-ELOOP` side profile, `Compact` for all Maintenance presets and full 360 deg touch orbits)
+//! avoids multiplying widest x tallest and slashes per-frame RS resolve bandwidth by 3.0x-3.4x
+//! (smaller than the native `800x480` framebuffer!) while keeping smooth supersampled silhouettes
+//! across every view and cross-view glide.
 
 use std::time::Instant;
 
@@ -16,22 +19,26 @@ use crate::renderer::gl::*;
 use crate::renderer::lazy_gl::LazySlot;
 use crate::{SCREEN_H, SCREEN_W};
 
-/// Linear supersampling factor per axis (`2x2` = 4x SSAA).
-pub(crate) const SSAA_SCALE: GLsizei = 2;
-/// Tightly-scoped SSAA FBO width (`21 * 64` Vivante GC2000 super-tiles = `672` logical px).
-pub(crate) const SSAA_FBO_W: GLsizei = 1_344;
-/// Tightly-scoped SSAA FBO height (`13 * 64` Vivante GC2000 super-tiles = `416` logical px).
-pub(crate) const SSAA_FBO_H: GLsizei = 832;
-/// Maximum logical screen width covered at full 2x2 SSAA inside the reusable offscreen FBO.
-pub(crate) const SSAA_MAX_LOGICAL_W: i32 = SSAA_FBO_W / SSAA_SCALE;
-/// Maximum logical screen height covered at full 2x2 SSAA inside the reusable offscreen FBO.
-pub(crate) const SSAA_MAX_LOGICAL_H: i32 = SSAA_FBO_H / SSAA_SCALE;
+/// Rational linear supersampling factor (`SSAA_SCALE_NUM / SSAA_SCALE_DEN` = `1.5x` per axis =
+/// `2.25x` SSAA). Logical rects are aligned to `SSAA_SCALE_DEN` so nominal viewports are exact.
+pub(crate) const SSAA_SCALE_NUM: i32 = 3;
+pub(crate) const SSAA_SCALE_DEN: i32 = 2;
+
+/// Shape-matched Wide SSAA FBO (`15 x 6` 64-px super-tiles = `960x384`, `368,640 px`, covers
+/// Home Stop 3 `452x214` and `i-ELOOP` `638x210` at full `1.5x` SSAA).
+pub(crate) const SSAA_WIDE_FBO_W: GLsizei = 960;
+pub(crate) const SSAA_WIDE_FBO_H: GLsizei = 384;
+
+/// Shape-matched Compact SSAA FBO (`9 x 9` 64-px super-tiles = `576x576`, `331,776 px`, covers
+/// all 4 Maintenance presets and all 360 deg touch orbits up to `384x384` at full `1.5x` SSAA).
+pub(crate) const SSAA_COMPACT_FBO_W: GLsizei = 576;
+pub(crate) const SSAA_COMPACT_FBO_H: GLsizei = 576;
 
 const GL_MAX_TEXTURE_SIZE: GLenum = 0x0D33;
 const GL_MAX_RENDERBUFFER_SIZE: GLenum = 0x84E8;
 const GL_NO_ERROR: GLenum = 0;
 
-/// Offscreen `2x2` supersampled color (`GL_RGBA`) + 16-bit depth (`GL_DEPTH_COMPONENT16`) FBO.
+/// Single offscreen supersampled color (`GL_RGBA`) + 16-bit depth (`GL_DEPTH_COMPONENT16`) FBO.
 #[derive(Clone, Copy)]
 pub(super) struct Vehicle3dSsaaFbo {
     pub(super) fbo: GLuint,
@@ -39,6 +46,21 @@ pub(super) struct Vehicle3dSsaaFbo {
     pub(super) depth_rbo: GLuint,
     pub(super) width: GLsizei,
     pub(super) height: GLsizei,
+}
+
+/// Pair of shape-matched offscreen SSAA FBOs (`Wide` + `Compact`) sharing `GL_RGBA` + `DEPTH16`.
+#[derive(Clone, Copy)]
+pub(super) struct Vehicle3dSsaaPool {
+    pub(super) wide: Vehicle3dSsaaFbo,
+    pub(super) compact: Vehicle3dSsaaFbo,
+}
+
+/// Resolved offscreen SSAA bucket and exact pixel viewport `(vp_w, vp_h)` for one frame.
+#[derive(Clone, Copy)]
+pub(super) struct SsaaSelection {
+    pub(super) fbo: Vehicle3dSsaaFbo,
+    pub(super) vp_w: GLsizei,
+    pub(super) vp_h: GLsizei,
 }
 
 /// Compiled GLSL ES 1.00 linear downsample blit program (`CAR_SSAA_BLIT_VERT` + `CAR_SSAA_BLIT_FRAG`).
@@ -66,6 +88,14 @@ fn take_first_and_drain_gl_errors(gl: &Gl) -> GLenum {
 
 fn drain_gl_errors(gl: &Gl) {
     let _ = take_first_and_drain_gl_errors(gl);
+}
+
+pub(super) unsafe fn delete_ssaa_fbo(gl: &Gl, sf: Vehicle3dSsaaFbo) {
+    unsafe {
+        (gl.delete_framebuffers)(1, &sf.fbo);
+        (gl.delete_textures)(1, &sf.color_tex);
+        (gl.delete_renderbuffers)(1, &sf.depth_rbo);
+    }
 }
 
 fn try_create_ssaa_fbo(
@@ -171,13 +201,87 @@ fn try_create_ssaa_fbo(
     })
 }
 
-/// Blit the active `2*rect.w x 2*rect.h` supersampled region of `ssaa` onto `target_fbo` at exact
-/// logical rect `rect` using premultiplied-alpha `GL_LINEAR` 2x2 downsampling, then unconditionally
-/// restore all GLES2 state for subsequent Pass 5..9 2D rendering.
+/// Select the tightest shape-matched SSAA bucket and exact supersampled viewport `(vp_w, vp_h)`
+/// for logical screen rect `rect`.
+///
+/// - When `rect` fits at full nominal scale (`SSAA_SCALE_NUM / SSAA_SCALE_DEN`) inside one or both
+///   buckets, picks the smallest-pixel-area bucket that fits (minimizing `etnaviv` RS resolve).
+/// - On rare mid-morph transition frames whose rect exceeds full nominal scale in both buckets,
+///   smoothly clamps to the bucket yielding the highest uniform supersample factor `>= 1.0x` so
+///   the car never snaps abruptly to direct `target_fbo`.
+/// - Fails closed to `None` if neither bucket can hold at least `1.0x` (`rect.w x rect.h`).
+pub(super) fn select_ssaa_bucket(
+    pool: &Vehicle3dSsaaPool,
+    rect: SsaaLogicalRect,
+) -> Option<SsaaSelection> {
+    if rect.w <= 0 || rect.h <= 0 {
+        return None;
+    }
+    let nom_w = (rect.w * SSAA_SCALE_NUM) / SSAA_SCALE_DEN;
+    let nom_h = (rect.h * SSAA_SCALE_NUM) / SSAA_SCALE_DEN;
+
+    let candidates = [pool.compact, pool.wide];
+    let mut best_full: Option<Vehicle3dSsaaFbo> = None;
+    for fbo in candidates {
+        if nom_w <= fbo.width && nom_h <= fbo.height {
+            let area = (fbo.width as i64) * (fbo.height as i64);
+            let better = match best_full {
+                None => true,
+                Some(cur) => area < (cur.width as i64) * (cur.height as i64),
+            };
+            if better {
+                best_full = Some(fbo);
+            }
+        }
+    }
+    if let Some(fbo) = best_full {
+        return Some(SsaaSelection {
+            fbo,
+            vp_w: nom_w,
+            vp_h: nom_h,
+        });
+    }
+
+    let target_scale = (SSAA_SCALE_NUM as f32) / (SSAA_SCALE_DEN as f32);
+    let mut best_fit: Option<(f32, i64, Vehicle3dSsaaFbo)> = None;
+    for fbo in candidates {
+        if rect.w > fbo.width || rect.h > fbo.height {
+            continue;
+        }
+        let sx = (fbo.width as f32) / (rect.w as f32);
+        let sy = (fbo.height as f32) / (rect.h as f32);
+        let scale = sx.min(sy).min(target_scale);
+        if scale < 1.0 {
+            continue;
+        }
+        let area = (fbo.width as i64) * (fbo.height as i64);
+        let better = match best_fit {
+            None => true,
+            Some((cur_s, cur_area, _)) => {
+                scale > cur_s + 1e-4 || ((scale - cur_s).abs() <= 1e-4 && area < cur_area)
+            }
+        };
+        if better {
+            best_fit = Some((scale, area, fbo));
+        }
+    }
+    let (scale, _, fbo) = best_fit?;
+    let vp_w = ((rect.w as f32) * scale)
+        .floor()
+        .clamp(rect.w as f32, fbo.width as f32) as GLsizei;
+    let vp_h = ((rect.h as f32) * scale)
+        .floor()
+        .clamp(rect.h as f32, fbo.height as f32) as GLsizei;
+    Some(SsaaSelection { fbo, vp_w, vp_h })
+}
+
+/// Blit the active `vp_w x vp_h` supersampled region of `ssaa` onto `target_fbo` at exact logical
+/// rect `rect` using premultiplied-alpha `GL_LINEAR` downsampling, then unconditionally restore
+/// all GLES2 state for subsequent Pass 5..9 2D rendering.
 pub(super) unsafe fn blit_ssaa_to_target(
     gl: &Gl,
     target_fbo: GLuint,
-    ssaa: Vehicle3dSsaaFbo,
+    sel: SsaaSelection,
     blit: Vehicle3dSsaaBlitProgram,
     quad_vbo: GLuint,
     rect: SsaaLogicalRect,
@@ -188,8 +292,8 @@ pub(super) unsafe fn blit_ssaa_to_target(
     let ndc_x1 = ((rect.x + rect.w) as f32) / half_sw - 1.0;
     let ndc_y0 = 1.0 - ((rect.y + rect.h) as f32) / half_sh;
     let ndc_y1 = 1.0 - (rect.y as f32) / half_sh;
-    let u_max = ((rect.w * SSAA_SCALE) as f32) / (ssaa.width as f32);
-    let v_max = ((rect.h * SSAA_SCALE) as f32) / (ssaa.height as f32);
+    let u_max = (sel.vp_w as f32) / (sel.fbo.width as f32);
+    let v_max = (sel.vp_h as f32) / (sel.fbo.height as f32);
 
     unsafe {
         (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
@@ -204,7 +308,7 @@ pub(super) unsafe fn blit_ssaa_to_target(
 
         (gl.use_program)(blit.prog);
         (gl.active_texture)(GL_TEXTURE0);
-        (gl.bind_texture)(GL_TEXTURE_2D, ssaa.color_tex);
+        (gl.bind_texture)(GL_TEXTURE_2D, sel.fbo.color_tex);
         (gl.uniform_1i)(blit.u_tex, 0);
         (gl.uniform_4f)(blit.u_ndc_rect, ndc_x0, ndc_y0, ndc_x1, ndc_y1);
         (gl.uniform_2f)(blit.u_uv_max, u_max, v_max);
@@ -276,44 +380,67 @@ impl KodoRenderer {
         }
     }
 
-    pub(super) fn ensure_vehicle_3d_ssaa_fbo(
+    pub(super) fn ensure_vehicle_3d_ssaa_pool(
         &mut self,
         restore_fbo: GLuint,
-    ) -> Option<Vehicle3dSsaaFbo> {
-        match self.vehicle_3d.ssaa_fbo {
-            LazySlot::Ready(fbo) => Some(fbo),
+    ) -> Option<Vehicle3dSsaaPool> {
+        match self.vehicle_3d.ssaa_pool {
+            LazySlot::Ready(pool) => Some(pool),
             LazySlot::Failed => None,
             LazySlot::Uninit => {
                 if matches!(self.vehicle_3d.ssaa_blit_program, LazySlot::Failed) {
-                    self.vehicle_3d.ssaa_fbo = LazySlot::Failed;
+                    self.vehicle_3d.ssaa_pool = LazySlot::Failed;
                     return None;
                 }
                 let t0 = Instant::now();
-                match try_create_ssaa_fbo(&self.gl, SSAA_FBO_W, SSAA_FBO_H, restore_fbo) {
-                    Ok(fbo) => {
-                        self.log_lazy_ms("vehicle_3d_ssaa_fbo", t0);
-                        self.vehicle_3d.ssaa_fbo = LazySlot::Ready(fbo);
-                        Some(fbo)
-                    }
+                let wide = match try_create_ssaa_fbo(
+                    &self.gl,
+                    SSAA_WIDE_FBO_W,
+                    SSAA_WIDE_FBO_H,
+                    restore_fbo,
+                ) {
+                    Ok(f) => f,
                     Err(err) => {
                         eprintln!(
-                            "KODO_FBO_WARN(vehicle_3d_ssaa): {err}; falling back to direct FBO"
+                            "KODO_FBO_WARN(vehicle_3d_ssaa_wide): {err}; falling back to direct FBO"
                         );
-                        self.vehicle_3d.ssaa_fbo = LazySlot::Failed;
-                        None
+                        self.vehicle_3d.ssaa_pool = LazySlot::Failed;
+                        return None;
                     }
-                }
+                };
+                let compact = match try_create_ssaa_fbo(
+                    &self.gl,
+                    SSAA_COMPACT_FBO_W,
+                    SSAA_COMPACT_FBO_H,
+                    restore_fbo,
+                ) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        unsafe {
+                            delete_ssaa_fbo(&self.gl, wide);
+                        }
+                        eprintln!(
+                            "KODO_FBO_WARN(vehicle_3d_ssaa_compact): {err}; falling back to direct FBO"
+                        );
+                        self.vehicle_3d.ssaa_pool = LazySlot::Failed;
+                        return None;
+                    }
+                };
+                self.log_lazy_ms("vehicle_3d_ssaa_pool", t0);
+                let pool = Vehicle3dSsaaPool { wide, compact };
+                self.vehicle_3d.ssaa_pool = LazySlot::Ready(pool);
+                Some(pool)
             }
         }
     }
 
-    /// True once the offscreen 4x SSAA color + depth16 FBO has been allocated cleanly.
+    /// True once the offscreen shape-matched SSAA FBO pool has been allocated cleanly.
     #[inline]
     pub fn is_vehicle_3d_ssaa_fbo_ready(&self) -> bool {
-        self.vehicle_3d.ssaa_fbo.is_ready()
+        self.vehicle_3d.ssaa_pool.is_ready()
     }
 
-    /// True once the 4x SSAA linear downsample blit shader program has been compiled.
+    /// True once the SSAA linear downsample blit shader program has been compiled.
     #[inline]
     pub fn is_vehicle_3d_ssaa_blit_program_ready(&self) -> bool {
         self.vehicle_3d.ssaa_blit_program.is_ready()
@@ -321,13 +448,25 @@ impl KodoRenderer {
 
     #[cfg(test)]
     #[inline]
-    pub(crate) fn vehicle_3d_ssaa_fbo_ids(
-        &self,
-    ) -> Option<(GLuint, GLuint, GLuint, GLsizei, GLsizei)> {
-        self.vehicle_3d
-            .ssaa_fbo
-            .get()
-            .map(|s| (s.fbo, s.color_tex, s.depth_rbo, s.width, s.height))
+    pub(crate) fn vehicle_3d_ssaa_pool_ids(&self) -> Option<(SsaaFboIds, SsaaFboIds)> {
+        self.vehicle_3d.ssaa_pool.get().map(|p| {
+            (
+                (
+                    p.wide.fbo,
+                    p.wide.color_tex,
+                    p.wide.depth_rbo,
+                    p.wide.width,
+                    p.wide.height,
+                ),
+                (
+                    p.compact.fbo,
+                    p.compact.color_tex,
+                    p.compact.depth_rbo,
+                    p.compact.width,
+                    p.compact.height,
+                ),
+            )
+        })
     }
 
     #[cfg(test)]
@@ -335,4 +474,30 @@ impl KodoRenderer {
     pub(crate) fn vehicle_3d_ssaa_blit_program_id(&self) -> Option<GLuint> {
         self.vehicle_3d.ssaa_blit_program.get().map(|p| p.prog)
     }
+}
+
+#[cfg(test)]
+pub(crate) type SsaaFboIds = (GLuint, GLuint, GLuint, GLsizei, GLsizei);
+
+#[cfg(test)]
+pub(crate) fn select_ssaa_bucket_dims(
+    rect: SsaaLogicalRect,
+) -> Option<(GLsizei, GLsizei, GLsizei, GLsizei)> {
+    let pool = Vehicle3dSsaaPool {
+        wide: Vehicle3dSsaaFbo {
+            fbo: 1,
+            color_tex: 1,
+            depth_rbo: 1,
+            width: SSAA_WIDE_FBO_W,
+            height: SSAA_WIDE_FBO_H,
+        },
+        compact: Vehicle3dSsaaFbo {
+            fbo: 2,
+            color_tex: 2,
+            depth_rbo: 2,
+            width: SSAA_COMPACT_FBO_W,
+            height: SSAA_COMPACT_FBO_H,
+        },
+    };
+    select_ssaa_bucket(&pool, rect).map(|s| (s.fbo.width, s.fbo.height, s.vp_w, s.vp_h))
 }

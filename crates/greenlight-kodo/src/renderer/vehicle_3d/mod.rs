@@ -29,11 +29,11 @@ use crate::glcar::{
 };
 use crate::state::KodoFrameState;
 use shaders::{CAR_DEPTH_FRAG, CAR_DEPTH_VERT, CAR_FRAG, CAR_GHOST_FRAG, CAR_VERT};
-use ssaa::{Vehicle3dSsaaBlitProgram, Vehicle3dSsaaFbo};
+use ssaa::{Vehicle3dSsaaBlitProgram, Vehicle3dSsaaPool, delete_ssaa_fbo};
 
 #[cfg(test)]
 pub(crate) use math::{
-    Aabb3, Vehicle3dCameraParams, build_camera_mvp, build_camera_mvp_for_subrect,
+    Aabb3, SsaaLogicalRect, Vehicle3dCameraParams, build_camera_mvp, build_camera_mvp_for_subrect,
     build_conservative_mesh_aabbs, compute_ssaa_logical_rect,
 };
 pub(crate) use math::{Vehicle3dCamera, project_world_to_screen};
@@ -41,7 +41,10 @@ pub(in crate::renderer) use overlays::{
     push_3d_lamp_blooms, push_3d_oil_engine_bars, push_maint_3d_seam_scrim,
 };
 #[cfg(test)]
-pub(crate) use ssaa::{SSAA_FBO_H, SSAA_FBO_W, SSAA_MAX_LOGICAL_H, SSAA_MAX_LOGICAL_W};
+pub(crate) use ssaa::{
+    SSAA_COMPACT_FBO_H, SSAA_COMPACT_FBO_W, SSAA_SCALE_DEN, SSAA_SCALE_NUM, SSAA_WIDE_FBO_H,
+    SSAA_WIDE_FBO_W, select_ssaa_bucket_dims,
+};
 
 /// Compiled GLSL ES 1.00 3D vehicle shader program and cached uniform locations.
 #[derive(Clone, Copy)]
@@ -154,7 +157,7 @@ pub(super) struct Vehicle3dResources {
     pub(super) ghost_program: LazySlot<Vehicle3dGhostProgram>,
     ssaa_blit_program: LazySlot<Vehicle3dSsaaBlitProgram>,
     pub(super) mesh: LazyMeshSlot,
-    ssaa_fbo: LazySlot<Vehicle3dSsaaFbo>,
+    ssaa_pool: LazySlot<Vehicle3dSsaaPool>,
     pub(super) prewarm_fbo: LazySlot<Vehicle3dPrewarmFbo>,
     pub(super) predraw_warmed_mask: u8,
     pub(super) custom_pack_path: Option<PathBuf>,
@@ -170,7 +173,7 @@ impl Vehicle3dResources {
             ghost_program: LazySlot::Uninit,
             ssaa_blit_program: LazySlot::Uninit,
             mesh: LazyMeshSlot::Uninit,
-            ssaa_fbo: LazySlot::Uninit,
+            ssaa_pool: LazySlot::Uninit,
             prewarm_fbo: LazySlot::Uninit,
             predraw_warmed_mask: 0,
             custom_pack_path: None,
@@ -205,10 +208,9 @@ impl Vehicle3dResources {
             if let Some(bp) = self.ssaa_blit_program.get() {
                 (gl.delete_program)(bp.prog);
             }
-            if let Some(sf) = self.ssaa_fbo.get() {
-                (gl.delete_framebuffers)(1, &sf.fbo);
-                (gl.delete_textures)(1, &sf.color_tex);
-                (gl.delete_renderbuffers)(1, &sf.depth_rbo);
+            if let Some(pool) = self.ssaa_pool.get() {
+                delete_ssaa_fbo(gl, pool.wide);
+                delete_ssaa_fbo(gl, pool.compact);
             }
             if let Some(pf) = self.prewarm_fbo.get() {
                 (gl.delete_framebuffers)(1, &pf.fbo);
@@ -220,7 +222,7 @@ impl Vehicle3dResources {
         self.depth_program = LazySlot::Uninit;
         self.ghost_program = LazySlot::Uninit;
         self.ssaa_blit_program = LazySlot::Uninit;
-        self.ssaa_fbo = LazySlot::Uninit;
+        self.ssaa_pool = LazySlot::Uninit;
         self.prewarm_fbo = LazySlot::Uninit;
         self.predraw_warmed_mask = 0;
     }
@@ -531,7 +533,7 @@ impl KodoRenderer {
             && self.vehicle_3d.ghost_program.is_ready()
             && !self.vehicle_3d.ssaa_blit_program.is_uninit()
             && self.vehicle_3d.mesh.is_ready()
-            && !self.vehicle_3d.ssaa_fbo.is_uninit()
+            && !self.vehicle_3d.ssaa_pool.is_uninit()
             && self.vehicle_3d.predraw_warmed_mask == VEHICLE_3D_PREDRAW_ALL_MASK
     }
 

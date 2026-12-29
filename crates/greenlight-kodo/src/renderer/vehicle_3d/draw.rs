@@ -10,7 +10,7 @@ use super::math::{
     compute_ssaa_logical_rect,
 };
 use super::overlays::push_3d_tire_floor_rails;
-use super::ssaa::{SSAA_MAX_LOGICAL_H, SSAA_MAX_LOGICAL_W, SSAA_SCALE, blit_ssaa_to_target};
+use super::ssaa::{SSAA_SCALE_DEN, blit_ssaa_to_target, select_ssaa_bucket};
 use super::{
     Vehicle3dActiveFrame, Vehicle3dDepthProgram, Vehicle3dGhostProgram, Vehicle3dMeshGpu,
     Vehicle3dProgram,
@@ -44,14 +44,19 @@ enum CarRenderTarget {
 
 /// Selected 3D vehicle GLES2 shader pass schedule for the current frame.
 enum CarPassMode {
-    /// Steady opaque Vehicle tab: single pass with full `CAR_FRAG`.
+    /// Single-pass opaque draw with full `CAR_FRAG` (used for steady Vehicle tabs, and for
+    /// cross-morph / fade frames inside the clean transparent offscreen SSAA FBO).
     OpaqueMain(Vehicle3dProgram),
-    /// Home Stop 3 Mode B Horizon Ghost (`ghost >= 0.995`): Pass A depth-only + Pass B lean `CAR_GHOST_FRAG`.
+    /// Single-pass Mode B Horizon Ghost (`ghost >= 0.995`) directly into the clean transparent
+    /// offscreen SSAA FBO (eliminates Pass A Z-prepass + PE blend read-modify-write while keeping
+    /// pixel-identical front-most occlusion before the final premultiplied SSAA downsample blit).
+    OpaqueGhost(Vehicle3dGhostProgram),
+    /// Direct-FBO fallback Mode B Horizon Ghost (`ghost >= 0.995`): Pass A depth-only + Pass B lean `CAR_GHOST_FRAG`.
     TwoPassGhost {
         depth: Vehicle3dDepthProgram,
         ghost: Vehicle3dGhostProgram,
     },
-    /// Active cross-morph / fade (`0.01 < ghost < 0.995` or `car_alpha < 0.99`): Pass A depth-only + Pass B `CAR_FRAG`.
+    /// Direct-FBO fallback cross-morph / fade (`0.01 < ghost < 0.995` or `car_alpha < 0.99`): Pass A depth-only + Pass B `CAR_FRAG`.
     TwoPassMain {
         depth: Vehicle3dDepthProgram,
         main: Vehicle3dProgram,
@@ -94,6 +99,36 @@ fn select_car_accent(f: &KodoFrameState) -> [f32; 3] {
 }
 
 impl KodoRenderer {
+    fn resolve_car_pass_mode(
+        &mut self,
+        using_ssaa: bool,
+        steady_opaque: bool,
+        primary_ghost: Option<Vehicle3dGhostProgram>,
+        primary_main: Option<Vehicle3dProgram>,
+    ) -> Option<CarPassMode> {
+        if using_ssaa {
+            // Inside a freshly cleared transparent `(0, 0, 0, 0)` SSAA FBO, single-pass depth-
+            // tested opaque writes produce exact front-most occlusion with zero X-ray double-
+            // blending before the final premultiplied downsample blit onto `target_fbo`.
+            if let Some(ghost_prog) = primary_ghost {
+                return Some(CarPassMode::OpaqueGhost(ghost_prog));
+            }
+            return primary_main.map(CarPassMode::OpaqueMain);
+        }
+        if steady_opaque {
+            return primary_main.map(CarPassMode::OpaqueMain);
+        }
+        let depth = self.ensure_vehicle_3d_depth_program()?;
+        if let Some(ghost_prog) = primary_ghost {
+            Some(CarPassMode::TwoPassGhost {
+                depth,
+                ghost: ghost_prog,
+            })
+        } else {
+            primary_main.map(|main| CarPassMode::TwoPassMain { depth, main })
+        }
+    }
+
     /// Pass 4.5: Render the generic GLES2 3D vehicle (Mode B Horizon Ghost on Home Stop 3,
     /// locked side profile on `i-ELOOP`, and left-stage choreography on `Maintenance`).
     ///
@@ -117,30 +152,21 @@ impl KodoRenderer {
 
         let ghost = f.vehicle_3d.ghost.clamp(0.0, 1.0);
         let steady_opaque = ghost <= 0.01 && car_alpha >= 0.99;
-        let pass_mode = if steady_opaque {
-            let Some(main) = self.ensure_vehicle_3d_program() else {
+        let primary_ghost = if ghost >= 0.995 {
+            let Some(gp) = self.ensure_vehicle_3d_ghost_program() else {
                 return;
             };
-            CarPassMode::OpaqueMain(main)
-        } else if ghost >= 0.995 {
-            let Some(depth) = self.ensure_vehicle_3d_depth_program() else {
-                return;
-            };
-            let Some(ghost_prog) = self.ensure_vehicle_3d_ghost_program() else {
-                return;
-            };
-            CarPassMode::TwoPassGhost {
-                depth,
-                ghost: ghost_prog,
-            }
+            Some(gp)
         } else {
-            let Some(depth) = self.ensure_vehicle_3d_depth_program() else {
+            None
+        };
+        let primary_main = if primary_ghost.is_none() {
+            let Some(mp) = self.ensure_vehicle_3d_program() else {
                 return;
             };
-            let Some(main) = self.ensure_vehicle_3d_program() else {
-                return;
-            };
-            CarPassMode::TwoPassMain { depth, main }
+            Some(mp)
+        } else {
+            None
         };
         if !self.ensure_vehicle_3d_mesh() {
             return;
@@ -175,10 +201,10 @@ impl KodoRenderer {
         let ssaa_rect = compute_ssaa_logical_rect(
             &mesh.ssaa_bounds,
             &cam.mvp,
-            SSAA_MAX_LOGICAL_W,
-            SSAA_MAX_LOGICAL_H,
+            SSAA_SCALE_DEN,
+            SCREEN_W as i32,
+            SCREEN_H as i32,
         );
-
         let active = Vehicle3dActiveFrame {
             cam,
             car_alpha,
@@ -188,6 +214,24 @@ impl KodoRenderer {
             lamp_bloom_anchors: mesh.header.lamp_bloom_anchors,
             lamp_bloom_valid_mask: mesh.header.lamp_bloom_valid_mask,
         };
+
+        // Compile the lightweight blit shader BEFORE allocating the offscreen SSAA FBO pool so a
+        // blit shader compile failure skips FBO allocation entirely and falls back directly.
+        let ssaa_plan = ssaa_rect.and_then(|rect| {
+            let blit = self.ensure_vehicle_3d_ssaa_blit_program()?;
+            let pool = self.ensure_vehicle_3d_ssaa_pool(target_fbo)?;
+            let sel = select_ssaa_bucket(&pool, rect)?;
+            Some((rect, sel, blit))
+        });
+        let Some(pass_mode) = self.resolve_car_pass_mode(
+            ssaa_plan.is_some(),
+            steady_opaque,
+            primary_ghost,
+            primary_main,
+        ) else {
+            return;
+        };
+
         self.vehicle_3d.active_frame = Some(active);
 
         // Pre-car ground-plane Tire Rotation rails & contact pads (occluded naturally by 3D car).
@@ -198,21 +242,13 @@ impl KodoRenderer {
             self.flush_ribbons(&ORTHO_800X480, false);
         }
 
-        // Compile the lightweight blit shader BEFORE allocating the ~6.4 MiB SSAA FBO so a blit
-        // shader compile failure skips FBO allocation entirely and falls back directly to target_fbo.
-        let ssaa_pair = ssaa_rect.and_then(|rect| {
-            let blit = self.ensure_vehicle_3d_ssaa_blit_program()?;
-            let ssaa = self.ensure_vehicle_3d_ssaa_fbo(target_fbo)?;
-            Some((rect, ssaa, blit))
-        });
-
         let Some(mesh) = self.vehicle_3d.mesh.get() else {
             return;
         };
         let oil_glow = f.vehicle_3d.oil_glow * (0.80 + 0.20 * (f.time_s * 2.8).sin());
         let accent = select_car_accent(f);
 
-        if let Some((rect, ssaa, blit)) = ssaa_pair {
+        if let Some((rect, sel, blit)) = ssaa_plan {
             let sub_cam = build_camera_mvp_for_subrect(cam_params, rect);
             let uniforms = CarDrawUniforms {
                 mvp: sub_cam.mvp,
@@ -223,13 +259,13 @@ impl KodoRenderer {
                 oil_glow,
             };
             let target = CarRenderTarget::Ssaa {
-                fbo: ssaa.fbo,
-                vp_w: rect.w * SSAA_SCALE,
-                vp_h: rect.h * SSAA_SCALE,
+                fbo: sel.fbo.fbo,
+                vp_w: sel.vp_w,
+                vp_h: sel.vp_h,
             };
             let draws = draw_car_mesh_gles2(&self.gl, target, pass_mode, mesh, f, &uniforms);
             unsafe {
-                blit_ssaa_to_target(&self.gl, target_fbo, ssaa, blit, self.vbo_fs_quad, rect);
+                blit_ssaa_to_target(&self.gl, target_fbo, sel, blit, self.vbo_fs_quad, rect);
             }
             self.last_stats.draw_calls += draws + 1;
         } else {
@@ -299,10 +335,19 @@ fn draw_car_mesh_gles2(
 
         let draw_count = match pass_mode {
             CarPassMode::OpaqueMain(prog) => {
-                // Fast 1-pass opaque draw on steady i-ELOOP / Maintenance frames.
+                // Fast 1-pass opaque draw (`CAR_FRAG`).
                 (gl.use_program)(prog.prog);
                 bind_full_car_attribs(gl, stride);
                 upload_car_uniforms(gl, prog, mesh, f, u);
+                draw_opaque_main_pass(gl, mesh.index_count);
+                1
+            }
+            CarPassMode::OpaqueGhost(ghost) => {
+                // Fast 1-pass Mode B Horizon Ghost (`CAR_VERT`/`CAR_GHOST_FRAG`) directly into the
+                // clean transparent SSAA FBO (half the vertex/raster cost of 2-pass Z-prepass).
+                (gl.use_program)(ghost.prog);
+                bind_full_car_attribs(gl, stride);
+                upload_ghost_car_uniforms(gl, ghost, mesh, f.vehicle_3d.wheel_angle, u);
                 draw_opaque_main_pass(gl, mesh.index_count);
                 1
             }

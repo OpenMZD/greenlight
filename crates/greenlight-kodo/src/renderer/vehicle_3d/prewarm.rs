@@ -176,13 +176,13 @@ impl KodoRenderer {
             let _ = self.ensure_vehicle_3d_mesh();
             return true;
         }
-        if self.vehicle_3d.ssaa_fbo.is_uninit() {
+        if self.vehicle_3d.ssaa_pool.is_uninit() {
             if self.vehicle_3d.ssaa_blit_program.is_ready() {
-                let _ = self.ensure_vehicle_3d_ssaa_fbo(0);
+                let _ = self.ensure_vehicle_3d_ssaa_pool(0);
             } else {
-                // Blit shader failed: skip allocating the ~6.4 MiB SSAA FBO so Steps 7..10 fall
+                // Blit shader failed: skip allocating the SSAA FBO pool so Steps 7..10 fall
                 // through cleanly to the 1x1 fallback scratch FBO matching direct FBO 0 fallback.
-                self.vehicle_3d.ssaa_fbo = LazySlot::Failed;
+                self.vehicle_3d.ssaa_pool = LazySlot::Failed;
             }
             return true;
         }
@@ -216,13 +216,19 @@ impl KodoRenderer {
 
     fn predraw_vehicle_3d_offscreen(
         &mut self,
+        prefer_wide_ssaa: bool,
         draw_fn: impl FnOnce(&Gl, &super::Vehicle3dMeshGpu, GLsizei),
     ) {
-        // When the 4x SSAA FBO (`GL_RGBA` + `DEPTH16`) is ready, predraw all 4 3D mesh pipeline
-        // variants directly into it so `etnaviv` compiles the exact `GL_RGBA` + `DEPTH16` ISA
-        // variants used during live SSAA draws; fall back to the 1x1 BGRA+depth16 scratch FBO
-        // (matching direct FBO 0 fallback) or `fbo_c` if SSAA is unavailable.
-        let target = if let Some(sf) = self.vehicle_3d.ssaa_fbo.get() {
+        // When the shape-matched SSAA FBO pool (`GL_RGBA` + `DEPTH16`) is ready, predraw across
+        // BOTH `wide` (Steps 7-8) and `compact` (Steps 9-10) so `etnaviv` compiles the exact
+        // `GL_RGBA` + `DEPTH16` ISA variants AND faults both backing BOs into DDR3 during idle
+        // prewarm; fall back to the 1x1 BGRA+depth16 scratch FBO or `fbo_c` if SSAA failed.
+        let target = if let Some(pool) = self.vehicle_3d.ssaa_pool.get() {
+            let sf = if prefer_wide_ssaa {
+                pool.wide
+            } else {
+                pool.compact
+            };
             (sf.fbo, true, true)
         } else if let Some(pf) = self.ensure_vehicle_3d_prewarm_fbo() {
             (pf.fbo, true, false)
@@ -314,9 +320,10 @@ impl KodoRenderer {
     }
 
     fn predraw_vehicle_3d_ssaa_blit_isa(&mut self) {
-        let Some(sf) = self.vehicle_3d.ssaa_fbo.get() else {
+        let Some(pool) = self.vehicle_3d.ssaa_pool.get() else {
             return;
         };
+        let sf = pool.compact;
         let Some(blit) = self.vehicle_3d.ssaa_blit_program.get() else {
             return;
         };
@@ -376,7 +383,7 @@ impl KodoRenderer {
         let Some(dprog) = self.vehicle_3d.depth_program.get() else {
             return;
         };
-        self.predraw_vehicle_3d_offscreen(|gl, mesh, stride| {
+        self.predraw_vehicle_3d_offscreen(true, |gl, mesh, stride| {
             let cam = prewarm_camera(mesh.header.scale_fit);
             unsafe {
                 draw_depth_prepass_count(gl, dprog, mesh, stride, &cam.mvp, 0.0, 3);
@@ -388,7 +395,8 @@ impl KodoRenderer {
         let Some(gprog) = self.vehicle_3d.ghost_program.get() else {
             return;
         };
-        self.predraw_vehicle_3d_offscreen(|gl, mesh, stride| {
+        let ssaa_ready = self.vehicle_3d.ssaa_pool.is_ready();
+        self.predraw_vehicle_3d_offscreen(true, |gl, mesh, stride| {
             let cam = prewarm_camera(mesh.header.scale_fit);
             let u = CarDrawUniforms {
                 mvp: cam.mvp,
@@ -402,7 +410,11 @@ impl KodoRenderer {
                 (gl.use_program)(gprog.prog);
                 bind_full_car_attribs(gl, stride);
                 upload_ghost_car_uniforms(gl, gprog, mesh, 0.0, &u);
-                draw_blended_front_pass(gl, 3);
+                if ssaa_ready {
+                    draw_opaque_main_pass(gl, 3);
+                } else {
+                    draw_blended_front_pass(gl, 3);
+                }
             }
         });
     }
@@ -412,7 +424,7 @@ impl KodoRenderer {
             return;
         };
         let dummy_f = KodoFrameState::default();
-        self.predraw_vehicle_3d_offscreen(|gl, mesh, stride| {
+        self.predraw_vehicle_3d_offscreen(false, |gl, mesh, stride| {
             let cam = prewarm_camera(mesh.header.scale_fit);
             let u = CarDrawUniforms {
                 mvp: cam.mvp,
@@ -436,7 +448,7 @@ impl KodoRenderer {
             return;
         };
         let dummy_f = KodoFrameState::default();
-        self.predraw_vehicle_3d_offscreen(|gl, mesh, stride| {
+        self.predraw_vehicle_3d_offscreen(false, |gl, mesh, stride| {
             let cam = prewarm_camera(mesh.header.scale_fit);
             let u = CarDrawUniforms {
                 mvp: cam.mvp,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Right-handed OpenGL 3D camera, asymmetric perspective projection, conservative 4x SSAA
-//! sub-rect bounding math, and 800x480 screen-anchor projection.
+//! Right-handed OpenGL 3D camera, asymmetric perspective projection, conservative shape-matched
+//! SSAA sub-rect bounding math, and 800x480 screen-anchor projection.
 
 use crate::glcar::GlCarMesh;
 use crate::{SCREEN_H, SCREEN_W};
@@ -12,8 +12,8 @@ const NEAR_M: f32 = 0.25;
 /// Perspective far clip plane in meters.
 const FAR_M: f32 = 40.0;
 /// Logical-pixel safety margin added around the conservative projected silhouette on all 4 sides
-/// (`8` SSAA subpixels per side) so triangle silhouettes never clip or touch FBO rect borders.
-const SSAA_RECT_PAD_PX: f32 = 4.0;
+/// (`3-4` SSAA subpixels per side) so triangle silhouettes never clip or touch FBO rect borders.
+const SSAA_RECT_PAD_PX: f32 = 2.0;
 /// Conservative spatial grid divisions for precomputing tight mesh sub-AABBs (`Z x X`).
 const SSAA_GRID_NZ: usize = 8;
 const SSAA_GRID_NX: usize = 4;
@@ -25,8 +25,8 @@ pub(crate) struct Aabb3 {
     pub(crate) max: [f32; 3],
 }
 
-/// Integer-aligned logical `800x480` screen rect (top-left origin) mapped 1:2 onto the offscreen
-/// 4x SSAA FBO viewport `(0, 0, 2 * w, 2 * h)`.
+/// Integer-aligned logical `800x480` screen rect (top-left origin) mapped onto the active
+/// supersampled offscreen FBO viewport `(0, 0, vp_w, vp_h)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SsaaLogicalRect {
     pub(crate) x: i32,
@@ -305,15 +305,34 @@ fn grid_cell_index(val: f32, lo: f32, span: f32, bins: usize) -> usize {
     idx.min(bins - 1)
 }
 
+fn align_span_within_bounds(lo: i32, hi: i32, limit: i32, align: i32) -> (i32, i32) {
+    let mut a = lo;
+    let mut b = hi;
+    if align > 1 {
+        let rem = (b - a) % align;
+        if rem != 0 {
+            let need = align - rem;
+            let grow_hi = need.min(limit - b);
+            b += grow_hi;
+            let left_need = need - grow_hi;
+            if left_need > 0 {
+                a = (a - left_need).max(0);
+            }
+        }
+    }
+    (a, b)
+}
+
 /// Project all conservative mesh `aabbs` through the full-screen `full_mvp` and return a padded,
-/// integer-aligned logical `800x480` sub-rect that fits strictly within `(max_logical_w,
-/// max_logical_h)`.
+/// integer-aligned logical `800x480` sub-rect whose width and height are multiples of `align_step`
+/// (when within screen bounds) and fit strictly within `(max_logical_w, max_logical_h)`.
 ///
 /// Fails closed to `None` (triggering direct `target_fbo` rendering) if any bounding corner lies
-/// behind the near clip plane, produces non-finite coordinates, or exceeds the SSAA FBO capacity.
+/// behind the near clip plane, produces non-finite coordinates, or exceeds the maximum dimensions.
 pub(crate) fn compute_ssaa_logical_rect(
     aabbs: &[Aabb3],
     full_mvp: &[f32; 16],
+    align_step: i32,
     max_logical_w: i32,
     max_logical_h: i32,
 ) -> Option<SsaaLogicalRect> {
@@ -346,18 +365,23 @@ pub(crate) fn compute_ssaa_logical_rect(
         return None;
     }
 
-    let x0 = (min_x - SSAA_RECT_PAD_PX)
+    let raw_x0 = (min_x - SSAA_RECT_PAD_PX)
         .floor()
         .clamp(0.0, SCREEN_W as f32) as i32;
-    let y0 = (min_y - SSAA_RECT_PAD_PX)
+    let raw_y0 = (min_y - SSAA_RECT_PAD_PX)
         .floor()
         .clamp(0.0, SCREEN_H as f32) as i32;
-    let x1 = (max_x + SSAA_RECT_PAD_PX)
+    let raw_x1 = (max_x + SSAA_RECT_PAD_PX)
         .ceil()
         .clamp(0.0, SCREEN_W as f32) as i32;
-    let y1 = (max_y + SSAA_RECT_PAD_PX)
+    let raw_y1 = (max_y + SSAA_RECT_PAD_PX)
         .ceil()
         .clamp(0.0, SCREEN_H as f32) as i32;
+    if raw_x1 <= raw_x0 || raw_y1 <= raw_y0 {
+        return None;
+    }
+    let (x0, x1) = align_span_within_bounds(raw_x0, raw_x1, SCREEN_W as i32, align_step);
+    let (y0, y1) = align_span_within_bounds(raw_y0, raw_y1, SCREEN_H as i32, align_step);
     let w = x1 - x0;
     let h = y1 - y0;
     if w <= 0 || h <= 0 || w > max_logical_w || h > max_logical_h {
