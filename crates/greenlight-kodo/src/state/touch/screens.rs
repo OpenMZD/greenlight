@@ -7,9 +7,9 @@ use super::super::data::{
 use super::super::nav::NavRoute;
 use super::super::settings::settings_row_screen_y_with_layout;
 use super::super::{
-    AudioSource, FmMode, KodoAction, KodoEngine, MaintenanceServiceId, STANDBY_ROW_PITCH,
-    STANDBY_ROW_TOP, Screen, SettingKind, SettingsRowAction, SettingsZone, StandbyMode, VehicleTab,
-    VehicleZone, ease_out_cubic_01,
+    AudioSource, EconomyDisplayMode, FmMode, KodoAction, KodoEngine, MaintenanceServiceId,
+    STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen, SettingKind, SettingsRowAction, SettingsZone,
+    StandbyMode, VehicleTab, VehicleZone, ease_out_cubic_01,
 };
 use super::TouchDrag;
 use crate::layout::{
@@ -171,17 +171,27 @@ impl KodoEngine {
         }
         match self.vehicle_app.tab {
             VehicleTab::IEloop => {}
-            VehicleTab::Economy => {
-                if HIT_VEHICLE_ECO_CHART_TOGGLE.contains(x, y) {
-                    self.vehicle_app.zone = VehicleZone::Actions;
-                    self.vehicle_app.action_idx = 0;
-                    self.toggle_vehicle_eco_chart_view();
-                } else if HIT_VEHICLE_ECO_RESET.contains(x, y) {
-                    self.vehicle_app.zone = VehicleZone::Actions;
-                    self.vehicle_app.action_idx = 1;
-                    self.request_vehicle_avg_fuel_reset();
+            VehicleTab::Economy => match self.economy_display_mode() {
+                EconomyDisplayMode::SereneEmpty => {}
+                EconomyDisplayMode::SavedOnly => {
+                    if HIT_VEHICLE_ECO_RESET.contains(x, y) {
+                        self.vehicle_app.zone = VehicleZone::Actions;
+                        self.vehicle_app.action_idx = 1;
+                        self.request_vehicle_avg_fuel_reset();
+                    }
                 }
-            }
+                EconomyDisplayMode::Live => {
+                    if HIT_VEHICLE_ECO_CHART_TOGGLE.contains(x, y) {
+                        self.vehicle_app.zone = VehicleZone::Actions;
+                        self.vehicle_app.action_idx = 0;
+                        self.toggle_vehicle_eco_chart_view();
+                    } else if HIT_VEHICLE_ECO_RESET.contains(x, y) {
+                        self.vehicle_app.zone = VehicleZone::Actions;
+                        self.vehicle_app.action_idx = 1;
+                        self.request_vehicle_avg_fuel_reset();
+                    }
+                }
+            },
             VehicleTab::Maintenance => {
                 // Left-half top-down Mazda3 chassis tap selects matching service
                 if let Some(svc_idx) = vehicle_maint_chassis_service_at(x, y) {

@@ -150,3 +150,15 @@ pub enum EconomyChartView {
     Skyline15Min,
     RecentDrives,
 }
+
+/// Rendered and interactive Economy tab mode shared as a single source of truth between
+/// `KodoRenderer` and `KodoEngine` Commander/Touch focus routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EconomyDisplayMode {
+    /// No live fuel-economy telemetry and no valid saved `recent_drives` (0 interactive actions).
+    SereneEmpty,
+    /// No live fuel-economy telemetry, with valid saved `recent_drives` (1 action: Reset at `action_idx = 1`).
+    SavedOnly,
+    /// Live fuel-economy telemetry present (2 actions: chart toggle at `action_idx = 0`, Reset at `action_idx = 1`).
+    Live,
+}

@@ -250,6 +250,21 @@ fn assert_back_equiv_vehicle(base: &KodoEngine, t: f64) {
 
         if expected_tab.action_count() > 0 {
             let mut e_act = e.clone();
+            if expected_tab == VehicleTab::Economy {
+                // Without live telemetry or saved drives, Economy is SereneEmpty and keeps focus in Tabs.
+                e_act.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+                assert_eq!(e_act.frame().vehicle.zone, VehicleZone::Tabs);
+                e_act.handle_input(
+                    KodoInput::EnergyEconomyUpdated(mzd_protocol::EnergyEconomyEvent {
+                        valid_mask: mzd_protocol::EEM_VALID_REGEN_EQUIP
+                            | mzd_protocol::EEM_VALID_CLUSTER_AVG,
+                        regen_type: 2,
+                        cluster_avg_fuel_raw: 750,
+                        ..mzd_protocol::EnergyEconomyEvent::default()
+                    }),
+                    t,
+                );
+            }
             e_act.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
             assert_eq!(e_act.frame().vehicle.zone, VehicleZone::Actions);
             // Physical Back lifts Actions -> Tabs first, then Tabs -> Home; touch `<` exits in 1 tap.

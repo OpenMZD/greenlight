@@ -11,7 +11,8 @@ use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::KodoRenderer;
 use crate::renderer::geometry::BeamSpec;
 use crate::state::{
-    EconomyChartView, FuelEconomyUnit, KM_PER_MILE, KodoEngine, KodoFrameState, VehicleGear,
+    EconomyChartView, EconomyDisplayMode, FuelEconomyUnit, KM_PER_MILE, KodoEngine, KodoFrameState,
+    VehicleGear,
 };
 use crate::tokens::{RGB_SLATE_LIGHT, RGB_WHITE, rgba};
 
@@ -67,21 +68,22 @@ impl KodoRenderer {
         style: VehicleStyle,
     ) {
         let m = EconomyMetrics::from_frame(f);
-        let no_live_data = m.avg_opt.is_none()
-            && m.this_drive_opt.is_none()
-            && m.inst_opt.is_none()
-            && !m.is_fuel_cut;
-        let saved_stats = saved_recent_drives_summary(f, m.unit);
-
-        if no_live_data {
-            if let Some((last_v, mean_v)) = saved_stats {
-                self.draw_economy_saved_only_summary(f, &m, last_v, mean_v, style);
-                self.draw_economy_saved_only_header(engine, f, style);
-                self.draw_economy_recent_drives(f, &m, style);
-            } else {
+        match f.vehicle.tel.economy_display_mode(m.unit) {
+            EconomyDisplayMode::SereneEmpty => {
                 self.draw_economy_serene_empty(f, &m, style);
+                return;
             }
-            return;
+            EconomyDisplayMode::SavedOnly => {
+                if let Some((last_v, mean_v)) = f.vehicle.tel.saved_recent_drives_summary(m.unit) {
+                    self.draw_economy_saved_only_summary(f, &m, last_v, mean_v, style);
+                    self.draw_economy_saved_only_header(engine, f, style);
+                    self.draw_economy_recent_drives(f, &m, style);
+                    return;
+                }
+                self.draw_economy_serene_empty(f, &m, style);
+                return;
+            }
+            EconomyDisplayMode::Live => {}
         }
 
         self.draw_economy_hero_left(f, &m, style);
@@ -547,18 +549,4 @@ impl KodoRenderer {
             );
         }
     }
-}
-
-fn saved_recent_drives_summary(f: &KodoFrameState, unit: FuelEconomyUnit) -> Option<(f32, f32)> {
-    let mut last_v = None;
-    let mut sum = 0.0f32;
-    let mut count = 0u32;
-    for e in f.vehicle.tel.recent_drives.as_slice() {
-        if let Some(v) = unit.from_l_per_100km(e.l_per_100km) {
-            last_v = Some(v);
-            sum += v;
-            count += 1;
-        }
-    }
-    last_v.map(|last| (last, sum / (count.max(1) as f32)))
 }

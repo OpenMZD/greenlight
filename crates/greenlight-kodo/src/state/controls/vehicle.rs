@@ -2,8 +2,9 @@
 
 use super::super::nav::NavRoute;
 use super::super::{
-    EconomyChartView, KM_PER_MILE, KodoAction, KodoEngine, KodoMaintenanceSchedules,
-    MaintenanceAction, MaintenanceEditRowKind, MaintenanceServiceId, VehicleTab, VehicleZone,
+    EconomyChartView, EconomyDisplayMode, KM_PER_MILE, KodoAction, KodoEngine,
+    KodoMaintenanceSchedules, MaintenanceAction, MaintenanceEditRowKind, MaintenanceServiceId,
+    VehicleTab, VehicleZone,
 };
 
 impl KodoEngine {
@@ -48,6 +49,61 @@ impl KodoEngine {
             EconomyChartView::Skyline15Min => EconomyChartView::RecentDrives,
             EconomyChartView::RecentDrives => EconomyChartView::Skyline15Min,
         };
+    }
+
+    /// Current rendered and interactive mode for `VehicleTab::Economy`.
+    pub fn economy_display_mode(&self) -> EconomyDisplayMode {
+        let unit = self.vehicle_app.tel.fuel_unit(&self.vehicle_state);
+        self.vehicle_app.tel.economy_display_mode(unit)
+    }
+
+    /// Drop Commander focus from `VehicleZone::Tabs` into the active tab's interactive actions,
+    /// staying cleanly in `Tabs` when the active tab has no rendered controls (`i-ELOOP` or
+    /// `EconomyDisplayMode::SereneEmpty`).
+    pub(crate) fn enter_vehicle_actions_from_tabs(&mut self) {
+        match self.vehicle_app.tab {
+            VehicleTab::IEloop => {}
+            VehicleTab::Maintenance => {
+                self.vehicle_app.zone = VehicleZone::Actions;
+                self.vehicle_app.action_idx = self
+                    .vehicle_app
+                    .maint_focus_row
+                    .min(crate::layout::VEHICLE_MAINT_ROW_COUNT - 1);
+            }
+            VehicleTab::Economy => match self.economy_display_mode() {
+                EconomyDisplayMode::SereneEmpty => {}
+                EconomyDisplayMode::SavedOnly => {
+                    self.vehicle_app.zone = VehicleZone::Actions;
+                    self.vehicle_app.action_idx = 1;
+                }
+                EconomyDisplayMode::Live => {
+                    self.vehicle_app.zone = VehicleZone::Actions;
+                    self.vehicle_app.action_idx = 0;
+                }
+            },
+        }
+    }
+
+    /// Keep `VehicleTab::Economy` focus bound strictly to rendered actions after telemetry,
+    /// saved-drive, or tab transitions (`SereneEmpty` -> `Tabs`, `SavedOnly` -> `action_idx = 1`).
+    pub(crate) fn reconcile_economy_focus(&mut self) {
+        if self.vehicle_app.tab != VehicleTab::Economy
+            || self.vehicle_app.zone != VehicleZone::Actions
+        {
+            return;
+        }
+        match self.economy_display_mode() {
+            EconomyDisplayMode::SereneEmpty => {
+                self.vehicle_app.zone = VehicleZone::Tabs;
+                self.vehicle_app.action_idx = 0;
+            }
+            EconomyDisplayMode::SavedOnly => {
+                self.vehicle_app.action_idx = 1;
+            }
+            EconomyDisplayMode::Live => {
+                self.vehicle_app.action_idx = self.vehicle_app.action_idx.min(1);
+            }
+        }
     }
 
     /// Activate one Concept C Maintenance inline drill-down row (`Toggle`, `Mode`, `Slider`, `Reset`).
@@ -242,6 +298,7 @@ impl KodoEngine {
             if self.vehicle_app.tab.action_count() == 0 {
                 self.vehicle_app.zone = VehicleZone::Tabs;
             }
+            self.reconcile_economy_focus();
             self.nav_stack
                 .reset_to(NavRoute::Vehicle(self.vehicle_app.tab));
         }

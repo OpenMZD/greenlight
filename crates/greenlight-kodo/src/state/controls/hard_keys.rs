@@ -2,9 +2,9 @@
 
 use super::super::nav::NavRoute;
 use super::super::{
-    AudioSource, HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
-    HOME_STOP_VEHICLE, HardKey, KodoAction, KodoEngine, MapGuidanceUiState, Screen, SettingsZone,
-    VehicleTab, VehicleZone,
+    AudioSource, EconomyDisplayMode, HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS,
+    HOME_STOP_SETTINGS, HOME_STOP_VEHICLE, HardKey, KodoAction, KodoEngine, MapGuidanceUiState,
+    Screen, SettingsZone, VehicleTab, VehicleZone,
 };
 
 impl KodoEngine {
@@ -205,16 +205,7 @@ impl KodoEngine {
                 NavRoute::VehicleWarningsList => self.step_warnings_list(1),
                 NavRoute::VehicleWarningDetail(_) => self.step_warning_detail(1),
                 _ if self.vehicle_app.zone == VehicleZone::Tabs => {
-                    if self.vehicle_app.tab.action_count() > 0 {
-                        self.vehicle_app.zone = VehicleZone::Actions;
-                        self.vehicle_app.action_idx = match self.vehicle_app.tab {
-                            VehicleTab::Maintenance => self
-                                .vehicle_app
-                                .maint_focus_row
-                                .min(crate::layout::VEHICLE_MAINT_ROW_COUNT - 1),
-                            VehicleTab::IEloop | VehicleTab::Economy => 0,
-                        };
-                    }
+                    self.enter_vehicle_actions_from_tabs();
                 }
                 _ if !self.vehicle_app.maint_adjusting => self.cmd_rotate(1),
                 _ => {}
@@ -272,6 +263,20 @@ impl KodoEngine {
                     } else {
                         self.vehicle_app.maint_focus_row -= 1;
                         self.vehicle_app.action_idx = self.vehicle_app.maint_focus_row;
+                    }
+                } else if self.vehicle_app.tab == VehicleTab::Economy {
+                    match self.economy_display_mode() {
+                        EconomyDisplayMode::SereneEmpty | EconomyDisplayMode::SavedOnly => {
+                            self.vehicle_app.zone = VehicleZone::Tabs;
+                            self.vehicle_app.action_idx = 0;
+                        }
+                        EconomyDisplayMode::Live => {
+                            if self.vehicle_app.action_idx == 0 {
+                                self.vehicle_app.zone = VehicleZone::Tabs;
+                            } else {
+                                self.vehicle_app.action_idx -= 1;
+                            }
+                        }
                     }
                 } else if self.vehicle_app.action_idx == 0 {
                     self.vehicle_app.zone = VehicleZone::Tabs;

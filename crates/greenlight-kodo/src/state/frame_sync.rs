@@ -414,6 +414,7 @@ impl KodoEngine {
     }
 
     fn sync_vehicle_and_warnings_frame(&mut self, is_rev: bool) {
+        self.reconcile_economy_focus();
         self.frame.vehicle.tab = self.vehicle_app.tab;
         self.frame.vehicle.zone = self.vehicle_app.zone;
         self.frame.vehicle.action_idx = self.vehicle_app.action_idx;

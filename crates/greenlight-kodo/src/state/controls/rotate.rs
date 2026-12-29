@@ -2,8 +2,8 @@
 
 use super::super::nav::NavRoute;
 use super::super::{
-    AudioSource, FM_PRESETS, FmMode, HOME_ITEMS, KodoAction, KodoEngine, MaintenanceServiceId,
-    Screen, SettingKind, SettingsZone, StandbyMode, VehicleTab, VehicleZone,
+    AudioSource, EconomyDisplayMode, FM_PRESETS, FmMode, HOME_ITEMS, KodoAction, KodoEngine,
+    MaintenanceServiceId, Screen, SettingKind, SettingsZone, StandbyMode, VehicleTab, VehicleZone,
 };
 
 impl KodoEngine {
@@ -121,11 +121,20 @@ impl KodoEngine {
                 VehicleTab::IEloop => {
                     self.vehicle_app.zone = VehicleZone::Tabs;
                 }
-                VehicleTab::Economy => {
-                    let max_a = (VehicleTab::Economy.action_count() - 1) as i32;
-                    self.vehicle_app.action_idx =
-                        ((self.vehicle_app.action_idx as i32) + delta).clamp(0, max_a) as usize;
-                }
+                VehicleTab::Economy => match self.economy_display_mode() {
+                    EconomyDisplayMode::SereneEmpty => {
+                        self.vehicle_app.zone = VehicleZone::Tabs;
+                        self.vehicle_app.action_idx = 0;
+                    }
+                    EconomyDisplayMode::SavedOnly => {
+                        self.vehicle_app.action_idx = 1;
+                    }
+                    EconomyDisplayMode::Live => {
+                        let max_a = (VehicleTab::Economy.action_count() - 1) as i32;
+                        self.vehicle_app.action_idx =
+                            ((self.vehicle_app.action_idx as i32) + delta).clamp(0, max_a) as usize;
+                    }
+                },
                 VehicleTab::Maintenance => {
                     if self.vehicle_app.maint_editing {
                         let svc =

@@ -127,6 +127,7 @@ impl KodoEngine {
             .tel
             .skyline
             .step(dt, speed_kph_x10_now, raw_regen_w, &pt_now, &eco_now);
+        self.reconcile_economy_focus();
 
         let speed_mps = f32::from(self.vehicle_app.tel.speed_kph_x10) / 36.0;
         if speed_mps > 0.05 {

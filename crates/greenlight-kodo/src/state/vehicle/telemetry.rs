@@ -12,7 +12,7 @@ use mzd_protocol::{
 use super::super::data::KodoVehicleState;
 use super::super::types::OilLevelTone;
 use super::{
-    Direct12vSub, DisplayStabilityFilter, EconomySkylineRing, FuelEconomyUnit,
+    Direct12vSub, DisplayStabilityFilter, EconomyDisplayMode, EconomySkylineRing, FuelEconomyUnit,
     IeloopElectricalState, KodoMaintenanceSchedules, RecentDrivesRing,
 };
 
@@ -550,6 +550,36 @@ impl KodoVehicleTelemetry {
             return ("i-stop  READY", OilLevelTone::Good);
         }
         ("i-stop  STANDBY", OilLevelTone::Muted)
+    }
+
+    /// Most recent and mean valid `recent_drives` values in `unit` (`None` if no valid saved drive).
+    pub fn saved_recent_drives_summary(&self, unit: FuelEconomyUnit) -> Option<(f32, f32)> {
+        let mut last_v = None;
+        let mut sum = 0.0f32;
+        let mut count = 0u32;
+        for e in self.recent_drives.as_slice() {
+            if let Some(v) = unit.from_l_per_100km(e.l_per_100km) {
+                last_v = Some(v);
+                sum += v;
+                count += 1;
+            }
+        }
+        last_v.map(|last| (last, sum / (count.max(1) as f32)))
+    }
+
+    /// Authoritative Economy tab display and interaction mode shared by renderer and state input.
+    pub fn economy_display_mode(&self, unit: FuelEconomyUnit) -> EconomyDisplayMode {
+        let has_live = self.cluster_avg_in_unit(unit).is_some()
+            || self.trip_avg_in_unit(unit).is_some()
+            || self.skyline.instant_is_dfco
+            || self.skyline.instant_in_unit(unit).is_some();
+        if has_live {
+            EconomyDisplayMode::Live
+        } else if self.saved_recent_drives_summary(unit).is_some() {
+            EconomyDisplayMode::SavedOnly
+        } else {
+            EconomyDisplayMode::SereneEmpty
+        }
     }
 }
 

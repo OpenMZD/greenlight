@@ -1758,3 +1758,292 @@ fn economy_dfco_exit_flushes_stale_zero_fuel_packets_and_rejects_nan_dt() {
         assert!(ring.instant_l_per_100km.is_some_and(f32::is_finite));
     }
 }
+
+fn make_parked_economy_engine() -> (KodoEngine, f64) {
+    use mzd_protocol::{IgnitionState, VehicleGear};
+
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.0);
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        1.0,
+    );
+    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 1.0);
+    eng.select_vehicle_tab(VehicleTab::Economy);
+    let t = step_frames(&mut eng, 4, 1.0 / 60.0, 1.0);
+    (eng, t)
+}
+
+fn sample_saved_recent_drives() -> [RecentDriveEntry; RECENT_DRIVES_MAX] {
+    let mut entries = [RecentDriveEntry::default(); RECENT_DRIVES_MAX];
+    entries[0] = RecentDriveEntry {
+        l_per_100km: 7.4,
+        dist_km: 18.0,
+        utc_day: 20_010,
+    };
+    entries[1] = RecentDriveEntry {
+        l_per_100km: 6.8,
+        dist_km: 24.0,
+        utc_day: 20_011,
+    };
+    entries
+}
+
+#[test]
+fn economy_serene_empty_blocks_focus_and_ghost_taps() {
+    use crate::layout::{HIT_VEHICLE_ECO_CHART_TOGGLE, HIT_VEHICLE_ECO_RESET};
+
+    let (mut eng, t) = make_parked_economy_engine();
+    // Invalid / zero / NaN saved entries remain SereneEmpty (matching renderer)
+    let mut bad = [RecentDriveEntry::default(); RECENT_DRIVES_MAX];
+    bad[0] = RecentDriveEntry {
+        l_per_100km: 0.0,
+        dist_km: 5.0,
+        utc_day: 20_000,
+    };
+    bad[1] = RecentDriveEntry {
+        l_per_100km: f32::NAN,
+        dist_km: 5.0,
+        utc_day: 20_001,
+    };
+    eng.handle_input(
+        KodoInput::RecentDrivesLoaded {
+            entries: bad,
+            len: 2,
+        },
+        t,
+    );
+    assert_eq!(eng.economy_display_mode(), EconomyDisplayMode::SereneEmpty);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Tabs);
+
+    // Commander Down and Push stay strictly in Tabs (single focus on Economy tab)
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.02);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Tabs);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Tabs);
+    assert!(eng.frame().confirm.active.is_none());
+
+    // Taps on hidden Reset (over centered prose at 520,278) & Chart Toggle are ignored
+    let (rx, ry) = HIT_VEHICLE_ECO_RESET.center();
+    let (tx, ty) = HIT_VEHICLE_ECO_CHART_TOGGLE.center();
+    tap_at(&mut eng, 520.0, 278.0, t + 0.06, t + 0.08);
+    tap_at(&mut eng, rx, ry, t + 0.10, t + 0.12);
+    tap_at(&mut eng, tx, ty, t + 0.14, t + 0.16);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Tabs);
+    assert!(eng.frame().confirm.active.is_none());
+    assert!(eng.frame().status_notice.is_empty());
+    assert_eq!(
+        eng.frame().vehicle.eco_chart_view,
+        EconomyChartView::Skyline15Min
+    );
+
+    // Bumping Right from Maintenance (Actions) into SereneEmpty Economy lands in Tabs
+    eng.select_vehicle_tab(VehicleTab::Maintenance);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.18);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Actions);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.20);
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Economy);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Tabs);
+}
+
+#[test]
+fn economy_saved_only_focuses_reset_and_ignores_chart_toggle() {
+    use crate::layout::{HIT_VEHICLE_ECO_CHART_TOGGLE, HIT_VEHICLE_ECO_RESET};
+
+    let (mut eng, t) = make_parked_economy_engine();
+    eng.handle_input(
+        KodoInput::RecentDrivesLoaded {
+            entries: sample_saved_recent_drives(),
+            len: 2,
+        },
+        t,
+    );
+    assert_eq!(eng.economy_display_mode(), EconomyDisplayMode::SavedOnly);
+
+    // Down enters Actions directly on Reset (idx 1), Rotate clamps to 1, Up returns to Tabs
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.02);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Actions);
+    assert_eq!(eng.frame().vehicle.action_idx, 1);
+    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.04);
+    assert_eq!(eng.frame().vehicle.action_idx, 1);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.06);
+    assert_eq!(eng.frame().vehicle.action_idx, 1);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Up), t + 0.08);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Tabs);
+    assert_eq!(eng.frame().vehicle.action_idx, 0);
+
+    // Push from Tabs enters Actions directly at idx 1; second Push invokes Reset (never chart toggle)
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Actions);
+    assert_eq!(eng.frame().vehicle.action_idx, 1);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
+    assert!(matches!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::MaintenanceReset { .. })
+    ));
+    assert_eq!(
+        eng.frame().vehicle.eco_chart_view,
+        EconomyChartView::Skyline15Min
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.14);
+
+    // Bumping Right from Maintenance (Actions) into SavedOnly Economy lands on Reset (idx 1)
+    eng.select_vehicle_tab(VehicleTab::Maintenance);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.16);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.18);
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Economy);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Actions);
+    assert_eq!(eng.frame().vehicle.action_idx, 1);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Up), t + 0.20);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Tabs);
+
+    // Hidden Chart Toggle tap is ignored in SavedOnly; Reset tap works
+    let (rx, ry) = HIT_VEHICLE_ECO_RESET.center();
+    let (tx, ty) = HIT_VEHICLE_ECO_CHART_TOGGLE.center();
+    tap_at(&mut eng, tx, ty, t + 0.22, t + 0.24);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Tabs);
+    assert_eq!(
+        eng.frame().vehicle.eco_chart_view,
+        EconomyChartView::Skyline15Min
+    );
+    tap_at(&mut eng, rx, ry, t + 0.26, t + 0.28);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Actions);
+    assert_eq!(eng.frame().vehicle.action_idx, 1);
+    assert!(matches!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::MaintenanceReset { .. })
+    ));
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.30);
+
+    // Clearing recent drives while focused in SavedOnly reconciles straight to Tabs
+    eng.handle_input(
+        KodoInput::RecentDrivesLoaded {
+            entries: [RecentDriveEntry::default(); RECENT_DRIVES_MAX],
+            len: 0,
+        },
+        t + 0.32,
+    );
+    assert_eq!(eng.economy_display_mode(), EconomyDisplayMode::SereneEmpty);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Tabs);
+    assert_eq!(eng.frame().vehicle.action_idx, 0);
+}
+
+#[test]
+fn economy_live_and_telemetry_transitions_reconcile_focus() {
+    use crate::layout::HIT_VEHICLE_ECO_CHART_TOGGLE;
+    use mzd_protocol::{EEM_VALID_CLUSTER_AVG, EEM_VALID_PULSES, EnergyEconomyEvent, VehicleGear};
+
+    let (mut eng, t) = make_parked_economy_engine();
+    eng.handle_input(
+        KodoInput::RecentDrivesLoaded {
+            entries: sample_saved_recent_drives(),
+            len: 2,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_CLUSTER_AVG,
+            cluster_avg_fuel_raw: 720,
+            ..EnergyEconomyEvent::default()
+        }),
+        t + 0.02,
+    );
+    assert_eq!(eng.economy_display_mode(), EconomyDisplayMode::Live);
+
+    // Live mode exposes both actions (0 = chart toggle, 1 = Reset) & Up steps 1 -> 0 -> Tabs
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.04);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Actions);
+    assert_eq!(eng.frame().vehicle.action_idx, 0);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.06);
+    assert_eq!(eng.frame().vehicle.action_idx, 1);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Up), t + 0.08);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Actions);
+    assert_eq!(eng.frame().vehicle.action_idx, 0);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
+    assert_eq!(
+        eng.frame().vehicle.eco_chart_view,
+        EconomyChartView::RecentDrives
+    );
+    let (tx, ty) = HIT_VEHICLE_ECO_CHART_TOGGLE.center();
+    tap_at(&mut eng, tx, ty, t + 0.12, t + 0.14);
+    assert_eq!(
+        eng.frame().vehicle.eco_chart_view,
+        EconomyChartView::Skyline15Min
+    );
+
+    // Live (Actions, idx 0) -> SavedOnly reconciles focus immediately to Reset (idx 1)
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent::default()),
+        t + 0.16,
+    );
+    assert_eq!(eng.economy_display_mode(), EconomyDisplayMode::SavedOnly);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Actions);
+    assert_eq!(eng.frame().vehicle.action_idx, 1);
+
+    // Live (Actions, idx 0) driven purely by DFCO -> skyline DFCO exit -> SereneEmpty Tabs
+    eng.handle_input(
+        KodoInput::RecentDrivesLoaded {
+            entries: [RecentDriveEntry::default(); RECENT_DRIVES_MAX],
+            len: 0,
+        },
+        t + 0.18,
+    );
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 600,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        t + 0.20,
+    );
+    eng.handle_input(
+        KodoInput::PowertrainUpdated(PowertrainTelemetry {
+            engine_rpm: Some(1_800),
+            accel_pedal_raw: Some(0),
+            ..PowertrainTelemetry::default()
+        }),
+        t + 0.20,
+    );
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_PULSES,
+            odo_pulse_total: 100,
+            fuel_pulse_total: 100,
+            ..EnergyEconomyEvent::default()
+        }),
+        t + 0.20,
+    );
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_PULSES,
+            odo_pulse_total: 200,
+            fuel_pulse_total: 100,
+            ..EnergyEconomyEvent::default()
+        }),
+        t + 0.22,
+    );
+    let t = step_frames(&mut eng, 40, 1.0 / 60.0, t + 0.24);
+    assert_eq!(eng.economy_display_mode(), EconomyDisplayMode::Live);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Actions);
+    assert_eq!(eng.frame().vehicle.action_idx, 0);
+
+    // Slow to 5 km/h so skyline exits DFCO and clears instantaneous packets -> reconciles to Tabs
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 50,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        t + 0.02,
+    );
+    let _ = step_frames(&mut eng, 5, 1.0 / 60.0, t + 0.04);
+    assert_eq!(eng.economy_display_mode(), EconomyDisplayMode::SereneEmpty);
+    assert_eq!(eng.frame().vehicle.zone, VehicleZone::Tabs);
+    assert_eq!(eng.frame().vehicle.action_idx, 0);
+}

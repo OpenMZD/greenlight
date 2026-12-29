@@ -2,10 +2,10 @@
 
 use super::super::nav::NavRoute;
 use super::super::{
-    AudioSource, FM_PRESETS, FmMode, HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS,
-    HOME_STOP_SETTINGS, HOME_STOP_VEHICLE, KodoAction, KodoEngine, LifecycleOpState,
-    MaintenanceServiceId, Screen, SettingKind, SettingsRowAction, SettingsZone, StandbyMode,
-    VehicleTab, VehicleZone,
+    AudioSource, EconomyDisplayMode, FM_PRESETS, FmMode, HOME_STOP_CARPLAY, HOME_STOP_FM,
+    HOME_STOP_MAPS, HOME_STOP_SETTINGS, HOME_STOP_VEHICLE, KodoAction, KodoEngine,
+    LifecycleOpState, MaintenanceServiceId, Screen, SettingKind, SettingsRowAction, SettingsZone,
+    StandbyMode, VehicleTab, VehicleZone,
 };
 
 impl KodoEngine {
@@ -146,27 +146,26 @@ impl KodoEngine {
             _ => {}
         }
         match self.vehicle_app.zone {
-            VehicleZone::Tabs => {
-                if self.vehicle_app.tab.action_count() > 0 {
-                    self.vehicle_app.zone = VehicleZone::Actions;
-                    self.vehicle_app.action_idx = match self.vehicle_app.tab {
-                        VehicleTab::Maintenance => self
-                            .vehicle_app
-                            .maint_focus_row
-                            .min(crate::layout::VEHICLE_MAINT_ROW_COUNT - 1),
-                        VehicleTab::IEloop | VehicleTab::Economy => 0,
-                    };
-                }
-            }
+            VehicleZone::Tabs => self.enter_vehicle_actions_from_tabs(),
             VehicleZone::Actions => match self.vehicle_app.tab {
                 VehicleTab::IEloop => self.vehicle_app.zone = VehicleZone::Tabs,
-                VehicleTab::Economy => {
-                    if self.vehicle_app.action_idx == 0 {
-                        self.toggle_vehicle_eco_chart_view();
-                    } else {
+                VehicleTab::Economy => match self.economy_display_mode() {
+                    EconomyDisplayMode::SereneEmpty => {
+                        self.vehicle_app.zone = VehicleZone::Tabs;
+                        self.vehicle_app.action_idx = 0;
+                    }
+                    EconomyDisplayMode::SavedOnly => {
+                        self.vehicle_app.action_idx = 1;
                         self.request_vehicle_avg_fuel_reset();
                     }
-                }
+                    EconomyDisplayMode::Live => {
+                        if self.vehicle_app.action_idx == 0 {
+                            self.toggle_vehicle_eco_chart_view();
+                        } else {
+                            self.request_vehicle_avg_fuel_reset();
+                        }
+                    }
+                },
                 VehicleTab::Maintenance => {
                     if !self.vehicle_app.maint_editing {
                         if self.vehicle_app.maint_focus_row

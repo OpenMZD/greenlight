@@ -44,6 +44,7 @@ impl KodoEngine {
             self.vehicle_app.tab = VehicleTab::IEloop;
         }
         self.ensure_valid_vehicle_tab(!in_vehicle);
+        self.reconcile_economy_focus();
     }
 
     pub(super) fn handle_maintenance_updated(&mut self, ev: MaintenanceEvent) {
@@ -122,6 +123,7 @@ impl KodoEngine {
             .tel
             .recent_drives
             .set_from_slice(&entries[..n]);
+        self.reconcile_economy_focus();
     }
 
     pub(super) fn handle_maintenance_schedules_loaded(
