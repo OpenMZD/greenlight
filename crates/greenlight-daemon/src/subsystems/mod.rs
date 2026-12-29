@@ -10,6 +10,7 @@
 
 mod audio_nav;
 mod buttons;
+mod continuity_controls;
 mod continuity_session;
 mod explicit_target;
 mod focus;
@@ -30,7 +31,8 @@ pub use buttons::{
     car_key_to_hard_key, is_logged_hard_button,
 };
 pub use explicit_target::{
-    ConnectCarPlayRequest, EXPLICIT_CONNECT_TARGET_TIMEOUT_MS, normalize_device_name,
+    ActiveCarPlayTransport, ConnectCarPlayRequest, EXPLICIT_CONNECT_TARGET_TIMEOUT_MS,
+    ForgetCarPlayScope, PendingTargetState, normalize_device_name,
 };
 pub use focus::{CARPLAY_FOCUS_GRACE_MS, CarPlayFocus, PENDING_CARPLAY_VIDEO_TIMEOUT_MS};
 pub use link_video::VIDEO_DISCONNECT_GRACE_MS;
@@ -95,7 +97,7 @@ pub struct GuestSubsystems {
     video_watchdog: CarPlayVideoWatchdog,
     pairing_coex: PairingCoexState,
     reconnect_policy: CarPlayReconnectPolicy,
-    active_wireless_bt_mac: Option<String>,
+    active_transport: ActiveCarPlayTransport,
     explicit_target: ExplicitTargetTracker,
     focus: CarPlayFocusController,
     button_timing: ButtonTimingState,
@@ -121,7 +123,7 @@ impl GuestSubsystems {
             video_watchdog: CarPlayVideoWatchdog::default(),
             pairing_coex: PairingCoexState::Idle,
             reconnect_policy: CarPlayReconnectPolicy::Auto,
-            active_wireless_bt_mac: None,
+            active_transport: ActiveCarPlayTransport::None,
             explicit_target: ExplicitTargetTracker::default(),
             focus: CarPlayFocusController::default(),
             button_timing: ButtonTimingState::default(),
@@ -241,6 +243,30 @@ impl GuestSubsystems {
 
     pub fn last_carplay_device(&self) -> Option<&str> {
         self.explicit_target.last_device()
+    }
+
+    pub const fn active_carplay_transport(&self) -> &ActiveCarPlayTransport {
+        &self.active_transport
+    }
+
+    pub fn active_wireless_bt_mac(&self) -> Option<&str> {
+        self.active_transport.wireless_bt_mac()
+    }
+
+    pub const fn is_active_session_wired_usb(&self) -> bool {
+        self.active_transport.is_wired_usb()
+    }
+
+    pub fn explicit_target_relation(
+        &self,
+        bt_mac: &str,
+        device_name: Option<&str>,
+    ) -> PendingTargetState {
+        self.explicit_target.relation_to_device(bt_mac, device_name)
+    }
+
+    pub fn pairing_handoff_relation(&self, bt_mac: &str) -> PendingTargetState {
+        self.pairing_coex.handoff_relation(bt_mac)
     }
 
     pub const fn carplay_focus(&self) -> CarPlayFocus {

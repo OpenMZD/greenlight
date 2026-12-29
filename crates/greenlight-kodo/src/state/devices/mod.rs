@@ -37,7 +37,7 @@ impl KodoEngine {
         }
         if let Some(p_idx) = self.primary_display_device_index() {
             if !self.carplay_live
-                || self.paired_devices[p_idx].connected
+                || self.is_device_carplay_connected(p_idx)
                 || self.is_device_in_connect_hold(p_idx)
             {
                 self.bt.carplay_device_name = self.paired_devices[p_idx].name;
@@ -176,20 +176,31 @@ impl KodoEngine {
     /// (`dev.connected == true`) while `!carplay_live` is only the pre-CarPlay BT handoff phase
     /// and MUST NEVER be labelled `"Connected"`!
     pub fn is_device_carplay_connected(&self, idx: usize) -> bool {
-        if !self.carplay_live {
+        if !self.carplay_live || idx >= self.paired_devices.len() {
             return false;
         }
-        let Some(dev) = self.paired_devices.get(idx) else {
-            return false;
-        };
         let cp_name = self.bt.carplay_device_name.as_str().trim();
-        if !cp_name.is_empty()
-            && self
+        if !cp_name.is_empty() && (!self.live_mode || cp_name != "Wireless CarPlay") {
+            if let Some(bt_match) = self
                 .paired_devices
                 .iter()
-                .any(|d| d.name.as_str().trim().eq_ignore_ascii_case(cp_name))
-        {
-            return dev.name.as_str().trim().eq_ignore_ascii_case(cp_name);
+                .position(|d| d.connected && device_names_match(d.name.as_str(), cp_name))
+            {
+                return idx == bt_match;
+            }
+            if let Some(first_match) = self
+                .paired_devices
+                .iter()
+                .position(|d| device_names_match(d.name.as_str(), cp_name))
+            {
+                return idx == first_match;
+            }
+            // In live mode, a non-empty CarPlay session name that matches none of the BT-paired
+            // devices (for example, a wired USB CarPlay phone not paired over Bluetooth) must not
+            // mislabel an unrelated BT-paired phone as Connected.
+            if self.live_mode {
+                return false;
+            }
         }
         if self.paired_devices.len() == 1 {
             return true;
@@ -316,8 +327,8 @@ impl KodoEngine {
             self.collapse_expanded_phone(false);
             return;
         }
-        let was_connected =
-            self.is_device_carplay_connected(idx) || self.paired_devices[idx].connected;
+        let was_carplay_connected = self.is_device_carplay_connected(idx);
+        let was_connecting = self.is_device_carplay_connecting(idx);
         if self
             .bt
             .connecting_hold
@@ -326,17 +337,21 @@ impl KodoEngine {
             self.bt.connecting_hold = None;
             self.bt.just_paired_hint = false;
         }
-        self.cp_launch.pending_foreground = false;
         self.paired_devices.remove(idx);
-        if was_connected || self.paired_devices.is_empty() {
+        if was_carplay_connected {
             self.carplay_live = false;
             self.cp_launch.video_ready = false;
+        }
+        if was_carplay_connected || was_connecting {
+            self.cp_launch.pending_foreground = false;
             self.cp_launch.explicit_launch_pending = false;
         }
-        if let Some(p_idx) = self.primary_display_device_index() {
-            self.bt.carplay_device_name = self.paired_devices[p_idx].name;
-        } else {
-            self.bt.carplay_device_name.clear();
+        if !self.carplay_live {
+            if let Some(p_idx) = self.primary_display_device_index() {
+                self.bt.carplay_device_name = self.paired_devices[p_idx].name;
+            } else {
+                self.bt.carplay_device_name.clear();
+            }
         }
         let max_dev_idx = self.paired_devices.len();
         if self.dev_idx > max_dev_idx {
@@ -352,6 +367,7 @@ impl KodoEngine {
             index: idx,
             name: expected_name,
         });
+        self.sync_frame_immediate();
     }
 
     /// Cancel an in-flight connection attempt cleanly in place.
@@ -465,5 +481,29 @@ impl KodoEngine {
             }
         }
         self.rebuild_carplay_settings_rows();
+    }
+}
+
+/// Zero-allocation device display-name equality folding surrounding whitespace, Unicode curly
+/// apostrophes (`\u{2018}`, `\u{2019}`, `\u{2032}` -> `'`), and ASCII case so BlueZ paired names
+/// match iOS CarPlay `SessionState.device_name` strings reliably.
+#[inline]
+fn device_names_match(a: &str, b: &str) -> bool {
+    let mut ai = a.trim().chars().map(fold_device_name_char);
+    let mut bi = b.trim().chars().map(fold_device_name_char);
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(ca), Some(cb)) if ca == cb => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+#[inline]
+const fn fold_device_name_char(c: char) -> char {
+    match c {
+        '\u{2018}' | '\u{2019}' | '\u{2032}' => '\'',
+        other => other.to_ascii_lowercase(),
     }
 }

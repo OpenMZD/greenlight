@@ -788,3 +788,186 @@ fn wave17a_native_fm_and_usb_swc_track_next_prev_routing() {
     );
     assert!(subsys.outbox_hal.is_empty());
 }
+
+#[test]
+fn forget_unrelated_carplay_device_preserves_active_wireless_and_wired_sessions() {
+    let mut eng = KodoEngine::new_live();
+    eng.step(0.5, 0.5);
+    eng.step(0.5, 1.0);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // 1. Active wireless CarPlay on Phone A (AA:AA) -> forget unrelated Phone B (BB:BB).
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alex's iPhone".into()),
+            wireless: true,
+            bt_mac: Some("02:00:00:00:00:AA".into()),
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(subsys.active_wireless_bt_mac(), Some("02:00:00:00:00:AA"));
+    subsys.outbox_continuity.clear();
+
+    subsys.on_forget_carplay_device(
+        Some("02:00:00:00:00:BB".into()),
+        None,
+        ForgetCarPlayScope::Unrelated,
+        1_500,
+        &mut eng,
+        1.5,
+    );
+    assert_eq!(
+        subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
+        vec![ContinuityCommand::ForgetDevice {
+            bt_mac: Some("02:00:00:00:00:BB".into()),
+            controller_id: None,
+        }]
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert!(eng.frame().carplay.live);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(!subsys.is_carplay_backgrounded());
+    assert_eq!(subsys.active_wireless_bt_mac(), Some("02:00:00:00:00:AA"));
+    assert_eq!(*subsys.reconnect_policy(), CarPlayReconnectPolicy::Auto);
+
+    // 2. Defense-in-depth: forgetting active wireless Phone A (even if passed Unrelated) tears down.
+    subsys.on_forget_carplay_device(
+        Some("02:00:00:00:00:aa".into()),
+        None,
+        ForgetCarPlayScope::Unrelated,
+        2_000,
+        &mut eng,
+        2.0,
+    );
+    assert!(!subsys.modes.carplay_connected());
+    assert!(!eng.frame().carplay.live);
+    assert_eq!(subsys.active_wireless_bt_mac(), None);
+    assert_eq!(
+        *subsys.reconnect_policy(),
+        CarPlayReconnectPolicy::UserDisconnected
+    );
+    assert!(subsys.outbox_continuity.iter().any(|c| matches!(
+        c,
+        ContinuityCommand::ForgetDevice {
+            bt_mac: Some(m),
+            controller_id: None,
+        } if m.eq_ignore_ascii_case("02:00:00:00:00:AA")
+    )));
+
+    // 3. Active wired USB CarPlay -> forgetting a BT device leaves wired USB session intact!
+    subsys.outbox_continuity.clear();
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 2.5);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Work USB iPhone".into()),
+            wireless: false,
+            bt_mac: None,
+        },
+        2_600,
+        &mut eng,
+        2.6,
+    );
+    assert!(subsys.is_active_session_wired_usb());
+    assert!(subsys.modes.carplay_connected());
+    subsys.outbox_continuity.clear();
+
+    subsys.on_forget_carplay_device(
+        Some("02:00:00:00:00:BB".into()),
+        None,
+        ForgetCarPlayScope::Unrelated,
+        2_800,
+        &mut eng,
+        2.8,
+    );
+    assert!(subsys.is_active_session_wired_usb());
+    assert!(subsys.modes.carplay_connected());
+    assert!(eng.frame().carplay.live);
+    assert_eq!(
+        subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
+        vec![ContinuityCommand::ForgetDevice {
+            bt_mac: Some("02:00:00:00:00:BB".into()),
+            controller_id: None,
+        }]
+    );
+}
+
+#[test]
+fn forget_unrelated_device_preserves_mid_connect_handoff_and_quiesce_recovery() {
+    let mut eng = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // 1. Phone A (AA:AA) is mid-connect post-bond -> forgetting unrelated Phone B (BB:BB)
+    //    preserves Phone A's handoff shield, explicit target, and Auto reconnect policy!
+    subsys.on_new_phone_paired(
+        Some("02:00:00:00:00:AA".into()),
+        Some("Alex's iPhone".into()),
+        true,
+        1_000,
+    );
+    assert!(subsys.is_pairing_handoff_active());
+    assert_eq!(
+        subsys.explicit_target_relation("02:00:00:00:00:AA", Some("Alex's iPhone")),
+        PendingTargetState::MatchesDevice
+    );
+    subsys.outbox_continuity.clear();
+
+    subsys.on_forget_carplay_device(
+        Some("02:00:00:00:00:BB".into()),
+        None,
+        ForgetCarPlayScope::Unrelated,
+        1_200,
+        &mut eng,
+        1.2,
+    );
+    assert!(subsys.is_pairing_handoff_active());
+    assert_eq!(
+        subsys.explicit_target_relation("02:00:00:00:00:AA", Some("Alex's iPhone")),
+        PendingTargetState::MatchesDevice
+    );
+    assert_eq!(*subsys.reconnect_policy(), CarPlayReconnectPolicy::Auto);
+    assert_eq!(
+        subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
+        vec![ContinuityCommand::ForgetDevice {
+            bt_mac: Some("02:00:00:00:00:BB".into()),
+            controller_id: None,
+        }]
+    );
+
+    // 2. Forgetting the mid-connect Phone A itself cancels handoff, explicit target, and policy.
+    subsys.on_forget_carplay_device(
+        Some("02:00:00:00:00:AA".into()),
+        None,
+        ForgetCarPlayScope::PendingConnect,
+        1_400,
+        &mut eng,
+        1.4,
+    );
+    assert!(!subsys.is_pairing_handoff_active());
+    assert_eq!(
+        subsys.explicit_target_relation("02:00:00:00:00:AA", Some("Alex's iPhone")),
+        PendingTargetState::None
+    );
+    assert_eq!(
+        *subsys.reconnect_policy(),
+        CarPlayReconnectPolicy::UserDisconnected
+    );
+
+    // 3. PendingCancelledQuiesceRecovery targeting Phone A survives forgetting Phone B, but
+    //    disarms cleanly when Phone A itself is forgotten.
+    let mut policy = CarPlayReconnectPolicy::Auto;
+    policy.on_shutdown_disconnect_sent(true, Some("02:00:00:00:00:AA".into()));
+    policy.on_unrelated_device_forgotten("02:00:00:00:00:BB");
+    assert!(matches!(
+        policy,
+        CarPlayReconnectPolicy::PendingCancelledQuiesceRecovery { .. }
+    ));
+    policy.on_unrelated_device_forgotten("02:00:00:00:00:aa");
+    assert_eq!(policy, CarPlayReconnectPolicy::UserDisconnected);
+}

@@ -247,7 +247,7 @@ fn verify_continuity_and_hid_bridge(
     subsys.on_forget_carplay_device(
         Some("02:00:00:00:00:01".into()),
         None,
-        false,
+        greenlight_daemon::subsystems::ForgetCarPlayScope::Unrelated,
         101,
         engine,
         2.1,

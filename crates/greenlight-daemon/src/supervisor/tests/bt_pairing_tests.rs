@@ -5,11 +5,14 @@
 use super::{make_bt_device, make_clock};
 use crate::guest_storage::{CachedPairedDevice, GuestSettings};
 use crate::pairing::{BtEventSnapshot, apply_bt_event_to_kodo, apply_bt_ssp_to_kodo};
-use crate::subsystems::GuestSubsystems;
+use crate::subsystems::{
+    ActiveCarPlayTransport, ForgetCarPlayScope, GuestSubsystems, PendingTargetState,
+};
 use crate::supervisor::bt_pairing::{
-    BtBondedOutcome, BtDeviceBondedInput, BtEventInput, BtPairingSync, bt_devices_to_cached,
-    connected_bt_mac, is_forgetting_last_bt_device, resolve_active_carplay_bt_mac,
-    should_preserve_hydrated_bt_cache, should_sync_bt_disk_cache,
+    ActiveCarPlaySessionSnapshot, BtBondedOutcome, BtDeviceBondedInput, BtEventInput,
+    BtPairingSync, ForgetContinuityPlan, ForgetDeviceMatchInput, bt_devices_to_cached,
+    connected_bt_mac, is_forgetting_last_bt_device, plan_forget_paired_device,
+    resolve_active_carplay_bt_mac, should_preserve_hydrated_bt_cache, should_sync_bt_disk_cache,
 };
 use crate::supervisor::settings_maint::hydrate_kodo_and_subsys_from_settings;
 use greenlight_carplay::{ButtonRouterConfig, ContinuityCommand, ContinuityEvent};
@@ -784,4 +787,258 @@ fn ssp_request_b_during_reverse_does_not_reject_brand_new_pending_ssp_addr() {
         }
     }
     assert_eq!(responded, Some((Some("BB:BB".to_string()), true)));
+}
+
+#[test]
+fn forget_device_plan_preserves_active_wireless_and_wired_usb_carplay() {
+    let phone_a = make_bt_device("02:00:00:00:00:AA", "Alex's iPhone", false, false);
+    let phone_b = make_bt_device("02:00:00:00:00:BB", "Bob's iPhone", true, false);
+    let both = [phone_a.clone(), phone_b.clone()];
+    let wireless_a = ActiveCarPlayTransport::Wireless {
+        bt_mac: Some("02:00:00:00:00:AA".into()),
+    };
+
+    // 1. Active wireless Phone A (authoritative bt_mac), forget unrelated Phone B (even with BT ACL):
+    //    must keep Phone A's video, MAC tracking, and Continuity session completely untouched.
+    let plan_b = plan_forget_paired_device(ForgetDeviceMatchInput {
+        addr: &phone_b.address,
+        name: &phone_b.name,
+        dev_bt_connected: true,
+        forgetting_last: false,
+        active_session: ActiveCarPlaySessionSnapshot {
+            session_live: true,
+            video_live: true,
+            transport: &wireless_a,
+            last_active_mac: Some("02:00:00:00:00:AA"),
+            device_name: Some("Alex\u{2019}s iPhone"),
+        },
+        active_connect_mac: None,
+        explicit_target: PendingTargetState::None,
+        pairing_handoff: PendingTargetState::None,
+        devices: &both,
+    });
+    assert_eq!(plan_b.scope, ForgetCarPlayScope::Unrelated);
+    assert_eq!(
+        plan_b.continuity,
+        ForgetContinuityPlan::ForgetDevice(ForgetCarPlayScope::Unrelated)
+    );
+    assert!(!plan_b.clear_active_connect_mac);
+    assert!(!plan_b.clear_last_active_carplay_mac);
+    assert!(!plan_b.teardown_local_video);
+
+    // 2. Same wireless session when cprxd omits bt_mac: normalized curly-apostrophe name match
+    //    keeps Phone B Unrelated and still classifies Phone A as ActiveSession.
+    let wireless_no_mac = ActiveCarPlayTransport::Wireless { bt_mac: None };
+    let plan_b_no_mac = plan_forget_paired_device(ForgetDeviceMatchInput {
+        addr: &phone_b.address,
+        name: &phone_b.name,
+        dev_bt_connected: true,
+        forgetting_last: false,
+        active_session: ActiveCarPlaySessionSnapshot {
+            session_live: true,
+            video_live: true,
+            transport: &wireless_no_mac,
+            last_active_mac: None,
+            device_name: Some("Alex\u{2019}s iPhone"),
+        },
+        active_connect_mac: None,
+        explicit_target: PendingTargetState::None,
+        pairing_handoff: PendingTargetState::None,
+        devices: &both,
+    });
+    assert_eq!(plan_b_no_mac.scope, ForgetCarPlayScope::Unrelated);
+    assert!(!plan_b_no_mac.teardown_local_video);
+
+    let plan_a = plan_forget_paired_device(ForgetDeviceMatchInput {
+        addr: &phone_a.address,
+        name: &phone_a.name,
+        dev_bt_connected: false,
+        forgetting_last: false,
+        active_session: ActiveCarPlaySessionSnapshot {
+            session_live: true,
+            video_live: true,
+            transport: &wireless_a,
+            last_active_mac: Some("02:00:00:00:00:AA"),
+            device_name: Some("Alex\u{2019}s iPhone"),
+        },
+        active_connect_mac: None,
+        explicit_target: PendingTargetState::None,
+        pairing_handoff: PendingTargetState::None,
+        devices: &both,
+    });
+    assert_eq!(plan_a.scope, ForgetCarPlayScope::ActiveSession);
+    assert_eq!(
+        plan_a.continuity,
+        ForgetContinuityPlan::ForgetDevice(ForgetCarPlayScope::ActiveSession)
+    );
+    assert!(plan_a.clear_last_active_carplay_mac);
+    assert!(plan_a.teardown_local_video);
+
+    // 3. Duplicate display names ("iPhone" x2) without bt_mac disambiguate via last_active_mac.
+    let dup_a = make_bt_device("02:00:00:00:00:AA", "iPhone", false, false);
+    let dup_b = make_bt_device("02:00:00:00:00:BB", "iPhone", false, false);
+    let dup_both = [dup_a, dup_b];
+    let plan_dup_b = plan_forget_paired_device(ForgetDeviceMatchInput {
+        addr: "02:00:00:00:00:BB",
+        name: "iPhone",
+        dev_bt_connected: false,
+        forgetting_last: false,
+        active_session: ActiveCarPlaySessionSnapshot {
+            session_live: true,
+            video_live: true,
+            transport: &wireless_no_mac,
+            last_active_mac: Some("02:00:00:00:00:AA"),
+            device_name: Some("iPhone"),
+        },
+        active_connect_mac: None,
+        explicit_target: PendingTargetState::None,
+        pairing_handoff: PendingTargetState::None,
+        devices: &dup_both,
+    });
+    assert_eq!(plan_dup_b.scope, ForgetCarPlayScope::Unrelated);
+    assert!(!plan_dup_b.teardown_local_video);
+
+    // 4. Wired USB CarPlay active: forgetting even the SOLE paired BT phone MUST stay Unrelated
+    //    and send ForgetDevice (NEVER ClearPairings) with zero video teardown.
+    let plan_usb = plan_forget_paired_device(ForgetDeviceMatchInput {
+        addr: &phone_a.address,
+        name: &phone_a.name,
+        dev_bt_connected: true,
+        forgetting_last: true,
+        active_session: ActiveCarPlaySessionSnapshot {
+            session_live: true,
+            video_live: true,
+            transport: &ActiveCarPlayTransport::WiredUsb,
+            last_active_mac: None,
+            device_name: Some("Alex's iPhone"),
+        },
+        active_connect_mac: None,
+        explicit_target: PendingTargetState::None,
+        pairing_handoff: PendingTargetState::None,
+        devices: std::slice::from_ref(&phone_a),
+    });
+    assert_eq!(plan_usb.scope, ForgetCarPlayScope::Unrelated);
+    assert_eq!(
+        plan_usb.continuity,
+        ForgetContinuityPlan::ForgetDevice(ForgetCarPlayScope::Unrelated)
+    );
+    assert!(!plan_usb.teardown_local_video);
+}
+
+#[test]
+fn forget_device_plan_handles_last_phone_and_mid_connect_targets() {
+    let phone_a = make_bt_device("02:00:00:00:00:AA", "Alex's iPhone", false, false);
+    let phone_b = make_bt_device("02:00:00:00:00:BB", "Bob's iPhone", true, false);
+    let both = [phone_a.clone(), phone_b.clone()];
+    let none_transport = ActiveCarPlayTransport::None;
+
+    // 1. Phone A mid-connect: forgetting unrelated Phone B preserves Phone A's connect tracking.
+    let plan_mid_b = plan_forget_paired_device(ForgetDeviceMatchInput {
+        addr: &phone_b.address,
+        name: &phone_b.name,
+        dev_bt_connected: true,
+        forgetting_last: false,
+        active_session: ActiveCarPlaySessionSnapshot {
+            session_live: false,
+            video_live: false,
+            transport: &none_transport,
+            last_active_mac: None,
+            device_name: None,
+        },
+        active_connect_mac: Some("02:00:00:00:00:AA"),
+        explicit_target: PendingTargetState::OtherDevice,
+        pairing_handoff: PendingTargetState::OtherDevice,
+        devices: &both,
+    });
+    assert_eq!(plan_mid_b.scope, ForgetCarPlayScope::Unrelated);
+    assert_eq!(
+        plan_mid_b.continuity,
+        ForgetContinuityPlan::ForgetDevice(ForgetCarPlayScope::Unrelated)
+    );
+    assert!(!plan_mid_b.clear_active_connect_mac);
+    assert!(!plan_mid_b.teardown_local_video);
+
+    // 2. Forgetting Phone A itself while mid-connect cancels PendingConnect cleanly.
+    let plan_mid_a = plan_forget_paired_device(ForgetDeviceMatchInput {
+        addr: &phone_a.address,
+        name: &phone_a.name,
+        dev_bt_connected: false,
+        forgetting_last: false,
+        active_session: ActiveCarPlaySessionSnapshot {
+            session_live: false,
+            video_live: false,
+            transport: &none_transport,
+            last_active_mac: None,
+            device_name: None,
+        },
+        active_connect_mac: Some("02:00:00:00:00:AA"),
+        explicit_target: PendingTargetState::MatchesDevice,
+        pairing_handoff: PendingTargetState::MatchesDevice,
+        devices: &both,
+    });
+    assert_eq!(plan_mid_a.scope, ForgetCarPlayScope::PendingConnect);
+    assert_eq!(
+        plan_mid_a.continuity,
+        ForgetContinuityPlan::ForgetDevice(ForgetCarPlayScope::PendingConnect)
+    );
+    assert!(plan_mid_a.clear_active_connect_mac);
+    assert!(!plan_mid_a.teardown_local_video);
+
+    // 3. Forgetting the last paired phone when idle sends ClearPairings (force_local_teardown=false).
+    let plan_last_idle = plan_forget_paired_device(ForgetDeviceMatchInput {
+        addr: &phone_a.address,
+        name: &phone_a.name,
+        dev_bt_connected: false,
+        forgetting_last: true,
+        active_session: ActiveCarPlaySessionSnapshot {
+            session_live: false,
+            video_live: false,
+            transport: &none_transport,
+            last_active_mac: Some("02:00:00:00:00:AA"),
+            device_name: None,
+        },
+        active_connect_mac: None,
+        explicit_target: PendingTargetState::None,
+        pairing_handoff: PendingTargetState::None,
+        devices: std::slice::from_ref(&phone_a),
+    });
+    assert_eq!(plan_last_idle.scope, ForgetCarPlayScope::Unrelated);
+    assert_eq!(
+        plan_last_idle.continuity,
+        ForgetContinuityPlan::ClearPairings {
+            force_local_teardown: false,
+        }
+    );
+    assert!(plan_last_idle.clear_last_active_carplay_mac);
+    assert!(!plan_last_idle.teardown_local_video);
+
+    // 4. Forgetting the last paired phone when it IS the active wireless session sends
+    //    ClearPairings (force_local_teardown=true) and tears down local video.
+    let wireless_renamed = ActiveCarPlayTransport::Wireless { bt_mac: None };
+    let plan_last_live = plan_forget_paired_device(ForgetDeviceMatchInput {
+        addr: &phone_a.address,
+        name: &phone_a.name,
+        dev_bt_connected: false,
+        forgetting_last: true,
+        active_session: ActiveCarPlaySessionSnapshot {
+            session_live: true,
+            video_live: true,
+            transport: &wireless_renamed,
+            last_active_mac: None,
+            device_name: Some("Alex's Renamed iPhone"),
+        },
+        active_connect_mac: None,
+        explicit_target: PendingTargetState::None,
+        pairing_handoff: PendingTargetState::None,
+        devices: std::slice::from_ref(&phone_a),
+    });
+    assert_eq!(plan_last_live.scope, ForgetCarPlayScope::ActiveSession);
+    assert_eq!(
+        plan_last_live.continuity,
+        ForgetContinuityPlan::ClearPairings {
+            force_local_teardown: true,
+        }
+    );
+    assert!(plan_last_live.clear_last_active_carplay_mac);
+    assert!(plan_last_live.teardown_local_video);
 }

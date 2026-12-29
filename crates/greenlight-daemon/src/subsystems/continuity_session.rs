@@ -4,14 +4,14 @@
 //! coordination across `GuestSubsystems`'s owned sub-controllers.
 
 use super::buttons::DaemonDirective;
-use super::explicit_target::{ConnectCarPlayRequest, TargetMatch};
+use super::explicit_target::{ActiveCarPlayTransport, TargetMatch};
 use super::focus::{FocusClock, FocusOutboxes, SessionConnectContext};
 use super::reconnect::is_valid_bt_mac;
 use super::{GuestSubsystems, push_bounded};
 use crate::clock_sync::{PhoneTimeObservation, PhoneTimeUpdate};
 use greenlight_carplay::{CallStatus, ContinuityCommand, ContinuityEvent};
 use greenlight_kodo::state::{KodoEngine, KodoInput, StackStr};
-use mzd_protocol::{AudioStream as MzdAudioStream, BluetoothDevice, HalCommand};
+use mzd_protocol::{AudioStream as MzdAudioStream, HalCommand};
 
 struct SessionStateInput {
     connected: bool,
@@ -21,194 +21,6 @@ struct SessionStateInput {
 }
 
 impl GuestSubsystems {
-    /// Transition cleanly out of active Bluetooth discoverability after a newly bonded (or
-    /// SSP re-paired) phone completes bare BlueZ `Bonded=true`.
-    pub fn on_new_phone_paired(
-        &mut self,
-        bt_mac: Option<String>,
-        device_name: Option<String>,
-        target_bt_connected: bool,
-        now_ms: u64,
-    ) {
-        self.reconnect_policy.on_explicit_connect_or_pair();
-        if !self.link.is_connected() {
-            self.video_watchdog.clear_suppression();
-        }
-        self.push_hal(HalCommand::SetRadioCoex {
-            wifi_priority: false,
-        });
-        self.pairing_coex
-            .begin_post_bond_handoff(bt_mac.clone(), target_bt_connected, now_ms);
-        self.explicit_target
-            .arm_target(bt_mac.clone(), device_name, now_ms);
-        self.focus.arm_explicit_connect_focus();
-        self.push_continuity(ContinuityCommand::ConnectSession { bt_mac });
-    }
-
-    pub fn on_bt_devices_observed(&mut self, devices: &[BluetoothDevice], now_ms: u64) {
-        if self.pairing_coex.on_bt_devices_observed(devices, now_ms) {
-            self.push_hal(HalCommand::SetRadioCoex {
-                wifi_priority: true,
-            });
-        }
-    }
-
-    /// Explicitly request `cprxd` to connect/resume a CarPlay session (`IPC_V1.md` §3.3 #14),
-    /// ordering `DisconnectSession` before `ConnectSession` on a 2-phone hot-swap.
-    pub fn on_connect_carplay_session(
-        &mut self,
-        req: ConnectCarPlayRequest,
-        now_ms: u64,
-        engine: &mut KodoEngine,
-        now_s: f64,
-    ) {
-        self.pairing_coex.clear_handoff();
-        self.reconnect_policy.on_explicit_connect_or_pair();
-        let target_mac = req.target_bt_mac;
-        if req.force_local_teardown || self.modes.carplay_connected() {
-            self.push_continuity(ContinuityCommand::DisconnectSession {
-                clear_bt_last: false,
-                bt_mac: req.active_bt_mac_to_preempt,
-            });
-            self.force_local_carplay_teardown(now_ms, engine, now_s);
-        }
-        self.explicit_target
-            .arm_target(target_mac.clone(), req.target_device_name, now_ms);
-        self.focus.arm_explicit_connect_focus();
-        self.push_continuity(ContinuityCommand::ConnectSession { bt_mac: target_mac });
-    }
-
-    pub fn on_cancel_carplay_connect_session(
-        &mut self,
-        bt_mac: Option<String>,
-        carplay_live: bool,
-    ) {
-        self.pairing_coex.clear_handoff();
-        self.explicit_target.clear_target();
-        if carplay_live || self.modes.carplay_connected() {
-            self.focus.disarm_backgrounded_explicit_connect();
-            return;
-        }
-        self.on_cancel_carplay_connect();
-        self.reconnect_policy.on_user_forget_or_cancel();
-        self.push_continuity(ContinuityCommand::DisconnectSession {
-            clear_bt_last: false,
-            bt_mac,
-        });
-    }
-
-    pub fn on_explicit_carplay_connect_requested(&mut self) {
-        self.explicit_target.clear_target();
-        self.focus.arm_explicit_connect_focus();
-    }
-
-    pub fn on_cancel_carplay_connect(&mut self) {
-        self.pairing_coex.clear_handoff();
-        self.explicit_target.clear_target();
-        self.focus.cancel_explicit_connect();
-    }
-
-    pub fn on_shutdown_carplay_disconnect_sent(&mut self, sent_disconnect: bool) {
-        let target_bt_mac = self.active_wireless_bt_mac.clone();
-        self.reconnect_policy
-            .on_shutdown_disconnect_sent(sent_disconnect, target_bt_mac);
-    }
-
-    pub fn on_disconnect_carplay_session(
-        &mut self,
-        bt_mac: Option<String>,
-        clear_bt_last: bool,
-        force_local_teardown: bool,
-        now_ms: u64,
-        engine: &mut KodoEngine,
-        now_s: f64,
-    ) {
-        self.pairing_coex.clear_handoff();
-        self.explicit_target.clear_target();
-        self.focus.clear_pending_foreground();
-        self.reconnect_policy.on_user_disconnect_session();
-        engine.clear_pending_carplay_foreground();
-        let mark_bg =
-            force_local_teardown || self.modes.carplay_connected() || !self.is_bt_pairing_active();
-        self.focus
-            .mark_backgrounded_after_disconnect_intent(self.modes.carplay_connected(), !mark_bg);
-        if mark_bg {
-            engine.disarm_boot_auto_launch();
-        }
-        self.push_continuity(ContinuityCommand::DisconnectSession {
-            clear_bt_last,
-            bt_mac,
-        });
-        if force_local_teardown {
-            self.force_local_carplay_teardown(now_ms, engine, now_s);
-        }
-    }
-
-    pub fn on_set_pairing_mode(&mut self, active: bool) {
-        self.explicit_target.clear_target();
-        if active {
-            self.pairing_coex.enter_pairing_window();
-            self.reconnect_policy.enter_pairing_window();
-            self.focus.clear_pending_foreground();
-            self.video_watchdog.suppress_stale();
-        } else {
-            self.reconnect_policy.exit_pairing_window();
-            if !self.link.is_connected() {
-                self.video_watchdog.clear_suppression();
-            }
-            if self.pairing_coex.exit_pairing_window() {
-                self.push_hal(HalCommand::SetRadioCoex {
-                    wifi_priority: true,
-                });
-            }
-        }
-        self.push_continuity(ContinuityCommand::SetPairingMode { active });
-    }
-
-    pub fn on_forget_carplay_device(
-        &mut self,
-        bt_mac: Option<String>,
-        controller_id: Option<String>,
-        force_local_teardown: bool,
-        now_ms: u64,
-        engine: &mut KodoEngine,
-        now_s: f64,
-    ) {
-        self.prepare_forget_or_clear(engine);
-        self.push_continuity(ContinuityCommand::ForgetDevice {
-            bt_mac,
-            controller_id,
-        });
-        if force_local_teardown {
-            self.force_local_carplay_teardown(now_ms, engine, now_s);
-        }
-    }
-
-    pub fn on_clear_carplay_pairings(
-        &mut self,
-        force_local_teardown: bool,
-        now_ms: u64,
-        engine: &mut KodoEngine,
-        now_s: f64,
-    ) {
-        self.prepare_forget_or_clear(engine);
-        self.push_continuity(ContinuityCommand::ClearPairings);
-        if force_local_teardown {
-            self.force_local_carplay_teardown(now_ms, engine, now_s);
-        }
-    }
-
-    fn prepare_forget_or_clear(&mut self, engine: &mut KodoEngine) {
-        self.pairing_coex.clear_handoff();
-        self.explicit_target.clear_target();
-        self.focus.clear_pending_foreground();
-        self.reconnect_policy.on_user_forget_or_cancel();
-        engine.clear_pending_carplay_foreground();
-        self.focus
-            .mark_backgrounded_after_disconnect_intent(self.modes.carplay_connected(), false);
-        engine.disarm_boot_auto_launch();
-    }
-
     /// Synchronize initial Continuity commands immediately upon connecting (or reconnecting)
     /// to `/run/cprxd/control.sock` so `cprxd` receives Mazda OEM icons, night mode, audio
     /// readiness, nav gain/split, and pairing state BEFORE the first CarPlay RTSP `/info`.
@@ -249,7 +61,7 @@ impl GuestSubsystems {
     /// CarPlay session state and immediately restore balanced Wi-Fi/BT radio coexistence in `mzdd`.
     pub fn on_continuity_disconnected(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
         self.link.mark_disconnected();
-        self.active_wireless_bt_mac = None;
+        self.active_transport = ActiveCarPlayTransport::None;
         self.reconnect_policy.on_continuity_disconnected();
         self.audio_nav.on_continuity_disconnected();
         self.pairing_coex.on_continuity_disconnected();
@@ -276,7 +88,7 @@ impl GuestSubsystems {
         now_s: f64,
     ) {
         self.video_watchdog.suppress_stale();
-        self.active_wireless_bt_mac = None;
+        self.active_transport = ActiveCarPlayTransport::None;
         self.link.clear_session_local();
         self.on_carplay_connected(false, now_ms, engine, now_s);
     }
@@ -334,7 +146,7 @@ impl GuestSubsystems {
             )
         };
         if disconnected_edge {
-            self.active_wireless_bt_mac = None;
+            self.active_transport = ActiveCarPlayTransport::None;
             self.night_sync.on_carplay_disconnected();
             self.location.clear_streaming();
             self.focus.reset_on_carplay_disconnect();
@@ -491,7 +303,7 @@ impl GuestSubsystems {
         now_s: f64,
     ) {
         if state.connected && self.is_bt_pairing_active() {
-            self.active_wireless_bt_mac = None;
+            self.active_transport = ActiveCarPlayTransport::None;
             self.link.on_session_state(false);
             self.video_watchdog.suppress_stale();
             self.push_continuity(ContinuityCommand::SetPairingMode { active: true });
@@ -511,7 +323,13 @@ impl GuestSubsystems {
                 .then_some(state.bt_mac)
                 .flatten()
                 .filter(|m| is_valid_bt_mac(m));
-            self.active_wireless_bt_mac.clone_from(&valid_wireless_mac);
+            self.active_transport = if state.wireless {
+                ActiveCarPlayTransport::Wireless {
+                    bt_mac: valid_wireless_mac.clone(),
+                }
+            } else {
+                ActiveCarPlayTransport::WiredUsb
+            };
             self.reconnect_policy
                 .on_session_connected(self.is_audio_output_ready(), valid_wireless_mac.as_deref());
             self.video_watchdog.clear_suppression();
@@ -534,7 +352,7 @@ impl GuestSubsystems {
                 }
             }
         } else {
-            self.active_wireless_bt_mac = None;
+            self.active_transport = ActiveCarPlayTransport::None;
         }
         if let Some(name) = state.device_name {
             engine.handle_input(

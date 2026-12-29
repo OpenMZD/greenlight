@@ -167,6 +167,20 @@ impl CarPlayReconnectPolicy {
         };
     }
 
+    /// Disarm pending cancelled-quiesce recovery strictly if it was targeting the forgotten
+    /// Bluetooth MAC; leave active/auto or other-phone recovery policies untouched.
+    #[inline]
+    pub fn on_unrelated_device_forgotten(&mut self, forgotten_bt_mac: &str) {
+        if let Self::PendingCancelledQuiesceRecovery {
+            target_bt_mac: Some(target),
+            ..
+        } = self
+            && target.eq_ignore_ascii_case(forgotten_bt_mac)
+        {
+            *self = Self::UserDisconnected;
+        }
+    }
+
     /// Handle `/run/cprxd/control.sock` EOF/drop (`cprxd` restart): disarm any pending
     /// cancelled-quiesce recovery (a freshly restarted `cprxd` is no longer latched in
     /// `UserDisconnected`), while preserving explicit `UserDisconnected` and `PairingWindow`.
@@ -344,6 +358,30 @@ impl PairingCoexState {
     #[inline]
     pub const fn is_handoff_active(&self) -> bool {
         matches!(self, Self::PostBondHandoff(_))
+    }
+
+    #[inline]
+    pub fn matches_handoff_target(&self, bt_mac: &str) -> bool {
+        matches!(
+            self,
+            Self::PostBondHandoff(h)
+                if h.target_bt_mac
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case(bt_mac))
+        )
+    }
+
+    #[inline]
+    pub fn handoff_relation(&self, bt_mac: &str) -> super::PendingTargetState {
+        match self {
+            Self::PostBondHandoff(h) => match h.target_bt_mac.as_deref() {
+                Some(m) if m.eq_ignore_ascii_case(bt_mac) => {
+                    super::PendingTargetState::MatchesDevice
+                }
+                _ => super::PendingTargetState::OtherDevice,
+            },
+            Self::Idle | Self::PairingWindow { .. } => super::PendingTargetState::None,
+        }
     }
 
     /// Open Bluetooth pairing mode (`SetPairingMode { active: true }`).

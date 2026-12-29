@@ -1367,3 +1367,92 @@ fn carplay_oem_return_touch_corner_restores_stateful_target_and_emits_return_act
         "direct HIT_CARPLAY_OEM_RETURN touch must emit KodoAction::ReturnFromCarPlay"
     );
 }
+
+#[test]
+fn forget_unrelated_phone_preserves_live_carplay_and_wired_usb() {
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    let t = step_frames(&mut eng, 60, 1.0 / 60.0, 0.0) + 1.0;
+
+    // 1. Phone A active wireless CarPlay (curly apostrophe name in SessionState, BT ACL off)
+    //    while unrelated Phone B has a lingering BT ACL (connected = true).
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", false, false),
+        PairedDeviceUi::new("Sarah's iPhone", true, false),
+    ]);
+    eng.handle_input(
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Alex\u{2019}s iPhone")),
+        t,
+    );
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    assert!(eng.frame().carplay.live);
+    assert!(eng.is_device_carplay_connected(0));
+    assert!(!eng.is_device_carplay_connected(1));
+
+    // Forgetting unrelated Phone B MUST leave Phone A live and video_ready intact!
+    let _ = eng.drain_actions().count();
+    eng.forget_paired_device_immediate(1, StackStr::from_str_trunc("Sarah's iPhone"));
+    assert!(eng.frame().carplay.live);
+    assert!(eng.frame().carplay.video_ready);
+    assert_eq!(
+        eng.frame().carplay.device_name.as_str(),
+        "Alex\u{2019}s iPhone"
+    );
+    assert_eq!(eng.paired_devices().len(), 1);
+    assert!(eng.is_device_carplay_connected(0));
+    assert!(eng.drain_actions().any(|a| a
+        == KodoAction::ForgetPairedDevice {
+            index: 1,
+            name: StackStr::from_str_trunc("Sarah's iPhone"),
+        }));
+
+    // 2. Forgetting active Phone A clears carplay_live and video_ready immediately.
+    eng.forget_paired_device_immediate(0, StackStr::from_str_trunc("Alex's iPhone"));
+    assert!(!eng.frame().carplay.live);
+    assert!(!eng.frame().carplay.video_ready);
+    assert!(eng.paired_devices().is_empty());
+
+    // 3. Wired USB CarPlay active with a single unrelated BT phone: forgetting the sole BT phone
+    //    MUST NOT kill live wired USB CarPlay or clear its device name!
+    eng.set_paired_devices(&[PairedDeviceUi::new("Home iPhone", false, false)]);
+    eng.handle_input(
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Work USB iPhone")),
+        t + 1.0,
+    );
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t + 1.0);
+    eng.handle_input(KodoInput::CarPlayConnected(true), t + 1.0);
+    assert!(!eng.is_device_carplay_connected(0));
+    eng.forget_paired_device_immediate(0, StackStr::from_str_trunc("Home iPhone"));
+    assert!(eng.paired_devices().is_empty());
+    assert!(eng.frame().carplay.live);
+    assert!(eng.frame().carplay.video_ready);
+    assert_eq!(eng.frame().carplay.device_name.as_str(), "Work USB iPhone");
+}
+
+#[test]
+fn forget_unrelated_phone_preserves_mid_connect_phone_a_state() {
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    let _ = step_frames(&mut eng, 60, 1.0 / 60.0, 0.0);
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", false, false),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
+    ]);
+    eng.initiate_connect_device(0, true);
+    eng.arm_pending_carplay_foreground();
+    assert!(eng.is_device_carplay_connecting(0));
+    assert!(eng.is_pending_carplay_foreground());
+
+    // Forgetting unrelated Phone B preserves Phone A's connecting hold and pending foreground!
+    eng.forget_paired_device_immediate(1, StackStr::from_str_trunc("Sarah's iPhone"));
+    assert_eq!(eng.paired_devices().len(), 1);
+    assert!(eng.is_device_carplay_connecting(0));
+    assert!(eng.is_pending_carplay_foreground());
+    assert_eq!(eng.frame().carplay.device_name.as_str(), "Alex's iPhone");
+
+    // Forgetting connecting Phone A itself clears connecting hold and pending foreground.
+    eng.forget_paired_device_immediate(0, StackStr::from_str_trunc("Alex's iPhone"));
+    assert!(eng.paired_devices().is_empty());
+    assert!(!eng.is_pending_carplay_foreground());
+}

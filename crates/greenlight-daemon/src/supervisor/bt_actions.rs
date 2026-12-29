@@ -4,11 +4,13 @@
 
 use super::FrameClock;
 use super::bt_pairing::{
-    BtDeviceBondedInput, BtEventInput, bt_devices_to_cached, connected_bt_mac,
-    is_forgetting_last_bt_device, resolve_active_carplay_bt_mac, should_preserve_hydrated_bt_cache,
+    ActiveCarPlaySessionSnapshot, BtDeviceBondedInput, BtEventInput, ForgetContinuityPlan,
+    ForgetDeviceMatchInput, bt_devices_to_cached, connected_bt_mac, is_forgetting_last_bt_device,
+    plan_forget_paired_device, resolve_active_carplay_bt_mac, should_preserve_hydrated_bt_cache,
     should_sync_bt_disk_cache,
 };
 use super::ctx::SupervisorCtx;
+use crate::subsystems::ForgetCarPlayScope;
 use greenlight_kodo::state::{KodoInput, StackStr};
 use mzd_protocol::{BluetoothDevice, HalCommand};
 
@@ -187,30 +189,83 @@ impl SupervisorCtx {
             return;
         };
         let addr = dev.address.clone();
+        let dev_bt_connected = dev.connected;
         let forgetting_last = is_forgetting_last_bt_device(&self.bt.devices, &addr);
+        let session_live = carplay_live || self.subsys.modes.carplay_connected();
         let _ = self
             .storage
             .remove_cached_paired_device(Some(&addr), Some(name));
-        self.bt.active_connect_mac = None;
-        if carplay_live {
+
+        let plan = plan_forget_paired_device(ForgetDeviceMatchInput {
+            addr: &addr,
+            name,
+            dev_bt_connected,
+            forgetting_last,
+            active_session: ActiveCarPlaySessionSnapshot {
+                session_live,
+                video_live: carplay_live,
+                transport: self.subsys.active_carplay_transport(),
+                last_active_mac: self.bt.last_active_carplay_mac.as_deref(),
+                device_name: self.subsys.last_carplay_device(),
+            },
+            active_connect_mac: self.bt.active_connect_mac.as_deref(),
+            explicit_target: self.subsys.explicit_target_relation(&addr, Some(name)),
+            pairing_handoff: self.subsys.pairing_handoff_relation(&addr),
+            devices: &self.bt.devices,
+        });
+        // Mirror Kodo's immediate removal so back-to-back forgets before BlueZ's async
+        // HalEvent::Bluetooth update keep indices, forgetting_last, and recovery lists in sync.
+        self.bt.devices.remove(index);
+
+        if plan.clear_active_connect_mac {
+            self.bt.active_connect_mac = None;
+        }
+        if plan.clear_last_active_carplay_mac {
+            self.bt.last_active_carplay_mac = None;
+        }
+        if plan.teardown_local_video {
             self.teardown_local_carplay_video(clock.elapsed_s);
         }
-        if forgetting_last {
-            self.subsys.on_clear_carplay_pairings(
-                carplay_live,
-                clock.now_ms,
-                &mut self.engine,
-                clock.elapsed_s,
-            );
-        } else {
-            self.subsys.on_forget_carplay_device(
-                Some(addr.clone()),
-                None,
-                carplay_live,
-                clock.now_ms,
-                &mut self.engine,
-                clock.elapsed_s,
-            );
+        match plan.continuity {
+            ForgetContinuityPlan::ClearPairings {
+                force_local_teardown,
+            } => {
+                self.subsys.on_clear_carplay_pairings(
+                    force_local_teardown,
+                    clock.now_ms,
+                    &mut self.engine,
+                    clock.elapsed_s,
+                );
+            }
+            ForgetContinuityPlan::ForgetDevice(scope) => {
+                self.subsys.on_forget_carplay_device(
+                    Some(addr.clone()),
+                    None,
+                    scope,
+                    clock.now_ms,
+                    &mut self.engine,
+                    clock.elapsed_s,
+                );
+            }
+        }
+        // If two paired devices shared an identical display name and Kodo optimistically cleared
+        // `carplay_live` on the unrelated row, reconcile Kodo back to the still-live session.
+        if plan.scope != ForgetCarPlayScope::ActiveSession
+            && session_live
+            && !self.engine.frame().carplay.live
+        {
+            if let Some(live_name) = self.subsys.last_carplay_device() {
+                self.engine.handle_input(
+                    KodoInput::CarPlayDeviceName(StackStr::from_str_trunc(live_name)),
+                    clock.elapsed_s,
+                );
+            }
+            self.engine
+                .handle_input(KodoInput::CarPlayConnected(true), clock.elapsed_s);
+            if carplay_live {
+                self.engine
+                    .handle_input(KodoInput::CarPlayVideoReady(true), clock.elapsed_s);
+            }
         }
         let _ = self.hal.send_hal(HalCommand::BtForget { address: addr });
     }

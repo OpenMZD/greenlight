@@ -34,6 +34,54 @@ pub struct ConnectCarPlayRequest {
     pub force_local_teardown: bool,
 }
 
+/// Active CarPlay session transport and wireless peer Bluetooth MAC reported by `cprxd`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ActiveCarPlayTransport {
+    #[default]
+    None,
+    /// Wired USB CarPlay (`SessionState { connected: true, wireless: false }`).
+    WiredUsb,
+    /// Wireless CarPlay (`SessionState { connected: true, wireless: true, bt_mac }`).
+    Wireless { bt_mac: Option<String> },
+}
+
+impl ActiveCarPlayTransport {
+    #[inline]
+    pub fn wireless_bt_mac(&self) -> Option<&str> {
+        match self {
+            Self::Wireless { bt_mac } => bt_mac.as_deref(),
+            Self::None | Self::WiredUsb => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_wired_usb(&self) -> bool {
+        matches!(self, Self::WiredUsb)
+    }
+}
+
+/// Relationship between a candidate Bluetooth phone and an in-flight connect/handoff target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingTargetState {
+    None,
+    MatchesDevice,
+    OtherDevice,
+}
+
+/// Scope of a `ForgetDevice` operation relative to any active or connecting CarPlay session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForgetCarPlayScope {
+    /// Forgotten phone is the active live CarPlay session: tear down local session and reset
+    /// focus/reconnect policy.
+    ActiveSession,
+    /// Forgotten phone is not live in CarPlay, but is the target of an in-flight connect or
+    /// post-bond handoff: cancel pending connect state without disturbing any unrelated session.
+    PendingConnect,
+    /// Forgotten phone is unrelated to any active or connecting CarPlay session: forward
+    /// `ForgetDevice` to `cprxd` without disturbing live CarPlay or pending connects.
+    Unrelated,
+}
+
 /// Target binding for an explicit user connect (`ConnectPairedDevice` or newly bonded phone) so
 /// a previously disconnected / other phone reconnecting over mDNS cannot hijack foreground focus.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +121,42 @@ impl ExplicitTargetTracker {
 
     pub(super) fn clear_target(&mut self) {
         self.target = None;
+    }
+
+    pub(super) fn matches_mac(&self, bt_mac: &str) -> bool {
+        self.target.as_ref().is_some_and(|t| {
+            t.bt_mac
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(bt_mac))
+        })
+    }
+
+    pub(super) fn relation_to_device(
+        &self,
+        bt_mac: &str,
+        device_name: Option<&str>,
+    ) -> PendingTargetState {
+        let Some(ref target) = self.target else {
+            return PendingTargetState::None;
+        };
+        if let Some(target_mac) = target.bt_mac.as_deref() {
+            return if target_mac.eq_ignore_ascii_case(bt_mac) {
+                PendingTargetState::MatchesDevice
+            } else {
+                PendingTargetState::OtherDevice
+            };
+        }
+        if let (Some(expected), Some(cand)) = (
+            target.device_name_norm.as_deref(),
+            device_name.and_then(normalize_device_name).as_deref(),
+        ) {
+            return if expected == cand {
+                PendingTargetState::MatchesDevice
+            } else {
+                PendingTargetState::OtherDevice
+            };
+        }
+        PendingTargetState::OtherDevice
     }
 
     pub(super) fn arm_target(
