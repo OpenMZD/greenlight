@@ -1,7 +1,8 @@
 //! Real Linux WL1285Q AP <-> STA implementation with strict `iptables` firewall and IPv6 control.
 
 use super::fs_hygiene::{
-    ensure_secure_dir, remove_wpa_config_secure, stop_pidfile, write_wpa_config_secure,
+    enforce_iface_ipv4_only_at, ensure_secure_dir, remove_wpa_config_secure, stop_pidfile,
+    write_sysctl_value_no_follow, write_wpa_config_secure,
 };
 use super::{DEFAULT_RUNTIME_DIR, StaLease, WifiError, WifiPlatform};
 use std::fs;
@@ -146,14 +147,10 @@ impl WifiPlatform for LinuxWifiPlatform {
         // 1. Drop IPv6 Router Advertisements & disable IPv6 on STA interface while link is DOWN.
         let accept_ra = format!("/proc/sys/net/ipv6/conf/{iface}/accept_ra");
         let disable_v6 = format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6");
-        if Path::new(&accept_ra).exists() {
-            fs::write(&accept_ra, "0\n")
-                .map_err(|e| WifiError::FirewallFailed(format!("{accept_ra}: {e}")))?;
-        }
-        if Path::new(&disable_v6).exists() {
-            fs::write(&disable_v6, "1\n")
-                .map_err(|e| WifiError::FirewallFailed(format!("{disable_v6}: {e}")))?;
-        }
+        write_sysctl_value_no_follow(Path::new(&accept_ra), "0\n")
+            .map_err(|e| WifiError::FirewallFailed(format!("{accept_ra}: {e}")))?;
+        enforce_iface_ipv4_only_at(Path::new(&disable_v6))
+            .map_err(|e| WifiError::FirewallFailed(format!("{disable_v6}: {e}")))?;
 
         // 2. INPUT chain: allow only ESTABLISHED,RELATED + DHCPv4 replies (UDP sport 67 -> dport 68), DROP rest.
         Self::ensure_fresh_chain(CHAIN_STA_IN)?;
@@ -442,11 +439,7 @@ impl WifiPlatform for LinuxWifiPlatform {
         let _ = Self::run_cmd("iptables", &["-F", CHAIN_STA_FWD]);
         let _ = Self::run_cmd("iptables", &["-X", CHAIN_STA_FWD]);
 
-        // Restore IPv6 (while link is already DOWN) so CarPlay AP link-local Bonjour/mDNS is never left broken.
-        let disable_v6 = format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6");
-        if Path::new(&disable_v6).exists() {
-            let _ = fs::write(&disable_v6, "0\n");
-        }
+        // Keep `{iface}` strictly IPv4-only (`disable_ipv6 = 1`) so Wireless CarPlay stays on IPv4.
         Ok(())
     }
 
@@ -456,17 +449,15 @@ impl WifiPlatform for LinuxWifiPlatform {
     }
 
     fn restore_ap_mode(&mut self, iface: &str) -> Result<(), WifiError> {
-        // Restore IPv6 so Wireless CarPlay IPv6 link-local (fe80::) Bonjour/mDNS works on ACC ON!
-        let disable_v6 = format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6");
-        let ipv6_res = if Path::new(&disable_v6).exists() {
-            fs::write(&disable_v6, "0\n")
-                .map_err(|e| WifiError::RestoreApFailed(format!("{disable_v6}: {e}")))
-        } else {
-            Ok(())
-        };
+        // Switch back to `__ap` while link is DOWN, then assert `disable_ipv6 = 1` strictly on
+        // `{iface}` so Wireless CarPlay stays IPv4-only and iOS tags UDP TimeSync replies WMM
+        // AC_VO (0xC0) instead of 0x00.
         let iw_res = Self::run_cmd("iw", &["dev", iface, "set", "type", "__ap"])
             .map(|_| ())
             .map_err(WifiError::RestoreApFailed);
-        ipv6_res.and(iw_res)
+        let disable_v6 = format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6");
+        let ipv6_res = enforce_iface_ipv4_only_at(Path::new(&disable_v6))
+            .map_err(|e| WifiError::RestoreApFailed(format!("{disable_v6}: {e}")));
+        iw_res.and(ipv6_res)
     }
 }

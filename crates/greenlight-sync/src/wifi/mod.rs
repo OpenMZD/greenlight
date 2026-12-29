@@ -1,5 +1,5 @@
 //! WL1285Q sequential AP -> STA Home Wi-Fi sync controller with strict inbound/outbound/forward
-//! firewall, IPv6 RA drop, and CarPlay IPv6 restoration (Issue #4, Milestone 2).
+//! firewall, IPv6 RA drop, and IPv4-only CarPlay AP return (Issue #4, Milestone 2).
 //!
 //! Hardware note (Mazda Gen-1 TI WL1285Q on `usdhc2`):
 //! Switching sequentially (`stop hostapd/udhcpd` -> `ip link set wlan0 down` ->
@@ -15,8 +15,8 @@
 //!   (`/run/greenlight/sta-wpa.conf`) using `O_CREAT | O_EXCL | O_NOFOLLOW` + `fchmod(0600)`,
 //!   scrubbed from RAM via volatile zeroization immediately after writing, and overwritten with
 //!   zeros + `fsync` before unlinking on teardown.
-//! - On AP restore (`ACC_ON`), `net.ipv6.conf.<iface>.disable_ipv6` is restored to `0` so
-//!   Wireless CarPlay IPv6 link-local Bonjour/mDNS continues working.
+//! - On AP restore (`ACC_ON`), `net.ipv6.conf.<iface>.disable_ipv6` is kept at `1` so Wireless
+//!   CarPlay stays IPv4-only and iOS tags UDP TimeSync replies WMM AC_VO (`0xC0`) instead of `0x00`.
 
 mod fs_hygiene;
 #[cfg(target_os = "linux")]
@@ -24,7 +24,8 @@ mod linux;
 mod mock;
 
 pub use fs_hygiene::{
-    ensure_secure_dir, remove_wpa_config_secure, stop_pidfile, write_wpa_config_secure,
+    enforce_iface_ipv4_only_at, ensure_secure_dir, remove_wpa_config_secure, stop_pidfile,
+    write_wpa_config_secure,
 };
 #[cfg(target_os = "linux")]
 pub use linux::LinuxWifiPlatform;
@@ -234,7 +235,9 @@ impl fmt::Display for WifiError {
             Self::AssociationTimeout(s) => write!(f, "Home Wi-Fi STA association failed: {s}"),
             Self::DhcpFailed(s) => write!(f, "DHCPv4 lease acquisition failed: {s}"),
             Self::TeardownFailed(s) => write!(f, "STA teardown error: {s}"),
-            Self::RestoreApFailed(s) => write!(f, "failed restoring CarPlay AP mode / IPv6: {s}"),
+            Self::RestoreApFailed(s) => {
+                write!(f, "failed restoring CarPlay AP mode / IPv4-only state: {s}")
+            }
         }
     }
 }
@@ -257,7 +260,7 @@ pub trait WifiPlatform: Send {
     fn remove_wpa_config(&mut self, path: &Path) -> Result<(), WifiError>;
     fn clear_sta_firewall(&mut self, iface: &str) -> Result<(), WifiError>;
     fn link_down(&mut self, iface: &str) -> Result<(), WifiError>;
-    /// Switch `iface` back to `__ap` mode and restore IPv6 (`disable_ipv6=0`) for CarPlay Bonjour.
+    /// Switch `iface` back to `__ap` mode and keep `iface` IPv4-only (`disable_ipv6=1`) for CarPlay.
     fn restore_ap_mode(&mut self, iface: &str) -> Result<(), WifiError>;
 }
 
@@ -421,7 +424,7 @@ impl<P: WifiPlatform> WifiStaController<P> {
     }
 
     /// Tear down STA mode and hand `wlan0` cleanly back to CarPlay AP mode (driver returned ACC ON).
-    /// Always attempts `restore_ap_mode` (including IPv6 restoration) even if teardown returned an error.
+    /// Always attempts `restore_ap_mode` (keeping `wlan0` IPv4-only) even if teardown returned an error.
     pub fn teardown_and_restore_ap(&mut self) -> Result<(), WifiError> {
         let iface = self
             .active_iface

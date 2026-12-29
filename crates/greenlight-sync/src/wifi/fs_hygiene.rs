@@ -265,3 +265,51 @@ pub fn stop_pidfile(
     let _ = fs::remove_file(pid_path);
     Ok(())
 }
+
+/// Write a sysctl control value without following symlinks or creating missing files.
+///
+/// Missing sysctl paths (for example, kernels without IPv6 sysctl nodes) return `Ok(())`.
+/// Symlinks, directories, and non-regular files fail closed via both `symlink_metadata` and
+/// atomic `O_NOFOLLOW | O_CLOEXEC` open verification.
+pub(super) fn write_sysctl_value_no_follow(path: &Path, value: &str) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "path is not a regular file (symlink or special file rejected)",
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+
+    let mut f = match OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "opened descriptor is not a regular file",
+        ));
+    }
+    f.write_all(value.as_bytes())?;
+    Ok(())
+}
+
+/// Assert IPv4-only operation (`disable_ipv6 = 1`) at a sysctl `path` without following symlinks.
+///
+/// Returns `Ok(())` cleanly if `path` does not exist; rejects symlinks and non-regular files
+/// without modifying their target.
+pub fn enforce_iface_ipv4_only_at(path: &Path) -> io::Result<()> {
+    write_sysctl_value_no_follow(path, "1\n")
+}

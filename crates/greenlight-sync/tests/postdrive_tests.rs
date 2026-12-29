@@ -8,8 +8,8 @@ use greenlight_sync::{
     MAX_MANIFEST_ENVELOPE_BYTES, MAZDA_GEN1_BOARD_ID, MockOtaTransport, MockWifiPlatform,
     OTA_SCHEMA_V1, OtaAsset, OtaAssetKind, OtaError, OtaManifest, OtaTransport, OtaVerifyPolicy,
     Sha256, Sha512, SignedOtaEnvelope, StaLease, TrustedKeyring, WifiError, WifiOp, WifiPlatform,
-    WifiStaController, commit_staged_release_to_cmuboot, ensure_secure_dir,
-    remove_wpa_config_secure, stage_verified_release_in_ram, validate_https_url,
+    WifiStaController, commit_staged_release_to_cmuboot, enforce_iface_ipv4_only_at,
+    ensure_secure_dir, remove_wpa_config_secure, stage_verified_release_in_ram, validate_https_url,
     verify_signed_envelope, write_wpa_config_secure,
 };
 use std::fs;
@@ -527,6 +527,40 @@ fn wifi_p0_2_secure_wpa_file_zeroize_symlink_defense_and_controller_drop() {
     );
     assert!(ops.contains(&WifiOp::LinkDown("wlan0".into())));
     assert!(ops.contains(&WifiOp::ClearFirewall("wlan0".into())));
+}
+
+#[test]
+fn enforce_iface_ipv4_only_at_writes_one_rejects_symlink_and_handles_missing() {
+    let tmp = TempDir::new("ipv4-only");
+    fs::create_dir_all(tmp.path()).unwrap();
+
+    // 1. Regular sysctl file: overwrites "0\n" (and longer content) cleanly with "1\n".
+    let sysctl_path = tmp.path().join("disable_ipv6");
+    fs::write(&sysctl_path, "0\n").unwrap();
+    enforce_iface_ipv4_only_at(&sysctl_path).unwrap();
+    assert_eq!(fs::read_to_string(&sysctl_path).unwrap(), "1\n");
+
+    fs::write(&sysctl_path, "0000\n").unwrap();
+    enforce_iface_ipv4_only_at(&sysctl_path).unwrap();
+    assert_eq!(fs::read_to_string(&sysctl_path).unwrap(), "1\n");
+
+    // 2. Symlink at sysctl path: fails closed without modifying the target file.
+    let target = tmp.path().join("victim_disable_ipv6");
+    fs::write(&target, "0\n").unwrap();
+    let sym = tmp.path().join("sym_disable_ipv6");
+    symlink(&target, &sym).unwrap();
+    assert!(enforce_iface_ipv4_only_at(&sym).is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "0\n");
+
+    // 3. Directory path: fails closed.
+    let sub_dir = tmp.path().join("dir_not_file");
+    fs::create_dir_all(&sub_dir).unwrap();
+    assert!(enforce_iface_ipv4_only_at(&sub_dir).is_err());
+
+    // 4. Missing path (e.g., kernel without IPv6 sysctl): succeeds cleanly without creating it.
+    let missing = tmp.path().join("no_such_disable_ipv6");
+    enforce_iface_ipv4_only_at(&missing).unwrap();
+    assert!(!missing.exists());
 }
 
 // ── 5. Ed25519-Signed OTA Manifest, Streaming RAM Staging & A/B Commit (P0-4/P1-3/P1-4) ──

@@ -7,7 +7,7 @@
 //! - [`crypto`]: Pure-Rust FIPS 180-4 SHA-256 / SHA-512 & RFC 8032 Ed25519 (zero external crates;
 //!   rejects small-order public keys & signature points)
 //! - [`wifi`]: Sequential AP -> STA controller with mandatory `INPUT`/`OUTPUT`/`FORWARD`
-//!   firewall, IPv6 RA/disable before link UP, CarPlay IPv6 restore on AP return, and PSK zeroization
+//!   firewall, IPv6 RA/disable before link UP, IPv4-only CarPlay AP return, and PSK zeroization
 //! - [`ota`]: Ed25519-signed OTA manifest verifier, production Linux HTTPS `curl` transport,
 //!   streaming RAM-first staging, and rollback-safe A/B handoff
 
@@ -32,6 +32,6 @@ pub use ota::{
 pub use wifi::{
     DEFAULT_CA_BUNDLE_PATH, DEFAULT_RUNTIME_DIR, DEFAULT_WLAN_IFACE, DEFAULT_WPA_CONF_PATH,
     HomeWifiProfile, MockWifiPlatform, StaLease, WifiError, WifiOp, WifiPlatform,
-    WifiStaController, ensure_secure_dir, remove_wpa_config_secure, stop_pidfile,
-    write_wpa_config_secure,
+    WifiStaController, enforce_iface_ipv4_only_at, ensure_secure_dir, remove_wpa_config_secure,
+    stop_pidfile, write_wpa_config_secure,
 };
