@@ -211,7 +211,13 @@ pub fn apply_bt_event_to_kodo(engine: &mut KodoEngine, snapshot: &BtEventSnapsho
         .take(6)
         .map(|d| PairedDeviceUi::new(&d.name, d.connected, d.connecting))
         .collect();
-    engine.set_paired_devices(&ui_devs);
+    let ui_macs: Vec<StackStr<18>> = snapshot
+        .devices
+        .iter()
+        .take(6)
+        .map(|d| StackStr::from_str_trunc(d.address.trim()))
+        .collect();
+    engine.set_paired_devices_with_macs(&ui_devs, &ui_macs);
 }
 
 /// Mirror `HalEvent::BtSspRequest` into Kodo's 6-digit confirmation modal.

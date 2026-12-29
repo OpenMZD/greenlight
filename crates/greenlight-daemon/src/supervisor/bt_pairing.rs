@@ -8,7 +8,7 @@ use crate::subsystems::{
     ActiveCarPlayTransport, ForgetCarPlayScope, GuestSubsystems, PendingTargetState,
     normalize_device_name,
 };
-use greenlight_kodo::state::{KodoEngine, PairedDeviceUi};
+use greenlight_kodo::state::{KodoEngine, PairedDeviceUi, StackStr};
 use mzd_protocol::{BluetoothDevice, BtPairingEndReason, HalCommand};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,14 @@ pub(super) fn cached_paired_devices_to_ui(cached: &[CachedPairedDevice]) -> Vec<
         .iter()
         .take(MAX_CACHED_PAIRED_DEVICES)
         .map(|d| PairedDeviceUi::new(&d.name, false, false))
+        .collect()
+}
+
+pub(super) fn cached_paired_devices_to_macs(cached: &[CachedPairedDevice]) -> Vec<StackStr<18>> {
+    cached
+        .iter()
+        .take(MAX_CACHED_PAIRED_DEVICES)
+        .map(|d| StackStr::from_str_trunc(d.address.trim()))
         .collect()
 }
 
@@ -116,13 +124,21 @@ pub(super) fn resolve_active_carplay_bt_mac(
 ) -> Option<String> {
     let not_excluded = |mac: &str| exclude_mac.is_none_or(|ex| !mac.eq_ignore_ascii_case(ex));
 
-    if let Some(live_norm) = live_device_name.and_then(normalize_device_name)
-        && let Some(dev) = devices.iter().find(|d| {
+    if let Some(live_norm) = live_device_name.and_then(normalize_device_name) {
+        if let Some(mac) = tracked_mac.filter(|m| !m.is_empty() && not_excluded(m))
+            && let Some(dev) = devices.iter().find(|d| {
+                d.address.eq_ignore_ascii_case(mac)
+                    && normalize_device_name(&d.name).as_deref() == Some(live_norm.as_str())
+            })
+        {
+            return Some(dev.address.clone());
+        }
+        if let Some(dev) = devices.iter().find(|d| {
             not_excluded(&d.address)
                 && normalize_device_name(&d.name).as_deref() == Some(live_norm.as_str())
-        })
-    {
-        return Some(dev.address.clone());
+        }) {
+            return Some(dev.address.clone());
+        }
     }
 
     if let Some(mac) = tracked_mac.filter(|m| !m.is_empty() && not_excluded(m))
@@ -146,6 +162,23 @@ pub(super) fn resolve_active_carplay_bt_mac(
     }
 
     None
+}
+
+/// Resolve the Bluetooth MAC for a newly live CarPlay session, returning `None` for wired USB
+/// CarPlay and preferring the authoritative wireless `bt_mac` over name/BT-ACL heuristics.
+pub(super) fn resolve_live_session_bt_mac(
+    transport: &ActiveCarPlayTransport,
+    devices: &[BluetoothDevice],
+    tracked_mac: Option<&str>,
+    live_device_name: Option<&str>,
+) -> Option<String> {
+    if transport.is_wired_usb() {
+        return None;
+    }
+    transport
+        .wireless_bt_mac()
+        .map(str::to_string)
+        .or_else(|| resolve_active_carplay_bt_mac(devices, tracked_mac, live_device_name, None))
 }
 
 /// Returns `true` when forgetting `addr` removes the last remaining paired Bluetooth phone.
@@ -205,11 +238,10 @@ pub(super) fn plan_forget_paired_device(inp: ForgetDeviceMatchInput<'_>) -> Forg
         .active_connect_mac
         .is_some_and(|m| m.eq_ignore_ascii_case(inp.addr));
     let clear_last_active_carplay_mac = scope == ForgetCarPlayScope::ActiveSession
-        || (!inp.active_session.session_live
-            && inp
-                .active_session
-                .last_active_mac
-                .is_some_and(|m| m.eq_ignore_ascii_case(inp.addr)));
+        || inp
+            .active_session
+            .last_active_mac
+            .is_some_and(|m| m.eq_ignore_ascii_case(inp.addr));
     let teardown_local_video = scope == ForgetCarPlayScope::ActiveSession
         && (inp.active_session.video_live || inp.active_session.session_live);
     let continuity = match scope {

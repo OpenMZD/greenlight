@@ -69,6 +69,18 @@ pub enum UsbDriveState {
     Ready,
 }
 
+/// Authoritative active CarPlay transport and peer Bluetooth MAC mirrored from `greenlight-daemon`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CarPlaySessionIdentity {
+    /// Transport/MAC unspecified (demo mode or callers that do not report transport).
+    #[default]
+    Unknown,
+    /// Active session is wired USB CarPlay; never maps onto any Bluetooth paired device row.
+    WiredUsb,
+    /// Active session is wireless CarPlay, optionally identified by canonical Bluetooth MAC.
+    Wireless { bt_mac: Option<StackStr<18>> },
+}
+
 /// Zero-allocation paired phone descriptor for Spatial Device Horizon & Settings -> Phones (#28).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PairedDeviceUi {

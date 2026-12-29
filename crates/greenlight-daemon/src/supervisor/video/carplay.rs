@@ -5,7 +5,7 @@ use super::camera::TickCameraVideo;
 use super::{VideoDrainRefs, VideoExternalRefs, VideoPresentationPipeline};
 use crate::log_ts::mono_now_us;
 use crate::supervisor::FrameClock;
-use crate::supervisor::bt_pairing::resolve_active_carplay_bt_mac;
+use crate::supervisor::bt_pairing::resolve_live_session_bt_mac;
 use crate::supervisor::drm_flip::is_direct_overlay_carplay_eligible;
 use greenlight_kodo::state::{KodoEngine, KodoInput, Screen};
 use mzd_dmabuf_egl::DmabufIpcEvent;
@@ -196,11 +196,11 @@ impl VideoPresentationPipeline {
                 if let Some(cp_name) = refs.subsys.last_carplay_device() {
                     let _ = refs.storage.promote_cached_paired_device_name(cp_name);
                 }
-                edge.resolved_active_mac = resolve_active_carplay_bt_mac(
+                edge.resolved_active_mac = resolve_live_session_bt_mac(
+                    refs.subsys.active_carplay_transport(),
                     refs.bt_devices,
                     refs.active_connect_mac,
                     refs.subsys.last_carplay_device(),
-                    None,
                 );
             } else {
                 edge.became_inactive = true;

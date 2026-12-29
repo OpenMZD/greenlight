@@ -8,7 +8,9 @@ use greenlight_carplay::{
     ButtonRouterConfig, CarPlayHidAction, ContinuityCommand, ContinuityEvent, Entity,
     ModeStateSnapshot,
 };
-use greenlight_kodo::state::{AudioSource, HardKey, KodoAction, KodoEngine, KodoInput, Screen};
+use greenlight_kodo::state::{
+    AudioSource, HardKey, KodoAction, KodoEngine, KodoInput, PairedDeviceUi, Screen, StackStr,
+};
 use mzd_protocol::{CarKey, HalCommand};
 
 #[test]
@@ -860,8 +862,13 @@ fn forget_unrelated_carplay_device_preserves_active_wireless_and_wired_sessions(
         } if m.eq_ignore_ascii_case("02:00:00:00:00:AA")
     )));
 
-    // 3. Active wired USB CarPlay -> forgetting a BT device leaves wired USB session intact!
+    // 3. Active wired USB CarPlay -> mirrors WiredUsb into Kodo so even a same-name BT row is
+    //    NOT marked Connected, and forgetting that BT device leaves wired USB session intact!
     subsys.outbox_continuity.clear();
+    eng.set_paired_devices_with_macs(
+        &[PairedDeviceUi::new("Work USB iPhone", true, false)],
+        &[StackStr::from_str_trunc("02:00:00:00:00:BB")],
+    );
     eng.handle_input(KodoInput::CarPlayVideoReady(true), 2.5);
     subsys.on_continuity_event(
         ContinuityEvent::SessionState {
@@ -876,6 +883,7 @@ fn forget_unrelated_carplay_device_preserves_active_wireless_and_wired_sessions(
     );
     assert!(subsys.is_active_session_wired_usb());
     assert!(subsys.modes.carplay_connected());
+    assert!(!eng.is_device_carplay_connected(0));
     subsys.outbox_continuity.clear();
 
     subsys.on_forget_carplay_device(

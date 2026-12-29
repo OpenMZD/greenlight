@@ -1413,11 +1413,15 @@ fn forget_unrelated_phone_preserves_live_carplay_and_wired_usb() {
     assert!(!eng.frame().carplay.video_ready);
     assert!(eng.paired_devices().is_empty());
 
-    // 3. Wired USB CarPlay active with a single unrelated BT phone: forgetting the sole BT phone
-    //    MUST NOT kill live wired USB CarPlay or clear its device name!
-    eng.set_paired_devices(&[PairedDeviceUi::new("Home iPhone", false, false)]);
+    // 3. Wired USB CarPlay active with a single BT phone sharing the EXACT SAME display name:
+    //    forgetting the sole BT phone MUST NOT kill live wired USB CarPlay or clear its name!
+    eng.set_paired_devices_with_macs(
+        &[PairedDeviceUi::new("Home iPhone", false, false)],
+        &[StackStr::from_str_trunc("02:00:00:00:00:BB")],
+    );
+    eng.set_carplay_session_identity(CarPlaySessionIdentity::WiredUsb);
     eng.handle_input(
-        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Work USB iPhone")),
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Home iPhone")),
         t + 1.0,
     );
     eng.handle_input(KodoInput::CarPlayVideoReady(true), t + 1.0);
@@ -1427,7 +1431,87 @@ fn forget_unrelated_phone_preserves_live_carplay_and_wired_usb() {
     assert!(eng.paired_devices().is_empty());
     assert!(eng.frame().carplay.live);
     assert!(eng.frame().carplay.video_ready);
-    assert_eq!(eng.frame().carplay.device_name.as_str(), "Work USB iPhone");
+    assert_eq!(eng.frame().carplay.device_name.as_str(), "Home iPhone");
+}
+
+#[test]
+fn renamed_wireless_duplicate_mac_and_silent_restore_preserve_ui_state() {
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    let t = step_frames(&mut eng, 60, 1.0 / 60.0, 0.0) + 1.0;
+
+    // 1. Renamed sole wireless iPhone (without bt_mac) stays Connected with Disconnect action.
+    eng.set_paired_devices_with_macs(
+        &[PairedDeviceUi::new("Alex's iPhone", false, false)],
+        &[StackStr::from_str_trunc("02:00:00:00:00:AA")],
+    );
+    eng.set_carplay_session_identity(CarPlaySessionIdentity::Wireless { bt_mac: None });
+    eng.handle_input(
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Alex's Renamed iPhone")),
+        t,
+    );
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    assert!(eng.is_device_carplay_connected(0));
+    assert_eq!(
+        eng.frame().carplay.device_name.as_str(),
+        "Alex's Renamed iPhone"
+    );
+
+    // 2. Duplicate display names ("iPhone" x2) resolve by authoritative bt_mac without optimistic
+    //    false-clear, and silent restoration never fabricates video_ready or arrival side effects.
+    eng.handle_input(KodoInput::CarPlayConnected(false), t + 0.5);
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.6);
+    eng.set_paired_devices_with_macs(
+        &[
+            PairedDeviceUi::new("iPhone", false, false),
+            PairedDeviceUi::new("iPhone", false, false),
+        ],
+        &[
+            StackStr::from_str_trunc("02:00:00:00:00:BB"),
+            StackStr::from_str_trunc("02:00:00:00:00:AA"),
+        ],
+    );
+    eng.set_carplay_session_identity(CarPlaySessionIdentity::Wireless {
+        bt_mac: Some(StackStr::from_str_trunc("02:00:00:00:00:AA")),
+    });
+    eng.handle_input(
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("iPhone")),
+        t + 1.0,
+    );
+    eng.handle_input(KodoInput::CarPlayVideoReady(false), t + 1.0);
+    eng.handle_input(KodoInput::CarPlayConnected(true), t + 1.0);
+    assert!(!eng.is_device_carplay_connected(0));
+    assert!(eng.is_device_carplay_connected(1));
+    assert!(!eng.frame().carplay.video_ready);
+    eng.forget_paired_device_immediate(0, StackStr::from_str_trunc("iPhone"));
+    assert!(eng.frame().carplay.live);
+    assert!(!eng.frame().carplay.video_ready);
+    assert_eq!(eng.paired_devices().len(), 1);
+    assert!(eng.is_device_carplay_connected(0));
+
+    // 3. Verify restore_live_carplay_state_silent preserves video_ready=false, cp_wave, and screen.
+    eng.handle_input(
+        KodoInput::SspConfirmRequest {
+            device_name: StackStr::from_str_trunc("Guest"),
+            passkey: 123_456,
+        },
+        t + 1.5,
+    );
+    eng.step(1.0, t + 2.5);
+    let wave_before = eng.frame().cp_wave;
+    eng.restore_live_carplay_state_silent(false, Some("iPhone"));
+    assert!(eng.frame().carplay.live);
+    assert!(!eng.frame().carplay.video_ready);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert!((eng.frame().cp_wave - wave_before).abs() < 1e-6);
+    assert!(matches!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::SspPasskey {
+            passkey: 123_456,
+            ..
+        })
+    ));
 }
 
 #[test]

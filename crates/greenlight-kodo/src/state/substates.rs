@@ -15,10 +15,10 @@ use super::warnings::{
     ActiveWarningsSnapshot, WarningId, build_active_warnings_snapshot, compute_active_warning_mask,
 };
 use super::{
-    AudioSource, AudioStream, CarPlayReturnTarget, FmMode, LiveRdsOverlay, MapGuidanceUiState,
-    MapOrientation, REVERSE_ENTRY_TRANSITION_SECS, REVERSE_WARMUP_TIMEOUT_SECS,
-    ReverseCameraReadiness, ReverseExitPhase, Screen, StandbyMode, UsbDriveState, UsbOsBundleUi,
-    VehicleTab, VehicleZone, VolHudPhase,
+    AudioSource, AudioStream, CarPlayReturnTarget, CarPlaySessionIdentity, FmMode, LiveRdsOverlay,
+    MAX_PAIRED_DEVICES_UI, MapGuidanceUiState, MapOrientation, REVERSE_ENTRY_TRANSITION_SECS,
+    REVERSE_WARMUP_TIMEOUT_SECS, ReverseCameraReadiness, ReverseExitPhase, Screen, StandbyMode,
+    UsbDriveState, UsbOsBundleUi, VehicleTab, VehicleZone, VolHudPhase,
 };
 
 /// Active finger drag axis on Home (`None`, horizontal carousel scrub, or vertical Device Horizon dive).
@@ -211,6 +211,8 @@ impl Default for CarPlayLaunchState {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BtStandbyState {
     pub(crate) carplay_device_name: StackStr<32>,
+    pub(crate) session_identity: CarPlaySessionIdentity,
+    pub(crate) paired_device_macs: [StackStr<18>; MAX_PAIRED_DEVICES_UI],
     pub(crate) carplay_fault: Option<StackStr<64>>,
     pub(crate) standby_mode: StandbyMode,
     pub(crate) standby_row_idx: usize,
@@ -229,6 +231,8 @@ impl Default for BtStandbyState {
     fn default() -> Self {
         Self {
             carplay_device_name: StackStr::from_str_trunc("Wireless CarPlay"),
+            session_identity: CarPlaySessionIdentity::Unknown,
+            paired_device_macs: [StackStr::new(); MAX_PAIRED_DEVICES_UI],
             carplay_fault: None,
             standby_mode: StandbyMode::DeviceList,
             standby_row_idx: 0,

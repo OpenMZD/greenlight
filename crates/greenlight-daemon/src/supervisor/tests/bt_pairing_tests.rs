@@ -12,7 +12,8 @@ use crate::supervisor::bt_pairing::{
     ActiveCarPlaySessionSnapshot, BtBondedOutcome, BtDeviceBondedInput, BtEventInput,
     BtPairingSync, ForgetContinuityPlan, ForgetDeviceMatchInput, bt_devices_to_cached,
     connected_bt_mac, is_forgetting_last_bt_device, plan_forget_paired_device,
-    resolve_active_carplay_bt_mac, should_preserve_hydrated_bt_cache, should_sync_bt_disk_cache,
+    resolve_active_carplay_bt_mac, resolve_live_session_bt_mac, should_preserve_hydrated_bt_cache,
+    should_sync_bt_disk_cache,
 };
 use crate::supervisor::settings_maint::hydrate_kodo_and_subsys_from_settings;
 use greenlight_carplay::{ButtonRouterConfig, ContinuityCommand, ContinuityEvent};
@@ -899,7 +900,8 @@ fn forget_device_plan_preserves_active_wireless_and_wired_usb_carplay() {
     assert!(!plan_dup_b.teardown_local_video);
 
     // 4. Wired USB CarPlay active: forgetting even the SOLE paired BT phone MUST stay Unrelated
-    //    and send ForgetDevice (NEVER ClearPairings) with zero video teardown.
+    //    and send ForgetDevice (NEVER ClearPairings) with zero video teardown; any stale
+    //    last_active_mac pointing at the forgotten phone is also cleared so it cannot linger.
     let plan_usb = plan_forget_paired_device(ForgetDeviceMatchInput {
         addr: &phone_a.address,
         name: &phone_a.name,
@@ -909,7 +911,7 @@ fn forget_device_plan_preserves_active_wireless_and_wired_usb_carplay() {
             session_live: true,
             video_live: true,
             transport: &ActiveCarPlayTransport::WiredUsb,
-            last_active_mac: None,
+            last_active_mac: Some(&phone_a.address),
             device_name: Some("Alex's iPhone"),
         },
         active_connect_mac: None,
@@ -922,7 +924,34 @@ fn forget_device_plan_preserves_active_wireless_and_wired_usb_carplay() {
         plan_usb.continuity,
         ForgetContinuityPlan::ForgetDevice(ForgetCarPlayScope::Unrelated)
     );
+    assert!(plan_usb.clear_last_active_carplay_mac);
     assert!(!plan_usb.teardown_local_video);
+
+    // 5. resolve_live_session_bt_mac returns None for WiredUsb, prefers authoritative wireless
+    //    bt_mac over duplicate display names, and breaks duplicate-name ties via tracked_mac.
+    assert_eq!(
+        resolve_live_session_bt_mac(
+            &ActiveCarPlayTransport::WiredUsb,
+            &both,
+            Some("02:00:00:00:00:BB"),
+            Some("Bob's iPhone"),
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_live_session_bt_mac(&wireless_a, &dup_both, None, Some("iPhone")).as_deref(),
+        Some("02:00:00:00:00:AA")
+    );
+    assert_eq!(
+        resolve_live_session_bt_mac(
+            &wireless_no_mac,
+            &dup_both,
+            Some("02:00:00:00:00:AA"),
+            Some("iPhone"),
+        )
+        .as_deref(),
+        Some("02:00:00:00:00:AA")
+    );
 }
 
 #[test]

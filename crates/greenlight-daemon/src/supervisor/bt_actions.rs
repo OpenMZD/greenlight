@@ -196,6 +196,7 @@ impl SupervisorCtx {
             .storage
             .remove_cached_paired_device(Some(&addr), Some(name));
 
+        let video_ready = self.video.is_carplay_video_ready();
         let plan = plan_forget_paired_device(ForgetDeviceMatchInput {
             addr: &addr,
             name,
@@ -203,7 +204,7 @@ impl SupervisorCtx {
             forgetting_last,
             active_session: ActiveCarPlaySessionSnapshot {
                 session_live,
-                video_live: carplay_live,
+                video_live: video_ready || self.video.dmabuf_stream_live(),
                 transport: self.subsys.active_carplay_transport(),
                 last_active_mac: self.bt.last_active_carplay_mac.as_deref(),
                 device_name: self.subsys.last_carplay_device(),
@@ -248,24 +249,15 @@ impl SupervisorCtx {
                 );
             }
         }
-        // If two paired devices shared an identical display name and Kodo optimistically cleared
-        // `carplay_live` on the unrelated row, reconcile Kodo back to the still-live session.
+        // Fallback safeguard: if an ambiguous duplicate-name row without bt_mac optimistically
+        // cleared `carplay_live` on an unrelated device, silently restore live status gated on
+        // actual DMABUF readiness (zero arrival side effects or fabricated CarPlayVideoReady).
         if plan.scope != ForgetCarPlayScope::ActiveSession
             && session_live
             && !self.engine.frame().carplay.live
         {
-            if let Some(live_name) = self.subsys.last_carplay_device() {
-                self.engine.handle_input(
-                    KodoInput::CarPlayDeviceName(StackStr::from_str_trunc(live_name)),
-                    clock.elapsed_s,
-                );
-            }
             self.engine
-                .handle_input(KodoInput::CarPlayConnected(true), clock.elapsed_s);
-            if carplay_live {
-                self.engine
-                    .handle_input(KodoInput::CarPlayVideoReady(true), clock.elapsed_s);
-            }
+                .restore_live_carplay_state_silent(video_ready, self.subsys.last_carplay_device());
         }
         let _ = self.hal.send_hal(HalCommand::BtForget { address: addr });
     }

@@ -167,6 +167,10 @@ impl VideoPresentationPipeline {
         self.cp_video.last_carplay_live
     }
 
+    pub(super) fn is_carplay_video_ready(&self) -> bool {
+        self.cp_video.last_cp_video_ready
+    }
+
     pub(super) fn dmabuf_stream_live(&self) -> bool {
         self.host.as_ref().is_some_and(|h| h.dmabuf_stream_live())
     }

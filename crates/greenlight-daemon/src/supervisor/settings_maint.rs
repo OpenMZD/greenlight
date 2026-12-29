@@ -2,7 +2,7 @@
 //! Canonical Guest settings hydration & dispatch, volume HAL translation, maintenance cluster
 //! sync/ACK rollback, and boot/reboot ACK user notices.
 
-use super::bt_pairing::cached_paired_devices_to_ui;
+use super::bt_pairing::{cached_paired_devices_to_macs, cached_paired_devices_to_ui};
 use super::vehicle_echo::{PendingHalAckTracker, send_hal_cmd_tracked};
 use crate::guest_storage::{GuestSettings, GuestStorage};
 use crate::mzd_adapter::{MzdGuestClient, kodo_stream_to_mzd_with_latch, kodo_vol_to_mzd};
@@ -140,7 +140,8 @@ pub(super) fn hydrate_kodo_and_subsys_from_settings(
 
     if engine.paired_devices().is_empty() && !settings.cached_paired_devices.is_empty() {
         let ui_devs = cached_paired_devices_to_ui(&settings.cached_paired_devices);
-        engine.set_paired_devices(&ui_devs);
+        let ui_macs = cached_paired_devices_to_macs(&settings.cached_paired_devices);
+        engine.set_paired_devices_with_macs(&ui_devs, &ui_macs);
     }
 
     if !settings.recent_drives.is_empty() {

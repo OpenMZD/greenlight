@@ -3,15 +3,26 @@
 mod horizon;
 
 use super::{
-    CARPLAY_PAIRED_START, CONNECT_HANDOFF_HOLD_SECS, ConfirmKind, HOME_STOP_CARPLAY, KodoAction,
-    KodoEngine, MAX_PAIRED_DEVICES_UI, PairedDeviceUi, STANDBY_RECONNECT_HINT_SECS, Screen,
-    SettingCategoryId, StackStr, StandbyMode,
+    CARPLAY_PAIRED_START, CONNECT_HANDOFF_HOLD_SECS, CarPlaySessionIdentity, ConfirmKind,
+    HOME_STOP_CARPLAY, KodoAction, KodoEngine, MAX_PAIRED_DEVICES_UI, PairedDeviceUi,
+    STANDBY_RECONNECT_HINT_SECS, Screen, SettingCategoryId, StackStr, StandbyMode,
 };
 
 impl KodoEngine {
     /// Update the real paired phone list from BlueZ / `greenlight-persist` (#28).
     /// Rebuilds the dynamic `Settings -> Phones` paired rows in place with zero render-loop allocations.
     pub fn set_paired_devices(&mut self, devices: &[PairedDeviceUi]) {
+        self.set_paired_devices_with_macs(devices, &[]);
+    }
+
+    /// Update the real paired phone list alongside parallel canonical Bluetooth MAC addresses so
+    /// duplicate-named or renamed wireless iPhones match the authoritative active session MAC
+    /// with zero heap allocations and without changing `PairedDeviceUi`'s public layout.
+    pub fn set_paired_devices_with_macs(
+        &mut self,
+        devices: &[PairedDeviceUi],
+        macs: &[StackStr<18>],
+    ) {
         // Detect BT ACL `connected: true -> false` handoff drop while `!carplay_live` (Apple iOS
         // drops BT ACL once Wi-Fi credentials are sent and spins up Wireless CarPlay over Wi-Fi)
         // and arm the calm 10 s UI handoff hold so status never strobes `Starting CarPlay… <-> Paired`.
@@ -27,8 +38,12 @@ impl KodoEngine {
             }
         }
         self.paired_devices.clear();
-        for d in devices.iter().take(MAX_PAIRED_DEVICES_UI) {
+        self.bt.paired_device_macs = [StackStr::new(); MAX_PAIRED_DEVICES_UI];
+        for (slot, d) in devices.iter().take(MAX_PAIRED_DEVICES_UI).enumerate() {
             self.paired_devices.push(*d);
+            if let Some(mac) = macs.get(slot) {
+                self.bt.paired_device_macs[slot] = *mac;
+            }
         }
         if let Some((hold_name, _)) = self.bt.connecting_hold
             && !self.paired_devices.iter().any(|d| d.name == hold_name)
@@ -37,7 +52,8 @@ impl KodoEngine {
         }
         if let Some(p_idx) = self.primary_display_device_index() {
             if !self.carplay_live
-                || self.is_device_carplay_connected(p_idx)
+                || (self.is_device_carplay_connected(p_idx)
+                    && (!self.live_mode || self.bt.carplay_device_name.is_empty()))
                 || self.is_device_in_connect_hold(p_idx)
             {
                 self.bt.carplay_device_name = self.paired_devices[p_idx].name;
@@ -169,6 +185,32 @@ impl KodoEngine {
             .is_some_and(|d| d.name == hold_name)
     }
 
+    /// Mirror the authoritative CarPlay transport and wireless Bluetooth MAC from
+    /// `greenlight-daemon` so Wired USB never claims any Bluetooth paired row and duplicate-named
+    /// or renamed wireless iPhones resolve accurately without post-hoc UI workarounds.
+    pub fn set_carplay_session_identity(&mut self, identity: CarPlaySessionIdentity) {
+        self.bt.session_identity = identity;
+        self.rebuild_carplay_settings_rows();
+        self.sync_frame_immediate();
+    }
+
+    /// Restore live CarPlay UI status without arrival side effects (no screen hijack, no
+    /// `cp_wave` shimmer, no `connecting_hold` clear, no SSP modal dismissal) if an optimistic
+    /// local forget on an ambiguous duplicate-name row disagreed with the supervisor's plan.
+    pub fn restore_live_carplay_state_silent(
+        &mut self,
+        video_ready: bool,
+        device_name: Option<&str>,
+    ) {
+        self.carplay_live = true;
+        self.cp_launch.video_ready = video_ready;
+        if let Some(name) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
+            self.bt.carplay_device_name = StackStr::from_str_trunc(name);
+        }
+        self.rebuild_carplay_settings_rows();
+        self.sync_frame_immediate();
+    }
+
     /// Returns `true` iff paired phone `idx` is the active **live CarPlay** phone.
     ///
     /// Apple iOS sends `DISABLE_BLUETOOTH` once Wireless CarPlay brings up Wi-Fi RTSP, dropping
@@ -178,6 +220,21 @@ impl KodoEngine {
     pub fn is_device_carplay_connected(&self, idx: usize) -> bool {
         if !self.carplay_live || idx >= self.paired_devices.len() {
             return false;
+        }
+        if self.bt.session_identity == CarPlaySessionIdentity::WiredUsb {
+            return false;
+        }
+        if let CarPlaySessionIdentity::Wireless {
+            bt_mac: Some(active_mac),
+        } = self.bt.session_identity
+            && !active_mac.is_empty()
+            && self.bt.paired_device_macs[..self.paired_devices.len()]
+                .iter()
+                .any(|m| !m.is_empty())
+        {
+            return self.bt.paired_device_macs[idx]
+                .as_str()
+                .eq_ignore_ascii_case(active_mac.as_str());
         }
         let cp_name = self.bt.carplay_device_name.as_str().trim();
         if !cp_name.is_empty() && (!self.live_mode || cp_name != "Wireless CarPlay") {
@@ -194,12 +251,6 @@ impl KodoEngine {
                 .position(|d| device_names_match(d.name.as_str(), cp_name))
             {
                 return idx == first_match;
-            }
-            // In live mode, a non-empty CarPlay session name that matches none of the BT-paired
-            // devices (for example, a wired USB CarPlay phone not paired over Bluetooth) must not
-            // mislabel an unrelated BT-paired phone as Connected.
-            if self.live_mode {
-                return false;
             }
         }
         if self.paired_devices.len() == 1 {
@@ -338,9 +389,14 @@ impl KodoEngine {
             self.bt.just_paired_hint = false;
         }
         self.paired_devices.remove(idx);
+        for slot in idx..MAX_PAIRED_DEVICES_UI - 1 {
+            self.bt.paired_device_macs[slot] = self.bt.paired_device_macs[slot + 1];
+        }
+        self.bt.paired_device_macs[MAX_PAIRED_DEVICES_UI - 1].clear();
         if was_carplay_connected {
             self.carplay_live = false;
             self.cp_launch.video_ready = false;
+            self.bt.session_identity = CarPlaySessionIdentity::Unknown;
         }
         if was_carplay_connected || was_connecting {
             self.cp_launch.pending_foreground = false;
@@ -457,6 +513,7 @@ impl KodoEngine {
                 self.cp_wave = -0.18;
             }
         } else {
+            self.bt.session_identity = CarPlaySessionIdentity::Unknown;
             self.cp_launch.pending_foreground = false;
             // Only reset standby reconnect hint timer on a real live -> disconnected drop;
             // explicit `disconnect_paired_device()` already set `carplay_live = false` and

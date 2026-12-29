@@ -10,7 +10,7 @@ use super::reconnect::is_valid_bt_mac;
 use super::{GuestSubsystems, push_bounded};
 use crate::clock_sync::{PhoneTimeObservation, PhoneTimeUpdate};
 use greenlight_carplay::{CallStatus, ContinuityCommand, ContinuityEvent};
-use greenlight_kodo::state::{KodoEngine, KodoInput, StackStr};
+use greenlight_kodo::state::{CarPlaySessionIdentity, KodoEngine, KodoInput, StackStr};
 use mzd_protocol::{AudioStream as MzdAudioStream, HalCommand};
 
 struct SessionStateInput {
@@ -57,11 +57,23 @@ impl GuestSubsystems {
         }
     }
 
+    fn sync_engine_session_identity(&self, engine: &mut KodoEngine) {
+        let identity = match &self.active_transport {
+            ActiveCarPlayTransport::None => CarPlaySessionIdentity::Unknown,
+            ActiveCarPlayTransport::WiredUsb => CarPlaySessionIdentity::WiredUsb,
+            ActiveCarPlayTransport::Wireless { bt_mac } => CarPlaySessionIdentity::Wireless {
+                bt_mac: bt_mac.as_deref().map(StackStr::from_str_trunc),
+            },
+        };
+        engine.set_carplay_session_identity(identity);
+    }
+
     /// Handle EOF/drop on `/run/cprxd/control.sock` (e.g. `cprxd` restart): clear active
     /// CarPlay session state and immediately restore balanced Wi-Fi/BT radio coexistence in `mzdd`.
     pub fn on_continuity_disconnected(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
         self.link.mark_disconnected();
         self.active_transport = ActiveCarPlayTransport::None;
+        self.sync_engine_session_identity(engine);
         self.reconnect_policy.on_continuity_disconnected();
         self.audio_nav.on_continuity_disconnected();
         self.pairing_coex.on_continuity_disconnected();
@@ -89,6 +101,7 @@ impl GuestSubsystems {
     ) {
         self.video_watchdog.suppress_stale();
         self.active_transport = ActiveCarPlayTransport::None;
+        self.sync_engine_session_identity(engine);
         self.link.clear_session_local();
         self.on_carplay_connected(false, now_ms, engine, now_s);
     }
@@ -147,6 +160,7 @@ impl GuestSubsystems {
         };
         if disconnected_edge {
             self.active_transport = ActiveCarPlayTransport::None;
+            self.sync_engine_session_identity(engine);
             self.night_sync.on_carplay_disconnected();
             self.location.clear_streaming();
             self.focus.reset_on_carplay_disconnect();
@@ -304,6 +318,7 @@ impl GuestSubsystems {
     ) {
         if state.connected && self.is_bt_pairing_active() {
             self.active_transport = ActiveCarPlayTransport::None;
+            self.sync_engine_session_identity(engine);
             self.link.on_session_state(false);
             self.video_watchdog.suppress_stale();
             self.push_continuity(ContinuityCommand::SetPairingMode { active: true });
@@ -330,6 +345,7 @@ impl GuestSubsystems {
             } else {
                 ActiveCarPlayTransport::WiredUsb
             };
+            self.sync_engine_session_identity(engine);
             self.reconnect_policy
                 .on_session_connected(self.is_audio_output_ready(), valid_wireless_mac.as_deref());
             self.video_watchdog.clear_suppression();
@@ -353,6 +369,7 @@ impl GuestSubsystems {
             }
         } else {
             self.active_transport = ActiveCarPlayTransport::None;
+            self.sync_engine_session_identity(engine);
         }
         if let Some(name) = state.device_name {
             engine.handle_input(
