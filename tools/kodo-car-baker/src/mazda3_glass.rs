@@ -145,7 +145,7 @@ fn add_side_pillar_bar(
         }
     }
     if emit_hairline {
-        b.add_ribbon_polyline(&center_pts, &center_norms, 0.0064, MAT_FEATURE_LINE);
+        b.add_ribbon_polyline(&center_pts, &center_norms, 0.0082, MAT_FEATURE_LINE);
     }
 }
 
@@ -205,7 +205,7 @@ fn add_rear_diffuser_panel(b: &mut MeshBuilder, surf: &BodySurface) {
             bot_ids[i + 1],
         ]);
     }
-    b.add_ribbon_polyline(&seam_pts, &seam_norms, 0.0072, MAT_FEATURE_LINE);
+    b.add_ribbon_polyline(&seam_pts, &seam_norms, 0.0090, MAT_FEATURE_LINE);
 }
 
 fn add_hood_and_shoulder_creases(b: &mut MeshBuilder, surf: &BodySurface) {
@@ -222,7 +222,7 @@ fn add_hood_and_shoulder_creases(b: &mut MeshBuilder, surf: &BodySurface) {
                 hood_norms.push(n);
             }
         }
-        b.add_ribbon_polyline(&hood_pts, &hood_norms, 0.0072, MAT_FEATURE_LINE);
+        b.add_ribbon_polyline(&hood_pts, &hood_norms, 0.0090, MAT_FEATURE_LINE);
 
         // Sweeping Kodo shoulder waist crease from front fender arch to rear quarter haunch.
         let mut waist_pts = Vec::with_capacity(17);
@@ -240,7 +240,7 @@ fn add_hood_and_shoulder_creases(b: &mut MeshBuilder, surf: &BodySurface) {
                 waist_norms.push(n);
             }
         }
-        b.add_ribbon_polyline(&waist_pts, &waist_norms, 0.0072, MAT_FEATURE_LINE);
+        b.add_ribbon_polyline(&waist_pts, &waist_norms, 0.0090, MAT_FEATURE_LINE);
     }
 }
 

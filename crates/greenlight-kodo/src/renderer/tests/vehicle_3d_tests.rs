@@ -12,16 +12,19 @@ use crate::renderer::vehicle::ieloop_battery::{
     BATT_IY1, BATT_Y65, IELOOP_RESISTOR_PTS, format_ieloop_batt_soc, ieloop_batt_accent_rgb,
     ieloop_batt_fill_top_y, ieloop_bypass_arch_active, ieloop_show_65pct_ticks,
 };
+use crate::renderer::vehicle_3d::shaders::{CAR_FRAG, CAR_GHOST_FRAG};
 use crate::renderer::vehicle_3d::{
     Vehicle3dCameraParams, build_camera_mvp, project_world_to_screen,
 };
 use crate::state::{
     Direct12vSub, HOME_STOP_VEHICLE, HardKey, IeloopElectricalState, IgnitionState, KodoInput,
-    PairedDeviceUi, PowertrainTelemetry, Screen, VehicleGear, VehicleTab,
+    KodoMaintenanceSchedules, PairedDeviceUi, PowertrainTelemetry, RecentDriveEntry, Screen,
+    VehicleGear, VehicleTab, VehicleZone,
 };
 use mzd_protocol::{
-    DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, EEM_VALID_DCDC, EEM_VALID_IELOOP_BARS,
-    EEM_VALID_IELOOP_TOTALS, EEM_VALID_REGEN_EQUIP, EnergyEconomyEvent,
+    DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, EEM_VALID_CLUSTER_AVG, EEM_VALID_DCDC,
+    EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_TOTALS, EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS,
+    EnergyEconomyEvent,
 };
 
 fn seed_ieloop_3d_engine(h: &mut Gc2000TestHarness, batt_soc_x10: Option<u16>) {
@@ -762,4 +765,181 @@ fn vehicle_3d_post_reveal_prewarm_respects_boot_veil_reverse_and_depth_buffer_ga
     h.renderer.render_frame(&h.engine, 0);
     assert_eq!(mock_gl::ELEMENT_BUFFER_DATA_CALLS.load(Ordering::SeqCst), 0);
     assert_eq!(mock_gl::DRAW_ELEMENTS_CALLS.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn car_frag_and_ghost_shaders_stay_strictly_within_gc2000_isa_budget() {
+    // 74c06ef CAR_FRAG was 6,739 bytes with 11 smoothstep(), 3 exp(), 1 sqrt() near GC2000's ISA ceiling.
+    assert!(
+        CAR_FRAG.len() < 6_500,
+        "CAR_FRAG ({} B) must remain strictly leaner than 74c06ef (6,739 B)",
+        CAR_FRAG.len()
+    );
+    assert!(
+        CAR_FRAG.matches("smoothstep(").count() <= 2,
+        "CAR_FRAG must share one bell-curve rimAA (<= 2 smoothstep calls)"
+    );
+    assert!(
+        CAR_FRAG.matches("exp(").count() <= 2,
+        "CAR_FRAG must stay <= 2 exp() calls"
+    );
+    assert_eq!(CAR_FRAG.matches("sqrt(").count(), 0);
+    for src in [CAR_FRAG, CAR_GHOST_FRAG] {
+        assert_eq!(src.matches("pow(").count(), 0);
+        assert_eq!(src.matches("discard").count(), 0);
+        assert!(src.contains("smoothstep(0.0, 0.22, ndotv)"));
+        assert!(src.contains("v_wheel * 2.0"));
+    }
+}
+
+#[test]
+fn maint_single_focus_tabs_vs_actions_and_unified_editor_silk_slider() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = Gc2000TestHarness::new();
+    seed_ieloop_3d_engine(&mut h, Some(780));
+    h.engine.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        h.now,
+    );
+    let mut scheds = KodoMaintenanceSchedules {
+        oil_flexible: false,
+        ..KodoMaintenanceSchedules::default()
+    };
+    scheds.oil.enabled = true;
+    scheds.oil.interval_km = 8_047;
+    h.engine
+        .handle_input(KodoInput::MaintenanceSchedulesLoaded(scheds), h.now);
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
+    h.step_only(30);
+    h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+    assert_eq!(h.engine.frame().vehicle.tab, VehicleTab::Maintenance);
+    assert_eq!(h.engine.frame().vehicle.zone, VehicleZone::Tabs);
+    h.step_only(60);
+    h.warm_all();
+
+    // 1. Focus on top-bar Tabs: zero Maintenance row focus beams (strictly 1 focus highlight on screen).
+    h.renderer.render_frame(&h.engine, 0);
+    let tabs_stats = h.renderer.last_stats();
+    assert_gc2000_frame_budget("maint:tabs_focused", tabs_stats);
+
+    // 2. Drop into Maintenance Actions: focused row gains single delicate tapered focus beam.
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    assert_eq!(h.engine.frame().vehicle.zone, VehicleZone::Actions);
+    h.step_only(15);
+    h.renderer.render_frame(&h.engine, 0);
+    let actions_stats = h.renderer.last_stats();
+    assert_gc2000_frame_budget("maint:actions_focused", actions_stats);
+    assert!(
+        actions_stats.ribbon_verts > tabs_stats.ribbon_verts,
+        "Actions focus beam should emit strictly more ribbon verts than unfocused Tabs ({} vs {})",
+        actions_stats.ribbon_verts,
+        tabs_stats.ribbon_verts
+    );
+
+    // 3. Open unified inline editor & enter Distance slider adjust (3-strand living silk slider).
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    assert!(h.engine.frame().vehicle.maint_editing);
+    h.engine.handle_input(KodoInput::CommanderRotate(2), h.now);
+    h.step_only(10);
+    h.renderer.render_frame(&h.engine, 0);
+    let editor_idle = h.renderer.last_stats();
+    assert_gc2000_frame_budget("maint:editor_idle", editor_idle);
+
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    h.step_only(10);
+    assert!(h.engine.frame().vehicle.maint_adjusting);
+    h.renderer.render_frame(&h.engine, 0);
+    let editor_adj = h.renderer.last_stats();
+    assert_gc2000_frame_budget("maint:editor_silk_adjust", editor_adj);
+    assert!(
+        editor_adj.ribbon_verts > editor_idle.ribbon_verts,
+        "active living silk slider should emit more ribbon verts than rest slider ({} vs {})",
+        editor_adj.ribbon_verts,
+        editor_idle.ribbon_verts
+    );
+}
+
+#[test]
+fn economy_serene_empty_saved_history_and_early_drive_render_within_budget() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = Gc2000TestHarness::new();
+    h.engine
+        .handle_input(KodoInput::WakeSleep { awake: true }, h.now);
+    h.engine
+        .handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Acc), h.now);
+    h.engine.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        h.now,
+    );
+    h.engine.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_REGEN_EQUIP | EEM_VALID_UNITS,
+            regen_type: 2,
+            dist_unit_cfg: 2,
+            fuel_unit_cfg: 2,
+            ..EnergyEconomyEvent::default()
+        }),
+        h.now,
+    );
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
+    h.step_only(30);
+    h.engine.handle_input(KodoInput::CommanderRotate(2), h.now);
+    assert_eq!(h.engine.frame().vehicle.tab, VehicleTab::Economy);
+    h.step_only(60);
+    h.warm_all();
+
+    // 1. Engine off, zero live data, zero saved drives -> serene centered empty state.
+    h.renderer.render_frame(&h.engine, 0);
+    let empty_stats = h.renderer.last_stats();
+    assert_gc2000_frame_budget("economy:serene_empty", empty_stats);
+    assert!(empty_stats.text_verts > 0 && empty_stats.ribbon_verts > 0);
+
+    // 2. Engine off WITH saved recent drives -> calm summary + Recent Drives pillars directly.
+    for l100 in [7.8f32, 7.1, 7.4] {
+        h.engine
+            .vehicle_telemetry_mut()
+            .recent_drives
+            .push(RecentDriveEntry {
+                l_per_100km: l100,
+                dist_km: 18.2,
+                utc_day: 20_500,
+            });
+    }
+    h.step_only(5);
+    h.renderer.render_frame(&h.engine, 0);
+    let saved_stats = h.renderer.last_stats();
+    assert_gc2000_frame_budget("economy:saved_only", saved_stats);
+    assert!(saved_stats.ribbon_verts > 0 && saved_stats.text_verts > 0);
+    assert!(saved_stats.ribbon_verts != empty_stats.ribbon_verts);
+
+    // 3. Engine running (< 2 min, parked, avg present, inst None, n_pts < 2) -> calm early-drive view.
+    h.engine.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_REGEN_EQUIP | EEM_VALID_UNITS | EEM_VALID_CLUSTER_AVG,
+            regen_type: 2,
+            dist_unit_cfg: 2,
+            fuel_unit_cfg: 2,
+            cluster_avg_fuel_raw: 740,
+            ..EnergyEconomyEvent::default()
+        }),
+        h.now,
+    );
+    h.step_only(5);
+    h.renderer.render_frame(&h.engine, 0);
+    let early_stats = h.renderer.last_stats();
+    assert_gc2000_frame_budget("economy:early_drive_parked", early_stats);
+    assert!(early_stats.text_verts > 0 && early_stats.ribbon_verts > 0);
 }

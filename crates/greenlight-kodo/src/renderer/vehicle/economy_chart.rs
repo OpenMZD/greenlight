@@ -49,41 +49,7 @@ impl KodoRenderer {
             rgba(RGB_SLATE_TEXT, 0.80 * text_a),
         );
 
-        let reset_col = if reset_focused {
-            if reset_blocked {
-                rgba(RGB_SLATE_TEXT, 0.82 * text_a)
-            } else {
-                rgba(RGB_WHITE, text_a)
-            }
-        } else if reset_blocked {
-            rgba(RGB_SLATE_LIGHT, 0.64 * text_a)
-        } else {
-            rgba(RGB_SLATE_TEXT, 0.72 * text_a)
-        };
-        self.text.push_text(
-            "Reset",
-            522.0,
-            262.0,
-            if reset_focused {
-                FontWeight::Medium
-            } else {
-                FontWeight::Regular
-            },
-            20.0,
-            TextAlign::Center,
-            reset_col,
-        );
-        if reset_focused {
-            self.ribbons.push_tapered_h_beam(BeamSpec {
-                center: (522.0, 278.0),
-                span_radius: 34.0,
-                taper_power: 1.3,
-                half_w: 3.0,
-                falloff_rate: 1.2,
-                color: rgba(RGB_WHITE, (0.72 * vis * day_boost).min(1.0)),
-                steps: 14,
-            });
-        }
+        self.draw_economy_reset_action(reset_focused, reset_blocked, style);
 
         self.text.push_text(
             toggle_lbl,
@@ -114,6 +80,76 @@ impl KodoRenderer {
                 falloff_rate: 1.2,
                 color: rgba(RGB_SKY_BRIGHT, (0.85 * vis * day_boost).min(1.0)),
                 steps: 16,
+            });
+        }
+    }
+
+    /// Lower-stage header when Engine is Off with saved `Recent Drives` history (omits empty 15-Min toggle).
+    pub(super) fn draw_economy_saved_only_header(
+        &mut self,
+        engine: &KodoEngine,
+        f: &KodoFrameState,
+        style: VehicleStyle,
+    ) {
+        let in_actions = f.vehicle.zone == VehicleZone::Actions;
+        let reset_focused = in_actions && f.vehicle.action_idx == 1;
+        let reset_blocked = engine.maintenance_action_disabled_badge().is_some();
+
+        self.text.push_text(
+            "Recent Drives",
+            GX0,
+            262.0,
+            FontWeight::Regular,
+            20.0,
+            TextAlign::Left,
+            rgba(RGB_SLATE_TEXT, 0.80 * style.text_a),
+        );
+        self.draw_economy_reset_action(reset_focused, reset_blocked, style);
+    }
+
+    fn draw_economy_reset_action(
+        &mut self,
+        reset_focused: bool,
+        reset_blocked: bool,
+        style: VehicleStyle,
+    ) {
+        let vis = style.vis;
+        let text_a = style.text_a;
+        let day_boost = style.day_boost;
+        let reset_col = if reset_focused {
+            if reset_blocked {
+                rgba(RGB_SLATE_TEXT, 0.82 * text_a)
+            } else {
+                rgba(RGB_WHITE, text_a)
+            }
+        } else if reset_blocked {
+            rgba(RGB_SLATE_LIGHT, 0.64 * text_a)
+        } else {
+            rgba(RGB_SLATE_TEXT, 0.72 * text_a)
+        };
+        // Always centered at x=522 to match `HIT_VEHICLE_ECO_RESET` (`468..572`).
+        self.text.push_text(
+            "Reset",
+            522.0,
+            262.0,
+            if reset_focused {
+                FontWeight::Medium
+            } else {
+                FontWeight::Regular
+            },
+            20.0,
+            TextAlign::Center,
+            reset_col,
+        );
+        if reset_focused {
+            self.ribbons.push_tapered_h_beam(BeamSpec {
+                center: (522.0, 278.0),
+                span_radius: 34.0,
+                taper_power: 1.3,
+                half_w: 3.0,
+                falloff_rate: 1.2,
+                color: rgba(RGB_WHITE, (0.72 * vis * day_boost).min(1.0)),
+                steps: 14,
             });
         }
     }
@@ -179,8 +215,43 @@ impl KodoRenderer {
                 vis,
                 day_boost,
             );
+            // Clean time axis labels (`y = 450`) strictly when history curve has >= 2 points.
+            self.text.push_text(
+                "-15m",
+                GX0,
+                450.0,
+                FontWeight::Regular,
+                20.0,
+                TextAlign::Left,
+                rgba(RGB_SLATE_LIGHT, 0.76 * text_a),
+            );
+            if f.vehicle.ieloop_equipped {
+                let leg = "i-ELOOP harvest crests";
+                let leg_w = self.text.measure_width(leg, FontWeight::Regular, 20.0);
+                let dot_x = 400.0 - (leg_w * 0.5) - 10.0;
+                self.ribbons
+                    .push_disc(dot_x, 450.0, 3.8, rgba(RGB_SKY_BRIGHT, 0.85 * vis));
+                self.text.push_text(
+                    leg,
+                    dot_x + 10.0,
+                    450.0,
+                    FontWeight::Regular,
+                    20.0,
+                    TextAlign::Left,
+                    rgba(RGB_SKY_BRIGHT, 0.78 * text_a),
+                );
+            }
+            self.text.push_text(
+                "Now",
+                GX1,
+                450.0,
+                FontWeight::Regular,
+                20.0,
+                TextAlign::Right,
+                rgba(RGB_SLATE_LIGHT, 0.76 * text_a),
+            );
         } else {
-            // Honest empty skyline state before 2 minutes of driving have accumulated
+            // Calm static early-drive state before 2 minutes of driving (zero ellipsis, no empty axes).
             self.ribbons.push_segment(
                 (GX0, GY_BOT),
                 (GX1, GY_BOT),
@@ -189,51 +260,15 @@ impl KodoRenderer {
                 true,
             );
             self.text.push_text(
-                "Collecting live drive telemetry…",
+                "History builds after 2 min of driving",
                 400.0,
                 (GY_TOP + GY_BOT) * 0.5,
                 FontWeight::Regular,
                 20.0,
                 TextAlign::Center,
-                rgba(RGB_SLATE_LIGHT, 0.70 * text_a),
+                rgba(RGB_SLATE_LIGHT, 0.74 * text_a),
             );
         }
-
-        // Clean time axis labels (`y = 450`)
-        self.text.push_text(
-            "-15m",
-            GX0,
-            450.0,
-            FontWeight::Regular,
-            20.0,
-            TextAlign::Left,
-            rgba(RGB_SLATE_LIGHT, 0.76 * text_a),
-        );
-        if f.vehicle.ieloop_equipped {
-            let leg = "i-ELOOP harvest crests";
-            let leg_w = self.text.measure_width(leg, FontWeight::Regular, 20.0);
-            let dot_x = 400.0 - (leg_w * 0.5) - 10.0;
-            self.ribbons
-                .push_disc(dot_x, 450.0, 3.8, rgba(RGB_SKY_BRIGHT, 0.85 * vis));
-            self.text.push_text(
-                leg,
-                dot_x + 10.0,
-                450.0,
-                FontWeight::Regular,
-                20.0,
-                TextAlign::Left,
-                rgba(RGB_SKY_BRIGHT, 0.78 * text_a),
-            );
-        }
-        self.text.push_text(
-            "Now",
-            GX1,
-            450.0,
-            FontWeight::Regular,
-            20.0,
-            TextAlign::Right,
-            rgba(RGB_SLATE_LIGHT, 0.76 * text_a),
-        );
     }
 
     fn draw_economy_skyline_curve(

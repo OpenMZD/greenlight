@@ -3,8 +3,8 @@
 //! `byteStride` accessors, `u8`/`u16`/`u32` indices, semantic material names, and wheel tags.
 
 use crate::glcar_write::{
-    BakedMesh, MAT_BODY, MAT_FEATURE_LINE, RawVertex, VERT_FLAG_FEATURE_LINE, detect_wheel_id,
-    map_semantic_material,
+    BakedMesh, MAT_BODY, MAT_FEATURE_LINE, RawVertex, VERT_FLAG_FEATURE_EDGE_NEG,
+    VERT_FLAG_FEATURE_EDGE_POS, VERT_FLAG_FEATURE_LINE, detect_wheel_id, map_semantic_material,
 };
 use crate::json::{JsonValue, parse_json};
 use crate::math::{
@@ -244,11 +244,24 @@ fn append_mesh(
             .get("POSITION")
             .and_then(JsonValue::as_usize)
             .ok_or_else(|| "glTF primitive missing POSITION attribute".to_owned())?;
-        let positions = read_vec3_accessor(ctx, pos_acc)?;
+        let positions = read_f32_vec_accessor::<3>(ctx, pos_acc, "VEC3")?;
         let normals = match attrs.get("NORMAL").and_then(JsonValue::as_usize) {
-            Some(n_acc) => Some(read_vec3_accessor(ctx, n_acc)?),
+            Some(n_acc) => Some(read_f32_vec_accessor::<3>(ctx, n_acc, "VEC3")?),
             None => None,
         };
+        let texcoords = if mat_id == MAT_FEATURE_LINE {
+            match attrs.get("TEXCOORD_0").and_then(JsonValue::as_usize) {
+                Some(uv_acc) => Some(read_f32_vec_accessor::<2>(ctx, uv_acc, "VEC2")?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let Some(ref uvs) = texcoords
+            && uvs.len() != positions.len()
+        {
+            return Err("glTF TEXCOORD_0 count does not match POSITION count".to_owned());
+        }
         let indices = match prim.get("indices").and_then(JsonValue::as_usize) {
             Some(i_acc) => read_index_accessor(ctx, i_acc)?,
             None => (0..positions.len() as u32).collect(),
@@ -260,17 +273,27 @@ fn append_mesh(
             ));
         }
 
-        let flags = if mat_id == MAT_FEATURE_LINE {
+        let vert_flags = |vi: usize| -> u16 {
+            if mat_id != MAT_FEATURE_LINE {
+                return 0;
+            }
+            if let Some(uvs) = texcoords.as_deref() {
+                let u = uvs[vi][0];
+                if u <= 0.25 {
+                    return VERT_FLAG_FEATURE_LINE | VERT_FLAG_FEATURE_EDGE_NEG;
+                }
+                if u >= 0.75 {
+                    return VERT_FLAG_FEATURE_LINE | VERT_FLAG_FEATURE_EDGE_POS;
+                }
+            }
             VERT_FLAG_FEATURE_LINE
-        } else {
-            0
         };
         if let Some(norms) = normals {
             if norms.len() != positions.len() {
                 return Err("glTF NORMAL count does not match POSITION count".to_owned());
             }
             let base = out.vertices.len() as u32;
-            for (p, n) in positions.iter().zip(norms.iter()) {
+            for (vi, (p, n)) in positions.iter().zip(norms.iter()).enumerate() {
                 let wp = mat4_transform_point(world_mat, *p);
                 let wn = normalize3(mat3_mul_vec(normal_mat, *n));
                 out.vertices.push(RawVertex {
@@ -278,7 +301,7 @@ fn append_mesh(
                     norm: wn,
                     mat_id,
                     wheel_id,
-                    flags,
+                    flags: vert_flags(vi),
                 });
             }
             for tri in indices.as_chunks::<3>().0 {
@@ -313,13 +336,13 @@ fn append_mesh(
                 let p2 = mat4_transform_point(world_mat, positions[i2]);
                 let n = tri_normal(p0, p1, p2);
                 let base = out.vertices.len() as u32;
-                for p in [p0, p1, p2] {
+                for (vi, p) in [(i0, p0), (i1, p1), (i2, p2)] {
                     out.vertices.push(RawVertex {
                         pos: p,
                         norm: n,
                         mat_id,
                         wheel_id,
-                        flags,
+                        flags: vert_flags(vi),
                     });
                 }
                 out.indices.extend_from_slice(&[base, base + 1, base + 2]);
@@ -353,7 +376,11 @@ fn resolve_primitive_material(
     }
 }
 
-fn read_vec3_accessor(ctx: &GltfContext<'_>, acc_idx: usize) -> Result<Vec<[f32; 3]>, String> {
+fn read_f32_vec_accessor<const N: usize>(
+    ctx: &GltfContext<'_>,
+    acc_idx: usize,
+    expected_type: &str,
+) -> Result<Vec<[f32; N]>, String> {
     let acc = ctx
         .accessors
         .get(acc_idx)
@@ -371,24 +398,24 @@ fn read_vec3_accessor(ctx: &GltfContext<'_>, acc_idx: usize) -> Result<Vec<[f32;
         .get("type")
         .and_then(JsonValue::as_str)
         .ok_or_else(|| "accessor missing type".to_owned())?;
-    if comp_type != COMP_F32 || acc_type != "VEC3" {
+    if comp_type != COMP_F32 || acc_type != expected_type {
         return Err(format!(
-            "expected VEC3 f32 accessor {acc_idx}, got {acc_type} compType={comp_type}"
+            "expected {expected_type} f32 accessor {acc_idx}, got {acc_type} compType={comp_type}"
         ));
     }
     let count = acc
         .get("count")
         .and_then(JsonValue::as_usize)
         .ok_or_else(|| "accessor missing count".to_owned())?;
-    let (base, stride) = accessor_checked_bounds(ctx, acc, count, 12)?;
+    let (base, stride) = accessor_checked_bounds(ctx, acc, count, N * 4)?;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let off = base + i * stride;
-        out.push([
-            read_f32_le(ctx.bin, off)?,
-            read_f32_le(ctx.bin, off + 4)?,
-            read_f32_le(ctx.bin, off + 8)?,
-        ]);
+        let mut v = [0.0f32; N];
+        for (k, slot) in v.iter_mut().enumerate() {
+            *slot = read_f32_le(ctx.bin, off + k * 4)?;
+        }
+        out.push(v);
     }
     Ok(out)
 }
@@ -518,9 +545,9 @@ fn node_local_matrix(node: &JsonValue) -> Result<[f32; 16], String> {
         }
         return Ok(m);
     }
-    let t = read_json_vec3(node.get("translation"), [0.0, 0.0, 0.0])?;
-    let r = read_json_vec4(node.get("rotation"), [0.0, 0.0, 0.0, 1.0])?;
-    let s = read_json_vec3(node.get("scale"), [1.0, 1.0, 1.0])?;
+    let t = read_json_vec(node.get("translation"), [0.0, 0.0, 0.0])?;
+    let r = read_json_vec(node.get("rotation"), [0.0, 0.0, 0.0, 1.0])?;
+    let s = read_json_vec(node.get("scale"), [1.0, 1.0, 1.0])?;
     Ok(trs_to_mat4(t, r, s))
 }
 
@@ -535,33 +562,21 @@ fn json_finite_f32(val: &JsonValue, label: &str) -> Result<f32, String> {
     Ok(f)
 }
 
-fn read_json_vec3(val: Option<&JsonValue>, default: [f32; 3]) -> Result<[f32; 3], String> {
+fn read_json_vec<const N: usize>(
+    val: Option<&JsonValue>,
+    default: [f32; N],
+) -> Result<[f32; N], String> {
     let Some(arr) = val.and_then(JsonValue::as_array) else {
         return Ok(default);
     };
-    if arr.len() != 3 {
-        return Err("expected 3-element JSON array".to_owned());
+    if arr.len() != N {
+        return Err(format!("expected {N}-element JSON array"));
     }
-    Ok([
-        json_finite_f32(&arr[0], "vec3")?,
-        json_finite_f32(&arr[1], "vec3")?,
-        json_finite_f32(&arr[2], "vec3")?,
-    ])
-}
-
-fn read_json_vec4(val: Option<&JsonValue>, default: [f32; 4]) -> Result<[f32; 4], String> {
-    let Some(arr) = val.and_then(JsonValue::as_array) else {
-        return Ok(default);
-    };
-    if arr.len() != 4 {
-        return Err("expected 4-element JSON array".to_owned());
+    let mut out = [0.0f32; N];
+    for (dst, src) in out.iter_mut().zip(arr.iter()) {
+        *dst = json_finite_f32(src, "vec")?;
     }
-    Ok([
-        json_finite_f32(&arr[0], "vec4")?,
-        json_finite_f32(&arr[1], "vec4")?,
-        json_finite_f32(&arr[2], "vec4")?,
-        json_finite_f32(&arr[3], "vec4")?,
-    ])
+    Ok(out)
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {

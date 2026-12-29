@@ -468,8 +468,9 @@ impl KodoRenderer {
                 self.ribbons.push_disc(dot_x, dot_y, 3.2, rgba(dot_rgb, a));
             }
         }
-        // Tapered sky-cyan focus beam gliding cleanly under the active top-bar tab (`y = 54`)
-        let beam_a = (if in_tabs { 0.92 } else { 0.56 }) * a * day_boost;
+        // Tapered sky-cyan focus beam under the active top-bar tab (`y = 54`); dims to a quiet
+        // breadcrumb while Commander focus is down in Actions so strictly ONE focus dominates.
+        let beam_a = (if in_tabs { 0.92 } else { 0.30 }) * a * day_boost;
         self.ribbons.push_tapered_h_beam(BeamSpec {
             center: (f.vehicle.tab_x, VEHICLE_TAB_BEAM_Y),
             span_radius: 52.0,

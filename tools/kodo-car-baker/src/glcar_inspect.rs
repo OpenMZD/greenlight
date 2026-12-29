@@ -3,7 +3,7 @@
 
 use crate::glcar_write::{
     GLCAR_HEADER_BYTES, GLCAR_MAGIC, GLCAR_MAX_MAT_ID, GLCAR_MAX_TRIS, GLCAR_MAX_VERTICES,
-    GLCAR_MAX_WHEEL_ID, GLCAR_VERSION, MAX_GLCAR_FILE_BYTES, VERT_FLAG_FEATURE_LINE, crc32_ieee,
+    GLCAR_MAX_WHEEL_ID, GLCAR_VERSION, MAX_GLCAR_FILE_BYTES, crc32_ieee, is_valid_vertex_flags,
 };
 
 const LAMP_MASK_VALID_BITS: u32 = 0x7F;
@@ -134,7 +134,7 @@ pub fn validate_and_inspect_glcar(bytes: &[u8]) -> Result<GlCarInspectInfo, Stri
             return Err(format!("vertex {vi} has invalid wheel_id {wheel_id}"));
         }
         let flags = u16::from_le_bytes([chunk[14], chunk[15]]);
-        if (flags & !VERT_FLAG_FEATURE_LINE) != 0 {
+        if !is_valid_vertex_flags(flags) {
             return Err(format!("vertex {vi} has unsupported flags 0x{flags:04x}"));
         }
         mat_counts[usize::from(mat_id)] += 1;

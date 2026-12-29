@@ -81,10 +81,20 @@ impl RibbonBatcher {
 
     /// Settings in-place 3-strand living silk inline slider + crystal crest node.
     pub fn push_inline_silk_slider(&mut self, style: InlineSliderStyle) {
+        let bounds = crate::layout::slider_track_bounds(style.takeover_w);
+        self.push_inline_silk_slider_in_span(style, bounds);
+    }
+
+    /// 3-strand living silk inline slider + crystal crest node over an explicit `(sx0, sx1)` track span.
+    pub fn push_inline_silk_slider_in_span(
+        &mut self,
+        style: InlineSliderStyle,
+        bounds: (f32, f32),
+    ) {
         if style.takeover_w <= 0.01 || style.vis <= 0.005 {
             return;
         }
-        let (sx0, sx1) = crate::layout::slider_track_bounds(style.takeover_w);
+        let (sx0, sx1) = bounds;
         let fill_x = sx0 + (sx1 - sx0) * style.slider_norm;
         let steps = 44usize;
         let silk_rgb = [

@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! 12-scene real-GPU 3D vehicle, Mode B Horizon Ghost, Maintenance stage, and i-ELOOP Concept B
-//! visual proof suite (`--vehicle3d`, compatible with `--car <path.glcar>`).
+//! 15-scene real-GPU 3D vehicle AA, Mode B Horizon Ghost, unified Maintenance stage & editor,
+//! i-ELOOP Concept B, and serene Economy empty-state visual proof suite (`--vehicle3d`).
 
 use greenlight_kodo::state::{
     HOME_STOP_VEHICLE, HardKey, KodoEngine, KodoInput, PowertrainTelemetry, Screen, VehicleTab,
+    VehicleZone,
 };
 use mzd_protocol::{
     BODY_VALID_LIGHTS_WIPERS, BodyLightingWipersEvent, DCDC_FLAG_CTL_START,
-    DCDC_FLAG_DIR_CNNCT_RLY, DYNAMICS_VALID_BRAKE_PRESSURE, EXT_LAMP_FRONT_FOG, EXT_LAMP_HIGH_BEAM,
-    EXT_LAMP_PARK, EnergyEconomyEvent, VehicleDynamicsEvent, VehicleGear, VehicleWarningsEvent,
-    WARN_LOW_FUEL, WARN_OIL_PRESSURE, WARN_SRC_0143, WARN_SRC_0157, WARN_TPMS,
+    DCDC_FLAG_DIR_CNNCT_RLY, DYNAMICS_VALID_BRAKE_PRESSURE, EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS,
+    EXT_LAMP_FRONT_FOG, EXT_LAMP_HIGH_BEAM, EXT_LAMP_PARK, EnergyEconomyEvent, IgnitionState,
+    VehicleDynamicsEvent, VehicleGear, VehicleWarningsEvent, WARN_LOW_FUEL, WARN_OIL_PRESSURE,
+    WARN_SRC_0143, WARN_SRC_0157, WARN_TPMS,
 };
 
 use super::host::{PreviewHarness, step_settled};
@@ -275,7 +277,74 @@ fn run_maint_and_lamp_3d_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<
         }),
         *wt,
     );
-    finish_ieloop_3d_shot(h, "12-lamps-highbeam-fog-brake", &mut e12, 482, 16.4, wt)
+    finish_ieloop_3d_shot(h, "12-lamps-highbeam-fog-brake", &mut e12, 482, 16.4, wt)?;
+
+    // 13. Economy: Serene Engine-Off / No-Data Empty State (zero dash soup, zero loading ellipsis)
+    let mut e13 = KodoEngine::new_live();
+    e13.set_has_depth_buffer(h.has_depth_buffer);
+    e13.handle_input(KodoInput::WakeSleep { awake: true }, *wt);
+    e13.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Acc), *wt);
+    e13.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        *wt,
+    );
+    e13.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_REGEN_EQUIP | EEM_VALID_UNITS,
+            regen_type: 2,
+            dist_unit_cfg: 2,
+            fuel_unit_cfg: 2,
+            ..EnergyEconomyEvent::default()
+        }),
+        *wt,
+    );
+    e13.handle_input(KodoInput::GoScreen(Screen::Vehicle), *wt);
+    step_settled(&mut e13, 25, wt);
+    e13.handle_input(KodoInput::CommanderRotate(2), *wt);
+    assert_eq!(e13.frame().vehicle.tab, VehicleTab::Economy);
+    step_settled(&mut e13, 60, wt);
+    h.shot("13-economy-engine-off", &e13)?;
+
+    // 14. Maintenance: Tabs Focused (strictly ONE focus highlight on top bar; zero row highlights)
+    let mut e14 = make_3d_engine(h, wt, Some(780));
+    e14.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        *wt,
+    );
+    e14.handle_input(
+        KodoInput::MaintenanceSchedulesLoaded(v3_maint_schedules()),
+        *wt,
+    );
+    e14.handle_input(KodoInput::GoScreen(Screen::Vehicle), *wt);
+    step_settled(&mut e14, 25, wt);
+    e14.handle_input(KodoInput::CommanderRotate(1), *wt);
+    assert_eq!(e14.frame().vehicle.tab, VehicleTab::Maintenance);
+    assert_eq!(e14.frame().vehicle.zone, VehicleZone::Tabs);
+    step_settled(&mut e14, 85, wt);
+    h.shot("14-maint-tabs-focused", &e14)?;
+
+    // 15. Maintenance: Unified Inline Editor (zero-box Settings toggle + active living silk slider)
+    let mut e15 = enter_parked_maint_row(h, 0, wt);
+    let mut fixed_scheds = v3_maint_schedules();
+    fixed_scheds.oil_flexible = false;
+    e15.handle_input(KodoInput::MaintenanceSchedulesLoaded(fixed_scheds), *wt);
+    // Open Oil Change editor, move focus to Distance slider row (row 2 in Fixed mode), enter adjust.
+    e15.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), *wt);
+    step_settled(&mut e15, 2, wt);
+    assert!(e15.frame().vehicle.maint_editing);
+    e15.handle_input(KodoInput::CommanderRotate(2), *wt);
+    e15.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), *wt);
+    step_settled(&mut e15, 45, wt);
+    assert!(e15.frame().vehicle.maint_adjusting);
+    h.shot("15-maint-editor-unified", &e15)
 }
 
 pub fn run_vehicle3d_suite(h: &mut PreviewHarness) -> Result<(), String> {

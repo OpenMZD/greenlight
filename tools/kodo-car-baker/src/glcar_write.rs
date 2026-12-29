@@ -13,6 +13,26 @@ pub const MAX_GLCAR_FILE_BYTES: usize = 512 * 1024;
 pub const GLCAR_MAX_MAT_ID: u8 = 12;
 pub const GLCAR_MAX_WHEEL_ID: u8 = 4;
 pub const VERT_FLAG_FEATURE_LINE: u16 = 1 << 0;
+pub const VERT_FLAG_FEATURE_EDGE_NEG: u16 = 1 << 1;
+pub const VERT_FLAG_FEATURE_EDGE_POS: u16 = 1 << 2;
+pub const VERT_FLAG_VALID_MASK: u16 =
+    VERT_FLAG_FEATURE_LINE | VERT_FLAG_FEATURE_EDGE_NEG | VERT_FLAG_FEATURE_EDGE_POS;
+
+pub const fn is_valid_vertex_flags(flags: u16) -> bool {
+    if (flags & !VERT_FLAG_VALID_MASK) != 0 {
+        return false;
+    }
+    let edge_bits = flags & (VERT_FLAG_FEATURE_EDGE_NEG | VERT_FLAG_FEATURE_EDGE_POS);
+    if edge_bits != 0 {
+        if (flags & VERT_FLAG_FEATURE_LINE) == 0 {
+            return false;
+        }
+        if edge_bits == (VERT_FLAG_FEATURE_EDGE_NEG | VERT_FLAG_FEATURE_EDGE_POS) {
+            return false;
+        }
+    }
+    true
+}
 
 pub const MAT_BODY: u8 = 0;
 pub const MAT_GLASS: u8 = 1;
@@ -184,7 +204,7 @@ pub fn pack_glcar(mesh: &BakedMesh, manifest: &VehicleManifest) -> Result<BakeSu
         if v.wheel_id > GLCAR_MAX_WHEEL_ID {
             return Err(format!("invalid wheel id {}", v.wheel_id));
         }
-        if (v.flags & !VERT_FLAG_FEATURE_LINE) != 0 {
+        if !is_valid_vertex_flags(v.flags) {
             return Err(format!("unsupported vertex flags 0x{:04x}", v.flags));
         }
         let qpos = quantize_pos(v.pos, bbox_min, bbox_max);

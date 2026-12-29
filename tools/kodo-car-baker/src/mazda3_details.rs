@@ -528,7 +528,7 @@ fn format_mazda3_manifest(anchors: [[f32; 3]; 7]) -> String {
          ieloop_overlay_fit = [0.0000, 0.0000]\n\
          extract_creases = true\n\
          crease_angle_deg = 42.0\n\
-         feature_line_width_m = 0.0144\n\
+         feature_line_width_m = 0.0180\n\
          \n\
          [lamp_bloom_anchors]\n\
          front_l = {}\n\

@@ -69,6 +69,31 @@ pub const GLCAR_MAX_MAT_ID: u8 = 12;
 pub const GLCAR_MAX_WHEEL_ID: u8 = 4;
 /// Per-vertex flag bit 0: vertex belongs to an architectural `feature_line` ribbon.
 pub const VERT_FLAG_FEATURE_LINE: u16 = 1 << 0;
+/// Per-vertex flag bit 1: vertex lies on the `-side` outer edge of a feathered `feature_line` ribbon.
+pub const VERT_FLAG_FEATURE_EDGE_NEG: u16 = 1 << 1;
+/// Per-vertex flag bit 2: vertex lies on the `+side` outer edge of a feathered `feature_line` ribbon.
+pub const VERT_FLAG_FEATURE_EDGE_POS: u16 = 1 << 2;
+/// Union of all defined `GLCAR1` vertex flag bits.
+pub const VERT_FLAG_VALID_MASK: u16 =
+    VERT_FLAG_FEATURE_LINE | VERT_FLAG_FEATURE_EDGE_NEG | VERT_FLAG_FEATURE_EDGE_POS;
+
+/// Validate `GLCAR1` vertex flag bits (fail-closed on unknown bits or conflicting edge-side tags).
+#[inline]
+pub const fn is_valid_vertex_flags(flags: u16) -> bool {
+    if (flags & !VERT_FLAG_VALID_MASK) != 0 {
+        return false;
+    }
+    let edge_bits = flags & (VERT_FLAG_FEATURE_EDGE_NEG | VERT_FLAG_FEATURE_EDGE_POS);
+    if edge_bits != 0 {
+        if (flags & VERT_FLAG_FEATURE_LINE) == 0 {
+            return false;
+        }
+        if edge_bits == (VERT_FLAG_FEATURE_EDGE_NEG | VERT_FLAG_FEATURE_EDGE_POS) {
+            return false;
+        }
+    }
+    true
+}
 
 /// Lamp bloom anchor index: front-left headlamp.
 pub const LAMP_ANCHOR_FRONT_L: usize = 0;
@@ -267,10 +292,26 @@ impl GlCarMesh {
     }
 
     /// Pack vertices into an interleaved `f32` VBO stream (`8 floats / 32 bytes` per vertex):
-    /// `[x, y, z, nx, ny, nz, mat_id as f32, wheel_id as f32]`.
+    /// `[x, y, z, nx, ny, nz, mat_id as f32, wheel_or_edge]`.
+    ///
+    /// For `MAT_FEATURE_LINE` vertices (`wheel_id == 0`), packs the cross-section AA edge coordinate
+    /// (`-0.5` for `EDGE_NEG`, `+0.5` for `EDGE_POS`, `0.0` for legacy untagged ribbons) into the
+    /// 8th float so `a_wheel > 0.5` remains strictly false in both vertex shaders while enabling
+    /// zero-stride-cost parabolic edge anti-aliasing in fragment shaders.
     pub fn unpack_interleaved_vbo(&self) -> Vec<f32> {
         let mut vbo = Vec::with_capacity(self.vertices.len() * 8);
         for v in &self.vertices {
+            let wheel_or_edge = if v.mat_id == MAT_FEATURE_LINE {
+                if (v.flags & VERT_FLAG_FEATURE_EDGE_NEG) != 0 {
+                    -0.5
+                } else if (v.flags & VERT_FLAG_FEATURE_EDGE_POS) != 0 {
+                    0.5
+                } else {
+                    0.0
+                }
+            } else {
+                f32::from(v.wheel_id)
+            };
             vbo.extend_from_slice(&[
                 v.pos[0],
                 v.pos[1],
@@ -279,7 +320,7 @@ impl GlCarMesh {
                 v.norm[1],
                 v.norm[2],
                 f32::from(v.mat_id),
-                f32::from(v.wheel_id),
+                wheel_or_edge,
             ]);
         }
         vbo

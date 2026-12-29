@@ -5,8 +5,10 @@ use super::parser::crc32_ieee;
 use super::{
     BUNDLED_DEFAULT_GLCAR_BYTES, GLCAR_HEADER_BYTES, GLCAR_MAX_MAT_ID, GLCAR_MAX_TRIS,
     GLCAR_MAX_VERTICES, GLCAR_MAX_WHEEL_ID, GlCarError, LAMP_ANCHOR_CHMSL, LAMP_ANCHOR_FRONT_L,
-    LAMP_MASK_VALID_BITS, MAX_GLCAR_FILE_BYTES, bundled_default_glcar, discover_user_glcar_packs,
-    list_available_glcar_packs, load_glcar_from_bytes, load_glcar_from_file,
+    LAMP_MASK_VALID_BITS, MAT_FEATURE_LINE, MAX_GLCAR_FILE_BYTES, VERT_FLAG_FEATURE_EDGE_NEG,
+    VERT_FLAG_FEATURE_EDGE_POS, VERT_FLAG_FEATURE_LINE, bundled_default_glcar,
+    discover_user_glcar_packs, list_available_glcar_packs, load_glcar_from_bytes,
+    load_glcar_from_file,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -72,6 +74,42 @@ fn bundled_default_mazda3_parses_cleanly_within_gc2000_budgets() {
     let vbo = mesh.unpack_interleaved_vbo();
     assert_eq!(vbo.len(), mesh.vertices.len() * 8);
     assert!(vbo.iter().all(|f| f.is_finite()));
+    let mut neg_edges = 0usize;
+    let mut pos_edges = 0usize;
+    for (vi, v) in mesh.vertices.iter().enumerate() {
+        let a_wheel = vbo[vi * 8 + 7];
+        if v.mat_id == MAT_FEATURE_LINE {
+            assert!(
+                a_wheel <= 0.5,
+                "feature_line a_wheel={a_wheel} must stay <= 0.5 so wheel rotation never fires"
+            );
+            if (a_wheel - (-0.5)).abs() < 1e-6 {
+                neg_edges += 1;
+            } else if (a_wheel - 0.5).abs() < 1e-6 {
+                pos_edges += 1;
+            }
+        }
+    }
+    assert!(
+        neg_edges > 0 && pos_edges > 0,
+        "bundled pack must unpack balanced -0.5/+0.5 feature-line edge tags (neg={neg_edges}, pos={pos_edges})"
+    );
+}
+
+#[test]
+fn feature_line_vbo_unpacking_is_backward_compatible_with_legacy_packs() {
+    let mut mesh = bundled_default_glcar().expect("parse");
+    let fi = mesh
+        .vertices
+        .iter()
+        .position(|v| v.mat_id == MAT_FEATURE_LINE)
+        .expect("feature line vertex");
+    mesh.vertices[fi].flags = VERT_FLAG_FEATURE_LINE;
+    assert_eq!(mesh.unpack_interleaved_vbo()[fi * 8 + 7], 0.0);
+    mesh.vertices[fi].flags = VERT_FLAG_FEATURE_LINE | VERT_FLAG_FEATURE_EDGE_NEG;
+    assert_eq!(mesh.unpack_interleaved_vbo()[fi * 8 + 7], -0.5);
+    mesh.vertices[fi].flags = VERT_FLAG_FEATURE_LINE | VERT_FLAG_FEATURE_EDGE_POS;
+    assert_eq!(mesh.unpack_interleaved_vbo()[fi * 8 + 7], 0.5);
 }
 
 #[test]
@@ -235,15 +273,18 @@ fn rejects_invalid_counts_header_fields_and_vertex_or_index_bounds() {
         })
     ));
 
-    // Unknown vertex flag bit.
-    let mut bad_flags = base.clone();
-    bad_flags[GLCAR_HEADER_BYTES + 14..GLCAR_HEADER_BYTES + 16]
-        .copy_from_slice(&0x0002u16.to_le_bytes());
-    reseal_crc(&mut bad_flags);
-    assert!(matches!(
-        load_glcar_from_bytes(&bad_flags),
-        Err(GlCarError::InvalidVertexAttribute { field: "flags", .. })
-    ));
+    // Invalid vertex flag combinations: unknown bit (0x0008), edge bit without feature bit (0x0002),
+    // and both NEG+POS edge bits set simultaneously (0x0007).
+    for bad in [0x0008u16, 0x0002u16, 0x0007u16] {
+        let mut bad_flags = base.clone();
+        bad_flags[GLCAR_HEADER_BYTES + 14..GLCAR_HEADER_BYTES + 16]
+            .copy_from_slice(&bad.to_le_bytes());
+        reseal_crc(&mut bad_flags);
+        assert!(matches!(
+            load_glcar_from_bytes(&bad_flags),
+            Err(GlCarError::InvalidVertexAttribute { field: "flags", .. })
+        ));
+    }
 
     // Out-of-bounds triangle index.
     let mut oob_idx = base;

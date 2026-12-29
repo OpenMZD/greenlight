@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Spec-compliant glTF 2.0 `.glb` binary exporter for generating clean-room source vehicle packs.
 
-use crate::glcar_write::{BakedMesh, MATERIAL_NAMES};
+use crate::glcar_write::{
+    BakedMesh, MAT_FEATURE_LINE, MATERIAL_NAMES, VERT_FLAG_FEATURE_EDGE_NEG,
+    VERT_FLAG_FEATURE_EDGE_POS,
+};
 use crate::json::JsonValue;
 use std::collections::BTreeMap;
 
@@ -15,6 +18,8 @@ const NODE_NAMES: [&str; 5] = ["chassis", "wheel_fl", "wheel_fr", "wheel_rl", "w
 struct PrimBuckets {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
+    texcoords: Vec<[f32; 2]>,
+    has_edge_uv: bool,
     indices: Vec<u16>,
     remap: BTreeMap<u32, u16>,
 }
@@ -24,6 +29,8 @@ impl PrimBuckets {
         Self {
             positions: Vec::new(),
             normals: Vec::new(),
+            texcoords: Vec::new(),
+            has_edge_uv: false,
             indices: Vec::new(),
             remap: BTreeMap::new(),
         }
@@ -58,6 +65,18 @@ pub fn write_glb_bytes(mesh: &BakedMesh) -> Result<Vec<u8>, String> {
                     let idx = bucket.positions.len() as u16;
                     bucket.positions.push(v.pos);
                     bucket.normals.push(v.norm);
+                    if v.mat_id == MAT_FEATURE_LINE {
+                        let u = if (v.flags & VERT_FLAG_FEATURE_EDGE_NEG) != 0 {
+                            bucket.has_edge_uv = true;
+                            0.0
+                        } else if (v.flags & VERT_FLAG_FEATURE_EDGE_POS) != 0 {
+                            bucket.has_edge_uv = true;
+                            1.0
+                        } else {
+                            0.5
+                        };
+                        bucket.texcoords.push([u, 0.0]);
+                    }
                     bucket.remap.insert(orig_idx, idx);
                     idx
                 }
@@ -96,6 +115,15 @@ pub fn write_glb_bytes(mesh: &BakedMesh) -> Result<Vec<u8>, String> {
             let mut attrs = BTreeMap::new();
             attrs.insert("POSITION".to_owned(), JsonValue::Number(pos_acc as f64));
             attrs.insert("NORMAL".to_owned(), JsonValue::Number(nrm_acc as f64));
+            if bucket.has_edge_uv && bucket.texcoords.len() == bucket.positions.len() {
+                let uv_acc = push_vec2_buffer(
+                    &mut bin,
+                    &mut buffer_views,
+                    &mut accessors,
+                    &bucket.texcoords,
+                );
+                attrs.insert("TEXCOORD_0".to_owned(), JsonValue::Number(uv_acc as f64));
+            }
 
             let mut prim = BTreeMap::new();
             prim.insert("attributes".to_owned(), JsonValue::Object(attrs));
@@ -262,6 +290,45 @@ fn push_vec3_buffer(
             ),
         );
     }
+    accs.push(JsonValue::Object(acc));
+    acc_idx
+}
+
+fn push_vec2_buffer(
+    bin: &mut Vec<u8>,
+    bvs: &mut Vec<JsonValue>,
+    accs: &mut Vec<JsonValue>,
+    vecs: &[[f32; 2]],
+) -> usize {
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let byte_offset = bin.len();
+    for v in vecs {
+        bin.extend_from_slice(&v[0].to_le_bytes());
+        bin.extend_from_slice(&v[1].to_le_bytes());
+    }
+    let byte_length = bin.len() - byte_offset;
+    let bv_idx = bvs.len();
+    let mut bv = BTreeMap::new();
+    bv.insert("buffer".to_owned(), JsonValue::Number(0.0));
+    bv.insert(
+        "byteOffset".to_owned(),
+        JsonValue::Number(byte_offset as f64),
+    );
+    bv.insert(
+        "byteLength".to_owned(),
+        JsonValue::Number(byte_length as f64),
+    );
+    bv.insert("target".to_owned(), JsonValue::Number(34_962.0));
+    bvs.push(JsonValue::Object(bv));
+
+    let acc_idx = accs.len();
+    let mut acc = BTreeMap::new();
+    acc.insert("bufferView".to_owned(), JsonValue::Number(bv_idx as f64));
+    acc.insert("componentType".to_owned(), JsonValue::Number(5126.0));
+    acc.insert("count".to_owned(), JsonValue::Number(vecs.len() as f64));
+    acc.insert("type".to_owned(), JsonValue::String("VEC2".to_owned()));
     accs.push(JsonValue::Object(acc));
     acc_idx
 }

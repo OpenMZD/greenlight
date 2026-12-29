@@ -5,7 +5,7 @@ use super::{
     GLCAR_HEADER_BYTES, GLCAR_MAGIC, GLCAR_MAX_INDICES, GLCAR_MAX_MAT_ID, GLCAR_MAX_VERTICES,
     GLCAR_MAX_WHEEL_ID, GLCAR_VERSION, GlCarError, GlCarHeader, GlCarMesh, GlCarPackEntry,
     GlCarVertex, LAMP_MASK_VALID_BITS, MAX_GLCAR_FILE_BYTES, MAX_USER_GLCAR_PACKS,
-    VERT_FLAG_FEATURE_LINE, bundled_default_glcar,
+    bundled_default_glcar, is_valid_vertex_flags,
 };
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -307,7 +307,7 @@ fn decode_vertices(raw: &[u8], header: &GlCarHeader) -> Result<Vec<GlCarVertex>,
             });
         }
         let flags = u16::from_le_bytes([chunk[14], chunk[15]]);
-        if (flags & !VERT_FLAG_FEATURE_LINE) != 0 {
+        if !is_valid_vertex_flags(flags) {
             return Err(GlCarError::InvalidVertexAttribute {
                 vertex_index: vi,
                 field: "flags",

@@ -7,7 +7,8 @@ use crate::glb_write::write_glb_bytes;
 use crate::glcar_write::{
     BakedMesh, GLCAR_HEADER_BYTES, GLCAR_MAGIC, MAT_BODY, MAT_FEATURE_LINE, MAT_GLASS,
     MAT_LAMP_CHMSL, MAT_LAMP_FOG, MAT_LAMP_HEADLIGHT, MAT_LAMP_TAILLIGHT, MAT_METAL_ACCENT,
-    RawVertex, VERT_FLAG_FEATURE_LINE, crc32_ieee,
+    RawVertex, VERT_FLAG_FEATURE_EDGE_NEG, VERT_FLAG_FEATURE_EDGE_POS, VERT_FLAG_FEATURE_LINE,
+    crc32_ieee,
 };
 use crate::json::JsonValue;
 use crate::mazda3_details::build_default_mazda3;
@@ -190,20 +191,31 @@ fn synthetic_glb_bakes_with_auto_centroids_and_auto_feature_lines() {
     assert!((baked.wheel_centers[0][0] - (-0.75)).abs() < 1e-4);
     assert!((baked.wheel_centers[3][2] - (-1.35)).abs() < 1e-4);
 
-    // Verify sharp box creases & glass boundaries emitted feature_line vertices with flag bit 0.
+    // Verify sharp box creases & glass boundaries emitted feature_line vertices with balanced edge-AA flags.
     let mut feature_verts = 0usize;
+    let mut neg_edge_verts = 0usize;
+    let mut pos_edge_verts = 0usize;
     for vi in 0..baked.vertex_count {
         let base = GLCAR_HEADER_BYTES + vi * 16;
         let mat_id = baked.bytes[base + 12];
         let flags = u16::from_le_bytes([baked.bytes[base + 14], baked.bytes[base + 15]]);
         if mat_id == MAT_FEATURE_LINE {
-            assert_eq!(flags, VERT_FLAG_FEATURE_LINE);
+            assert!(
+                flags == (VERT_FLAG_FEATURE_LINE | VERT_FLAG_FEATURE_EDGE_NEG)
+                    || flags == (VERT_FLAG_FEATURE_LINE | VERT_FLAG_FEATURE_EDGE_POS),
+                "unexpected feature_line flags 0x{flags:04x}"
+            );
+            if (flags & VERT_FLAG_FEATURE_EDGE_NEG) != 0 {
+                neg_edge_verts += 1;
+            } else {
+                pos_edge_verts += 1;
+            }
             feature_verts += 1;
         }
     }
     assert!(
-        feature_verts >= 24,
-        "expected auto feature-line ribbons, got {feature_verts} verts"
+        feature_verts >= 24 && neg_edge_verts >= 12 && pos_edge_verts >= 12,
+        "expected balanced feathered feature-line ribbons, got total={feature_verts} neg={neg_edge_verts} pos={pos_edge_verts}"
     );
 }
 

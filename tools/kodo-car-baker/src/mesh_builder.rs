@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared triangle/tube/ribbon mesh builder and body-hull surface raycasters.
 
-use crate::glcar_write::{BakedMesh, MAT_FEATURE_LINE, RawVertex, VERT_FLAG_FEATURE_LINE};
+use crate::glcar_write::{
+    BakedMesh, MAT_FEATURE_LINE, RawVertex, VERT_FLAG_FEATURE_EDGE_NEG, VERT_FLAG_FEATURE_EDGE_POS,
+    VERT_FLAG_FEATURE_LINE,
+};
 use crate::math::{add3, cross3, dot3, len3, normalize3, scale3, sub3, tri_normal};
 use std::f32::consts::PI;
 
@@ -19,12 +22,23 @@ impl MeshBuilder {
     }
 
     pub fn push_vert(&mut self, pos: [f32; 3], norm: [f32; 3], mat_id: u8, wheel_id: u8) -> u32 {
-        let id = self.mesh.vertices.len() as u32;
         let flags = if mat_id == MAT_FEATURE_LINE {
             VERT_FLAG_FEATURE_LINE
         } else {
             0
         };
+        self.push_vert_with_flags(pos, norm, mat_id, wheel_id, flags)
+    }
+
+    pub fn push_vert_with_flags(
+        &mut self,
+        pos: [f32; 3],
+        norm: [f32; 3],
+        mat_id: u8,
+        wheel_id: u8,
+        flags: u16,
+    ) -> u32 {
+        let id = self.mesh.vertices.len() as u32;
         self.mesh.vertices.push(RawVertex {
             pos,
             norm: normalize3(norm),
@@ -168,8 +182,22 @@ impl MeshBuilder {
             } else {
                 [half_width, 0.0, 0.0]
             };
-            left_ids.push(self.push_vert(sub3(pts[i], side), n, mat_id, 0));
-            right_ids.push(self.push_vert(add3(pts[i], side), n, mat_id, 0));
+            let (left_flags, right_flags) = if mat_id == MAT_FEATURE_LINE {
+                (
+                    VERT_FLAG_FEATURE_LINE | VERT_FLAG_FEATURE_EDGE_NEG,
+                    VERT_FLAG_FEATURE_LINE | VERT_FLAG_FEATURE_EDGE_POS,
+                )
+            } else {
+                (0, 0)
+            };
+            left_ids.push(self.push_vert_with_flags(sub3(pts[i], side), n, mat_id, 0, left_flags));
+            right_ids.push(self.push_vert_with_flags(
+                add3(pts[i], side),
+                n,
+                mat_id,
+                0,
+                right_flags,
+            ));
         }
         for i in 0..(pts.len() - 1) {
             self.mesh.indices.extend_from_slice(&[

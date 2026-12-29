@@ -9,7 +9,10 @@ use super::{
 };
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::KodoRenderer;
-use crate::state::{EconomyChartView, FuelEconomyUnit, KM_PER_MILE, KodoEngine, KodoFrameState};
+use crate::renderer::geometry::BeamSpec;
+use crate::state::{
+    EconomyChartView, FuelEconomyUnit, KM_PER_MILE, KodoEngine, KodoFrameState, VehicleGear,
+};
 use crate::tokens::{RGB_SLATE_LIGHT, RGB_WHITE, rgba};
 
 /// Derived fuel-economy figures shared across the upper 2-column stage and lower chart.
@@ -64,15 +67,192 @@ impl KodoRenderer {
         style: VehicleStyle,
     ) {
         let m = EconomyMetrics::from_frame(f);
+        let no_live_data = m.avg_opt.is_none()
+            && m.this_drive_opt.is_none()
+            && m.inst_opt.is_none()
+            && !m.is_fuel_cut;
+        let saved_stats = saved_recent_drives_summary(f, m.unit);
+
+        if no_live_data {
+            if let Some((last_v, mean_v)) = saved_stats {
+                self.draw_economy_saved_only_summary(f, &m, last_v, mean_v, style);
+                self.draw_economy_saved_only_header(engine, f, style);
+                self.draw_economy_recent_drives(f, &m, style);
+            } else {
+                self.draw_economy_serene_empty(f, &m, style);
+            }
+            return;
+        }
 
         self.draw_economy_hero_left(f, &m, style);
-        self.draw_economy_current_right(&m, style);
+        self.draw_economy_current_right(f, &m, style);
         self.draw_economy_stage_header(engine, f, style);
 
         match f.vehicle.eco_chart_view {
             EconomyChartView::Skyline15Min => self.draw_economy_skyline(f, &m, style),
             EconomyChartView::RecentDrives => self.draw_economy_recent_drives(f, &m, style),
         }
+    }
+
+    fn draw_economy_serene_empty(
+        &mut self,
+        f: &KodoFrameState,
+        m: &EconomyMetrics,
+        style: VehicleStyle,
+    ) {
+        let vis = style.vis;
+        let text_a = style.text_a;
+        let day_boost = style.day_boost;
+        let sub_txt = match m.unit {
+            FuelEconomyUnit::MpgUs | FuelEconomyUnit::MpgUk => {
+                "Live MPG and 15-minute history appear automatically once underway."
+            }
+            FuelEconomyUnit::LPer100Km => {
+                "Live L/100km and 15-minute history appear automatically once underway."
+            }
+            FuelEconomyUnit::KmPerL => {
+                "Live km/L and 15-minute history appear automatically once underway."
+            }
+        };
+
+        self.text.push_text(
+            "Start driving for fuel economy",
+            400.0,
+            224.0,
+            FontWeight::Medium,
+            26.0,
+            TextAlign::Center,
+            rgba(RGB_WHITE, 0.94 * text_a),
+        );
+        self.ribbons.push_tapered_h_beam(BeamSpec {
+            center: (400.0, 254.0),
+            span_radius: 156.0,
+            taper_power: 1.5,
+            half_w: 2.6,
+            falloff_rate: 1.4,
+            color: [0.88, 0.94, 1.0, (0.24 * vis * day_boost).min(1.0)],
+            steps: 20,
+        });
+        self.text.push_text(
+            sub_txt,
+            400.0,
+            284.0,
+            FontWeight::Regular,
+            20.0,
+            TextAlign::Center,
+            rgba(RGB_SLATE_TEXT, 0.78 * text_a),
+        );
+        if let Some(r_km) = f.vehicle.tel.estimated_range_km() {
+            let dist_unit = if f.vehicle.imperial { "mi" } else { "km" };
+            let r_disp = if f.vehicle.imperial {
+                (r_km / KM_PER_MILE).round() as u32
+            } else {
+                r_km.round() as u32
+            };
+            self.str_buf.clear();
+            let _ = write!(self.str_buf, "Range {r_disp} {dist_unit}");
+            self.text.push_text(
+                self.str_buf.as_str(),
+                400.0,
+                326.0,
+                FontWeight::Regular,
+                19.0,
+                TextAlign::Center,
+                rgba(RGB_SLATE_LIGHT, 0.70 * text_a),
+            );
+        }
+    }
+
+    fn draw_economy_saved_only_summary(
+        &mut self,
+        f: &KodoFrameState,
+        m: &EconomyMetrics,
+        last_v: f32,
+        mean_v: f32,
+        style: VehicleStyle,
+    ) {
+        let text_a = style.text_a;
+        self.text.push_text(
+            "Last Drive",
+            58.0,
+            104.0,
+            FontWeight::Regular,
+            20.0,
+            TextAlign::Left,
+            rgba(RGB_SLATE_TEXT, 0.78 * text_a),
+        );
+        self.str_buf.clear();
+        let _ = write!(self.str_buf, "{last_v:.1}");
+        let big_w = self
+            .text
+            .measure_width(self.str_buf.as_str(), FontWeight::Semibold, 62.0);
+        self.text.push_text(
+            self.str_buf.as_str(),
+            58.0,
+            156.0,
+            FontWeight::Semibold,
+            62.0,
+            TextAlign::Left,
+            rgba(RGB_WHITE, text_a),
+        );
+        self.text.push_text(
+            m.unit.label(),
+            58.0 + big_w + 10.0,
+            170.0,
+            FontWeight::Regular,
+            22.0,
+            TextAlign::Left,
+            rgba(RGB_SLATE_TEXT, 0.84 * text_a),
+        );
+
+        self.str_buf.clear();
+        if let Some(r_km) = f.vehicle.tel.estimated_range_km() {
+            let dist_unit = if f.vehicle.imperial { "mi" } else { "km" };
+            let r_disp = if f.vehicle.imperial {
+                (r_km / KM_PER_MILE).round() as u32
+            } else {
+                r_km.round() as u32
+            };
+            let _ = write!(
+                self.str_buf,
+                "Recent Avg {mean_v:.1}  ·  Range {r_disp} {dist_unit}"
+            );
+        } else {
+            let _ = write!(self.str_buf, "Recent Avg {mean_v:.1} {}", m.unit.label());
+        }
+        self.text.push_truncated(
+            self.str_buf.as_str(),
+            340.0,
+            [58.0, 210.0],
+            FontWeight::Regular,
+            20.0,
+            TextAlign::Left,
+            rgba(RGB_SLATE_TEXT, 0.82 * text_a),
+        );
+
+        let right_state = if f.vehicle.tel.powertrain.engine_rpm.is_some_and(|r| r > 0) {
+            "Parked"
+        } else {
+            "Engine Off"
+        };
+        self.text.push_text(
+            right_state,
+            744.0,
+            148.0,
+            FontWeight::Medium,
+            26.0,
+            TextAlign::Right,
+            rgba(RGB_SLATE_LIGHT, 0.86 * text_a),
+        );
+        self.text.push_text(
+            "Saved drive history",
+            744.0,
+            182.0,
+            FontWeight::Regular,
+            19.0,
+            TextAlign::Right,
+            rgba(RGB_SLATE_TEXT, 0.72 * text_a),
+        );
     }
 
     fn draw_economy_hero_left(
@@ -149,27 +329,27 @@ impl KodoRenderer {
                 let _ = write!(self.str_buf, "Range {r_disp} {dist_unit}");
             }
             (None, None) => {
-                if let Some(km) = tel.trip_distance_km() {
+                if let Some(km) = tel.trip_distance_km().filter(|&km| km >= 0.1) {
                     let d = if f.vehicle.imperial {
                         km / KM_PER_MILE
                     } else {
                         km
                     };
                     let _ = write!(self.str_buf, "This Drive {d:.1} {dist_unit}");
-                } else {
-                    let _ = write!(self.str_buf, "This Drive --  ·  -- {dist_unit}");
                 }
             }
         }
-        self.text.push_truncated(
-            self.str_buf.as_str(),
-            290.0,
-            [58.0, 210.0],
-            FontWeight::Regular,
-            20.0,
-            TextAlign::Left,
-            rgba(RGB_SLATE_TEXT, 0.82 * text_a),
-        );
+        if !self.str_buf.as_str().is_empty() {
+            self.text.push_truncated(
+                self.str_buf.as_str(),
+                290.0,
+                [58.0, 210.0],
+                FontWeight::Regular,
+                20.0,
+                TextAlign::Left,
+                rgba(RGB_SLATE_TEXT, 0.82 * text_a),
+            );
+        }
 
         // Equipment-honest compact i-stop readiness dots ONLY when `tel.istop_equipped()` is true
         if tel.istop_equipped() {
@@ -216,7 +396,12 @@ impl KodoRenderer {
         }
     }
 
-    fn draw_economy_current_right(&mut self, m: &EconomyMetrics, style: VehicleStyle) {
+    fn draw_economy_current_right(
+        &mut self,
+        f: &KodoFrameState,
+        m: &EconomyMetrics,
+        style: VehicleStyle,
+    ) {
         let vis = style.vis;
         let text_a = style.text_a;
         let day_boost = style.day_boost;
@@ -240,57 +425,70 @@ impl KodoRenderer {
             TextAlign::Left,
             rgba(RGB_SLATE_TEXT, 0.78 * text_a),
         );
-        let unit_lbl = m.unit.label();
-        let uw = self.text.measure_width(unit_lbl, FontWeight::Medium, 22.0);
-        self.text.push_text(
-            unit_lbl,
-            bx1,
-            153.0,
-            FontWeight::Medium,
-            22.0,
-            TextAlign::Right,
-            if m.is_fuel_cut {
-                rgba(RGB_ICE_LIGHT, 0.88 * text_a)
-            } else {
-                rgba(RGB_SLATE_TEXT, 0.82 * text_a)
-            },
-        );
 
-        if m.is_fuel_cut && m.unit.higher_is_better() {
-            push_dfco_infinity(&mut self.ribbons, (bx1 - uw - 28.0, 148.0), vis, day_boost);
-        } else if m.is_fuel_cut {
-            // Metric L/100km fuel-cut coast is strictly `0.0 L/100km`.
+        if m.is_fuel_cut || m.inst_opt.is_some() {
+            let unit_lbl = m.unit.label();
+            let uw = self.text.measure_width(unit_lbl, FontWeight::Medium, 22.0);
             self.text.push_text(
-                "0.0",
-                bx1 - uw - 10.0,
-                148.0,
-                FontWeight::Semibold,
-                34.0,
+                unit_lbl,
+                bx1,
+                153.0,
+                FontWeight::Medium,
+                22.0,
                 TextAlign::Right,
-                rgba(RGB_ICE_LIGHT, text_a),
+                if m.is_fuel_cut {
+                    rgba(RGB_ICE_LIGHT, 0.88 * text_a)
+                } else {
+                    rgba(RGB_SLATE_TEXT, 0.82 * text_a)
+                },
             );
-        } else {
-            self.str_buf.clear();
-            if let Some(v) = m.inst_opt {
+
+            if m.is_fuel_cut && m.unit.higher_is_better() {
+                push_dfco_infinity(&mut self.ribbons, (bx1 - uw - 28.0, 148.0), vis, day_boost);
+            } else if m.is_fuel_cut {
+                // Metric L/100km fuel-cut coast is strictly `0.0 L/100km`.
+                self.text.push_text(
+                    "0.0",
+                    bx1 - uw - 10.0,
+                    148.0,
+                    FontWeight::Semibold,
+                    34.0,
+                    TextAlign::Right,
+                    rgba(RGB_ICE_LIGHT, text_a),
+                );
+            } else if let Some(v) = m.inst_opt {
+                self.str_buf.clear();
                 let _ = write!(self.str_buf, "{v:.1}");
-            } else {
-                let _ = write!(self.str_buf, "---");
+                let inst_col = if m.above_avg {
+                    [134.0 / 255.0, 239.0 / 255.0, 172.0 / 255.0, text_a]
+                } else {
+                    rgba(RGB_AMBER_WARM, text_a)
+                };
+                self.text.push_text(
+                    self.str_buf.as_str(),
+                    bx1 - uw - 10.0,
+                    148.0,
+                    FontWeight::Semibold,
+                    34.0,
+                    TextAlign::Right,
+                    inst_col,
+                );
             }
-            let inst_col = if m.inst_opt.is_none() {
-                rgba(RGB_SLATE_LIGHT, 0.72 * text_a)
-            } else if m.above_avg {
-                [134.0 / 255.0, 239.0 / 255.0, 172.0 / 255.0, text_a]
+        } else {
+            let idle_lbl = if f.vehicle.tel.gear == VehicleGear::Park || f.vehicle.tel.parking_brake
+            {
+                "Parked"
             } else {
-                rgba(RGB_AMBER_WARM, text_a)
+                "Idle"
             };
             self.text.push_text(
-                self.str_buf.as_str(),
-                bx1 - uw - 10.0,
+                idle_lbl,
+                bx1,
                 148.0,
-                FontWeight::Semibold,
-                34.0,
+                FontWeight::Medium,
+                26.0,
                 TextAlign::Right,
-                inst_col,
+                rgba(RGB_SLATE_LIGHT, 0.80 * text_a),
             );
         }
 
@@ -349,4 +547,18 @@ impl KodoRenderer {
             );
         }
     }
+}
+
+fn saved_recent_drives_summary(f: &KodoFrameState, unit: FuelEconomyUnit) -> Option<(f32, f32)> {
+    let mut last_v = None;
+    let mut sum = 0.0f32;
+    let mut count = 0u32;
+    for e in f.vehicle.tel.recent_drives.as_slice() {
+        if let Some(v) = unit.from_l_per_100km(e.l_per_100km) {
+            last_v = Some(v);
+            sum += v;
+            count += 1;
+        }
+    }
+    last_v.map(|last| (last, sum / (count.max(1) as f32)))
 }

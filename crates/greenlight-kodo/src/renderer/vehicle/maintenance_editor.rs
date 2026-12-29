@@ -1,21 +1,22 @@
-//! Vehicle Tab 3 inline drill-down schedule editor on the right half of the Maintenance screen.
+//! Vehicle Tab 3 inline drill-down schedule editor unified onto Kodo Settings zero-box components.
 
 use core::fmt::Write;
 
 use super::chassis_art::{MaintLifeBarSpec, push_maint_life_bar};
 use super::maintenance::format_maint_eval;
-use super::{
-    RGB_AMBER_WARM, RGB_MINT_SOFT, RGB_SKY_BRIGHT, VehicleStyle, maint_palette, write_commas,
-};
+use super::{RGB_AMBER_WARM, RGB_MINT_SOFT, VehicleStyle, maint_palette, write_commas};
 use crate::layout::{VEHICLE_MAINT_SLIDER_X0, VEHICLE_MAINT_SLIDER_X1, vehicle_maint_edit_row_y};
 use crate::msdf::{FontWeight, TextAlign};
-use crate::renderer::KodoRenderer;
-use crate::renderer::geometry::{BeamSpec, StackStr};
+use crate::renderer::geometry::{BeamSpec, InlineSliderStyle, StackStr};
+use crate::renderer::{KodoRenderer, day_mix};
 use crate::state::{
     KM_PER_MILE, KodoEngine, KodoFrameState, KodoMaintenanceSchedules, MaintenanceEditRowKind,
     MaintenanceHealth, MaintenanceServiceEval, MaintenanceServiceId,
 };
-use crate::tokens::{RGB_SLATE_LIGHT, RGB_WHITE, rgba};
+use crate::tokens::{
+    FONT_BODY, FONT_BODY_LG, FONT_CAPTION, FONT_CTA, RGB_MINT_BRIGHT, RGB_TEXT_BODY, RGB_TEXT_ROW,
+    RGB_WHITE, rgba,
+};
 
 struct EditRowCtx<'a> {
     focus_eval: &'a MaintenanceServiceEval,
@@ -23,6 +24,7 @@ struct EditRowCtx<'a> {
     ry: f32,
     rfoc: bool,
     row_a: f32,
+    style: VehicleStyle,
 }
 
 impl KodoRenderer {
@@ -36,6 +38,7 @@ impl KodoRenderer {
         let vis = style.vis;
         let text_a = style.text_a;
         let day_boost = style.day_boost;
+        let row_dim = day_mix(0.84, 0.92, f.day_w);
         let tel = &f.vehicle.tel;
         let svc = focus_eval.id;
         let pal = maint_palette(focus_eval.health);
@@ -55,8 +58,8 @@ impl KodoRenderer {
             svc.title(),
             368.0,
             142.0,
-            FontWeight::Semibold,
-            28.0,
+            FontWeight::Medium,
+            26.0,
             TextAlign::Left,
             rgba(RGB_WHITE, text_a),
         );
@@ -64,8 +67,8 @@ impl KodoRenderer {
             big_buf.as_str(),
             750.0,
             142.0,
-            FontWeight::Semibold,
-            28.0,
+            FontWeight::Medium,
+            26.0,
             TextAlign::Right,
             rgba(pal.main, text_a),
         );
@@ -88,46 +91,51 @@ impl KodoRenderer {
         let (rows, row_count) = tel.maint_schedules.edit_rows(svc);
         let edit_idx = f.vehicle.maint_edit_row.min(row_count.saturating_sub(1));
         let disabled_badge = engine.maintenance_action_disabled_badge();
+        let half_h = if row_count >= 5 { 24.0 } else { 28.0 };
+        let hair_a = 0.055 * vis * day_boost;
 
         for (er, &kind) in rows.iter().enumerate().take(row_count) {
             let ry = vehicle_maint_edit_row_y(er, row_count);
             let rfoc = er == edit_idx;
-            let half_h = if row_count >= 5 { 22.0 } else { 26.0 };
+            let is_adj = rfoc && f.vehicle.maint_adjusting;
             let park_gated = matches!(
                 kind,
                 MaintenanceEditRowKind::ResetAction | MaintenanceEditRowKind::CycleOilMode
             ) && disabled_badge.is_some();
 
-            if rfoc {
-                let bg_a = (if park_gated { 0.035 } else { 0.07 }) * vis * day_boost;
-                self.ribbons.push_gradient_rect(
-                    358.0,
-                    ry - half_h,
-                    762.0,
-                    ry,
-                    [1.0, 1.0, 1.0, 0.0],
-                    [1.0, 1.0, 1.0, bg_a],
-                );
-                self.ribbons.push_gradient_rect(
-                    358.0,
-                    ry,
-                    762.0,
-                    ry + half_h,
-                    [1.0, 1.0, 1.0, bg_a],
-                    [1.0, 1.0, 1.0, 0.0],
-                );
+            // Subtle Settings-style horizon hairlines between editor rows (strictly right of x=344).
+            if er + 1 < row_count {
                 self.ribbons.push_tapered_h_beam(BeamSpec {
-                    center: (560.0, ry + half_h - 1.0),
+                    center: (559.0, ry + half_h),
                     span_radius: 104.0,
-                    taper_power: 1.4,
-                    half_w: 3.6,
-                    falloff_rate: 1.2,
-                    color: [
-                        235.0 / 255.0,
-                        244.0 / 255.0,
-                        1.0,
-                        ((if park_gated { 0.34 } else { 0.65 }) * vis * day_boost).min(1.0),
-                    ],
+                    taper_power: 1.55,
+                    half_w: 2.4,
+                    falloff_rate: 1.45,
+                    color: [0.88, 0.93, 1.0, hair_a],
+                    steps: 16,
+                });
+            }
+
+            if rfoc {
+                let beam_rgb = if is_adj {
+                    [0.68, 0.94, 0.82]
+                } else {
+                    [0.94, 0.97, 1.0]
+                };
+                let beam_a = if park_gated {
+                    0.34
+                } else if is_adj {
+                    0.82
+                } else {
+                    0.62
+                };
+                self.ribbons.push_tapered_h_beam(BeamSpec {
+                    center: (559.0, ry + half_h - 1.0),
+                    span_radius: 104.0,
+                    taper_power: 1.35,
+                    half_w: 4.2,
+                    falloff_rate: 1.25,
+                    color: rgba(beam_rgb, (beam_a * vis * day_boost).min(1.0)),
                     steps: 20,
                 });
             }
@@ -143,12 +151,18 @@ impl KodoRenderer {
                 } else {
                     FontWeight::Regular
                 },
-                if rfoc { 23.0 } else { 21.0 },
+                if rfoc {
+                    if row_count >= 5 { 23.0 } else { FONT_CTA }
+                } else if row_count >= 5 {
+                    21.0
+                } else {
+                    FONT_BODY_LG
+                },
                 TextAlign::Left,
                 if rfoc {
                     rgba(RGB_WHITE, row_a)
                 } else {
-                    [232.0 / 255.0, 240.0 / 255.0, 248.0 / 255.0, 0.80 * row_a]
+                    rgba(RGB_TEXT_ROW, row_dim * row_a)
                 },
             );
 
@@ -158,8 +172,9 @@ impl KodoRenderer {
                 ry,
                 rfoc,
                 row_a,
+                style,
             };
-            self.draw_maint_edit_row_value(f, kind, &row_ctx, vis);
+            self.draw_maint_edit_row_value(f, kind, &row_ctx);
         }
     }
 
@@ -168,7 +183,6 @@ impl KodoRenderer {
         f: &KodoFrameState,
         kind: MaintenanceEditRowKind,
         ctx: &EditRowCtx<'_>,
-        vis: f32,
     ) {
         let tel = &f.vehicle.tel;
         let svc = ctx.focus_eval.id;
@@ -178,7 +192,7 @@ impl KodoRenderer {
 
         match kind {
             MaintenanceEditRowKind::ToggleEnabled => {
-                self.draw_maint_toggle_value(slot.enabled, ry, row_a, vis);
+                self.draw_kodo_toggle_control(ry, 700.0, 750.0, slot.enabled, row_a, f.day_w);
             }
             MaintenanceEditRowKind::CycleOilMode => {
                 if let Some(badge) = ctx.disabled_badge {
@@ -192,9 +206,9 @@ impl KodoRenderer {
                         750.0,
                         ry,
                         FontWeight::Regular,
-                        19.0,
+                        FONT_CAPTION,
                         TextAlign::Right,
-                        [204.0 / 255.0, 219.0 / 255.0, 235.0 / 255.0, row_a],
+                        [0.82, 0.88, 0.94, row_a],
                     );
                 } else {
                     let mode_txt = if tel.maint_schedules.oil_flexible {
@@ -206,18 +220,26 @@ impl KodoRenderer {
                         mode_txt,
                         750.0,
                         ry,
-                        FontWeight::Medium,
-                        21.0,
+                        if ctx.rfoc {
+                            FontWeight::Medium
+                        } else {
+                            FontWeight::Regular
+                        },
+                        FONT_BODY,
                         TextAlign::Right,
-                        rgba(RGB_SKY_BRIGHT, row_a),
+                        if ctx.rfoc {
+                            rgba(RGB_WHITE, row_a)
+                        } else {
+                            rgba(RGB_TEXT_BODY, day_mix(0.86, 0.96, f.day_w) * row_a)
+                        },
                     );
                 }
             }
             MaintenanceEditRowKind::DistanceSlider => {
-                self.draw_maint_distance_slider_value(f, svc, slot.interval_km, ctx, vis);
+                self.draw_maint_distance_slider_value(f, svc, slot.interval_km, ctx);
             }
             MaintenanceEditRowKind::TimeSlider => {
-                self.draw_maint_time_slider_value(f, slot.interval_months, ctx, vis);
+                self.draw_maint_time_slider_value(f, slot.interval_months, ctx);
             }
             MaintenanceEditRowKind::ResetAction => {
                 if let Some(badge) = ctx.disabled_badge {
@@ -231,9 +253,9 @@ impl KodoRenderer {
                         750.0,
                         ry,
                         FontWeight::Regular,
-                        19.0,
+                        FONT_CAPTION,
                         TextAlign::Right,
-                        [204.0 / 255.0, 219.0 / 255.0, 235.0 / 255.0, row_a],
+                        [0.82, 0.88, 0.94, row_a],
                     );
                 } else {
                     let chev_col = if ctx.focus_eval.health == MaintenanceHealth::Overdue {
@@ -246,7 +268,7 @@ impl KodoRenderer {
                         750.0,
                         ry,
                         FontWeight::Medium,
-                        22.0,
+                        FONT_BODY_LG,
                         TextAlign::Right,
                         chev_col,
                     );
@@ -255,46 +277,12 @@ impl KodoRenderer {
         }
     }
 
-    fn draw_maint_toggle_value(&mut self, on: bool, ry: f32, row_a: f32, vis: f32) {
-        self.text.push_text(
-            if on { "On" } else { "Off" },
-            684.0,
-            ry,
-            FontWeight::Medium,
-            20.0,
-            TextAlign::Right,
-            if on {
-                rgba(RGB_WHITE, row_a)
-            } else {
-                [195.0 / 255.0, 208.0 / 255.0, 223.0 / 255.0, 0.72 * row_a]
-            },
-        );
-        self.ribbons.push_segment(
-            (700.0, ry),
-            (748.0, ry),
-            3.0,
-            [1.0, 1.0, 1.0, (if on { 0.62 } else { 0.24 }) * vis],
-            true,
-        );
-        self.ribbons.push_disc(
-            if on { 746.0 } else { 702.0 },
-            ry,
-            6.8,
-            if on {
-                rgba(RGB_WHITE, vis)
-            } else {
-                rgba(RGB_SLATE_LIGHT, vis)
-            },
-        );
-    }
-
     fn draw_maint_distance_slider_value(
         &mut self,
         f: &KodoFrameState,
         svc: MaintenanceServiceId,
         interval_km: u32,
         ctx: &EditRowCtx<'_>,
-        vis: f32,
     ) {
         let (min_u, max_u, step_u) =
             KodoMaintenanceSchedules::distance_slider_bounds(svc, f.vehicle.imperial);
@@ -305,7 +293,8 @@ impl KodoRenderer {
         }
         .clamp(min_u, max_u);
         let norm = ((cur_disp - min_u) as f32) / ((max_u - min_u).max(1) as f32);
-        self.draw_maint_slider_track(ctx.ry, norm, ctx.rfoc && f.vehicle.maint_adjusting, vis);
+        let adjusting = ctx.rfoc && f.vehicle.maint_adjusting;
+        self.draw_maint_unified_slider(f, ctx, norm, adjusting);
         self.str_buf.clear();
         write_commas(&mut self.str_buf, cur_disp);
         let _ = write!(
@@ -318,9 +307,16 @@ impl KodoRenderer {
             750.0,
             ctx.ry,
             FontWeight::Medium,
-            20.0,
+            FONT_BODY,
             TextAlign::Right,
-            rgba(RGB_WHITE, ctx.row_a),
+            rgba(
+                if adjusting {
+                    RGB_MINT_BRIGHT
+                } else {
+                    RGB_WHITE
+                },
+                ctx.row_a,
+            ),
         );
     }
 
@@ -329,12 +325,12 @@ impl KodoRenderer {
         f: &KodoFrameState,
         interval_months: u8,
         ctx: &EditRowCtx<'_>,
-        vis: f32,
     ) {
         let (min_m, max_m, _) = KodoMaintenanceSchedules::time_slider_bounds();
         let cur_m = interval_months.clamp(min_m, max_m);
         let norm = f32::from(cur_m - min_m) / f32::from((max_m - min_m).max(1));
-        self.draw_maint_slider_track(ctx.ry, norm, ctx.rfoc && f.vehicle.maint_adjusting, vis);
+        let adjusting = ctx.rfoc && f.vehicle.maint_adjusting;
+        self.draw_maint_unified_slider(f, ctx, norm, adjusting);
         self.str_buf.clear();
         let _ = write!(self.str_buf, "{cur_m} mo");
         self.text.push_text(
@@ -342,39 +338,43 @@ impl KodoRenderer {
             750.0,
             ctx.ry,
             FontWeight::Medium,
-            20.0,
+            FONT_BODY,
             TextAlign::Right,
-            rgba(RGB_WHITE, ctx.row_a),
+            rgba(
+                if adjusting {
+                    RGB_MINT_BRIGHT
+                } else {
+                    RGB_WHITE
+                },
+                ctx.row_a,
+            ),
         );
     }
 
-    fn draw_maint_slider_track(&mut self, ry: f32, norm: f32, adjusting: bool, vis: f32) {
-        let sfx =
-            VEHICLE_MAINT_SLIDER_X0 + norm * (VEHICLE_MAINT_SLIDER_X1 - VEHICLE_MAINT_SLIDER_X0);
-        self.ribbons.push_segment(
-            (VEHICLE_MAINT_SLIDER_X0, ry),
-            (VEHICLE_MAINT_SLIDER_X1, ry),
-            3.0,
-            [1.0, 1.0, 1.0, 0.22 * vis],
-            true,
-        );
-        self.ribbons.push_segment(
-            (VEHICLE_MAINT_SLIDER_X0, ry),
-            (sfx, ry),
-            3.2,
-            if adjusting {
-                rgba(RGB_SKY_BRIGHT, vis)
-            } else {
-                rgba(RGB_WHITE, vis)
-            },
-            true,
-        );
-        self.ribbons.push_disc(
-            sfx,
-            ry,
-            if adjusting { 6.2 } else { 4.8 },
-            rgba(RGB_WHITE, vis),
-        );
+    fn draw_maint_unified_slider(
+        &mut self,
+        f: &KodoFrameState,
+        ctx: &EditRowCtx<'_>,
+        norm: f32,
+        adjusting: bool,
+    ) {
+        let bounds = (VEHICLE_MAINT_SLIDER_X0, VEHICLE_MAINT_SLIDER_X1);
+        if adjusting {
+            self.ribbons.push_inline_silk_slider_in_span(
+                InlineSliderStyle {
+                    row_y: ctx.ry,
+                    takeover_w: 1.0,
+                    slider_norm: norm,
+                    zero_norm: None,
+                    t_sec: f.time_s,
+                    vis: ctx.style.vis,
+                    day_boost: ctx.style.day_boost,
+                },
+                bounds,
+            );
+        } else {
+            self.draw_kodo_rest_slider_bar(ctx.ry, bounds, norm, None, ctx.row_a, f.day_w);
+        }
     }
 }
 

@@ -195,49 +195,102 @@ impl KodoRenderer {
             );
             return;
         }
+        self.draw_kodo_toggle_control(style.y, 682.0, 732.0, on, style.row_alpha, f.day_w);
+    }
+
+    /// Shared Kodo Obsidian toggle pill + On/Off label used identically across Settings and
+    /// Maintenance inline editor rows (`track_x0..track_x1` defines the 50 px horizontal rail).
+    pub(in crate::renderer) fn draw_kodo_toggle_control(
+        &mut self,
+        y: f32,
+        track_x0: f32,
+        track_x1: f32,
+        on: bool,
+        row_alpha: f32,
+        day_w: f32,
+    ) {
         let tcol = if on {
-            rgba(RGB_WHITE, style.row_alpha)
+            rgba(RGB_WHITE, row_alpha)
         } else {
-            rgba(
-                RGB_SILVER_COOL,
-                day_mix(0.76, 0.88, f.day_w) * style.row_alpha,
-            )
+            rgba(RGB_SILVER_COOL, day_mix(0.76, 0.88, day_w) * row_alpha)
         };
         self.text.push_text(
             if on { "On" } else { "Off" },
-            660.0,
-            style.y,
+            track_x0 - 22.0,
+            y,
             FontWeight::Medium,
             FONT_CAPTION,
             TextAlign::Right,
             tcol,
         );
         let track_a = if on {
-            day_mix(ALPHA_SECONDARY_MIN, 0.78, f.day_w)
+            day_mix(ALPHA_SECONDARY_MIN, 0.78, day_w)
         } else {
-            day_mix(0.28, 0.42, f.day_w)
-        } * style.row_alpha;
+            day_mix(0.28, 0.42, day_w)
+        } * row_alpha;
         self.ribbons.push_segment(
-            (682.0, style.y),
-            (732.0, style.y),
+            (track_x0, y),
+            (track_x1, y),
             STROKE_TOGGLE_TRACK,
             rgba(RGB_WHITE, track_a),
             true,
         );
         let knob_col = if on {
-            rgba(RGB_WHITE, style.row_alpha)
+            rgba(RGB_WHITE, row_alpha)
         } else {
-            rgba(
-                RGB_SILVER_COOL,
-                day_mix(0.74, 0.88, f.day_w) * style.row_alpha,
-            )
+            rgba(RGB_SILVER_COOL, day_mix(0.74, 0.88, day_w) * row_alpha)
         };
         self.ribbons.push_disc(
-            if on { 730.0 } else { 684.0 },
-            style.y,
+            if on { track_x1 - 2.0 } else { track_x0 + 2.0 },
+            y,
             RADIUS_TOGGLE_KNOB,
             knob_col,
         );
+    }
+
+    /// Shared Kodo Obsidian rest-state slider track + luminous fill + knob used identically across
+    /// Settings and Maintenance inline editor rows.
+    pub(in crate::renderer) fn draw_kodo_rest_slider_bar(
+        &mut self,
+        y: f32,
+        bounds: (f32, f32),
+        norm: f32,
+        zero_norm: Option<f32>,
+        alpha: f32,
+        day_w: f32,
+    ) {
+        let (x0, x1) = bounds;
+        let fx = x0 + norm.clamp(0.0, 1.0) * (x1 - x0);
+        self.ribbons.push_segment(
+            (x0, y),
+            (x1, y),
+            STROKE_SLIDER_TRACK,
+            rgba(RGB_WHITE, day_mix(0.18, 0.32, day_w) * alpha),
+            true,
+        );
+        if let Some(zn) = zero_norm {
+            let zx = x0 + zn.clamp(0.0, 1.0) * (x1 - x0);
+            if (fx - zx).abs() > 1.5 {
+                let (fa, fb) = if fx < zx { (fx, zx) } else { (zx, fx) };
+                self.ribbons.push_segment(
+                    (fa, y),
+                    (fb, y),
+                    STROKE_SLIDER_FILL,
+                    rgba(RGB_WHITE, alpha),
+                    true,
+                );
+            }
+        } else if (fx - x0).abs() > 1.5 {
+            self.ribbons.push_segment(
+                (x0, y),
+                (fx, y),
+                STROKE_SLIDER_FILL,
+                rgba(RGB_WHITE, alpha),
+                true,
+            );
+        }
+        self.ribbons
+            .push_disc(fx, y, RADIUS_SLIDER_KNOB, rgba(RGB_WHITE, alpha));
     }
 
     fn draw_setting_slider(
@@ -268,7 +321,6 @@ impl KodoRenderer {
                 .clamp(0.0, 1.0)
         };
         let (x0, x1) = slider_track_bounds(s_expand);
-        let fx = x0 + norm * (x1 - x0);
         let is_bipolar = params.min < 0 && params.max > 0;
         let zx = if is_bipolar {
             x0 + ((0 - params.min) as f32 / (params.max - params.min) as f32) * (x1 - x0)
@@ -288,44 +340,13 @@ impl KodoRenderer {
         }
 
         let rest_a = (1.0 - s_expand * 1.15).max(0.0) * style.row_alpha;
+        let zero_norm = is_bipolar
+            .then(|| ((0 - params.min) as f32 / (params.max - params.min) as f32).clamp(0.0, 1.0));
         if rest_a > 0.02 {
-            self.ribbons.push_segment(
-                (x0, style.y),
-                (x1, style.y),
-                STROKE_SLIDER_TRACK,
-                rgba(RGB_WHITE, day_mix(0.18, 0.32, f.day_w) * rest_a),
-                true,
-            );
-            if is_bipolar {
-                if (fx - zx).abs() > 1.5 {
-                    let (fa, fb) = if fx < zx { (fx, zx) } else { (zx, fx) };
-                    self.ribbons.push_segment(
-                        (fa, style.y),
-                        (fb, style.y),
-                        STROKE_SLIDER_FILL,
-                        rgba(RGB_WHITE, rest_a),
-                        true,
-                    );
-                }
-            } else if (fx - x0).abs() > 1.5 {
-                self.ribbons.push_segment(
-                    (x0, style.y),
-                    (fx, style.y),
-                    STROKE_SLIDER_FILL,
-                    rgba(RGB_WHITE, rest_a),
-                    true,
-                );
-            }
-            self.ribbons
-                .push_disc(fx, style.y, RADIUS_SLIDER_KNOB, rgba(RGB_WHITE, rest_a));
+            self.draw_kodo_rest_slider_bar(style.y, (x0, x1), norm, zero_norm, rest_a, f.day_w);
         }
 
         if s_expand > 0.01 {
-            let zero_norm = if is_bipolar {
-                Some(((0 - params.min) as f32 / (params.max - params.min) as f32).clamp(0.0, 1.0))
-            } else {
-                None
-            };
             self.ribbons.push_inline_silk_slider(InlineSliderStyle {
                 row_y: style.y,
                 takeover_w: s_expand,

@@ -4,7 +4,8 @@
 
 use crate::glcar_write::{
     BakedMesh, GLCAR_MAX_TRIS, MAT_BODY, MAT_FEATURE_LINE, MAT_GLASS, RawVertex,
-    VERT_FLAG_FEATURE_LINE, quantize_norm, quantize_pos,
+    VERT_FLAG_FEATURE_EDGE_NEG, VERT_FLAG_FEATURE_EDGE_POS, VERT_FLAG_FEATURE_LINE, quantize_norm,
+    quantize_pos,
 };
 use crate::math::{cross3, dist3, dot3, face_normal_or_zero, len3, normalize3};
 use std::collections::BTreeMap;
@@ -223,20 +224,34 @@ pub fn push_ribbon_quad(
         p1[1] + n[1] * FEATURE_LINE_NORMAL_OFFSET_M,
         p1[2] + n[2] * FEATURE_LINE_NORMAL_OFFSET_M,
     ];
+    let neg_flags = VERT_FLAG_FEATURE_LINE | VERT_FLAG_FEATURE_EDGE_NEG;
+    let pos_flags = VERT_FLAG_FEATURE_LINE | VERT_FLAG_FEATURE_EDGE_POS;
     let corners = [
-        [c0[0] - side[0], c0[1] - side[1], c0[2] - side[2]],
-        [c1[0] - side[0], c1[1] - side[1], c1[2] - side[2]],
-        [c1[0] + side[0], c1[1] + side[1], c1[2] + side[2]],
-        [c0[0] + side[0], c0[1] + side[1], c0[2] + side[2]],
+        (
+            [c0[0] - side[0], c0[1] - side[1], c0[2] - side[2]],
+            neg_flags,
+        ),
+        (
+            [c1[0] - side[0], c1[1] - side[1], c1[2] - side[2]],
+            neg_flags,
+        ),
+        (
+            [c1[0] + side[0], c1[1] + side[1], c1[2] + side[2]],
+            pos_flags,
+        ),
+        (
+            [c0[0] + side[0], c0[1] + side[1], c0[2] + side[2]],
+            pos_flags,
+        ),
     ];
     let base = mesh.vertices.len() as u32;
-    for pos in corners {
+    for (pos, flags) in corners {
         mesh.vertices.push(RawVertex {
             pos,
             norm: n,
             mat_id: MAT_FEATURE_LINE,
             wheel_id: 0,
-            flags: VERT_FLAG_FEATURE_LINE,
+            flags,
         });
     }
     mesh.indices

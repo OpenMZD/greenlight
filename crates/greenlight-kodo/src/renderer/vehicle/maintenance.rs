@@ -11,19 +11,17 @@ use super::{
 };
 use crate::layout::{VEHICLE_MAINT_DIVIDER_X, VEHICLE_MAINT_WARNINGS_ROW, vehicle_maint_row_y};
 use crate::msdf::{FontWeight, TextAlign};
-use crate::renderer::KodoRenderer;
 use crate::renderer::geometry::{BeamSpec, StackStr};
-use crate::renderer::telltales::{
-    push_horizontal_wash, push_telltale_icon, warning_severity_palette,
-};
+use crate::renderer::telltales::{push_telltale_icon, warning_severity_palette};
 use crate::renderer::vehicle_3d::{
     push_3d_lamp_blooms, push_3d_oil_engine_bars, push_maint_3d_seam_scrim,
 };
+use crate::renderer::{KodoRenderer, day_mix};
 use crate::state::{
     KM_PER_MILE, KodoEngine, KodoFrameState, MaintenanceHealth, MaintenanceServiceEval,
     MaintenanceServiceId, VehicleZone, WarningIconKind,
 };
-use crate::tokens::{RGB_SLATE_LIGHT, RGB_WHITE, rgba};
+use crate::tokens::{FONT_BODY_LG, FONT_CTA, RGB_SLATE_LIGHT, RGB_TEXT_ROW, RGB_WHITE, rgba};
 
 /// Format `(big, sub, status)` for one `MaintenanceServiceEval` with zero heap allocations.
 pub(super) fn format_maint_eval(
@@ -199,13 +197,16 @@ impl KodoRenderer {
         let text_a = style.text_a;
         let day_boost = style.day_boost;
         let in_actions = f.vehicle.zone == VehicleZone::Actions;
+        let row_dim = day_mix(0.84, 0.92, f.day_w);
+        let hair_a = 0.055 * vis * day_boost;
         let mut big_buf = StackStr::<24>::new();
         let mut sub_buf = StackStr::<48>::new();
         let mut status_tag = "";
 
         for (i, ev) in evals.iter().enumerate() {
             let y = vehicle_maint_row_y(i);
-            let foc = i == focus_idx;
+            // Single-focus rule: zero Maintenance rows highlight while focus is on top-bar Tabs.
+            let foc = in_actions && i == focus_idx;
             let pal = maint_palette(ev.health);
             format_maint_eval(
                 ev,
@@ -215,41 +216,32 @@ impl KodoRenderer {
                 &mut status_tag,
             );
 
-            if foc {
-                let hi_a = (if in_actions { 0.085 } else { 0.06 }) * vis * day_boost;
-                self.ribbons.push_gradient_rect(
-                    354.0,
-                    y - 38.0,
-                    766.0,
-                    y + 2.0,
-                    [pal.main[0], pal.main[1], pal.main[2], 0.0],
-                    rgba(pal.main, hi_a),
-                );
-                self.ribbons.push_gradient_rect(
-                    354.0,
-                    y + 2.0,
-                    766.0,
-                    y + 40.0,
-                    rgba(pal.main, hi_a),
-                    [pal.main[0], pal.main[1], pal.main[2], 0.0],
-                );
-            }
+            // Whisper-fine Settings-style horizon hairline between summary rows (strictly right of x=344).
+            self.ribbons.push_tapered_h_beam(BeamSpec {
+                center: (559.0, y + 44.0),
+                span_radius: 104.0,
+                taper_power: 1.55,
+                half_w: 2.4,
+                falloff_rate: 1.45,
+                color: [0.88, 0.93, 1.0, hair_a],
+                steps: 16,
+            });
 
             self.text.push_text(
                 ev.id.title(),
                 368.0,
                 y - 12.0,
                 if foc {
-                    FontWeight::Semibold
+                    FontWeight::Medium
                 } else {
                     FontWeight::Regular
                 },
-                if foc { 24.0 } else { 22.0 },
+                if foc { FONT_CTA } else { FONT_BODY_LG },
                 TextAlign::Left,
                 if foc {
                     rgba(RGB_WHITE, text_a)
                 } else {
-                    [232.0 / 255.0, 240.0 / 255.0, 248.0 / 255.0, 0.72 * text_a]
+                    rgba(RGB_TEXT_ROW, row_dim * text_a)
                 },
             );
 
@@ -257,18 +249,18 @@ impl KodoRenderer {
                 MaintenanceHealth::Overdue => rgba(RGB_CRIMSON_TEXT, text_a),
                 MaintenanceHealth::DueSoon => rgba(RGB_AMBER_WARM, text_a),
                 _ if foc => rgba(RGB_WHITE, text_a),
-                _ => [226.0 / 255.0, 236.0 / 255.0, 248.0 / 255.0, 0.72 * text_a],
+                _ => rgba(RGB_TEXT_ROW, row_dim * text_a),
             };
             self.text.push_text(
                 big_buf.as_str(),
                 750.0,
                 y - 12.0,
                 if foc {
-                    FontWeight::Semibold
-                } else {
                     FontWeight::Medium
+                } else {
+                    FontWeight::Regular
                 },
-                if foc { 26.0 } else { 22.0 },
+                if foc { FONT_CTA } else { FONT_BODY_LG },
                 TextAlign::Right,
                 big_col,
             );
@@ -280,7 +272,7 @@ impl KodoRenderer {
                 FontWeight::Regular,
                 19.0,
                 TextAlign::Left,
-                rgba(RGB_SLATE_TEXT, (if foc { 0.84 } else { 0.64 }) * text_a),
+                rgba(RGB_SLATE_TEXT, (if foc { 0.86 } else { 0.68 }) * text_a),
             );
 
             if !status_tag.is_empty() {
@@ -301,7 +293,7 @@ impl KodoRenderer {
                     FontWeight::Regular,
                     19.0,
                     TextAlign::Right,
-                    rgba(RGB_SKY_BRIGHT, 0.86 * text_a),
+                    rgba(RGB_SKY_BRIGHT, 0.90 * text_a),
                 );
             }
 
@@ -312,7 +304,7 @@ impl KodoRenderer {
                     &MaintLifeBarSpec {
                         x0: 368.0,
                         x1: 750.0,
-                        y: y + 33.0,
+                        y: y + 32.0,
                         focused: foc,
                         time_s: f.time_s,
                         reset_wave: if foc { f.vehicle.maint_reset_wave } else { 0.0 },
@@ -320,6 +312,23 @@ impl KodoRenderer {
                     vis,
                     day_boost,
                 );
+            }
+
+            // Unified Settings-style single delicate luminous focus beam beneath the focused row.
+            if foc {
+                let beam_rgb = match ev.health {
+                    MaintenanceHealth::Overdue | MaintenanceHealth::DueSoon => pal.main,
+                    _ => [0.94, 0.97, 1.0],
+                };
+                self.ribbons.push_tapered_h_beam(BeamSpec {
+                    center: (559.0, if ev.enabled { y + 42.0 } else { y + 36.0 }),
+                    span_radius: 104.0,
+                    taper_power: 1.35,
+                    half_w: 4.2,
+                    falloff_rate: 1.25,
+                    color: rgba(beam_rgb, (0.64 * vis * day_boost).min(1.0)),
+                    steps: 20,
+                });
             }
         }
 
@@ -333,40 +342,14 @@ impl KodoRenderer {
         in_actions: bool,
         style: VehicleStyle,
     ) {
-        let vis = style.vis;
-        let text_a = style.text_a;
-        let day_boost = style.day_boost;
         let wy = vehicle_maint_row_y(VEHICLE_MAINT_WARNINGS_ROW);
-        let w_foc = focus_idx == VEHICLE_MAINT_WARNINGS_ROW;
-        let warn_count = f.warnings.count();
-        let has_warnings = warn_count > 0;
+        let w_foc = in_actions && focus_idx == VEHICLE_MAINT_WARNINGS_ROW;
         let warn_pal = f.warnings.highest_severity.map(warning_severity_palette);
-        let sev_rgb = warn_pal.map_or(RGB_SLATE_LIGHT, |(rgb, _)| rgb);
-
-        if w_foc {
-            let wash_a = (if has_warnings {
-                if in_actions { 0.14 } else { 0.09 }
-            } else if in_actions {
-                0.08
-            } else {
-                0.055
-            }) * vis
-                * day_boost;
-            push_horizontal_wash(
-                &mut self.ribbons,
-                358.0,
-                wy - 36.0,
-                762.0,
-                wy + 36.0,
-                rgba(sev_rgb, wash_a),
-                [sev_rgb[0], sev_rgb[1], sev_rgb[2], 0.0],
-            );
-        }
 
         if let Some((pal_rgb, pal_warm)) = warn_pal {
             self.draw_maint_warnings_active(f, wy, w_foc, (pal_rgb, pal_warm), style);
         } else {
-            self.draw_maint_warnings_clear(wy, w_foc, vis, text_a);
+            self.draw_maint_warnings_clear(f, wy, w_foc, style);
         }
     }
 
@@ -382,26 +365,18 @@ impl KodoRenderer {
         let vis = style.vis;
         let text_a = style.text_a;
         let day_boost = style.day_boost;
+        let row_dim = day_mix(0.84, 0.92, f.day_w);
         let warn_count = f.warnings.count();
         let mut big_buf = StackStr::<24>::new();
         let mut sub_buf = StackStr::<48>::new();
 
-        if w_foc {
-            self.ribbons.push_radial_glow(
-                364.0,
-                wy,
-                18.0,
-                0.06,
-                rgba(pal_rgb, (0.24 * vis * day_boost).min(1.0)),
-            );
-        }
-        let (spine_half_h, spine_w) = if w_foc { (26.0, 3.2) } else { (18.0, 2.4) };
+        let (spine_half_h, spine_w) = if w_foc { (24.0, 3.0) } else { (18.0, 2.4) };
         self.ribbons.push_rounded_rect_fill(
             356.0,
             wy - spine_half_h,
             356.0 + spine_w,
             wy + spine_half_h,
-            1.6,
+            1.5,
             rgba(pal_rgb, vis),
         );
         push_telltale_icon(
@@ -417,13 +392,17 @@ impl KodoRenderer {
             "Warnings",
             396.0,
             wy - 12.0,
-            FontWeight::Semibold,
-            if w_foc { 24.0 } else { 22.0 },
+            if w_foc {
+                FontWeight::Medium
+            } else {
+                FontWeight::Regular
+            },
+            if w_foc { FONT_CTA } else { FONT_BODY_LG },
             TextAlign::Left,
             if w_foc {
                 rgba(RGB_WHITE, text_a)
             } else {
-                [244.0 / 255.0, 247.0 / 255.0, 251.0 / 255.0, 0.88 * text_a]
+                rgba(RGB_TEXT_ROW, row_dim * text_a)
             },
         );
 
@@ -432,8 +411,8 @@ impl KodoRenderer {
             big_buf.as_str(),
             750.0,
             wy - 12.0,
-            FontWeight::Semibold,
-            if w_foc { 25.0 } else { 22.0 },
+            FontWeight::Medium,
+            if w_foc { FONT_CTA } else { FONT_BODY_LG },
             TextAlign::Right,
             rgba(pal_warm, text_a),
         );
@@ -491,40 +470,50 @@ impl KodoRenderer {
                 "View ›",
                 750.0,
                 wy + 15.0,
-                FontWeight::Medium,
+                FontWeight::Regular,
                 19.0,
                 TextAlign::Right,
-                rgba(RGB_SKY_BRIGHT, 0.92 * text_a),
+                rgba(RGB_SKY_BRIGHT, 0.90 * text_a),
             );
+            self.ribbons.push_tapered_h_beam(BeamSpec {
+                center: (559.0, wy + 36.0),
+                span_radius: 104.0,
+                taper_power: 1.35,
+                half_w: 4.2,
+                falloff_rate: 1.25,
+                color: rgba(pal_rgb, (0.66 * vis * day_boost).min(1.0)),
+                steps: 20,
+            });
         }
-
-        self.ribbons.push_tapered_h_beam(BeamSpec {
-            center: (559.0, wy + 34.0),
-            span_radius: 100.0,
-            taper_power: 1.3,
-            half_w: 1.8,
-            falloff_rate: 1.2,
-            color: rgba(pal_rgb, (if w_foc { 0.35 } else { 0.18 }) * vis),
-            steps: 20,
-        });
     }
 
-    fn draw_maint_warnings_clear(&mut self, wy: f32, w_foc: bool, vis: f32, text_a: f32) {
+    fn draw_maint_warnings_clear(
+        &mut self,
+        f: &KodoFrameState,
+        wy: f32,
+        w_foc: bool,
+        style: VehicleStyle,
+    ) {
+        let vis = style.vis;
+        let text_a = style.text_a;
+        let day_boost = style.day_boost;
+        let row_dim = day_mix(0.84, 0.92, f.day_w);
+
         self.text.push_text(
             "Warnings",
             368.0,
             wy - 12.0,
             if w_foc {
-                FontWeight::Semibold
+                FontWeight::Medium
             } else {
                 FontWeight::Regular
             },
-            if w_foc { 24.0 } else { 22.0 },
+            if w_foc { FONT_CTA } else { FONT_BODY_LG },
             TextAlign::Left,
             if w_foc {
                 rgba(RGB_WHITE, text_a)
             } else {
-                [232.0 / 255.0, 240.0 / 255.0, 248.0 / 255.0, 0.72 * text_a]
+                rgba(RGB_TEXT_ROW, row_dim * text_a)
             },
         );
 
@@ -537,7 +526,7 @@ impl KodoRenderer {
             } else {
                 FontWeight::Regular
             },
-            if w_foc { 24.0 } else { 22.0 },
+            if w_foc { FONT_CTA } else { FONT_BODY_LG },
             TextAlign::Right,
             if w_foc {
                 rgba(RGB_SLATE_TEXT, text_a)
@@ -568,18 +557,17 @@ impl KodoRenderer {
                 FontWeight::Regular,
                 19.0,
                 TextAlign::Right,
-                rgba(RGB_SKY_BRIGHT, 0.86 * text_a),
+                rgba(RGB_SKY_BRIGHT, 0.90 * text_a),
             );
+            self.ribbons.push_tapered_h_beam(BeamSpec {
+                center: (559.0, wy + 36.0),
+                span_radius: 104.0,
+                taper_power: 1.35,
+                half_w: 4.2,
+                falloff_rate: 1.25,
+                color: [0.94, 0.97, 1.0, (0.64 * vis * day_boost).min(1.0)],
+                steps: 20,
+            });
         }
-
-        self.ribbons.push_tapered_h_beam(BeamSpec {
-            center: (559.0, wy + 34.0),
-            span_radius: 100.0,
-            taper_power: 1.0,
-            half_w: 1.4,
-            falloff_rate: 1.0,
-            color: [1.0, 1.0, 1.0, (if w_foc { 0.16 } else { 0.08 }) * vis],
-            steps: 20,
-        });
     }
 }
