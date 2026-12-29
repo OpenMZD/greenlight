@@ -500,7 +500,7 @@ impl BtPairingSync {
             ev.connected,
             clock.now_ms,
         );
-        engine.on_new_bt_device_paired_named(paired_name.as_deref());
+        engine.on_new_bt_device_paired_with_mac(paired_mac.as_deref(), paired_name.as_deref());
         BtBondedOutcome {
             paired_mac,
             paired_name,

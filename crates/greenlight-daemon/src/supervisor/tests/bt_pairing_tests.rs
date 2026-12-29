@@ -19,7 +19,7 @@ use crate::supervisor::settings_maint::hydrate_kodo_and_subsys_from_settings;
 use greenlight_carplay::{ButtonRouterConfig, ContinuityCommand, ContinuityEvent};
 use greenlight_kodo::state::{
     CarPlayLinkStatus, ConfirmKind, HardKey, KodoAction, KodoEngine, KodoInput, PairedDeviceUi,
-    Screen, WarningId,
+    Screen, StackStr, WarningId,
 };
 use mzd_protocol::{
     BluetoothDevice, BtPairingEndReason, HalCommand, VehicleWarningsEvent, WARN_OIL_PRESSURE,
@@ -1070,4 +1070,81 @@ fn forget_device_plan_handles_last_phone_and_mid_connect_targets() {
     );
     assert!(plan_last_live.clear_last_active_carplay_mac);
     assert!(plan_last_live.teardown_local_video);
+}
+
+#[test]
+fn bt_device_bonded_and_cache_hydration_preserve_sticky_primary_across_bluez_order() {
+    let mut h = BtHarness::new();
+    let mac_se = StackStr::from_str_trunc("58:E2:00:00:00:01");
+    let mac_17 = StackStr::from_str_trunc("E4:53:00:00:00:17");
+
+    // 1. Cold-boot cache hydration seeds preferred primary from slot 0 (MRU Alexander's iPhone),
+    //    so when BlueZ later emits alphabetically sorted devices, slot 1 stays primary!
+    let settings = GuestSettings {
+        cached_paired_devices: vec![
+            CachedPairedDevice {
+                name: "Alexander's iPhone".to_string(),
+                address: "E4:53:00:00:00:17".to_string(),
+            },
+            CachedPairedDevice {
+                name: "iPhone SE".to_string(),
+                address: "58:E2:00:00:00:01".to_string(),
+            },
+        ],
+        ..Default::default()
+    };
+    hydrate_kodo_and_subsys_from_settings(&settings, &mut h.engine, &mut h.subsys);
+    assert_eq!(h.engine.primary_display_device_index(), Some(0));
+    assert_eq!(
+        h.engine.preferred_primary_name(),
+        Some("Alexander's iPhone")
+    );
+
+    let bluez_alpha = vec![
+        make_bt_device("58:E2:00:00:00:01", "iPhone SE", false, false),
+        make_bt_device("E4:53:00:00:00:17", "Alexander's iPhone", false, false),
+    ];
+    h.bt_event(false, 0, &bluez_alpha, None, 1000, 1000);
+    assert_eq!(h.engine.primary_display_device_index(), Some(1));
+    assert_eq!(
+        h.engine.frame().carplay.device_name.as_str(),
+        "Alexander's iPhone"
+    );
+
+    // 2. BtPairingSync::on_device_bonded forwards paired_mac + paired_name so duplicate-named
+    //    newly bonded phones hold 30 s and stay sticky on slot 1 after expiry.
+    let mut h2 = BtHarness::new();
+    h2.engine.set_paired_devices_with_macs(
+        &[
+            PairedDeviceUi::new("iPhone", false, false),
+            PairedDeviceUi::new("iPhone", false, false),
+        ],
+        &[mac_se, mac_17],
+    );
+    let outcome = h2.pairing.on_device_bonded(
+        BtDeviceBondedInput {
+            mac: "e4:53:00:00:00:17",
+            name: "iPhone",
+            connected: true,
+        },
+        make_clock(h2.t0, 2000, 2.0),
+        &mut h2.subsys,
+        &mut h2.engine,
+    );
+    assert_eq!(outcome.paired_mac.as_deref(), Some("E4:53:00:00:00:17"));
+    assert!(!h2.engine.is_device_carplay_connecting(0));
+    assert!(h2.engine.is_device_carplay_connecting(1));
+    assert_eq!(h2.engine.primary_display_device_index(), Some(1));
+
+    // Advance 15 s (still inside 30 s fresh-pair hold), then past 30 s (sticky primary remains 1).
+    let dt = 1.0 / 60.0;
+    for i in 0..900 {
+        h2.engine.step(dt, 2.0 + f64::from(i) * f64::from(dt));
+    }
+    assert!(h2.engine.is_device_carplay_connecting(1));
+    for i in 900..1860 {
+        h2.engine.step(dt, 2.0 + f64::from(i) * f64::from(dt));
+    }
+    assert!(!h2.engine.is_device_carplay_connecting(1));
+    assert_eq!(h2.engine.primary_display_device_index(), Some(1));
 }

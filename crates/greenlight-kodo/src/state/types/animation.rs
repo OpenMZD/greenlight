@@ -23,6 +23,10 @@ pub const CARPLAY_ENTER_HOLD_TIMEOUT_SECS: f32 = 4.0;
 pub const WAKE_REVEAL_SECS: f32 = 0.520;
 /// Sculpted Mazda Crest Boot Veil phone-absent fallback timeout (`8.0 s` after reveal).
 pub const BOOT_VEIL_TIMEOUT_SECS: f32 = 8.0;
+/// Bounded Boot Veil active BT -> Wi-Fi handoff grace ceiling (`13.0 s` hard cap while a paired
+/// phone is actively negotiating CarPlay handoff so late wireless attaches land directly on
+/// CarPlay without briefly flashing Home).
+pub const BOOT_VEIL_ACTIVE_HANDOFF_TIMEOUT_SECS: f32 = 13.0;
 /// Sculpted Mazda Crest Boot Veil exit dissolve duration (`140 ms` scale `1.00 -> 0.96`, alpha `1 -> 0`).
 pub const BOOT_VEIL_EXIT_SECS: f32 = 0.140;
 /// Sculpted Mazda Crest Boot Veil final recede scale on exit (`1.00 -> 0.96`).

@@ -1039,7 +1039,7 @@ fn wave20c_single_phase_reverse_exit_and_zero_transient_restarting_flash() {
 
 fn live_engine_with_cached_phone() -> KodoEngine {
     let mut eng = KodoEngine::new_live();
-    eng.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    eng.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, false)]);
     eng
 }
 
@@ -1687,4 +1687,108 @@ fn screen_off_curtain_timing_midpoint_reversal_reverse_bypass_and_no_warning_wip
     t = step_frames(&mut eng, 20, dt, t + 0.01);
     assert_eq!(eng.frame().screen_curtain, 0.0);
     let _ = t;
+}
+
+#[test]
+fn boot_veil_active_handoff_grace_holds_to_13s_cap_and_dissolves_on_handoff_drop() {
+    let dt = 1.0 / 60.0;
+
+    // 1. Phone absent (idle paired phone): dissolves cleanly at 8.0 s (BOOT_VEIL_TIMEOUT_SECS).
+    let mut absent = live_engine_with_cached_phone();
+    assert!(absent.try_arm_boot_veil());
+    let t_abs = step_frames(&mut absent, 474, dt, 0.0); // 7.90 s
+    assert_eq!(absent.boot_veil_phase(), BootVeilPhase::Active);
+    let _ = step_frames(&mut absent, 10, dt, t_abs); // 8.07 s
+    assert_eq!(absent.boot_veil_phase(), BootVeilPhase::ExitingToHome);
+
+    // 2. Active BT ACL -> Wi-Fi handoff holds past 8.0 s and dissolves at 13.0 s hard ceiling.
+    let mut grace = KodoEngine::new_live();
+    grace.set_paired_devices_with_macs(
+        &[PairedDeviceUi::new("Alexander's iPhone", true, false)],
+        &[StackStr::from_str_trunc("E4:53:00:00:00:17")],
+    );
+    assert!(grace.try_arm_boot_veil());
+    let mut t = step_frames(&mut grace, 180, dt, 0.0); // 3.0 s with BT ACL connected
+    // iOS drops BT ACL to join Wi-Fi CarPlay -> arms 10 s connecting_hold (active through 13.0 s).
+    grace.set_paired_devices_with_macs(
+        &[PairedDeviceUi::new("Alexander's iPhone", false, false)],
+        &[StackStr::from_str_trunc("E4:53:00:00:00:17")],
+    );
+    t = step_frames(&mut grace, 360, dt, t); // 9.0 s (> 8.0 s, < 13.0 s)
+    assert_eq!(grace.boot_veil_phase(), BootVeilPhase::Active);
+    t = step_frames(&mut grace, 210, dt, t); // 12.5 s (< 13.0 s)
+    assert_eq!(grace.boot_veil_phase(), BootVeilPhase::Active);
+    let _ = step_frames(&mut grace, 36, dt, t); // 13.1 s (> 13.0 s cap)
+    assert_eq!(grace.boot_veil_phase(), BootVeilPhase::ExitingToHome);
+
+    // 3. Late wireless CarPlay attach at 9.5 s sweeps straight into CarPlay with zero Home flash.
+    let mut late_cp = KodoEngine::new_live();
+    late_cp.set_paired_devices(&[PairedDeviceUi::new("Alexander's iPhone", true, false)]);
+    assert!(late_cp.try_arm_boot_veil());
+    let t_cp = step_frames(&mut late_cp, 570, dt, 0.0); // 9.5 s
+    assert_eq!(late_cp.boot_veil_phase(), BootVeilPhase::Active);
+    late_cp.handle_input(KodoInput::CarPlayConnected(true), t_cp);
+    late_cp.handle_input(KodoInput::CarPlayVideoReady(true), t_cp + 0.05);
+    assert_eq!(late_cp.frame().screen, Screen::CarPlay);
+    assert_eq!(late_cp.boot_veil_phase(), BootVeilPhase::ExitingToCarPlay);
+    assert_eq!(late_cp.frame().carplay.enter_plane_alpha, 0.0);
+
+    // 4. Handoff stopping after >= 8.0 s dissolves Boot Veil immediately on that frame.
+    let mut dropped = KodoEngine::new_live();
+    dropped.set_paired_devices(&[PairedDeviceUi::new("Alexander's iPhone", false, true)]);
+    assert!(dropped.try_arm_boot_veil());
+    let t_drop = step_frames(&mut dropped, 540, dt, 0.0); // 9.0 s (> 8.0 s)
+    assert_eq!(dropped.boot_veil_phase(), BootVeilPhase::Active);
+    dropped.set_paired_devices(&[PairedDeviceUi::new("Alexander's iPhone", false, false)]);
+    dropped.step(dt, t_drop + dt as f64);
+    assert_eq!(dropped.boot_veil_phase(), BootVeilPhase::ExitingToHome);
+}
+
+#[test]
+fn boot_veil_grace_respects_immediate_user_input_and_reverse_exit_contract() {
+    let dt = 1.0 / 60.0;
+
+    // 1. Touch, Commander rotate, and HardKey during 8..13 s grace still dismiss immediately (0 ms).
+    for dismiss_input in [
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 240.0,
+        },
+        KodoInput::CommanderRotate(2),
+        KodoInput::KeyPress(HardKey::Music),
+    ] {
+        let mut eng = KodoEngine::new_live();
+        eng.set_paired_devices(&[PairedDeviceUi::new("Alexander's iPhone", true, false)]);
+        assert!(eng.try_arm_boot_veil());
+        let t = step_frames(&mut eng, 570, dt, 0.0); // 9.5 s inside active-handoff grace
+        assert_eq!(eng.boot_veil_phase(), BootVeilPhase::Active);
+        eng.handle_input(dismiss_input, t);
+        assert_eq!(eng.boot_veil_phase(), BootVeilPhase::ExitingToHome);
+    }
+
+    // 2. Reverse entered at 9.0 s during active handoff:
+    //    - Exiting while handoff is still active (9.0 < 13.0) keeps Boot Veil Active.
+    let mut rev_keep = KodoEngine::new_live();
+    rev_keep.set_paired_devices(&[PairedDeviceUi::new("Alexander's iPhone", true, false)]);
+    assert!(rev_keep.try_arm_boot_veil());
+    let mut t_rk = step_frames(&mut rev_keep, 540, dt, 0.0); // 9.0 s
+    assert_eq!(rev_keep.boot_veil_phase(), BootVeilPhase::Active);
+    rev_keep.handle_input(KodoInput::ReverseChanged { engaged: true }, t_rk);
+    t_rk = step_frames(&mut rev_keep, 60, dt, t_rk); // paused at 9.0 s
+    rev_keep.handle_input(KodoInput::ReverseChanged { engaged: false }, t_rk);
+    assert_eq!(rev_keep.frame().screen, Screen::Home);
+    assert_eq!(rev_keep.boot_veil_phase(), BootVeilPhase::Active);
+
+    //    - Exiting after handoff dropped during Reverse (9.0 >= 8.0, !active_handoff) cancels Veil.
+    let mut rev_drop = KodoEngine::new_live();
+    rev_drop.set_paired_devices(&[PairedDeviceUi::new("Alexander's iPhone", false, true)]);
+    assert!(rev_drop.try_arm_boot_veil());
+    let mut t_rd = step_frames(&mut rev_drop, 540, dt, 0.0); // 9.0 s
+    rev_drop.handle_input(KodoInput::ReverseChanged { engaged: true }, t_rd);
+    t_rd = step_frames(&mut rev_drop, 30, dt, t_rd);
+    rev_drop.set_paired_devices(&[PairedDeviceUi::new("Alexander's iPhone", false, false)]);
+    rev_drop.handle_input(KodoInput::ReverseChanged { engaged: false }, t_rd);
+    assert_eq!(rev_drop.frame().screen, Screen::Home);
+    assert_eq!(rev_drop.boot_veil_phase(), BootVeilPhase::Inactive);
 }

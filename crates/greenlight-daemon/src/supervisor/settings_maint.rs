@@ -142,6 +142,9 @@ pub(super) fn hydrate_kodo_and_subsys_from_settings(
         let ui_devs = cached_paired_devices_to_ui(&settings.cached_paired_devices);
         let ui_macs = cached_paired_devices_to_macs(&settings.cached_paired_devices);
         engine.set_paired_devices_with_macs(&ui_devs, &ui_macs);
+        if let Some(primary) = settings.cached_paired_devices.first() {
+            engine.set_preferred_primary_device(Some(&primary.address), Some(&primary.name));
+        }
     }
 
     if !settings.recent_drives.is_empty() {

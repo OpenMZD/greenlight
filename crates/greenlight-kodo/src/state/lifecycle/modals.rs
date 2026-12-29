@@ -124,6 +124,8 @@ impl KodoEngine {
             ConfirmKind::ClearPairings => {
                 if accepted {
                     self.bt.connecting_hold = None;
+                    self.bt.just_paired_hint = false;
+                    self.clear_preferred_primary();
                     self.push_action(KodoAction::RequestClearPairings);
                 }
             }

@@ -1033,14 +1033,20 @@ fn wave12_just_paired_hint_is_strictly_one_shot_and_clears_on_connect_expiry_can
     eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.5);
     assert!(!eng.frame().pairing.just_paired_hint);
 
-    // 3. Also clears cleanly on 10 s connecting_hold expiry if CarPlay never arrives!
+    // 3. Fresh-pair hold stays active past 10 s (for iOS "Use CarPlay?" consent) and clears
+    //    cleanly on 30 s FRESH_PAIR_HANDOFF_HOLD_SECS expiry if CarPlay never arrives!
     eng.handle_input(KodoInput::CarPlayConnected(false), t + 1.0);
     eng.on_new_bt_device_paired_named(Some("iPhone SE"));
     assert!(eng.frame().pairing.just_paired_hint);
-    t = step_frames(&mut eng, 640, dt, t + 1.1); // > 10.0 s
+    t = step_frames(&mut eng, 900, dt, t + 1.1); // 15.0 s (> 10 s, < 30 s)
+    assert!(
+        eng.frame().pairing.just_paired_hint,
+        "fresh-pair hold must survive past 10 s across iOS consent sheets"
+    );
+    t = step_frames(&mut eng, 960, dt, t); // 31.0 s (> 30.0 s)
     assert!(
         !eng.frame().pairing.just_paired_hint,
-        "just_paired_hint must clear when connecting_hold expires"
+        "just_paired_hint must clear when 30 s fresh-pair connecting_hold expires"
     );
 
     // 4. Also clears on CarPlayFault(Some(_))!
@@ -2034,4 +2040,227 @@ fn pairing_idle_latched_dismiss_blocks_late_expired_echo() {
         }
     }
     assert_eq!(idle_eng.frame().pairing.morph_s, 0.0);
+}
+
+#[test]
+fn sticky_primary_fresh_pair_holds_30s_and_stays_primary_over_earlier_mac() {
+    let dt = 1.0 / 60.0;
+    let mac_se = StackStr::from_str_trunc("58:E2:00:00:00:01");
+    let mac_17 = StackStr::from_str_trunc("E4:53:00:00:00:17");
+
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    let mut t = step_frames(&mut eng, 60, dt, 0.0);
+
+    // Existing phone at alphabetically earlier MAC (slot 0).
+    eng.set_paired_devices_with_macs(&[PairedDeviceUi::new("iPhone SE", false, false)], &[mac_se]);
+    assert_eq!(eng.primary_display_device_index(), Some(0));
+
+    // Fresh pair on iPhone 17 arrives BEFORE BlueZ adds it to paired_devices (out-of-order edge).
+    eng.on_new_bt_device_paired_with_mac(Some("E4:53:00:00:00:17"), Some("Alexander's iPhone"));
+    assert!(eng.frame().pairing.just_paired_hint);
+    assert_eq!(
+        eng.frame().carplay.device_name.as_str(),
+        "Alexander's iPhone"
+    );
+
+    // Stale BlueZ snapshot (still only iPhone SE) must NOT wipe the unseen 30 s hold or primary.
+    eng.set_paired_devices_with_macs(&[PairedDeviceUi::new("iPhone SE", true, false)], &[mac_se]);
+    assert!(eng.frame().pairing.just_paired_hint);
+    assert_eq!(
+        eng.frame().carplay.device_name.as_str(),
+        "Alexander's iPhone"
+    );
+
+    // Authoritative BlueZ list sorted alphabetically by MAC places iPhone 17 at slot 1.
+    eng.set_paired_devices_with_macs(
+        &[
+            PairedDeviceUi::new("iPhone SE", true, false),
+            PairedDeviceUi::new("Alexander's iPhone", true, false),
+        ],
+        &[mac_se, mac_17],
+    );
+    assert_eq!(eng.primary_display_device_index(), Some(1));
+    assert!(eng.is_device_carplay_connecting(1));
+
+    // At t + 4 s, both phones drop BT ACL: iPhone SE must NOT hijack connecting_hold, and
+    // iPhone 17's 30 s fresh-pair hold must NOT shrink down to 10 s!
+    t = step_frames(&mut eng, 240, dt, t); // 4.0 s
+    eng.set_paired_devices_with_macs(
+        &[
+            PairedDeviceUi::new("iPhone SE", false, false),
+            PairedDeviceUi::new("Alexander's iPhone", false, false),
+        ],
+        &[mac_se, mac_17],
+    );
+    t = step_frames(&mut eng, 840, dt, t); // 18.0 s total (> 10 s, < 30 s)
+    assert_eq!(eng.primary_display_device_index(), Some(1));
+    assert!(eng.is_device_carplay_connecting(1));
+    assert!(!eng.is_device_carplay_connecting(0));
+    assert!(eng.frame().pairing.just_paired_hint);
+
+    // After 30 s FRESH_PAIR_HANDOFF_HOLD_SECS expires, status settles to Paired while Home Stop 0
+    // STAYS sticky on slot 1 (Alexander's iPhone), never snapping back to iPhone SE (slot 0)!
+    let _ = step_frames(&mut eng, 780, dt, t); // 31.0 s total (> 30.0 s)
+    assert!(!eng.is_device_carplay_connecting(1));
+    assert!(!eng.frame().pairing.just_paired_hint);
+    assert_eq!(eng.primary_display_device_index(), Some(1));
+    assert_eq!(
+        eng.frame().carplay.device_name.as_str(),
+        "Alexander's iPhone"
+    );
+}
+
+#[test]
+fn sticky_primary_explicit_connect_wireless_session_and_wired_usb_isolation() {
+    let dt = 1.0 / 60.0;
+    let mac_se = StackStr::from_str_trunc("58:E2:00:00:00:01");
+    let mac_17 = StackStr::from_str_trunc("E4:53:00:00:00:17");
+
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    let mut t = step_frames(&mut eng, 60, dt, 0.0);
+    eng.set_paired_devices_with_macs(
+        &[
+            PairedDeviceUi::new("iPhone SE", false, false),
+            PairedDeviceUi::new("Alexander's iPhone", false, false),
+        ],
+        &[mac_se, mac_17],
+    );
+    assert_eq!(eng.primary_display_device_index(), Some(0));
+
+    // 1. Explicit Connect on slot 1 uses normal 10 s hold (NOT 30 s) and stays sticky afterward.
+    eng.initiate_connect_device(1, true);
+    assert_eq!(eng.primary_display_device_index(), Some(1));
+    assert!(eng.is_device_carplay_connecting(1));
+    t = step_frames(&mut eng, 630, dt, t); // 10.5 s (> 10 s)
+    assert!(!eng.is_device_carplay_connecting(1));
+    assert_eq!(eng.primary_display_device_index(), Some(1));
+
+    // 2. Wireless CarPlay session on slot 0 updates sticky primary to slot 0 across disconnect.
+    eng.set_carplay_session_identity(CarPlaySessionIdentity::Wireless {
+        bt_mac: Some(mac_se),
+    });
+    eng.handle_input(
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("iPhone SE")),
+        t,
+    );
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    assert_eq!(eng.primary_display_device_index(), Some(0));
+    eng.handle_input(KodoInput::CarPlayConnected(false), t + 1.0);
+    assert_eq!(eng.primary_display_device_index(), Some(0));
+
+    // 3. Wireless CarPlay session on slot 1 moves sticky primary to slot 1; subsequent Wired USB
+    //    session MUST NOT overwrite wireless preferred primary!
+    eng.set_carplay_session_identity(CarPlaySessionIdentity::Wireless {
+        bt_mac: Some(mac_17),
+    });
+    eng.handle_input(
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Alexander's iPhone")),
+        t + 2.0,
+    );
+    eng.handle_input(KodoInput::CarPlayConnected(true), t + 2.0);
+    eng.handle_input(KodoInput::CarPlayConnected(false), t + 3.0);
+    assert_eq!(eng.primary_display_device_index(), Some(1));
+
+    // Wired USB connect AND exact daemon disconnect sequence (session_identity -> Unknown before
+    // CarPlayDeviceName + CarPlayConnected(false), even sharing paired slot 0's name "iPhone SE")
+    // MUST NOT clobber wireless preferred primary (slot 1)!
+    eng.set_carplay_session_identity(CarPlaySessionIdentity::WiredUsb);
+    eng.handle_input(
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("iPhone SE")),
+        t + 4.0,
+    );
+    eng.handle_input(KodoInput::CarPlayConnected(true), t + 4.0);
+    assert!(!eng.is_device_carplay_connected(0));
+    assert!(!eng.is_device_carplay_connected(1));
+    eng.set_carplay_session_identity(CarPlaySessionIdentity::Unknown);
+    eng.handle_input(
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("iPhone SE")),
+        t + 5.0,
+    );
+    eng.handle_input(KodoInput::CarPlayConnected(false), t + 5.0);
+    assert_eq!(eng.primary_display_device_index(), Some(1));
+    assert_eq!(
+        eng.frame().carplay.device_name.as_str(),
+        "Alexander's iPhone"
+    );
+}
+
+#[test]
+fn sticky_primary_duplicate_names_forget_clear_and_immediate_hold_cancel() {
+    let dt = 1.0 / 60.0;
+    let mac_a = StackStr::from_str_trunc("02:00:00:00:00:AA");
+    let mac_b = StackStr::from_str_trunc("02:00:00:00:00:BB");
+
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    let t = step_frames(&mut eng, 60, dt, 0.0);
+    eng.set_paired_devices_with_macs(
+        &[
+            PairedDeviceUi::new("iPhone", false, false),
+            PairedDeviceUi::new("iPhone", false, false),
+        ],
+        &[mac_a, mac_b],
+    );
+
+    // 1. Fresh-pair duplicate-named phone B (..:BB) targets ONLY slot 1 via MAC.
+    eng.on_new_bt_device_paired_with_mac(Some("02:00:00:00:00:BB"), Some("iPhone"));
+    assert!(!eng.is_device_carplay_connecting(0));
+    assert!(eng.is_device_carplay_connecting(1));
+    assert_eq!(eng.primary_display_device_index(), Some(1));
+
+    // 2. Forgetting unrelated duplicate-named phone A (..:AA) preserves phone B's 30 s hold.
+    eng.forget_paired_device_immediate(0, StackStr::from_str_trunc("iPhone"));
+    assert_eq!(eng.paired_devices().len(), 1);
+    assert!(eng.is_device_carplay_connecting(0));
+    assert!(eng.frame().pairing.just_paired_hint);
+
+    // 3. Re-add both; cancel_connecting_device clears 30 s hold immediately while keeping sticky B.
+    eng.set_paired_devices_with_macs(
+        &[
+            PairedDeviceUi::new("iPhone", false, false),
+            PairedDeviceUi::new("iPhone", false, false),
+        ],
+        &[mac_a, mac_b],
+    );
+    eng.on_new_bt_device_paired_with_mac(Some("02:00:00:00:00:BB"), Some("iPhone"));
+    assert!(eng.cancel_connecting_device());
+    assert!(!eng.is_device_carplay_connecting(1));
+    assert!(!eng.frame().pairing.just_paired_hint);
+    assert_eq!(eng.primary_display_device_index(), Some(1));
+
+    // 4. Forgetting preferred phone B clears preference and falls back cleanly to phone A.
+    eng.forget_paired_device_immediate(1, StackStr::from_str_trunc("iPhone"));
+    assert_eq!(eng.primary_display_device_index(), Some(0));
+
+    // 5. Remote removal of preferred phone via set_paired_devices_with_macs clears preference,
+    //    and ClearPairings confirm clears both fresh-pair hold and preference cleanly.
+    eng.set_paired_devices_with_macs(
+        &[
+            PairedDeviceUi::new("iPhone", false, false),
+            PairedDeviceUi::new("iPhone", false, false),
+        ],
+        &[mac_a, mac_b],
+    );
+    eng.initiate_connect_device(1, true);
+    eng.set_paired_devices_with_macs(&[PairedDeviceUi::new("iPhone", false, false)], &[mac_a]);
+    assert!(!eng.is_device_carplay_connecting(0));
+    assert_eq!(eng.primary_display_device_index(), Some(0));
+
+    eng.set_paired_devices_with_macs(
+        &[
+            PairedDeviceUi::new("iPhone", false, false),
+            PairedDeviceUi::new("iPhone", false, false),
+        ],
+        &[mac_a, mac_b],
+    );
+    assert_eq!(eng.primary_display_device_index(), Some(0));
+    eng.on_new_bt_device_paired_with_mac(Some("02:00:00:00:00:BB"), Some("iPhone"));
+    eng.open_confirm(ConfirmKind::ClearPairings);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.1);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.2);
+    assert!(!eng.is_device_carplay_connecting(1));
+    assert!(!eng.frame().pairing.just_paired_hint);
+    assert_eq!(eng.primary_display_device_index(), Some(0));
 }

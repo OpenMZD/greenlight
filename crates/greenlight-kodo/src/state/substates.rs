@@ -207,12 +207,41 @@ impl Default for CarPlayLaunchState {
     }
 }
 
+/// Bounded UI handoff hold tracking a connecting or freshly paired phone across BT ACL drops
+/// and initial Wi-Fi CarPlay negotiation with zero heap allocations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ConnectingHold {
+    pub(crate) mac: StackStr<18>,
+    pub(crate) name: StackStr<32>,
+    pub(crate) remaining_s: f32,
+    pub(crate) seen_in_paired_list: bool,
+}
+
+impl ConnectingHold {
+    #[inline]
+    pub(crate) const fn new(
+        mac: StackStr<18>,
+        name: StackStr<32>,
+        remaining_s: f32,
+        seen_in_paired_list: bool,
+    ) -> Self {
+        Self {
+            mac,
+            name,
+            remaining_s,
+            seen_in_paired_list,
+        }
+    }
+}
+
 /// Paired phone Standby, Bluetooth pairing session, connecting handoff hold, and inline phone row.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BtStandbyState {
     pub(crate) carplay_device_name: StackStr<32>,
     pub(crate) session_identity: CarPlaySessionIdentity,
     pub(crate) paired_device_macs: [StackStr<18>; MAX_PAIRED_DEVICES_UI],
+    pub(crate) preferred_primary_mac: StackStr<18>,
+    pub(crate) preferred_primary_name: StackStr<32>,
     pub(crate) carplay_fault: Option<StackStr<64>>,
     pub(crate) standby_mode: StandbyMode,
     pub(crate) standby_row_idx: usize,
@@ -221,7 +250,7 @@ pub(crate) struct BtStandbyState {
     pub(crate) pairing: BtPairingSession,
     pub(crate) pairing_dismiss: super::PairingDismissHold,
     pub(crate) adapter_name: StackStr<32>,
-    pub(crate) connecting_hold: Option<(StackStr<32>, f32)>,
+    pub(crate) connecting_hold: Option<ConnectingHold>,
     pub(crate) just_paired_hint: bool,
     pub(crate) expanded_phone_idx: Option<usize>,
     pub(crate) expanded_phone_name: StackStr<32>,
@@ -234,6 +263,8 @@ impl Default for BtStandbyState {
             carplay_device_name: StackStr::from_str_trunc("Wireless CarPlay"),
             session_identity: CarPlaySessionIdentity::Unknown,
             paired_device_macs: [StackStr::new(); MAX_PAIRED_DEVICES_UI],
+            preferred_primary_mac: StackStr::new(),
+            preferred_primary_name: StackStr::new(),
             carplay_fault: None,
             standby_mode: StandbyMode::DeviceList,
             standby_row_idx: 0,

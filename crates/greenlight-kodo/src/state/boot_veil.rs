@@ -4,8 +4,8 @@
 //! Boot Veil can never replay after consumption or stay wedged over live CarPlay.
 
 use super::{
-    BOOT_VEIL_EXIT_SCALE_END, BOOT_VEIL_EXIT_SECS, BOOT_VEIL_TIMEOUT_SECS, BootVeilPhase,
-    ease_out_cubic,
+    BOOT_VEIL_ACTIVE_HANDOFF_TIMEOUT_SECS, BOOT_VEIL_EXIT_SCALE_END, BOOT_VEIL_EXIT_SECS,
+    BOOT_VEIL_TIMEOUT_SECS, BootVeilPhase, ease_out_cubic,
 };
 
 /// Exclusive lifecycle state of the one-shot Sculpted Mazda Crest Boot Veil.
@@ -210,19 +210,34 @@ impl BootVeilState {
         }
     }
 
-    /// True if `Active` is still within the 8.0 s timeout and `eligible` holds on Reverse exit.
+    /// Effective Boot Veil fallback timeout (`13.0 s` while a paired phone is actively negotiating
+    /// BT -> Wi-Fi CarPlay handoff, `8.0 s` otherwise so phone-absent cold boots never wait longer).
     #[inline]
-    pub fn should_keep_on_reverse_exit(&self, eligible: bool) -> bool {
-        matches!(*self, Self::Active { elapsed_s } if eligible && elapsed_s < BOOT_VEIL_TIMEOUT_SECS)
+    pub const fn effective_timeout_s(active_handoff: bool) -> f32 {
+        if active_handoff {
+            BOOT_VEIL_ACTIVE_HANDOFF_TIMEOUT_SECS
+        } else {
+            BOOT_VEIL_TIMEOUT_SECS
+        }
     }
 
-    /// Advance active/exiting timers by `dt`. Returns `true` when `Active` reaches the 8.0 s
-    /// timeout and transitions to `ExitingToHome` (caller snaps `wake = 1.0`).
+    /// True if `Active` is still within its effective timeout (`8.0 s` phone-absent, `13.0 s`
+    /// during active BT -> Wi-Fi handoff) and `eligible` holds on Reverse exit.
+    #[inline]
+    pub fn should_keep_on_reverse_exit(&self, eligible: bool, active_handoff: bool) -> bool {
+        let timeout_s = Self::effective_timeout_s(active_handoff);
+        matches!(*self, Self::Active { elapsed_s } if eligible && elapsed_s < timeout_s)
+    }
+
+    /// Advance active/exiting timers by `dt`. Returns `true` when `Active` reaches its effective
+    /// timeout (`8.0 s` phone-absent, `13.0 s` active BT -> Wi-Fi handoff) and transitions to
+    /// `ExitingToHome` (caller snaps `wake = 1.0`).
     pub fn step(
         &mut self,
         dt: f32,
         active_timer_running: bool,
         allow_timeout_dismiss: bool,
+        active_handoff: bool,
     ) -> bool {
         match *self {
             Self::Unarmed | Self::ArmedForWake | Self::Consumed { .. } => false,
@@ -231,7 +246,8 @@ impl BootVeilState {
                     return false;
                 }
                 *elapsed_s += dt;
-                if *elapsed_s >= BOOT_VEIL_TIMEOUT_SECS && allow_timeout_dismiss {
+                let timeout_s = Self::effective_timeout_s(active_handoff);
+                if *elapsed_s >= timeout_s && allow_timeout_dismiss {
                     let cur = *elapsed_s;
                     *self = Self::ExitingToHome {
                         elapsed_s: cur,

@@ -147,16 +147,18 @@ impl KodoEngine {
         let prev_before_rev = self.prev_screen;
         self.reverse.cold_boot = false;
         self.reverse.had_lock_this_session = false;
-        // Keep Boot Veil armed ONLY if returning to Home while still armed, paired, and within 8 s.
+        // Keep Boot Veil armed ONLY if returning to Home while still armed, paired, and within
+        // its effective timeout (8.0 s phone-absent, 13.0 s during active BT -> Wi-Fi handoff).
         let eligible_keep_veil = target == Screen::Home
             && self.cp_launch.boot_auto_launch_armed
             && !self.paired_devices.is_empty()
             && !self.carplay_live
             && !self.modals.is_open()
             && !self.is_lifecycle_op_blocking_input();
+        let active_handoff = self.has_active_carplay_handoff();
         if !self
             .boot_veil
-            .should_keep_on_reverse_exit(eligible_keep_veil)
+            .should_keep_on_reverse_exit(eligible_keep_veil, active_handoff)
         {
             self.cancel_boot_veil_immediate();
         }

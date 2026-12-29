@@ -95,8 +95,8 @@ pub use vehicle_3d::{
 pub use warnings::*;
 
 pub(crate) use substates::{
-    AudioEngineState, BtStandbyState, CarPlayLaunchState, HomeDragAxis, MapEngineState,
-    ReverseCameraTracker, ReverseSessionState, UsbPromptTracker, VehicleAppState,
+    AudioEngineState, BtStandbyState, CarPlayLaunchState, ConnectingHold, HomeDragAxis,
+    MapEngineState, ReverseCameraTracker, ReverseSessionState, UsbPromptTracker, VehicleAppState,
     VolHudDisplaySnapshot, VolumeEngineState, WarningsState,
 };
 use touch::TouchDrag;

@@ -30,10 +30,10 @@ impl KodoEngine {
             self.push_action(KodoAction::CancelBtPairing { expired: true });
         }
 
-        // Auto-expire calm 10 s BT -> Wi-Fi CarPlay handoff hold cleanly to "Paired"
-        if let Some((_, ref mut rem)) = self.bt.connecting_hold {
-            *rem = (*rem - dt).max(0.0);
-            if *rem <= 0.0 {
+        // Auto-expire calm BT -> Wi-Fi CarPlay handoff hold cleanly to "Paired"
+        if let Some(ref mut hold) = self.bt.connecting_hold {
+            hold.remaining_s = (hold.remaining_s - dt).max(0.0);
+            if hold.remaining_s <= 0.0 {
                 self.bt.connecting_hold = None;
                 self.bt.just_paired_hint = false;
                 for d in &mut self.paired_devices {
@@ -130,11 +130,14 @@ impl KodoEngine {
         &mut self,
         dt: f32,
     ) -> CarPlayStepTimeline {
-        // Sculpted Low-Profile Mazda Crest Boot Veil timeline & 8.0 s fallback.
+        // Sculpted Low-Profile Mazda Crest Boot Veil timeline: 8.0 s phone-absent fallback,
+        // bounded 13.0 s grace while a paired phone is actively mid-handoff over BT -> Wi-Fi.
+        let active_handoff = self.has_active_carplay_handoff();
         if self.boot_veil.step(
             dt,
             self.sleep.is_awake() && self.screen != Screen::Reverse,
             !self.cp_launch.pending_foreground && self.screen == Screen::Home,
+            active_handoff,
         ) {
             self.cp_launch.transition.clear_boot_veil_flag();
             self.sleep.snap_settled_awake();

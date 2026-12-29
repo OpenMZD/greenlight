@@ -319,10 +319,14 @@ impl SupervisorCtx {
                 .cached_paired_devices
                 .first()
                 .map(|d| d.name.clone());
+            let fallback_primary = self
+                .engine
+                .preferred_primary_name()
+                .or(prev_primary.as_deref());
             let next_cached = bt_devices_to_cached(
                 &self.bt.devices,
                 self.subsys.last_carplay_device(),
-                prev_primary.as_deref(),
+                fallback_primary,
             );
             let _ = self.storage.sync_cached_paired_devices(&next_cached);
         }

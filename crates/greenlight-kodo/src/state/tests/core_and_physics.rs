@@ -485,7 +485,7 @@ fn typed_boot_veil_state_enforces_one_shot_and_touch_swallow() {
     assert!(bv.begin_exit_to_home(true));
     assert_eq!(bv.phase(), BootVeilPhase::ExitingToHome);
     assert!(bv.should_swallow_touch());
-    bv.step(0.20, true, true);
+    bv.step(0.20, true, true, false);
     assert_eq!(
         bv,
         BootVeilState::Consumed {
@@ -511,11 +511,11 @@ fn typed_boot_veil_state_enforces_reverse_pause_carplay_exit_and_timeout() {
     // Transient Reverse preserves Active while keeping elapsed timer intact.
     let mut bv = BootVeilState::Unarmed;
     assert!(bv.activate());
-    assert!(!bv.step(1.25, true, true));
+    assert!(!bv.step(1.25, true, true, false));
     bv.on_enter_reverse();
     assert_eq!(bv, BootVeilState::Active { elapsed_s: 1.25 });
-    assert!(bv.should_keep_on_reverse_exit(true));
-    assert!(!bv.should_keep_on_reverse_exit(false));
+    assert!(bv.should_keep_on_reverse_exit(true, false));
+    assert!(!bv.should_keep_on_reverse_exit(false, false));
 
     // Active -> ExitingToCarPlay completes into Consumed; Reverse during Exiting consumes cleanly.
     let mut bv_cp = BootVeilState::Unarmed;
@@ -530,12 +530,12 @@ fn typed_boot_veil_state_enforces_reverse_pause_carplay_exit_and_timeout() {
         }
     );
 
-    // Timeout after 8.0 s transitions Active -> ExitingToHome and signals caller.
+    // Timeout after 8.0 s (phone absent) transitions Active -> ExitingToHome and signals caller.
     let mut bv_to = BootVeilState::Unarmed;
     assert!(bv_to.activate());
-    assert!(!bv_to.step(4.0, false, true));
+    assert!(!bv_to.step(4.0, false, true, false));
     assert_eq!(bv_to.elapsed_s(), 0.0);
-    assert!(bv_to.step(8.1, true, true));
+    assert!(bv_to.step(8.1, true, true, false));
     assert_eq!(bv_to.phase(), BootVeilPhase::ExitingToHome);
 }
 

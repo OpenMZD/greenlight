@@ -28,6 +28,10 @@ pub const STANDBY_RECONNECT_HINT_SECS: f32 = 15.0;
 /// Calm UI handoff hold (`10 s`) across BT ACL drop -> Wi-Fi CarPlay attach (or explicit user
 /// `Connect`) so the paired phone row never strobes `Starting CarPlay… <-> Paired`.
 pub const CONNECT_HANDOFF_HOLD_SECS: f32 = 10.0;
+/// Extended UI handoff hold (`30 s`) after a brand-new Bluetooth pairing completes so iOS
+/// `"Use CarPlay?"` consent prompts and initial Wi-Fi association never drop back to `"Paired"`
+/// prematurely at `10 s`.
+pub const FRESH_PAIR_HANDOFF_HOLD_SECS: f32 = 30.0;
 /// Quiet first-boot removable-USB bottom notice copy (#55).
 pub const FIRST_BOOT_USB_NOTICE: &str = "Greenlight ready — you can remove the USB drive";
 

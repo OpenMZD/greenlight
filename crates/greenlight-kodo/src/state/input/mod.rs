@@ -222,6 +222,14 @@ impl KodoEngine {
     fn handle_carplay_device_name(&mut self, name: StackStr<32>) {
         if !name.is_empty() {
             self.bt.carplay_device_name = name;
+            if self.carplay_live
+                && matches!(
+                    self.bt.session_identity,
+                    super::CarPlaySessionIdentity::Wireless { .. }
+                )
+            {
+                self.record_active_wireless_carplay_as_preferred();
+            }
             self.rebuild_carplay_settings_rows();
         }
     }
