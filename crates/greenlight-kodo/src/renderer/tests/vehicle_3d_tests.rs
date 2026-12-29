@@ -10,9 +10,8 @@ use super::{Gc2000TestHarness, assert_gc2000_frame_budget, mock_gl};
 use crate::glcar::bundled_default_glcar;
 use crate::renderer::geometry::StackStr;
 use crate::renderer::gl::{
-    GL_BGRA_EXT, GL_CLAMP_TO_EDGE, GL_COLOR_BUFFER_BIT, GL_DEPTH_BUFFER_BIT, GL_DEPTH_COMPONENT16,
-    GL_LEQUAL, GL_LESS, GL_LINEAR, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_RGBA, GL_UNSIGNED_BYTE,
-    GLuint,
+    GL_CLAMP_TO_EDGE, GL_COLOR_BUFFER_BIT, GL_DEPTH_BUFFER_BIT, GL_DEPTH_COMPONENT16, GL_LEQUAL,
+    GL_LESS, GL_LINEAR, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_RGBA, GL_UNSIGNED_BYTE, GLuint,
 };
 use crate::renderer::vehicle::ieloop_battery::{
     BATT_IY1, BATT_Y65, IELOOP_RESISTOR_PTS, format_ieloop_batt_soc, ieloop_batt_accent_rgb,
@@ -796,31 +795,35 @@ fn vehicle_3d_post_reveal_prewarm_respects_boot_veil_reverse_and_depth_buffer_ga
 }
 
 fn assert_prewarm_depth_fbo_and_variants(h: &Gc2000TestHarness) {
-    let (sf_fbo, sf_tex, _sf_rbo, sf_w, sf_h) = h
+    let (sf_fbo, sf_tex, sf_rbo, sf_w, sf_h) = h
         .renderer
         .vehicle_3d_ssaa_fbo_ids()
         .expect("offscreen 4x SSAA FBO must be prewarmed");
     assert_ne!(sf_fbo, 0);
     assert_eq!((sf_w, sf_h), (SSAA_FBO_W, SSAA_FBO_H));
-    let (pf_fbo, _pf_tex, pf_rbo) = h
-        .renderer
-        .vehicle_3d_prewarm_fbo_ids()
-        .expect("1x1 BGRA scratch FBO must be created for SSAA blit predraw");
-    assert_ne!(pf_fbo, 0);
+    // Normal 4x SSAA path predrawn all 4 mesh ISA variants into `ssaa_fbo` and the downsample blit
+    // directly into window-system FBO 0 (1x1 transparent scissor), so no extra 1x1 scratch FBO is allocated.
+    assert!(h.renderer.vehicle_3d_prewarm_fbo_ids().is_none());
     assert_eq!(
         mock_gl::LAST_RBO_INTERNAL_FMT.load(Ordering::SeqCst),
         GL_DEPTH_COMPONENT16 as usize
     );
-    assert_eq!(mock_gl::LAST_RBO_W.load(Ordering::SeqCst), 1);
-    assert_eq!(mock_gl::LAST_RBO_H.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        mock_gl::LAST_RBO_W.load(Ordering::SeqCst),
+        SSAA_FBO_W as usize
+    );
+    assert_eq!(
+        mock_gl::LAST_RBO_H.load(Ordering::SeqCst),
+        SSAA_FBO_H as usize
+    );
     assert_eq!(
         mock_gl::LAST_DEPTH_ATTACH_RBO.load(Ordering::SeqCst),
-        pf_rbo
+        sf_rbo
     );
     assert_eq!(
         mock_gl::LAST_TEX_FMT.load(Ordering::SeqCst),
-        GL_BGRA_EXT as usize,
-        "GC2000 GLES2 must select GL_BGRA_EXT for frag_rb_swap=0 parity with XRGB8888 FBO 0"
+        GL_RGBA as usize,
+        "SSAA FBO must allocate GL_RGBA + DEPTH16 matching live offscreen 3D rendering"
     );
     assert_eq!(mock_gl::DEPTH_CLEAR_FBO0_CALLS.load(Ordering::SeqCst), 0);
     assert_eq!(mock_gl::DEPTH_CLEAR_CALLS.load(Ordering::SeqCst), 4);
@@ -840,19 +843,40 @@ fn assert_prewarm_depth_fbo_and_variants(h: &Gc2000TestHarness) {
         ghost_prog.unwrap(),
         main_prog.unwrap(),
     );
+
+    // Step 11 must clear the 2x2 corner of ssaa_fbo to (0,0,0,0) before scissored 1x1 FBO 0 blit.
+    let clears = mock_gl::take_clear_log();
+    assert!(
+        clears.iter().any(|c| {
+            c.fbo == sf_fbo
+                && c.mask == GL_COLOR_BUFFER_BIT
+                && c.rgba_bits == [0, 0, 0, 0]
+                && c.scissor_test
+        }),
+        "Step 11 must clear 2x2 corner of ssaa_fbo to transparent (0,0,0,0) before FBO 0 blit"
+    );
+    assert!(
+        clears.iter().all(|c| c.fbo != 0),
+        "prewarm must never call glClear on FBO 0"
+    );
+
     let arrays_log = mock_gl::take_draw_arrays_log();
     assert_eq!(arrays_log.len(), 1);
-    assert_eq!(arrays_log[0].fbo, pf_fbo);
+    assert_eq!(
+        arrays_log[0].fbo, 0,
+        "SSAA blit ISA prewarm must target window-system FBO 0 for exact etnaviv XRGB8888 key match"
+    );
     assert_eq!(arrays_log[0].prog, blit_prog);
     assert_eq!(arrays_log[0].tex0, sf_tex);
-    assert!(arrays_log[0].blend());
-    assert!(
-        !arrays_log[0].depth_test() && !arrays_log[0].cull_face() && !arrays_log[0].scissor_test()
-    );
+    assert_eq!((arrays_log[0].vp_w, arrays_log[0].vp_h), (800, 480));
+    assert!(arrays_log[0].blend() && arrays_log[0].scissor_test());
+    assert!(!arrays_log[0].depth_test() && !arrays_log[0].cull_face());
     assert_eq!(
         (arrays_log[0].blend_src, arrays_log[0].blend_dst),
         (GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
     );
+    assert_eq!(mock_gl::LAST_SCISSOR_X.load(Ordering::SeqCst), 0);
+    assert_eq!(mock_gl::LAST_SCISSOR_W.load(Ordering::SeqCst), 1);
     assert_post_prewarm_gl_state_restored();
 }
 
@@ -1175,8 +1199,10 @@ fn vehicle_3d_boot_veil_to_direct_overlay_carplay_warms_via_sync_warmup_gate() {
 fn vehicle_3d_prewarm_fbo_bgra_fallback_incomplete_fallback_and_drop_cleanup() {
     let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    // Case A: GLES2 rejects GL_BGRA_EXT FBO -> cleans up rejected handles, falls back to GL_RGBA + DEPTH16.
+    // Case A: SSAA exceeds GL_MAX_TEXTURE_SIZE (falls back to direct FBO 0 + 1x1 prewarm scratch FBO)
+    // AND driver rejects GL_BGRA_EXT FBO -> cleans up rejected handles, falls back to GL_RGBA + DEPTH16.
     mock_gl::reset_counters();
+    mock_gl::FORCE_MAX_SURFACE_DIM.store(1024, Ordering::SeqCst);
     mock_gl::FORCE_INCOMPLETE_DEPTH_FBO.store(1, Ordering::SeqCst);
     let mut h = Gc2000TestHarness::new();
     h.engine.set_has_depth_buffer(true);
@@ -1184,6 +1210,7 @@ fn vehicle_3d_prewarm_fbo_bgra_fallback_incomplete_fallback_and_drop_cleanup() {
     h.step_render(90);
     assert!(h.renderer.is_vehicle_3d_warm_allowed());
     mock_gl::reset_counters();
+    mock_gl::FORCE_MAX_SURFACE_DIM.store(1024, Ordering::SeqCst);
     mock_gl::FORCE_INCOMPLETE_DEPTH_FBO.store(1, Ordering::SeqCst);
     let mut steps = 0usize;
     while h.renderer.warm_next_vehicle_3d_deferred() {
@@ -1191,10 +1218,7 @@ fn vehicle_3d_prewarm_fbo_bgra_fallback_incomplete_fallback_and_drop_cleanup() {
     }
     assert_eq!(steps, 11);
     assert!(h.renderer.is_vehicle_3d_warmed());
-    let (sf_fbo, sf_tex, sf_rbo, _, _) = h
-        .renderer
-        .vehicle_3d_ssaa_fbo_ids()
-        .expect("GL_RGBA + DEPTH16 SSAA FBO must succeed when only GL_BGRA_EXT FBO is incomplete");
+    assert!(h.renderer.vehicle_3d_ssaa_fbo_ids().is_none());
     let (pf_fbo, pf_tex, pf_rbo) = h
         .renderer
         .vehicle_3d_prewarm_fbo_ids()
@@ -1209,14 +1233,14 @@ fn vehicle_3d_prewarm_fbo_bgra_fallback_incomplete_fallback_and_drop_cleanup() {
     assert_eq!(mock_gl::take_deleted_renderbuffers().len(), 1);
     assert_post_prewarm_gl_state_restored();
 
-    // Dropping KodoRenderer must cleanly destroy BOTH the SSAA FBO and dedicated scratch FBO.
+    // Dropping KodoRenderer must cleanly destroy the dedicated scratch FBO.
     drop(h);
     let del_fbos = mock_gl::take_deleted_framebuffers();
     let del_texs = mock_gl::take_deleted_textures();
     let del_rbos = mock_gl::take_deleted_renderbuffers();
-    assert!(del_fbos.contains(&pf_fbo) && del_fbos.contains(&sf_fbo));
-    assert!(del_texs.contains(&pf_tex) && del_texs.contains(&sf_tex));
-    assert!(del_rbos.contains(&pf_rbo) && del_rbos.contains(&sf_rbo));
+    assert!(del_fbos.contains(&pf_fbo));
+    assert!(del_texs.contains(&pf_tex));
+    assert!(del_rbos.contains(&pf_rbo));
 
     // Case B: Driver rejects ALL depth-attached FBOs -> cleans up SSAA + scratch FBOs, falls back to fbo_c cleanly.
     mock_gl::reset_counters();

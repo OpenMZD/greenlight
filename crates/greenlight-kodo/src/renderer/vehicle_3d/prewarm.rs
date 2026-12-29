@@ -242,9 +242,15 @@ impl KodoRenderer {
                 (gl.scissor)(0, 0, 1, 1);
             }
             if has_depth {
+                (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                (gl.clear_color)(0.0, 0.0, 0.0, 0.0);
                 gl.clear_depth(1.0);
                 (gl.depth_mask)(GL_TRUE);
-                (gl.clear)(GL_DEPTH_BUFFER_BIT);
+                (gl.clear)(if use_1x1_scissor {
+                    GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT
+                } else {
+                    GL_DEPTH_BUFFER_BIT
+                });
                 (gl.enable)(GL_DEPTH_TEST);
             } else {
                 (gl.disable)(GL_DEPTH_TEST);
@@ -269,22 +275,31 @@ impl KodoRenderer {
         let Some(blit) = self.vehicle_3d.ssaa_blit_program.get() else {
             return;
         };
-        // Predraw the SSAA downsample blit into the 1x1 `GL_BGRA_EXT` scratch FBO so `etnaviv`
-        // compiles the exact `frag_rb_swap = 0` ISA variant matching live FBO 0 (`XRGB8888`).
-        let dst_fbo = if let Some(pf) = self.ensure_vehicle_3d_prewarm_fbo() {
-            pf.fbo
-        } else if let Some((_, _, fbo_c)) = self.fbos.blur_abc.get() {
-            fbo_c.fbo
-        } else {
-            return;
-        };
+        // Prewarm the SSAA downsample blit directly against window-system FBO 0 (exact XRGB8888
+        // Y-flip / alpha-mask `etnaviv` ISA key match so the first live Home Stop 3 or Vehicle
+        // frame incurs 0 ms blit shader compile on an empty Mesa disk cache).
+        //
+        // First clear the 2x2 corner of `ssaa_fbo` to strictly transparent `(0, 0, 0, 0)` so all
+        // 4 `GL_LINEAR` taps read zero, then blend a single 1x1 scissored pixel at `(0, 0)` onto
+        // FBO 0 with `GL_ONE, GL_ONE_MINUS_SRC_ALPHA` (`dst' = 0 + 1 * dst = dst`: zero visible
+        // pixels modified, zero depth clear on FBO 0, zero swap).
         let gl = &self.gl;
-        let u_max = 1.0 / (sf.width as f32);
-        let v_max = 1.0 / (sf.height as f32);
+        let ndc_x1 = -1.0 + 2.0 / (SCREEN_W as f32);
+        let ndc_y1 = -1.0 + 2.0 / (SCREEN_H as f32);
+        let u_max = 2.0 / (sf.width as f32);
+        let v_max = 2.0 / (sf.height as f32);
         unsafe {
-            (gl.bind_framebuffer)(GL_FRAMEBUFFER, dst_fbo);
-            (gl.viewport)(0, 0, 1, 1);
-            (gl.disable)(GL_SCISSOR_TEST);
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, sf.fbo);
+            (gl.enable)(GL_SCISSOR_TEST);
+            (gl.scissor)(0, 0, 2, 2);
+            (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            (gl.clear_color)(0.0, 0.0, 0.0, 0.0);
+            (gl.clear)(GL_COLOR_BUFFER_BIT);
+
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+            (gl.enable)(GL_SCISSOR_TEST);
+            (gl.scissor)(0, 0, 1, 1);
             (gl.disable)(GL_DEPTH_TEST);
             (gl.disable)(GL_CULL_FACE);
             (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -296,7 +311,7 @@ impl KodoRenderer {
             (gl.active_texture)(GL_TEXTURE0);
             (gl.bind_texture)(GL_TEXTURE_2D, sf.color_tex);
             (gl.uniform_1i)(blit.u_tex, 0);
-            (gl.uniform_4f)(blit.u_ndc_rect, -1.0, -1.0, 1.0, 1.0);
+            (gl.uniform_4f)(blit.u_ndc_rect, -1.0, -1.0, ndc_x1, ndc_y1);
             (gl.uniform_2f)(blit.u_uv_max, u_max, v_max);
 
             (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_fs_quad);
