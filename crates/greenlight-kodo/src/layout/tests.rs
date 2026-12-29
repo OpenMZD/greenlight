@@ -2,7 +2,7 @@ use super::*;
 use crate::state::{
     freq_to_x, preset_center_x, settings_cat_index_at_x, settings_cat_x, settings_cat_y,
 };
-use crate::tokens::{CONFIRM_ACTION_Y, HINGE_HOME_Y};
+use crate::tokens::{CONFIRM_ACTION_Y, HINGE_HOME_Y, TOP_BAR_RIGHT_X};
 
 #[test]
 fn all_hit_rects_fit_800x480_and_meet_automotive_min_target_size() {
@@ -128,6 +128,13 @@ fn verify_top_bar_anchors() {
     // Non-overlapping adjacency between FM Back, FM tab, and USB tab
     assert_eq!(HIT_TOP_BACK_FM.x1, HIT_FM_TAB.x0);
     assert_eq!(HIT_FM_TAB.x1, HIT_USB_TAB.x0);
+    // Tightened top-bar right clock anchor & clear separation from Vehicle tabs and scroll track
+    const {
+        assert!(HIT_VEHICLE_TABS.x1 < HIT_SUB_CARPLAY_STATUS.x0);
+        assert!(SUB_WIFI_MAX_X + 11.0 < TOP_BAR_RIGHT_X - 50.0);
+        assert!(SETTINGS_LIST_STANDARD.scroll_track_top > HIT_SUB_CARPLAY_STATUS.y1);
+        assert!(SETTINGS_LIST_GROUP_SUBPAGE.scroll_track_top > HIT_SUB_CARPLAY_STATUS.y1);
+    }
 }
 
 fn verify_home_and_horizon_anchors() {

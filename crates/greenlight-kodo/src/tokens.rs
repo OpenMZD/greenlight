@@ -53,7 +53,7 @@ pub const FONT_HOME_HERO: f32 = 58.0;
 /// Horizontal center of the 800x480 LVDS viewport.
 pub const SCREEN_CENTER_X: f32 = 400.0;
 /// Unified top-bar baseline Y coordinate (clock, status dot, Wi-Fi, back chevron, FM/USB tabs).
-pub const TOP_BAR_Y: f32 = 34.0;
+pub const TOP_BAR_Y: f32 = 30.0;
 /// Home horizon hinge Y coordinate (curved horizon line & audio silk wave baseline).
 pub const HINGE_HOME_Y: f32 = 266.0;
 /// Sub-screen header hinge Y coordinate (Settings / Standby).
@@ -62,10 +62,12 @@ pub const HINGE_SUB_Y: f32 = 126.0;
 pub const ROW_MARGIN_LEFT_X: f32 = 64.0;
 /// Standard right value/chevron anchor for Settings & Standby lists.
 pub const ROW_VALUE_RIGHT_X: f32 = 736.0;
-/// Wide audio/top-bar left margin (`FM` frequency, status dot).
+/// Wide audio left margin (`FM` frequency).
 pub const EDGE_MARGIN_LEFT_X: f32 = 34.0;
-/// Wide audio/top-bar right margin (top-right clock, RDS/USB right-aligned metadata).
+/// Wide audio right margin (RDS/USB right-aligned metadata aligned with `AUDIO_WAVE_X1`).
 pub const EDGE_MARGIN_RIGHT_X: f32 = 764.0;
+/// Top-bar right-edge anchor (`24 px` margin: top-right clock & no-clock Wi-Fi edge).
+pub const TOP_BAR_RIGHT_X: f32 = 776.0;
 /// Right-edge scroll filament track X coordinate (`Settings`).
 pub const SCROLL_TRACK_X: f32 = 774.0;
 /// B3 spatial widescreen split Confirm / USB Overlay anchors (`800x480`, zero boxes).

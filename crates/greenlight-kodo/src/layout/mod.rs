@@ -112,8 +112,9 @@ impl HitRect {
 // 1. Unified Top Bar (`overlays/`, `geometry/`, `state/touch/`)
 // ---------------------------------------------------------------------------
 
-/// Top-left `<` back chevron visual center `(36, 34)` (`TOP_BAR_Y`).
-pub const BACK_CHEVRON_X: f32 = 36.0;
+/// Top-left `<` back chevron visual center `(30, TOP_BAR_Y)` (tip `24.5 px` from left edge,
+/// mirroring `TOP_BAR_RIGHT_X` `24 px` right margin).
+pub const BACK_CHEVRON_X: f32 = 30.0;
 pub const BACK_CHEVRON_Y: f32 = TOP_BAR_Y;
 /// Standard sub-screen top-left Back hit-rect (`Settings`, `CarPlayStandby`).
 pub const HIT_TOP_BACK: HitRect = HitRect::from_bounds(0.0, 0.0, 72.0, 64.0);
@@ -142,9 +143,10 @@ pub const fn top_back_hit_rect(screen: crate::state::Screen) -> Option<HitRect> 
     }
 }
 
-/// Home top-left live CarPlay indicator dot & Wi-Fi glyph X centers (at `y = TOP_BAR_Y`).
-pub const HOME_STATUS_DOT_X: f32 = 38.0;
-pub const HOME_WIFI_X: f32 = 68.0;
+/// Home top-left live CarPlay indicator dot & Wi-Fi glyph X centers (at `y = TOP_BAR_Y`;
+/// dot outer edge `24.5 px` from left edge, mirroring `TOP_BAR_RIGHT_X` `24 px` right margin).
+pub const HOME_STATUS_DOT_X: f32 = 30.0;
+pub const HOME_WIFI_X: f32 = 58.0;
 /// Home top-left live CarPlay quick-return hit-rect.
 pub const HIT_HOME_CARPLAY_STATUS: HitRect = HitRect::from_bounds(0.0, 0.0, 104.0, 64.0);
 
@@ -152,12 +154,12 @@ pub const HIT_HOME_CARPLAY_STATUS: HitRect = HitRect::from_bounds(0.0, 0.0, 104.
 pub const HIT_MID_CALL_TIMER: HitRect =
     HitRect::from_bounds(SCREEN_CENTER_X - 70.0, 0.0, SCREEN_CENTER_X + 70.0, 64.0);
 
-/// Sub-screen (`Settings`, `FM/USB`) top-right CarPlay dot + Wi-Fi quick-return hit-rect.
-pub const HIT_SUB_CARPLAY_STATUS: HitRect = HitRect::from_bounds(624.0, 0.0, 718.0, 64.0);
+/// Sub-screen (`Settings`, `FM/USB`, `Vehicle`) top-right CarPlay dot + Wi-Fi quick-return hit-rect.
+pub const HIT_SUB_CARPLAY_STATUS: HitRect = HitRect::from_bounds(644.0, 0.0, 720.0, 64.0);
 /// Maps top-right CarPlay dot + Wi-Fi quick-return hit-rect.
-pub const HIT_MAPS_CARPLAY_STATUS: HitRect = HitRect::from_bounds(636.0, 0.0, 724.0, 68.0);
-/// Default clock-present top-right Wi-Fi anchor cap (`x <= 670`, dot at `wifi_x - 26`).
-pub const SUB_WIFI_MAX_X: f32 = 670.0;
+pub const HIT_MAPS_CARPLAY_STATUS: HitRect = HitRect::from_bounds(644.0, 0.0, 722.0, 68.0);
+/// Default clock-present top-right Wi-Fi anchor cap (`x <= 694`, dot at `wifi_x - 26`).
+pub const SUB_WIFI_MAX_X: f32 = 694.0;
 pub const SUB_STATUS_DOT_OFFSET_X: f32 = 26.0;
 
 /// FM / USB top-bar source-switch text left anchors (at `y = TOP_BAR_Y`) & hit-rects.

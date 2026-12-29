@@ -15,10 +15,9 @@ use crate::state::{
     VehicleTab, VehicleZone,
 };
 use crate::tokens::{
-    EDGE_MARGIN_RIGHT_X, FONT_ACTION, FONT_BODY_LG, FONT_CAPTION, FONT_MICRO, RADIUS_STATUS_DOT,
-    RADIUS_SUB_STATUS_DOT, RGB_AMBER_FOCUS, RGB_DOT_OFFLINE, RGB_EMERALD_DOT, RGB_MINT_GLOW,
-    RGB_TOPBAR_META, RGB_WHITE, RGB_WIFI_OFFLINE, RGB_WIFI_ONLINE, SCREEN_CENTER_X, TOP_BAR_Y,
-    rgba,
+    FONT_ACTION, FONT_BODY_LG, FONT_CAPTION, FONT_MICRO, RADIUS_STATUS_DOT, RADIUS_SUB_STATUS_DOT,
+    RGB_AMBER_FOCUS, RGB_DOT_OFFLINE, RGB_EMERALD_DOT, RGB_MINT_GLOW, RGB_TOPBAR_META, RGB_WHITE,
+    RGB_WIFI_OFFLINE, RGB_WIFI_ONLINE, SCREEN_CENTER_X, TOP_BAR_RIGHT_X, TOP_BAR_Y, rgba,
 };
 
 impl KodoRenderer {
@@ -62,9 +61,9 @@ impl KodoRenderer {
 
         // 3b. Top-right CarPlay dot/Wi-Fi + optional active call timer (non-standby sub-screens)
         let sub_wifi_x = if f.clock.valid {
-            (EDGE_MARGIN_RIGHT_X - clock_rendered_w - 28.0).min(SUB_WIFI_MAX_X)
+            (TOP_BAR_RIGHT_X - clock_rendered_w - 20.0).min(SUB_WIFI_MAX_X)
         } else {
-            750.0
+            TOP_BAR_RIGHT_X - 11.0
         };
         let sub_dot_x = sub_wifi_x - SUB_STATUS_DOT_OFFSET_X;
         if sub_non_standby_w > 0.02 {
@@ -134,7 +133,7 @@ impl KodoRenderer {
                 .measure_width(self.str_buf.as_str(), FontWeight::Medium, clk_size);
         self.text.push_text(
             self.str_buf.as_str(),
-            EDGE_MARGIN_RIGHT_X,
+            TOP_BAR_RIGHT_X,
             TOP_BAR_Y,
             FontWeight::Medium,
             clk_size,
@@ -212,14 +211,14 @@ impl KodoRenderer {
         }
         if !self.str_buf.as_str().is_empty() {
             let date_x = if f.clock.valid {
-                EDGE_MARGIN_RIGHT_X - clock_rendered_w - 22.0
+                TOP_BAR_RIGHT_X - clock_rendered_w - 18.0
             } else {
-                EDGE_MARGIN_RIGHT_X
+                TOP_BAR_RIGHT_X
             };
             self.text.push_text(
                 self.str_buf.as_str(),
                 date_x,
-                35.0,
+                TOP_BAR_Y + 1.0,
                 FontWeight::Regular,
                 FONT_MICRO,
                 TextAlign::Right,
