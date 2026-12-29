@@ -310,7 +310,6 @@ impl KodoEngine {
                 self.bt.carplay_device_name = name;
             }
             self.bt.standby_wait_elapsed_s = 0.0;
-            self.record_active_wireless_carplay_as_preferred();
             self.cp_launch.explicit_launch_pending = explicit_launch;
             self.rebuild_carplay_settings_rows();
             self.push_action(KodoAction::ConnectPairedDevice(idx));
@@ -501,7 +500,6 @@ impl KodoEngine {
             // flashing "Connecting…" when same-frame `CarPlayConnected(false)` arrives!
             if was_live {
                 self.bt.standby_wait_elapsed_s = 0.0;
-                self.record_active_wireless_carplay_as_preferred();
             }
             // Sync Home Stop 0 label cleanly onto the sticky primary phone (whether an incoming
             // hot-swap target or the preferred wireless phone after a Wired USB or wireless drop).

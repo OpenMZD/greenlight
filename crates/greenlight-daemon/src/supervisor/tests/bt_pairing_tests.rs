@@ -3,19 +3,20 @@
 //! hot-swap MAC resolution, coex protection, and SSP confirmation across Reverse.
 
 use super::{make_bt_device, make_clock};
-use crate::guest_storage::{CachedPairedDevice, GuestSettings};
+use crate::guest_storage::{CachedPairedDevice, GuestSettings, GuestStorage};
 use crate::pairing::{BtEventSnapshot, apply_bt_event_to_kodo, apply_bt_ssp_to_kodo};
 use crate::subsystems::{
     ActiveCarPlayTransport, ForgetCarPlayScope, GuestSubsystems, PendingTargetState,
 };
 use crate::supervisor::bt_pairing::{
     ActiveCarPlaySessionSnapshot, BtBondedOutcome, BtDeviceBondedInput, BtEventInput,
-    BtPairingSync, ForgetContinuityPlan, ForgetDeviceMatchInput, bt_devices_to_cached,
-    connected_bt_mac, is_forgetting_last_bt_device, plan_forget_paired_device,
-    resolve_active_carplay_bt_mac, resolve_live_session_bt_mac, should_preserve_hydrated_bt_cache,
-    should_sync_bt_disk_cache,
+    BtPairingSync, CachedPrimaryHint, ForgetContinuityPlan, ForgetDeviceMatchInput,
+    bt_devices_to_cached, connected_bt_mac, is_forgetting_last_bt_device,
+    plan_forget_paired_device, resolve_active_carplay_bt_mac, resolve_live_session_bt_mac,
+    should_preserve_hydrated_bt_cache, should_sync_bt_disk_cache,
 };
 use crate::supervisor::settings_maint::hydrate_kodo_and_subsys_from_settings;
+use crate::supervisor::video::carplay::maybe_promote_cached_carplay_device;
 use greenlight_carplay::{ButtonRouterConfig, ContinuityCommand, ContinuityEvent};
 use greenlight_kodo::state::{
     CarPlayLinkStatus, ConfirmKind, HardKey, KodoAction, KodoEngine, KodoInput, PairedDeviceUi,
@@ -714,7 +715,7 @@ fn boot_cached_paired_phone_hydrates_frame0_and_reconciles_on_bt_ready() {
         true, &live_devs, false, true, None
     ));
     assert!(should_sync_bt_disk_cache(true, None, &live_devs));
-    let cached_out = bt_devices_to_cached(&live_devs, None, None);
+    let cached_out = bt_devices_to_cached(&live_devs, CachedPrimaryHint::default());
     assert_eq!(cached_out.len(), 2);
     assert_eq!(cached_out[0].name, "Alexander's iPhone");
     assert_eq!(cached_out[0].address, "02:00:00:00:00:AA");
@@ -1147,4 +1148,152 @@ fn bt_device_bonded_and_cache_hydration_preserve_sticky_primary_across_bluez_ord
     }
     assert!(!h2.engine.is_device_carplay_connecting(1));
     assert_eq!(h2.engine.primary_display_device_index(), Some(1));
+}
+
+#[test]
+fn bt_disk_cache_sync_disambiguates_duplicate_macs_folds_apostrophes_and_isolates_wired_usb() {
+    // 1. Duplicate-named paired phones ("iPhone" x2): MAC hint promotes slot 1 (E4:53:...) to [0].
+    let dup_devs = vec![
+        make_bt_device("58:E2:00:00:00:01", "iPhone", false, false),
+        make_bt_device("E4:53:00:00:00:17", "iPhone", false, false),
+    ];
+    let cached_dup = bt_devices_to_cached(
+        &dup_devs,
+        CachedPrimaryHint {
+            preferred_mac: Some("e4:53:00:00:00:17"),
+            preferred_name: Some("iPhone"),
+            fallback_mac: Some("58:E2:00:00:00:01"),
+            fallback_name: Some("iPhone"),
+        },
+    );
+    assert_eq!(cached_dup[0].address, "E4:53:00:00:00:17");
+    assert_eq!(cached_dup[1].address, "58:E2:00:00:00:01");
+
+    // 2. Curly apostrophe (\u{2019}) matches ASCII (') cleanly in bt_devices_to_cached.
+    let apos_devs = vec![
+        make_bt_device("58:E2:00:00:00:01", "iPhone SE", false, false),
+        make_bt_device("E4:53:00:00:00:17", "Alexander's iPhone", false, false),
+    ];
+    let cached_apos = bt_devices_to_cached(
+        &apos_devs,
+        CachedPrimaryHint {
+            preferred_mac: None,
+            preferred_name: Some("Alexander\u{2019}s iPhone"),
+            fallback_mac: None,
+            fallback_name: Some("iPhone SE"),
+        },
+    );
+    assert_eq!(cached_apos[0].address, "E4:53:00:00:00:17");
+    assert_eq!(cached_apos[0].name, "Alexander's iPhone");
+
+    // 3. Fresh-pair / explicit-connect sticky primary on Kodo overrides an earlier CarPlay session
+    //    (even if subsys.last_carplay_device() still points to Phone A) when syncing disk cache!
+    let mut h = BtHarness::new();
+    h.bt_event(false, 0, &apos_devs, None, 1000, 1000);
+    h.subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("iPhone SE".to_string()),
+            wireless: true,
+            bt_mac: Some("58:E2:00:00:00:01".to_string()),
+        },
+        1500,
+        &mut h.engine,
+        1.5,
+    );
+    assert_eq!(h.subsys.last_carplay_device(), Some("iPhone SE"));
+    assert_eq!(h.engine.preferred_primary_mac(), Some("58:E2:00:00:00:01"));
+    // Fresh bond on Alexander's iPhone updates Kodo sticky primary immediately:
+    h.pairing.on_device_bonded(
+        BtDeviceBondedInput {
+            mac: "E4:53:00:00:00:17",
+            name: "Alexander's iPhone",
+            connected: false,
+        },
+        make_clock(h.t0, 2000, 2.0),
+        &mut h.subsys,
+        &mut h.engine,
+    );
+    let cached_after_bond = bt_devices_to_cached(
+        &apos_devs,
+        CachedPrimaryHint {
+            preferred_mac: h.engine.preferred_primary_mac(),
+            preferred_name: h.engine.preferred_primary_name(),
+            fallback_mac: Some("58:E2:00:00:00:01"),
+            fallback_name: Some("iPhone SE"),
+        },
+    );
+    assert_eq!(cached_after_bond[0].address, "E4:53:00:00:00:17");
+
+    // 4. Wired USB CarPlay live edge MUST NOT promote or overwrite cached_paired_devices[0], even
+    //    when sharing a paired phone's exact name, while Wireless CarPlay DOES promote by MAC!
+    let dir = std::env::temp_dir().join(format!(
+        "greenlight-bt-cache-wired-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut storage = GuestStorage::open(dir.clone(), 4 * 1024 * 1024);
+    storage.sync_cached_paired_devices(&[
+        CachedPairedDevice {
+            name: "iPhone".to_string(),
+            address: "58:E2:00:00:00:01".to_string(),
+        },
+        CachedPairedDevice {
+            name: "iPhone".to_string(),
+            address: "E4:53:00:00:00:17".to_string(),
+        },
+    ]);
+    let mut eng = KodoEngine::new_live();
+    eng.set_preferred_primary_device(Some("58:E2:00:00:00:01"), Some("iPhone"));
+
+    // Wired USB with duplicate name MUST return false and leave slot 0 untouched!
+    assert!(!maybe_promote_cached_carplay_device(
+        &ActiveCarPlayTransport::WiredUsb,
+        None,
+        Some("iPhone"),
+        &eng,
+        &mut storage,
+    ));
+    assert_eq!(
+        storage.settings().cached_paired_devices[0].address,
+        "58:E2:00:00:00:01"
+    );
+
+    // Wireless CarPlay on duplicate-named slot 1 promotes E4:53:... to slot 0 cleanly!
+    assert!(maybe_promote_cached_carplay_device(
+        &ActiveCarPlayTransport::Wireless {
+            bt_mac: Some("E4:53:00:00:00:17".to_string()),
+        },
+        Some("E4:53:00:00:00:17"),
+        Some("iPhone"),
+        &eng,
+        &mut storage,
+    ));
+    assert_eq!(
+        storage.settings().cached_paired_devices[0].address,
+        "E4:53:00:00:00:17"
+    );
+
+    // Curly apostrophe name promotion matches ASCII entry without duplicating or corrupting MAC.
+    storage.sync_cached_paired_devices(&[
+        CachedPairedDevice {
+            name: "iPhone SE".to_string(),
+            address: "58:E2:00:00:00:01".to_string(),
+        },
+        CachedPairedDevice {
+            name: "Alexander's iPhone".to_string(),
+            address: "E4:53:00:00:00:17".to_string(),
+        },
+    ]);
+    assert!(storage.promote_cached_paired_device(None, Some("Alexander\u{2019}s iPhone")));
+    assert_eq!(storage.settings().cached_paired_devices.len(), 2);
+    assert_eq!(
+        storage.settings().cached_paired_devices[0].address,
+        "E4:53:00:00:00:17"
+    );
+    assert_eq!(
+        storage.settings().cached_paired_devices[0].name,
+        "Alexander's iPhone"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

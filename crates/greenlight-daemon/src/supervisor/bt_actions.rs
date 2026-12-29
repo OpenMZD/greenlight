@@ -4,10 +4,10 @@
 
 use super::FrameClock;
 use super::bt_pairing::{
-    ActiveCarPlaySessionSnapshot, BtDeviceBondedInput, BtEventInput, ForgetContinuityPlan,
-    ForgetDeviceMatchInput, bt_devices_to_cached, connected_bt_mac, is_forgetting_last_bt_device,
-    plan_forget_paired_device, resolve_active_carplay_bt_mac, should_preserve_hydrated_bt_cache,
-    should_sync_bt_disk_cache,
+    ActiveCarPlaySessionSnapshot, BtDeviceBondedInput, BtEventInput, CachedPrimaryHint,
+    ForgetContinuityPlan, ForgetDeviceMatchInput, bt_devices_to_cached, connected_bt_mac,
+    is_forgetting_last_bt_device, plan_forget_paired_device, resolve_active_carplay_bt_mac,
+    should_preserve_hydrated_bt_cache, should_sync_bt_disk_cache,
 };
 use super::ctx::SupervisorCtx;
 use crate::subsystems::ForgetCarPlayScope;
@@ -313,20 +313,17 @@ impl SupervisorCtx {
         let authoritative = should_sync_bt_disk_cache(bt_ready, fault, &self.bt.devices);
         self.bt.live_devices_authoritative = authoritative;
         if authoritative {
-            let prev_primary = self
-                .storage
-                .settings()
-                .cached_paired_devices
-                .first()
-                .map(|d| d.name.clone());
-            let fallback_primary = self
-                .engine
-                .preferred_primary_name()
-                .or(prev_primary.as_deref());
+            let prev_primary = self.storage.settings().cached_paired_devices.first();
+            let prev_primary_mac = prev_primary.map(|d| d.address.clone());
+            let prev_primary_name = prev_primary.map(|d| d.name.clone());
             let next_cached = bt_devices_to_cached(
                 &self.bt.devices,
-                self.subsys.last_carplay_device(),
-                fallback_primary,
+                CachedPrimaryHint {
+                    preferred_mac: self.engine.preferred_primary_mac(),
+                    preferred_name: self.engine.preferred_primary_name(),
+                    fallback_mac: prev_primary_mac.as_deref(),
+                    fallback_name: prev_primary_name.as_deref(),
+                },
             );
             let _ = self.storage.sync_cached_paired_devices(&next_cached);
         }

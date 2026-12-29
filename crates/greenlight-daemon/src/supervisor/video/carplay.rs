@@ -193,14 +193,18 @@ impl VideoPresentationPipeline {
             self.cp_video.last_carplay_live = carplay_live;
             if carplay_live {
                 edge.became_live = true;
-                if let Some(cp_name) = refs.subsys.last_carplay_device() {
-                    let _ = refs.storage.promote_cached_paired_device_name(cp_name);
-                }
                 edge.resolved_active_mac = resolve_live_session_bt_mac(
                     refs.subsys.active_carplay_transport(),
                     refs.bt_devices,
                     refs.active_connect_mac,
                     refs.subsys.last_carplay_device(),
+                );
+                let _ = maybe_promote_cached_carplay_device(
+                    refs.subsys.active_carplay_transport(),
+                    edge.resolved_active_mac.as_deref(),
+                    refs.subsys.last_carplay_device(),
+                    refs.engine,
+                    refs.storage,
                 );
             } else {
                 edge.became_inactive = true;
@@ -213,4 +217,22 @@ impl VideoPresentationPipeline {
         }
         edge
     }
+}
+
+/// Promote the active wireless CarPlay phone to `cached_paired_devices[0]` by MAC first then
+/// folded display name. Strictly ignores Wired USB sessions so plugged-in phones never override
+/// the wireless primary phone cached for the next cold boot.
+pub(in crate::supervisor) fn maybe_promote_cached_carplay_device(
+    transport: &crate::subsystems::ActiveCarPlayTransport,
+    resolved_active_mac: Option<&str>,
+    last_carplay_device: Option<&str>,
+    engine: &KodoEngine,
+    storage: &mut crate::guest_storage::GuestStorage,
+) -> bool {
+    if transport.is_wired_usb() {
+        return false;
+    }
+    let cp_mac = resolved_active_mac.or_else(|| engine.preferred_primary_mac());
+    let cp_name = last_carplay_device.or_else(|| engine.preferred_primary_name());
+    storage.promote_cached_paired_device(cp_mac, cp_name)
 }

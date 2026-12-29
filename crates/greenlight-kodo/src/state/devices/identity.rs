@@ -25,6 +25,13 @@ impl KodoEngine {
         self.sync_frame_immediate();
     }
 
+    /// Canonical Bluetooth MAC of the sticky preferred primary wireless phone, if tracked.
+    #[inline]
+    pub fn preferred_primary_mac(&self) -> Option<&str> {
+        let mac = self.bt.preferred_primary_mac.as_str().trim();
+        (!mac.is_empty()).then_some(mac)
+    }
+
     /// Name of the sticky preferred primary wireless phone, if one is currently tracked.
     #[inline]
     pub fn preferred_primary_name(&self) -> Option<&str> {
@@ -325,10 +332,20 @@ impl KodoEngine {
                                     self.bt.preferred_primary_name.as_str(),
                                 )))
                 });
-                if !protected_by_unseen_hold {
+                let protected_by_live_wireless = self.carplay_live
+                    && self.bt.session_identity != CarPlaySessionIdentity::WiredUsb;
+                if !protected_by_unseen_hold && !protected_by_live_wireless {
                     self.clear_preferred_primary();
                 }
             }
+        }
+        if self.carplay_live
+            && matches!(
+                self.bt.session_identity,
+                CarPlaySessionIdentity::Wireless { .. }
+            )
+        {
+            self.record_active_wireless_carplay_as_preferred();
         }
         if !self.carplay_live
             && let Some(hold) = self.bt.connecting_hold

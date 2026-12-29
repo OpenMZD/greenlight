@@ -70,12 +70,36 @@ pub(super) fn cached_paired_devices_to_bt(cached: &[CachedPairedDevice]) -> Vec<
         .collect()
 }
 
+/// Priority hints for promoting the primary wireless phone to `cached_paired_devices[0]`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CachedPrimaryHint<'a> {
+    pub preferred_mac: Option<&'a str>,
+    pub preferred_name: Option<&'a str>,
+    pub fallback_mac: Option<&'a str>,
+    pub fallback_name: Option<&'a str>,
+}
+
+fn find_cached_device_pos(
+    out: &[CachedPairedDevice],
+    mac: Option<&str>,
+    name: Option<&str>,
+) -> Option<usize> {
+    if let Some(m) = mac.map(str::trim).filter(|s| !s.is_empty())
+        && out.iter().any(|d| !d.address.is_empty())
+    {
+        return out.iter().position(|d| d.address.eq_ignore_ascii_case(m));
+    }
+    let target_norm = name.and_then(normalize_device_name)?;
+    out.iter()
+        .position(|d| normalize_device_name(&d.name).as_deref() == Some(target_norm.as_str()))
+}
+
 /// Convert live BlueZ `BluetoothDevice` list into compact `CachedPairedDevice` entries, placing the
-/// active/most-recently-connected phone first so next boot shows the primary phone from Frame 0.
+/// sticky wireless primary (or active/previously cached primary) phone first so next boot shows
+/// the right phone from Frame 0.
 pub(super) fn bt_devices_to_cached(
     devices: &[BluetoothDevice],
-    preferred_name: Option<&str>,
-    prev_primary_name: Option<&str>,
+    hint: CachedPrimaryHint<'_>,
 ) -> Vec<CachedPairedDevice> {
     let mut out: Vec<CachedPairedDevice> = devices
         .iter()
@@ -86,19 +110,17 @@ pub(super) fn bt_devices_to_cached(
             address: d.address.trim().to_ascii_uppercase(),
         })
         .collect();
-    let priority_name = preferred_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let priority_pos = find_cached_device_pos(&out, hint.preferred_mac, hint.preferred_name)
         .or_else(|| {
             devices
                 .iter()
                 .find(|d| d.connected || d.connecting)
-                .map(|d| d.name.trim())
-                .filter(|s| !s.is_empty())
+                .and_then(|d| {
+                    find_cached_device_pos(&out, Some(d.address.as_str()), Some(d.name.as_str()))
+                })
         })
-        .or_else(|| prev_primary_name.map(str::trim).filter(|s| !s.is_empty()));
-    if let Some(target) = priority_name
-        && let Some(pos) = out.iter().position(|d| d.name.eq_ignore_ascii_case(target))
+        .or_else(|| find_cached_device_pos(&out, hint.fallback_mac, hint.fallback_name));
+    if let Some(pos) = priority_pos
         && pos > 0
     {
         let primary = out.remove(pos);

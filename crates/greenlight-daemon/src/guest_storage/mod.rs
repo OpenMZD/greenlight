@@ -139,31 +139,75 @@ impl GuestStorage {
         true
     }
 
-    /// Promote (or insert) the most recently connected CarPlay phone name to index 0 so the next
-    /// boot immediately displays that phone on Home Stop 0 from Frame 0.
-    pub fn promote_cached_paired_device_name(&mut self, raw_name: &str) -> bool {
-        let name: String = raw_name.trim().chars().take(48).collect();
-        if name.is_empty() {
+    /// Promote (or insert) the most recently connected wireless CarPlay phone to index 0 so the
+    /// next boot immediately displays that phone on Home Stop 0 from Frame 0.
+    ///
+    /// Matches canonical Bluetooth MAC ASCII case-insensitively first (disambiguating duplicate
+    /// display names such as two `"iPhone"` devices), falling back to curly-apostrophe-folded name
+    /// matching only when no MAC is supplied or the existing cached slot has an empty MAC.
+    pub fn promote_cached_paired_device(
+        &mut self,
+        address: Option<&str>,
+        raw_name: Option<&str>,
+    ) -> bool {
+        let addr = address
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase);
+        let name = raw_name
+            .map(|s| s.trim().chars().take(48).collect::<String>())
+            .filter(|s| !s.is_empty());
+        if addr.is_none() && name.is_none() {
             return false;
         }
         let mut next = self.settings.cached_paired_devices.clone();
-        if let Some(pos) = next.iter().position(|d| d.name.eq_ignore_ascii_case(&name)) {
-            if pos == 0 && next[0].name == name {
+        let matched_pos = if let Some(ref a) = addr {
+            next.iter()
+                .position(|d| !d.address.is_empty() && d.address.eq_ignore_ascii_case(a))
+                .or_else(|| {
+                    name.as_deref().and_then(|n| {
+                        next.iter()
+                            .position(|d| d.address.is_empty() && cached_names_match(&d.name, n))
+                    })
+                })
+        } else {
+            name.as_deref()
+                .and_then(|n| next.iter().position(|d| cached_names_match(&d.name, n)))
+        };
+        if let Some(pos) = matched_pos {
+            let mut item = next.remove(pos);
+            if item.address.is_empty()
+                && let Some(a) = addr
+            {
+                item.address = a;
+            }
+            if let Some(n) = name
+                && (item.name.is_empty() || !cached_names_match(&item.name, &n))
+            {
+                item.name = n;
+            }
+            if pos == 0 && self.settings.cached_paired_devices[0] == item {
                 return false;
             }
-            let mut item = next.remove(pos);
-            item.name = name;
             next.insert(0, item);
-        } else {
+        } else if let Some(n) = name {
             next.insert(
                 0,
                 CachedPairedDevice {
-                    name,
-                    address: String::new(),
+                    name: n,
+                    address: addr.unwrap_or_default(),
                 },
             );
+        } else {
+            return false;
         }
         self.sync_cached_paired_devices(&next)
+    }
+
+    /// Promote (or insert) the most recently connected CarPlay phone name to index 0 so the next
+    /// boot immediately displays that phone on Home Stop 0 from Frame 0.
+    pub fn promote_cached_paired_device_name(&mut self, raw_name: &str) -> bool {
+        self.promote_cached_paired_device(None, Some(raw_name))
     }
 
     /// Remove a forgotten phone from `cached_paired_devices` immediately so an immediate ignition
@@ -234,6 +278,23 @@ impl GuestStorage {
         write_settings_atomic(&self.dir, self.quota_bytes, &self.settings)?;
         self.dirty = false;
         Ok(())
+    }
+}
+
+#[inline]
+fn cached_names_match(a: &str, b: &str) -> bool {
+    let fold = |c: char| match c {
+        '\u{2018}' | '\u{2019}' | '\u{2032}' => '\'',
+        other => other.to_ascii_lowercase(),
+    };
+    let mut ai = a.trim().chars().map(fold);
+    let mut bi = b.trim().chars().map(fold);
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(ca), Some(cb)) if ca == cb => {}
+            (None, None) => return true,
+            _ => return false,
+        }
     }
 }
 

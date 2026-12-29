@@ -2264,3 +2264,90 @@ fn sticky_primary_duplicate_names_forget_clear_and_immediate_hold_cancel() {
     assert!(!eng.frame().pairing.just_paired_hint);
     assert_eq!(eng.primary_display_device_index(), Some(0));
 }
+
+#[test]
+fn sticky_primary_two_phone_hotswap_and_out_of_order_live_wireless_snapshot() {
+    let dt = 1.0 / 60.0;
+    let mac_a = StackStr::from_str_trunc("58:E2:00:00:00:01");
+    let mac_b = StackStr::from_str_trunc("E4:53:00:00:00:17");
+
+    // 1. Two-phone hot-swap: Phone A is live on Wireless CarPlay -> driver explicitly connects
+    //    Phone B -> Phone A disconnects -> after Phone B's 10 s hold expires OR is cancelled,
+    //    primary MUST stay sticky on Phone B (slot 1), never snapping back to Phone A!
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    let mut t = step_frames(&mut eng, 60, dt, 0.0);
+    eng.set_paired_devices_with_macs(
+        &[
+            PairedDeviceUi::new("iPhone SE", false, false),
+            PairedDeviceUi::new("Alexander's iPhone", false, false),
+        ],
+        &[mac_a, mac_b],
+    );
+    eng.set_carplay_session_identity(CarPlaySessionIdentity::Wireless {
+        bt_mac: Some(mac_a),
+    });
+    eng.handle_input(
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("iPhone SE")),
+        t,
+    );
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    assert_eq!(eng.preferred_primary_mac(), Some("58:E2:00:00:00:01"));
+
+    eng.initiate_connect_device(1, true);
+    assert_eq!(eng.preferred_primary_mac(), Some("E4:53:00:00:00:17"));
+    assert_eq!(eng.preferred_primary_name(), Some("Alexander's iPhone"));
+    eng.handle_input(KodoInput::CarPlayConnected(false), t + 0.2);
+    t = step_frames(&mut eng, 630, dt, t + 0.2); // > 10 s hold expiry
+    assert!(!eng.is_device_carplay_connecting(1));
+    assert_eq!(eng.primary_display_device_index(), Some(1));
+    assert_eq!(
+        eng.frame().carplay.device_name.as_str(),
+        "Alexander's iPhone"
+    );
+
+    // Same hot-swap cancelled immediately also keeps Phone B sticky.
+    eng.set_carplay_session_identity(CarPlaySessionIdentity::Wireless {
+        bt_mac: Some(mac_a),
+    });
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    eng.initiate_connect_device(1, true);
+    eng.handle_input(KodoInput::CarPlayConnected(false), t + 0.1);
+    assert!(eng.cancel_connecting_device());
+    assert_eq!(eng.primary_display_device_index(), Some(1));
+
+    // 2. Out-of-order stale BlueZ snapshot while newly bonded Phone B is already live on Wireless
+    //    CarPlay MUST NOT wipe preferred_primary; once [Phone A, Phone B] arrives and disconnects,
+    //    Home Stop 0 stays sticky on Phone B (slot 1)!
+    let mut ooo = KodoEngine::new_live();
+    ooo.begin_cold_boot_reveal();
+    let t2 = step_frames(&mut ooo, 60, dt, 0.0);
+    ooo.set_paired_devices_with_macs(&[PairedDeviceUi::new("iPhone SE", false, false)], &[mac_a]);
+    ooo.on_new_bt_device_paired_with_mac(Some("E4:53:00:00:00:17"), Some("Alexander's iPhone"));
+    ooo.set_carplay_session_identity(CarPlaySessionIdentity::Wireless {
+        bt_mac: Some(mac_b),
+    });
+    ooo.handle_input(
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Alexander's iPhone")),
+        t2,
+    );
+    ooo.handle_input(KodoInput::CarPlayConnected(true), t2);
+    // Stale BlueZ snapshot arrives before Phone B appears in BlueZ's list:
+    ooo.set_paired_devices_with_macs(&[PairedDeviceUi::new("iPhone SE", false, false)], &[mac_a]);
+    assert_eq!(ooo.preferred_primary_mac(), Some("E4:53:00:00:00:17"));
+    // Updated BlueZ snapshot arrives while wireless CarPlay is still live:
+    ooo.set_paired_devices_with_macs(
+        &[
+            PairedDeviceUi::new("iPhone SE", false, false),
+            PairedDeviceUi::new("Alexander's iPhone", false, false),
+        ],
+        &[mac_a, mac_b],
+    );
+    assert!(ooo.is_device_carplay_connected(1));
+    ooo.handle_input(KodoInput::CarPlayConnected(false), t2 + 1.0);
+    assert_eq!(ooo.primary_display_device_index(), Some(1));
+    assert_eq!(
+        ooo.frame().carplay.device_name.as_str(),
+        "Alexander's iPhone"
+    );
+}
