@@ -360,6 +360,15 @@ impl Vehicle3dRigState {
         self.has_depth_buffer = available;
     }
 
+    fn snap_pose(&mut self, pose: Vehicle3dPose) {
+        self.yaw.snap(pose.yaw);
+        self.pitch.snap(pose.pitch);
+        self.dist.snap(pose.dist);
+        self.cx.snap(pose.cx);
+        self.cy.snap(pose.cy);
+        self.fov.snap(pose.fov);
+    }
+
     #[inline]
     pub(crate) fn snap_home_car_alpha(&mut self, alpha: f32) {
         let clamped = if alpha.is_finite() {
@@ -367,6 +376,10 @@ impl Vehicle3dRigState {
         } else {
             0.0
         };
+        if self.car_alpha.v <= 0.01 {
+            self.ghost = 1.0;
+            self.snap_pose(POSE_HOME);
+        }
         self.car_alpha.snap(clamped);
     }
 
@@ -397,6 +410,10 @@ impl Vehicle3dRigState {
                 self.car_alpha.snap(0.0);
             }
             Vehicle3dTargetScene::Home { vehicle_bg_w } => {
+                if self.car_alpha.v <= 0.01 {
+                    self.ghost = 1.0;
+                    self.snap_pose(POSE_HOME);
+                }
                 pose_opt = Some(POSE_HOME);
                 alpha_t = if vehicle_bg_w.is_finite() {
                     vehicle_bg_w.clamp(0.0, 1.0)
@@ -448,27 +465,23 @@ impl Vehicle3dRigState {
             }
         }
 
-        if let Some(p) = pose_opt {
-            step_angle_spring(&mut self.yaw, p.yaw, dt, POSE_HOME.yaw);
-            step_linear_spring(&mut self.pitch, p.pitch, dt, POSE_HOME.pitch);
-            step_linear_spring(&mut self.dist, p.dist, dt, POSE_HOME.dist);
-            step_linear_spring(&mut self.cx, p.cx, dt, POSE_HOME.cx);
-            step_linear_spring(&mut self.cy, p.cy, dt, POSE_HOME.cy);
-            step_linear_spring(&mut self.fov, p.fov, dt, POSE_HOME.fov);
-        } else {
-            let yaw_t = self.yaw.target;
-            let pitch_t = self.pitch.target;
-            let dist_t = self.dist.target;
-            let cx_t = self.cx.target;
-            let cy_t = self.cy.target;
-            let fov_t = self.fov.target;
-            step_angle_spring(&mut self.yaw, yaw_t, dt, POSE_HOME.yaw);
-            step_linear_spring(&mut self.pitch, pitch_t, dt, POSE_HOME.pitch);
-            step_linear_spring(&mut self.dist, dist_t, dt, POSE_HOME.dist);
-            step_linear_spring(&mut self.cx, cx_t, dt, POSE_HOME.cx);
-            step_linear_spring(&mut self.cy, cy_t, dt, POSE_HOME.cy);
-            step_linear_spring(&mut self.fov, fov_t, dt, POSE_HOME.fov);
-        }
+        let (yaw_t, pitch_t, dist_t, cx_t, cy_t, fov_t) = match pose_opt {
+            Some(p) => (p.yaw, p.pitch, p.dist, p.cx, p.cy, p.fov),
+            None => (
+                self.yaw.target,
+                self.pitch.target,
+                self.dist.target,
+                self.cx.target,
+                self.cy.target,
+                self.fov.target,
+            ),
+        };
+        step_angle_spring(&mut self.yaw, yaw_t, dt, POSE_HOME.yaw);
+        step_linear_spring(&mut self.pitch, pitch_t, dt, POSE_HOME.pitch);
+        step_linear_spring(&mut self.dist, dist_t, dt, POSE_HOME.dist);
+        step_linear_spring(&mut self.cx, cx_t, dt, POSE_HOME.cx);
+        step_linear_spring(&mut self.cy, cy_t, dt, POSE_HOME.cy);
+        step_linear_spring(&mut self.fov, fov_t, dt, POSE_HOME.fov);
 
         if !matches!(inp.scene, Vehicle3dTargetScene::Reverse) {
             step_linear_spring(&mut self.car_alpha, alpha_t, dt, 0.0);

@@ -1255,8 +1255,10 @@ fn post_drm_reclaim_refreshes_snapshot_so_reverse_toggle_during_claim_is_never_r
 
 #[test]
 fn gl_config_depth16_initializes_cleanly_and_falls_back_to_depth0_when_rejected() {
-    use crate::kodo_host::linux_gles::{KODO_3D_GL_CONFIG, open_display_with_depth_fallback_with};
-    use mzd_display::{GlConfig, GlDisplay};
+    use crate::kodo_host::linux_gles::{
+        KODO_3D_GL_CONFIG, is_depth_fallback_display_error, open_display_with_depth_fallback_with,
+    };
+    use mzd_display::{DisplayError, GlConfig, GlDisplay};
 
     assert_eq!(
         KODO_3D_GL_CONFIG,
@@ -1266,27 +1268,57 @@ fn gl_config_depth16_initializes_cleanly_and_falls_back_to_depth0_when_rejected(
         }
     );
 
-    // 1. Unit contract: depth16 success -> has_depth_buffer=true; depth16 failure -> depth0 fallback.
+    // 1. Unit contract: depth16 success -> has_depth_buffer=true; DisplayError::Gl -> depth0
+    //    fallback; non-GL errors (DRM master race, IO, LibraryLoad, etc.) propagate without
+    //    retrying depth0 so transient DRM contention never permanently disables 3D.
+    assert!(is_depth_fallback_display_error(&DisplayError::Gl(
+        "eglChooseConfig failed".into()
+    )));
+    assert!(!is_depth_fallback_display_error(&DisplayError::Drm(
+        "drmSetMaster EACCES".into()
+    )));
+    assert!(!is_depth_fallback_display_error(
+        &DisplayError::MasterDropped
+    ));
+    assert!(!is_depth_fallback_display_error(
+        &DisplayError::LibraryLoad("libEGL.so.1 missing".into())
+    ));
+    assert!(!is_depth_fallback_display_error(&DisplayError::NoBackend(
+        "no card".into()
+    )));
+    assert!(!is_depth_fallback_display_error(
+        &DisplayError::InvalidInput("bad cfg".into())
+    ));
+    assert!(!is_depth_fallback_display_error(&DisplayError::Io(
+        std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+    )));
+
     let mut seen = Vec::new();
-    let (val, has_depth) = open_display_with_depth_fallback_with(|cfg| -> Result<u8, &str> {
-        seen.push(cfg);
-        Ok(16)
-    })
+    let (val, has_depth) = open_display_with_depth_fallback_with(
+        |cfg| -> Result<u8, DisplayError> {
+            seen.push(cfg);
+            Ok(16)
+        },
+        is_depth_fallback_display_error,
+    )
     .expect("depth16 path succeeds");
     assert_eq!(val, 16);
     assert!(has_depth);
     assert_eq!(seen, vec![KODO_3D_GL_CONFIG]);
 
     let mut seen_fb = Vec::new();
-    let (val_fb, has_depth_fb) = open_display_with_depth_fallback_with(|cfg| -> Result<u8, &str> {
-        seen_fb.push(cfg);
-        if cfg.depth_bits > 0 {
-            Err("no depth16 config")
-        } else {
-            Ok(0)
-        }
-    })
-    .expect("depth0 fallback succeeds");
+    let (val_fb, has_depth_fb) = open_display_with_depth_fallback_with(
+        |cfg| -> Result<u8, DisplayError> {
+            seen_fb.push(cfg);
+            if cfg.depth_bits > 0 {
+                Err(DisplayError::Gl("no depth16 config".into()))
+            } else {
+                Ok(0)
+            }
+        },
+        is_depth_fallback_display_error,
+    )
+    .expect("DisplayError::Gl triggers depth0 fallback");
     assert_eq!(val_fb, 0);
     assert!(!has_depth_fb);
     assert_eq!(
@@ -1303,8 +1335,28 @@ fn gl_config_depth16_initializes_cleanly_and_falls_back_to_depth0_when_rejected(
         ]
     );
 
-    let err = open_display_with_depth_fallback_with(|_| -> Result<(), &str> { Err("egl broken") })
-        .expect_err("double failure must propagate");
+    // Non-GL error (e.g., transient DRM master release race) MUST NOT retry depth=0!
+    let mut seen_drm = Vec::new();
+    let drm_err = open_display_with_depth_fallback_with(
+        |cfg| -> Result<u8, DisplayError> {
+            seen_drm.push(cfg);
+            if cfg.depth_bits > 0 {
+                Err(DisplayError::Drm("drmSetMaster EBUSY".into()))
+            } else {
+                Ok(0)
+            }
+        },
+        is_depth_fallback_display_error,
+    )
+    .expect_err("non-GL DisplayError::Drm must propagate without depth0 downgrade");
+    assert_eq!(seen_drm, vec![KODO_3D_GL_CONFIG]);
+    assert!(drm_err.contains("depth16 open failed") && !drm_err.contains("depth0 fallback"));
+
+    let err = open_display_with_depth_fallback_with(
+        |_| -> Result<(), DisplayError> { Err(DisplayError::Gl("egl broken".into())) },
+        is_depth_fallback_display_error,
+    )
+    .expect_err("double GL failure must propagate");
     assert!(err.contains("depth16 open failed") && err.contains("depth0 fallback failed"));
 
     // 2. Real platform GL/GLES2 surface verification: GlDisplay::open_sim_shm with depth_bits=16
@@ -1323,7 +1375,7 @@ fn gl_config_depth16_initializes_cleanly_and_falls_back_to_depth0_when_rejected(
             drop(display);
         }
         #[cfg(target_os = "linux")]
-        Err(mzd_display::DisplayError::LibraryLoad(msg))
+        Err(DisplayError::LibraryLoad(msg))
             if std::env::var("MZD_REQUIRE_REAL_3PROC_TEST").ok().as_deref() != Some("1") =>
         {
             // Minimal Linux cross-build containers and CI unit steps before libegl1 install

@@ -11,7 +11,7 @@ use super::dmabuf_ipc::PacedDmabufClient;
 use greenlight_kodo::msdf::MsdfAtlas;
 use greenlight_kodo::renderer::gl::{GLuint, Gl};
 use greenlight_kodo::renderer::{FrameDrawStats, KodoRenderer};
-use mzd_display::{DisplayBackendKind, GlConfig, GlDisplay, SwapTelemetry};
+use mzd_display::{DisplayBackendKind, DisplayError, GlConfig, GlDisplay, SwapTelemetry};
 use mzd_dmabuf_egl::EglDmabufImporter;
 use mzd_protocol::{DmabufPresent, DmabufRegV2};
 use std::os::fd::{OwnedFd, RawFd};
@@ -361,12 +361,22 @@ impl Drop for KodoGlesHost {
     }
 }
 
+/// Only GL/EGL/CGL errors (`DisplayError::Gl`) can indicate a driver refusal of `depth_bits = 16`
+/// (e.g., `eglChooseConfig` or FBO depth renderbuffer rejection). Transient DRM/KMS master races,
+/// I/O errors, or library-load failures must propagate directly so `reopen_with_retries` retries
+/// `depth_bits = 16` instead of silently downgrading the session to 2D.
+#[inline]
+pub(crate) fn is_depth_fallback_display_error(err: &DisplayError) -> bool {
+    matches!(err, DisplayError::Gl(_))
+}
+
 pub(crate) fn open_display_with_depth_fallback_with<T, E: std::fmt::Display>(
     mut open_fn: impl FnMut(GlConfig) -> Result<T, E>,
+    is_depth_fallback_err: impl Fn(&E) -> bool,
 ) -> Result<(T, bool), String> {
     match open_fn(KODO_3D_GL_CONFIG) {
         Ok(display) => Ok((display, true)),
-        Err(e_depth) => {
+        Err(e_depth) if is_depth_fallback_err(&e_depth) => {
             gl_warn!(
                 "GREENLIGHT_KODO_DEPTH16_FALLBACK: GlDisplay::open_with_config(depth=16) failed ({e_depth}); retrying depth=0 (3D vehicle falls back to 2D art)"
             );
@@ -375,11 +385,15 @@ pub(crate) fn open_display_with_depth_fallback_with<T, E: std::fmt::Display>(
             })?;
             Ok((display, false))
         }
+        Err(e_other) => Err(format!("depth16 open failed ({e_other})")),
     }
 }
 
 fn open_display_with_depth_fallback() -> Result<(GlDisplay, bool), String> {
-    open_display_with_depth_fallback_with(GlDisplay::open_with_config)
+    open_display_with_depth_fallback_with(
+        GlDisplay::open_with_config,
+        is_depth_fallback_display_error,
+    )
 }
 
 fn wait_for_etnaviv_render_node() -> Result<f64, String> {

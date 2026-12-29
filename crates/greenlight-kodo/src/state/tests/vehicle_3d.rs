@@ -519,11 +519,12 @@ fn exterior_lamps_ramps_and_strict_turn_signal_exclusion() {
 }
 
 #[test]
-fn exterior_brake_0x0116_override_0x0120_fallback_rls_and_disconnect_clear() {
+fn exterior_brake_0x0116_strict_rls_and_headlight_mode_fail_closed_and_disconnect_clear() {
     let mut eng = wake_engine();
     let t = 2.0;
 
-    // 1. Valid `10 Hz` `0x0116` resting pressure (-19 kPa) overrides slow `0x0120` EXT_LAMP_STOP.
+    // 1. Constant `0x0120` EXT_LAMP_STOP MUST NEVER turn brake lights on when `0x0116` brake
+    //    pressure is resting (-19 kPa) OR when `DYNAMICS_VALID_BRAKE_PRESSURE` is absent!
     eng.handle_input(
         KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
             valid_mask: BODY_VALID_STOP_HAZARD,
@@ -532,6 +533,8 @@ fn exterior_brake_0x0116_override_0x0120_fallback_rls_and_disconnect_clear() {
         }),
         t,
     );
+    assert_eq!(eng.vehicle_telemetry().brake_target(), 0.0);
+
     eng.handle_input(
         KodoInput::VehicleDynamicsUpdated(VehicleDynamicsEvent {
             valid_mask: DYNAMICS_VALID_BRAKE_PRESSURE,
@@ -544,7 +547,18 @@ fn exterior_brake_0x0116_override_0x0120_fallback_rls_and_disconnect_clear() {
     );
     assert_eq!(eng.vehicle_telemetry().brake_target(), 0.0);
 
-    // 2. Dropping `DYNAMICS_VALID_BRAKE_PRESSURE` falls back cleanly to `0x0120` EXT_LAMP_STOP.
+    // 2. Dropping `DYNAMICS_VALID_BRAKE_PRESSURE` fails closed to 0.0 (never falls back to 0x0120).
+    eng.handle_input(
+        KodoInput::VehicleDynamicsUpdated(VehicleDynamicsEvent {
+            valid_mask: DYNAMICS_VALID_BRAKE_PRESSURE,
+            brake_pressure_raw: 200,
+            brake_pressure_qf: 3,
+            brake_pressure_kpa: 1_554,
+            ..VehicleDynamicsEvent::default()
+        }),
+        t,
+    );
+    assert_eq!(eng.vehicle_telemetry().brake_target(), 1.0);
     eng.handle_input(
         KodoInput::VehicleDynamicsUpdated(VehicleDynamicsEvent {
             valid_mask: DYNAMICS_VALID_LAT_ACCEL,
@@ -555,27 +569,133 @@ fn exterior_brake_0x0116_override_0x0120_fallback_rls_and_disconnect_clear() {
         }),
         t,
     );
-    assert_eq!(eng.vehicle_telemetry().brake_target(), 1.0);
+    assert_eq!(eng.vehicle_telemetry().brake_target(), 0.0);
 
-    // 3. RLS headlight request alone (`rls_headlight_req = 2`, `headlight_mode = 0`) turns on low beam.
-    eng.handle_input(
-        KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
-            valid_mask: BODY_VALID_LIGHTS_WIPERS,
-            exterior_lamp_mask: 0,
-            headlight_mode: 0,
-            rls_headlight_req: 2,
-            ..BodyLightingWipersEvent::default()
-        }),
-        t,
-    );
-    assert_eq!(eng.vehicle_telemetry().headlight_target(), 1.0);
-    assert_eq!(eng.vehicle_telemetry().taillight_target(), 1.0);
+    // 3. Ambient RLS darkness (`rls_headlight_req = 3`) with `headlight_mode = 0` and
+    //    `EXT_LAMP_PARK = 0` MUST keep headlights and taillights OFF; fault/SNA modes (4, 0xFF)
+    //    also fail closed to 0.0, while active FBCM modes (1..=3) light low beam + taillights.
+    for (mode, rls, expected) in [
+        (0u8, 3u8, 0.0f32),
+        (4u8, 3u8, 0.0f32),
+        (0xFFu8, 3u8, 0.0f32),
+        (1u8, 0u8, 1.0f32),
+        (2u8, 0u8, 1.0f32),
+        (3u8, 0u8, 1.0f32),
+    ] {
+        eng.handle_input(
+            KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
+                valid_mask: BODY_VALID_LIGHTS_WIPERS,
+                exterior_lamp_mask: 0,
+                headlight_mode: mode,
+                rls_headlight_req: rls,
+                ..BodyLightingWipersEvent::default()
+            }),
+            t,
+        );
+        assert_eq!(
+            eng.vehicle_telemetry().headlight_target(),
+            expected,
+            "headlight_mode={mode} rls={rls}"
+        );
+        assert_eq!(
+            eng.vehicle_telemetry().taillight_target(),
+            expected,
+            "taillight for headlight_mode={mode} rls={rls}"
+        );
+    }
 
     // 4. HAL disconnect (`ClearVehicleWarnings`) resets all lamp targets cleanly to 0.0.
     eng.handle_input(KodoInput::ClearVehicleWarnings, t);
     assert_eq!(
         eng.vehicle_telemetry().exterior_lamp_targets(),
         ExteriorLampTargets::default()
+    );
+}
+
+#[test]
+fn home_return_from_hidden_scenes_enters_as_pure_ghost_while_visible_vehicle_cross_morphs() {
+    let mut eng = wake_engine();
+    let mut t = 2.0;
+
+    // 1. From invisible `Vehicle -> Economy` (`car_alpha == 0.0`, `ghost == 0.0`), returning to
+    //    `Screen::Home` Stop 3 MUST snap `ghost = 1.0` and `POSE_HOME` on frame 1 so the car
+    //    never flashes semi-solid or flies in from `POSE_ECONOMY`.
+    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
+    eng.select_vehicle_tab(VehicleTab::Economy);
+    t = step_frames(&mut eng, 90, 1.0 / 60.0, t);
+    assert!(eng.frame().vehicle_3d.car_alpha <= 0.01);
+    assert!(eng.frame().vehicle_3d.ghost <= 0.01);
+
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t);
+    eng.step(1.0 / 60.0, t);
+    t += 1.0 / 60.0;
+    let f1 = eng.frame().vehicle_3d;
+    assert_approx(f1.ghost, 1.0, 0.001, "hidden->home frame 1 pure ghost");
+    assert_approx(f1.yaw, 0.72, 0.005, "hidden->home frame 1 yaw snapped");
+    assert_approx(f1.dist, 5.95, 0.01, "hidden->home frame 1 dist snapped");
+    assert_approx(f1.cy, 182.0, 0.5, "hidden->home frame 1 cy snapped");
+
+    // 2. From visible `Vehicle -> Maintenance` (`car_alpha == 1.0`, `ghost == 0.0`), returning to
+    //    `Screen::Home` Stop 3 MUST preserve the smooth solid->ghost cross-morph and camera glide.
+    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
+    eng.select_vehicle_tab(VehicleTab::Maintenance);
+    t = step_frames(&mut eng, 90, 1.0 / 60.0, t);
+    assert_approx(eng.frame().vehicle_3d.car_alpha, 1.0, 0.01, "maint alpha");
+    assert_approx(eng.frame().vehicle_3d.ghost, 0.0, 0.01, "maint solid");
+
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t);
+    eng.step(1.0 / 60.0, t);
+    t += 1.0 / 60.0;
+    let f_mid = eng.frame().vehicle_3d;
+    assert!(
+        f_mid.ghost > 0.05 && f_mid.ghost < 0.40,
+        "visible->home must smoothly ramp ghost on frame 1 (got {})",
+        f_mid.ghost
+    );
+    assert!(
+        (f_mid.yaw - 0.72).abs() > 0.25,
+        "visible->home must glide camera smoothly instead of teleporting (yaw={})",
+        f_mid.yaw
+    );
+    t = step_frames(&mut eng, 90, 1.0 / 60.0, t);
+    assert_approx(eng.frame().vehicle_3d.ghost, 1.0, 0.01, "settled ghost");
+    assert_approx(eng.frame().vehicle_3d.yaw, 0.72, 0.02, "settled home yaw");
+
+    // 3. Immediate horizontal Home drag right after returning from invisible `Economy` (0 step
+    //    ticks elapsed) MUST ALSO snap `ghost = 1.0` + `POSE_HOME` via `snap_home_car_alpha()`.
+    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
+    eng.select_vehicle_tab(VehicleTab::Economy);
+    t = step_frames(&mut eng, 90, 1.0 / 60.0, t);
+    assert!(eng.frame().vehicle_3d.car_alpha <= 0.01);
+    assert!(eng.frame().vehicle_3d.ghost <= 0.01);
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 240.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 360.0,
+            y: 240.0,
+        },
+        t,
+    );
+    let f_drag = eng.frame().vehicle_3d;
+    assert_approx(f_drag.ghost, 1.0, 0.001, "0ms drag from hidden pure ghost");
+    assert_approx(f_drag.yaw, 0.72, 0.005, "0ms drag from hidden yaw");
+    assert!(f_drag.car_alpha > 0.5 && f_drag.car_alpha < 1.0);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 360.0,
+            y: 240.0,
+        },
+        t,
     );
 }
 
