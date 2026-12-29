@@ -902,8 +902,143 @@ fn wave11_settings_all_tabs_usb_and_volume_zero_vbo_grow_after_warmup() {
 }
 
 #[test]
-fn wave12_just_paired_lock_hint_renders_only_one_shot_and_suppresses_home_chevron() {
-    use crate::state::{HardKey, KodoInput, PairedDeviceUi};
+fn just_paired_allow_carplay_hint_renders_fits_iso15008_and_clears_on_home_stop0() {
+    use crate::layout::{HOME_BEAD_Y, SCREEN_W_F};
+    use crate::state::{KodoInput, PairedDeviceUi, Screen};
+    use crate::tokens::{FONT_MICRO, SCREEN_CENTER_X};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer::new");
+    let mut eng = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    let step_settle = |eng: &mut KodoEngine, now: &mut f64, frames: usize| {
+        for _ in 0..frames {
+            *now += dt as f64;
+            eng.step(dt, *now);
+        }
+    };
+
+    // 0. Exact copy, glyph count, and ISO 15008 / 800x480 layout bounds check:
+    assert_eq!(home::JUST_PAIRED_HINT_COPY, "Allow CarPlay on your iPhone");
+    let expected_glyphs = home::JUST_PAIRED_HINT_COPY
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .count();
+    assert_eq!(expected_glyphs, 24);
+    const {
+        assert!(FONT_MICRO >= 22.0, "ISO 15008 requires >= 22 px legibility");
+        assert!(
+            384.0 + FONT_MICRO * 0.5 < HOME_BEAD_Y - 12.0,
+            "Home Stop 0 hint at y=384 must keep clear air above Mercury beads"
+        );
+    }
+    let hint_w =
+        renderer
+            .text
+            .measure_width(home::JUST_PAIRED_HINT_COPY, FontWeight::Regular, FONT_MICRO);
+    let left_x = SCREEN_CENTER_X - hint_w * 0.5;
+    let right_x = SCREEN_CENTER_X + hint_w * 0.5;
+    assert!(
+        hint_w > 150.0 && left_x >= 80.0 && right_x <= SCREEN_W_F - 80.0,
+        "hint '{}' ({hint_w:.1} px, x={left_x:.1}..{right_x:.1}) must fit cleanly inside 800x480",
+        home::JUST_PAIRED_HINT_COPY
+    );
+
+    // 1. Two paired phones, normal connecting state (`just_paired_hint == false`):
+    //    Home Stop 0 renders down-chevron and ZERO "Allow CarPlay on your iPhone" hint.
+    let two_phones_connecting = [
+        PairedDeviceUi::new("Alex's iPhone", false, false),
+        PairedDeviceUi::new("iPhone SE", false, true),
+    ];
+    eng.set_paired_devices(&two_phones_connecting);
+    step_settle(&mut eng, &mut now, 45);
+    renderer.render_frame(&eng, 0);
+    let normal_text_verts = renderer.last_stats().text_verts;
+    let normal_ribbon_verts = renderer.last_stats().ribbon_verts;
+    assert!(!eng.frame().pairing.just_paired_hint);
+
+    // 2. Brand-new paired phone (`on_new_bt_device_paired_named`):
+    //    "Allow CarPlay on your iPhone" (24 non-space glyphs = 144 verts) appears AND down-chevron
+    //    is suppressed (`ribbon_verts < normal_ribbon_verts`) to guarantee zero overlap at y=384.
+    eng.on_new_bt_device_paired_named(Some("iPhone SE"));
+    step_settle(&mut eng, &mut now, 45);
+    assert!(eng.frame().pairing.just_paired_hint);
+    renderer.render_frame(&eng, 0);
+    let hint_text_verts = renderer.last_stats().text_verts;
+    let hint_ribbon_verts = renderer.last_stats().ribbon_verts;
+    assert_eq!(
+        hint_text_verts.saturating_sub(normal_text_verts),
+        expected_glyphs * 6,
+        "Home Stop 0 must add exact 24-glyph 'Allow CarPlay on your iPhone' hint (normal={normal_text_verts}, hint={hint_text_verts})"
+    );
+    assert!(
+        hint_ribbon_verts < normal_ribbon_verts,
+        "down-chevron must be suppressed while just_paired_hint is active (normal={normal_ribbon_verts}, hint={hint_ribbon_verts})"
+    );
+
+    // 3. Live CarPlay clears `just_paired_hint`; returning to Home connecting omits the hint
+    //    and restores the down-chevron.
+    eng.handle_input(KodoInput::CarPlayConnected(true), now);
+    assert!(!eng.frame().pairing.just_paired_hint);
+    eng.handle_input(KodoInput::CarPlayConnected(false), now + 0.05);
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), now + 0.06);
+    eng.set_paired_devices(&two_phones_connecting);
+    step_settle(&mut eng, &mut now, 60);
+    assert!(!eng.frame().pairing.just_paired_hint);
+    renderer.render_frame(&eng, 0);
+    assert_eq!(
+        renderer.last_stats().text_verts,
+        normal_text_verts,
+        "live CarPlay must clear the fresh-pair hint on Home Stop 0"
+    );
+    assert_eq!(
+        renderer.last_stats().ribbon_verts,
+        normal_ribbon_verts,
+        "down-chevron must return once live CarPlay clears just_paired_hint"
+    );
+
+    // 4. Fresh-pair hold expiry (> 30 s) clears the hint, settles status from "Starting CarPlay…"
+    //    (16 glyphs) to "Paired" (6 glyphs), and restores the down-chevron; a subsequent normal
+    //    reconnect without fresh pair stays hint-free.
+    eng.on_new_bt_device_paired_named(Some("iPhone SE"));
+    step_settle(&mut eng, &mut now, 45);
+    assert!(eng.frame().pairing.just_paired_hint);
+    step_settle(&mut eng, &mut now, 1860); // 31.0 s > FRESH_PAIR_HANDOFF_HOLD_SECS (30 s)
+    assert!(
+        !eng.frame().pairing.just_paired_hint,
+        "30 s fresh-pair hold expiry must clear just_paired_hint"
+    );
+    renderer.render_frame(&eng, 0);
+    assert_eq!(
+        renderer.last_stats().text_verts,
+        normal_text_verts - 10 * 6,
+        "hold expiry must settle Home Stop 0 to 'Paired' with zero hint"
+    );
+    assert_eq!(
+        renderer.last_stats().ribbon_verts,
+        normal_ribbon_verts,
+        "down-chevron must return once fresh-pair hold expires"
+    );
+    eng.set_paired_devices(&two_phones_connecting);
+    step_settle(&mut eng, &mut now, 30);
+    renderer.render_frame(&eng, 0);
+    assert_eq!(
+        renderer.last_stats().text_verts,
+        normal_text_verts,
+        "subsequent reconnect after hold expiry must remain hint-free"
+    );
+}
+
+#[test]
+fn just_paired_allow_carplay_hint_renders_and_clears_on_device_horizon_cancel() {
+    use crate::state::{HardKey, KodoAction, KodoInput, PairedDeviceUi, TouchEventKind};
+    use crate::tokens::{DEVICE_DOT_Y, FONT_MICRO, SUB_HORIZON_Y};
 
     let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut renderer = KodoRenderer::new(
@@ -922,62 +1057,61 @@ fn wave12_just_paired_lock_hint_renders_only_one_shot_and_suppresses_home_chevro
         }
     };
 
-    // 1. Two paired phones, normal connecting state (`just_paired_hint == false`):
-    //    Home Stop 0 renders down-chevron and ZERO "You can lock your iPhone now" hint.
-    eng.set_paired_devices(&[
+    // Vertical clearance inside Device Horizon: status (326) -> hint (358) -> Cancel (392) -> dots.
+    const {
+        assert!(SUB_HORIZON_Y + 24.0 < 358.0);
+        assert!(358.0 + FONT_MICRO < 392.0);
+        assert!(392.0 + FONT_MICRO * 0.5 < DEVICE_DOT_Y - 12.0);
+    }
+
+    let two_phones_connecting = [
         PairedDeviceUi::new("Alex's iPhone", false, false),
         PairedDeviceUi::new("iPhone SE", false, true),
-    ]);
-    step_settle(&mut eng, &mut now);
-    renderer.render_frame(&eng, 0);
-    let normal_text_verts = renderer.last_stats().text_verts;
-    let normal_ribbon_verts = renderer.last_stats().ribbon_verts;
-    assert!(!eng.frame().pairing.just_paired_hint);
-
-    // 2. Brand-new paired phone (`on_new_bt_device_paired_named`):
-    //    "You can lock your iPhone now" (23 non-space glyphs = 138 verts) appears AND down-chevron
-    //    is suppressed (`ribbon_verts < normal_ribbon_verts`) to guarantee zero overlap at y=384!
+    ];
+    eng.set_paired_devices(&two_phones_connecting);
     eng.on_new_bt_device_paired_named(Some("iPhone SE"));
-    step_settle(&mut eng, &mut now);
-    assert!(eng.frame().pairing.just_paired_hint);
-    renderer.render_frame(&eng, 0);
-    let hint_text_verts = renderer.last_stats().text_verts;
-    let hint_ribbon_verts = renderer.last_stats().ribbon_verts;
-    assert_eq!(
-        hint_text_verts.saturating_sub(normal_text_verts),
-        23 * 6,
-        "Home Stop 0 must add exact 23-glyph 'You can lock your iPhone now' hint (normal={normal_text_verts}, hint={hint_text_verts})"
-    );
-    assert!(
-        hint_ribbon_verts < normal_ribbon_verts,
-        "down-chevron must be suppressed while just_paired_hint is active (normal={normal_ribbon_verts}, hint={hint_ribbon_verts})"
-    );
-
-    // 3. Inside Device Horizon (`HardKey::Down`), hint also renders cleanly (+23 glyphs) above Cancel!
     eng.handle_input(KodoInput::KeyPress(HardKey::Down), now);
     step_settle(&mut eng, &mut now);
     assert!(eng.frame().pairing.horizon.is_device_horizon_open());
+    assert!(eng.frame().pairing.just_paired_hint);
     renderer.render_frame(&eng, 0);
     let dev_hint_verts = renderer.last_stats().text_verts;
 
-    // Clear hint via CarPlayConnected(false) + re-set connecting without `just_paired_hint`:
+    // Tapping shifted "Cancel" at (400, 392) emits CancelBtConnect and clears `just_paired_hint`.
+    let _ = eng.drain_actions().count();
     eng.handle_input(
-        KodoInput::CarPlayFault(Some(crate::state::StackStr::from_str_trunc("x"))),
-        now,
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 392.0,
+        },
+        now + 0.02,
     );
-    eng.handle_input(KodoInput::CarPlayFault(None), now + 0.01);
-    eng.set_paired_devices(&[
-        PairedDeviceUi::new("Alex's iPhone", false, false),
-        PairedDeviceUi::new("iPhone SE", false, true),
-    ]);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 392.0,
+        },
+        now + 0.06,
+    );
+    assert!(
+        eng.drain_actions()
+            .any(|a| matches!(a, KodoAction::CancelBtConnect)),
+        "tapping shifted Cancel at (400, 392) must emit CancelBtConnect"
+    );
+    assert!(!eng.frame().pairing.just_paired_hint);
+
+    // Re-enter normal connecting state inside Device Horizon without `just_paired_hint`:
+    eng.set_paired_devices(&two_phones_connecting);
     step_settle(&mut eng, &mut now);
     assert!(!eng.frame().pairing.just_paired_hint);
     renderer.render_frame(&eng, 0);
     let dev_plain_verts = renderer.last_stats().text_verts;
     assert_eq!(
         dev_hint_verts.saturating_sub(dev_plain_verts),
-        23 * 6,
-        "Device Horizon connecting state must add exact 23-glyph lock hint (plain={dev_plain_verts}, hint={dev_hint_verts})"
+        24 * 6,
+        "Device Horizon connecting state must add exact 24-glyph 'Allow CarPlay on your iPhone' hint (plain={dev_plain_verts}, hint={dev_hint_verts})"
     );
 }
 

@@ -173,7 +173,7 @@ pub struct PairingFrameState {
     pub dev_pos_s: f32,
     pub morph_s: f32,
     pub can_down_bump_devices: bool,
-    /// One-shot hint (`"You can lock your iPhone now"`) set ONLY after a brand-new BT pairing completes.
+    /// One-shot hint (`"Allow CarPlay on your iPhone"`) set ONLY after a brand-new BT pairing completes.
     pub just_paired_hint: bool,
 }
 

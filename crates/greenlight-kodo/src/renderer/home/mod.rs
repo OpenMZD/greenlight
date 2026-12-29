@@ -15,6 +15,10 @@ use crate::state::{
 };
 use crate::tokens::{HINGE_HOME_Y, SCREEN_CENTER_X, rgba};
 
+/// One-shot hint shown on Home Stop 0 and Device Horizon immediately after a fresh Bluetooth bond
+/// while iOS presents its first-time CarPlay consent prompts.
+pub(crate) const JUST_PAIRED_HINT_COPY: &str = "Allow CarPlay on your iPhone";
+
 /// Pre-computed per-frame First Breath wake choreography and dive/pairing blend factors.
 pub(super) struct HomeChoreography {
     pub(super) plane_text_gate: f32,

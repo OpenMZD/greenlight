@@ -2,7 +2,7 @@
 
 use core::fmt::Write;
 
-use super::HomeChoreography;
+use super::{HomeChoreography, JUST_PAIRED_HINT_COPY};
 use crate::layout::{HOME_DOWN_CHEVRON_Y, HORIZON_BREADCRUMB_CHEVRON_Y, HORIZON_BREADCRUMB_Y};
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::{StackStr, smoothstep};
@@ -253,10 +253,10 @@ impl KodoRenderer {
                 TextAlign::Center,
                 st_col,
             );
-            let show_lock_hint = is_cp_connecting && f.pairing.just_paired_hint;
-            if show_lock_hint {
+            let show_just_paired_hint = is_cp_connecting && f.pairing.just_paired_hint;
+            if show_just_paired_hint {
                 self.text.push_text(
-                    "You can lock your iPhone now",
+                    JUST_PAIRED_HINT_COPY,
                     SCREEN_CENTER_X,
                     384.0 + sub_lift,
                     FontWeight::Regular,
