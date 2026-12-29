@@ -791,7 +791,8 @@ fn hello_hydrates_m2_safety_keys_min_max_bounds_and_ldws_region_mode() {
     assert_eq!(eu_st.bcm_bounds(VehicleSettingKey::LdwsTiming), (0, 3));
     assert_eq!(eu_st.ldws_sens_mode, LdwsSensitivityMode::ThreeStep);
 
-    // Malformed min > max descriptor falls back safely to canonical key defaults.
+    // Malformed min > max descriptor falls back safely to canonical key defaults AND does NOT
+    // poison ldws_sens_mode on an EU vehicle!
     let bad_st = mzd_hello_to_kodo_vehicle_state(
         &make_hello(
             VehicleRegion::Europe,
@@ -800,6 +801,55 @@ fn hello_hydrates_m2_safety_keys_min_max_bounds_and_ldws_region_mode() {
         &KodoVehicleState::default(),
     );
     assert_eq!(bad_st.bcm_bounds(VehicleSettingKey::LdwsTiming), (0, 3));
+    assert_eq!(bad_st.ldws_sens_mode, LdwsSensitivityMode::ThreeStep);
+
+    // InvalidValue-learned TwoStepNoMedium survives subsequent HalHello rebroadcasts without
+    // LdwsTiming when region is Unknown or unchanged, and resets only on explicit region switch.
+    let mut learned = mzd_hello_to_kodo_vehicle_state(
+        &make_hello(
+            VehicleRegion::Europe,
+            vec![VehicleSettingKey::LdwsWarningSensitivity.verified_descriptor(true)],
+        ),
+        &KodoVehicleState::default(),
+    );
+    assert_eq!(learned.ldws_sens_mode, LdwsSensitivityMode::ThreeStep);
+    learned.ldws_sens_mode = LdwsSensitivityMode::TwoStepNoMedium;
+
+    let same_region = mzd_hello_to_kodo_vehicle_state(
+        &make_hello(
+            VehicleRegion::Europe,
+            vec![
+                VehicleSettingKey::LdwsWarningSensitivity.verified_descriptor(true),
+                VehicleSettingKey::WalkAwayLock.verified_descriptor(true),
+            ],
+        ),
+        &learned,
+    );
+    assert_eq!(
+        same_region.ldws_sens_mode,
+        LdwsSensitivityMode::TwoStepNoMedium
+    );
+
+    let unknown_region = mzd_hello_to_kodo_vehicle_state(
+        &make_hello(
+            VehicleRegion::Unknown,
+            vec![VehicleSettingKey::LdwsWarningSensitivity.verified_descriptor(true)],
+        ),
+        &learned,
+    );
+    assert_eq!(
+        unknown_region.ldws_sens_mode,
+        LdwsSensitivityMode::TwoStepNoMedium
+    );
+
+    let explicit_jp = mzd_hello_to_kodo_vehicle_state(
+        &make_hello(
+            VehicleRegion::Japan,
+            vec![VehicleSettingKey::LdwsWarningSensitivity.verified_descriptor(true)],
+        ),
+        &learned,
+    );
+    assert_eq!(explicit_jp.ldws_sens_mode, LdwsSensitivityMode::ThreeStep);
 }
 
 #[test]

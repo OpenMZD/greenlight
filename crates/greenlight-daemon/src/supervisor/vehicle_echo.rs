@@ -311,7 +311,14 @@ impl VehicleStateEchoGuard {
                     {
                         let cur_min = i32::from(vehicle_state.bcm_min_values[slot]);
                         let cur_max = i32::from(vehicle_state.bcm_max_values[slot]);
-                        let tightened = (attempted_int - 1).clamp(cur_min, cur_max) as i8;
+                        // SbsWarningDistance is always at least 2-step (0..=1 Far/Near), so never
+                        // allow attempted_int == 1 to collapse bcm_max_values below 1.
+                        let floor = if entry.key == MzdVehicleSettingKey::SbsWarningDistance {
+                            cur_min.max(1).min(cur_max)
+                        } else {
+                            cur_min.min(cur_max)
+                        };
+                        let tightened = (attempted_int - 1).clamp(floor, cur_max) as i8;
                         if i32::from(tightened) < cur_max {
                             vehicle_state.bcm_max_values[slot] = tightened;
                             state_changed = true;

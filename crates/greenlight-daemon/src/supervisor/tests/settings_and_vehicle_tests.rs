@@ -1214,7 +1214,23 @@ fn m2_safety_rx_hydration_echo_guard_invalid_value_tightening_and_batt_soc_plumb
         1
     );
 
-    // 3. InvalidValue ACK on LdwsWarningSensitivity(1) switches mode to TwoStepNoMedium & reverts.
+    // InvalidValue ACK on SbsWarningDistance(1) must NOT collapse bcm_max_values below 1.
+    guard.on_local_bcm_tracked(
+        &mut veh,
+        103,
+        VehicleSettingKey::SbsWarningDistance,
+        VehicleSettingValue::Int(1),
+        t0,
+    );
+    let _ = guard.on_bcm_ack(&mut veh, 103, AckStatus::InvalidValue);
+    assert_eq!(
+        veh.bcm_max_values
+            [vehicle_setting_key_slot(VehicleSettingKey::SbsWarningDistance).unwrap()],
+        1
+    );
+
+    // 3. InvalidValue ACK on LdwsWarningSensitivity(1) switches mode to TwoStepNoMedium & reverts,
+    //    and survives a subsequent HalHello rebroadcast without LdwsTiming.
     assert_eq!(veh.ldws_sens_mode, LdwsSensitivityMode::ThreeStep);
     guard.on_local_bcm_tracked(
         &mut veh,
@@ -1230,6 +1246,35 @@ fn m2_safety_rx_hydration_echo_guard_invalid_value_tightening_and_batt_soc_plumb
     assert!(changed2);
     assert_eq!(veh.ldws_sens_mode, LdwsSensitivityMode::TwoStepNoMedium);
     assert_eq!(veh.bcm_value(VehicleSettingKey::LdwsWarningSensitivity), 2);
+
+    let rebroadcast = mzd_protocol::HalHello {
+        board_id: "mazda-gen1-imx6q".into(),
+        display: [800, 480],
+        has_backup_camera: true,
+        has_carplay: true,
+        has_tuner: true,
+        has_hud: false,
+        hud_support: mzd_protocol::CapabilitySupport::Unsupported,
+        hud_live_tx_enabled: false,
+        bose_amp: false,
+        max_volume: 63,
+        region: mzd_protocol::VehicleRegion::Unknown,
+        boot1_bytes: 0,
+        verified_eq_mask: 0,
+        verified_bcm_mask: 0,
+        audio_eq: Vec::new(),
+        vehicle_settings: vec![
+            VehicleSettingKey::LdwsWarningSensitivity.verified_descriptor(true),
+            VehicleSettingKey::WalkAwayLock.verified_descriptor(true),
+        ],
+        guest_storage: mzd_protocol::GuestStorageInfo {
+            path: "/var/lib/mzd/guest/greenlight".into(),
+            backing: mzd_protocol::GuestStorageBacking::Memory,
+            quota_bytes: 0,
+        },
+    };
+    veh.apply_hal_hello_capabilities(&rebroadcast);
+    assert_eq!(veh.ldws_sens_mode, LdwsSensitivityMode::TwoStepNoMedium);
 
     // 4. EnergyEconomyEvent with EEM_VALID_BATT_SOC hydrates KodoEngine telemetry cleanly.
     let mut engine = KodoEngine::new_live();

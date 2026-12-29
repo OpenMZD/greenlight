@@ -920,6 +920,7 @@ impl KodoVehicleState {
     /// Hydrate Rule-05 capability flags and per-trim setting bounds from Layer-1 [`HalHello`]
     /// while preserving existing live EQ/BCM values.
     pub fn apply_hal_hello_capabilities(&mut self, hello: &HalHello) {
+        let prev_region = self.region;
         self.bose_amp_present = hello.bose_amp;
         self.region = hello.region;
         self.hud_verified = hello.has_hud
@@ -946,11 +947,6 @@ impl KodoVehicleState {
             } else {
                 VehicleSettingKey::from_key_str(&desc.key)
             };
-            if resolved == VehicleSettingKey::LdwsTiming
-                && let Some(min_v) = desc.min_value
-            {
-                ldws_timing_min_hint = Some(min_v);
-            }
             if let Some(slot) = vehicle_setting_key_slot(resolved) {
                 self.bcm_verified[slot] = true;
                 let (lo, hi) = resolved.default_bounds();
@@ -965,23 +961,38 @@ impl KodoVehicleState {
                 if next_min <= next_max {
                     self.bcm_min_values[slot] = next_min;
                     self.bcm_max_values[slot] = next_max;
+                    if resolved == VehicleSettingKey::LdwsTiming && desc.min_value.is_some() {
+                        ldws_timing_min_hint = Some(next_min);
+                    }
                 } else {
                     self.bcm_min_values[slot] = lo_i8;
                     self.bcm_max_values[slot] = hi_i8;
                 }
             }
         }
-        // Prefer live CAN 0x0123 BF01 proof via LdwsTiming descriptor min_value (1 = NA, 0 = non-NA),
-        // falling back to HalHello.region when LdwsTiming is absent.
-        let skip_medium = match ldws_timing_min_hint {
-            Some(min_v) => min_v >= 1,
-            None => hello.region == VehicleRegion::NorthAmerica,
-        };
-        self.ldws_sens_mode = if skip_medium {
-            LdwsSensitivityMode::TwoStepNoMedium
-        } else {
-            LdwsSensitivityMode::ThreeStep
-        };
+        // Prefer validated live CAN 0x0123 BF01 proof via LdwsTiming descriptor min_value
+        // (1 = NA, 0 = non-NA). When LdwsTiming is absent, preserve any InvalidValue-learned
+        // TwoStepNoMedium across same-region / Unknown HalHello rebroadcasts and only reset
+        // to ThreeStep on an explicit transition to a confirmed non-NA region.
+        match ldws_timing_min_hint {
+            Some(min_v) => {
+                self.ldws_sens_mode = if min_v >= 1 {
+                    LdwsSensitivityMode::TwoStepNoMedium
+                } else {
+                    LdwsSensitivityMode::ThreeStep
+                };
+            }
+            None => match hello.region {
+                VehicleRegion::NorthAmerica => {
+                    self.ldws_sens_mode = LdwsSensitivityMode::TwoStepNoMedium;
+                }
+                VehicleRegion::Unknown => {}
+                _ if prev_region != hello.region => {
+                    self.ldws_sens_mode = LdwsSensitivityMode::ThreeStep;
+                }
+                _ => {}
+            },
+        }
     }
 
     /// Build a strictly Rule-05-compliant [`KodoVehicleState`] from Layer-1 [`HalHello`]
