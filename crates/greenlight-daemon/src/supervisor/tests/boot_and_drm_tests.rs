@@ -912,8 +912,8 @@ fn demand_flip_state_slot_keyed_present_rx_stays_exact_across_overwrites_and_res
     let mut df = DemandFlipState::new(0.0);
     assert_eq!(df.take_present_rx_for_slot(0), None);
 
-    // Distinct slots track their own timestamps with zero FIFO drift even if slot 1 is superseded
-    // by slot 2 under depth-1 latest-frame-wins before binding.
+    // Distinct slots track their own timestamps with zero FIFO drift even if slot 1 is dropped
+    // in the bounded DMABUF ring before binding.
     df.note_present_rx(1, 10_000);
     df.note_present_rx(2, 12_500);
     assert_eq!(df.take_present_rx_for_slot(2), Some(12_500));

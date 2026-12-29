@@ -434,7 +434,7 @@ impl CarPlayVideoFpsTracker {
     }
 
     /// Record a live CarPlay DMABUF arrival (`dropped_pending == true` when an older unpresented
-    /// frame in the latest-frame-wins ring was superseded before reaching glass).
+    /// frame in the bounded pending ring was dropped before reaching glass).
     pub fn record_arrival(&mut self, dropped_pending: bool) {
         if dropped_pending {
             self.dropped_frames = self.dropped_frames.saturating_add(1);

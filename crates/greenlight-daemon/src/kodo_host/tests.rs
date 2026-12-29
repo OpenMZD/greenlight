@@ -343,7 +343,7 @@ fn direct_overlay_pool_state_transitions_are_exclusive() {
 }
 
 #[test]
-fn carplay_and_camera_rings_use_depth1_latest_frame_wins() {
+fn carplay_ring_uses_depth2_and_camera_ring_uses_depth1_latest_frame_wins() {
     use linux_gles::{CARPLAY_DMABUF_MAX_PENDING, new_camera_dmabuf_ring, new_carplay_dmabuf_ring};
     use mzd_dmabuf_egl::DmabufGeometry;
     use mzd_protocol::DmabufPresent;
@@ -360,37 +360,45 @@ fn carplay_and_camera_rings_use_depth1_latest_frame_wins() {
     };
 
     let mut cp_ring = new_carplay_dmabuf_ring();
-    assert_eq!(CARPLAY_DMABUF_MAX_PENDING, 1);
-    assert_eq!(cp_ring.max_pending(), 1);
+    assert_eq!(CARPLAY_DMABUF_MAX_PENDING, 2);
+    assert_eq!(cp_ring.max_pending(), 2);
 
     let cp_fds: Vec<OwnedFd> = (0..8)
         .map(|_| File::open("/dev/null").unwrap().into())
         .collect();
     let nv12 = DmabufGeometry::nv12(800, 480, 800, 800 * 480, 800);
     let _ = cp_ring.register(nv12, cp_fds);
-    assert_eq!(cp_ring.max_pending(), 1);
+    assert_eq!(cp_ring.max_pending(), 2);
 
     assert_eq!(cp_ring.enqueue_present(mk(0, 1)), None);
     cp_ring.commit_bound(0);
     let (_, n0) = cp_ring.on_post_vsync_swap();
     assert_eq!(n0, 0);
 
-    // Depth-1 latest-frame-wins: a burst supersedes the stale queued slot immediately.
+    // Depth-2 bounded FIFO: 2-frame bursts stay queued in FIFO order without dropping, and a 3rd
+    // arrival drops only the oldest queued slot (1) while keeping slots 2 and 3 ready.
     assert_eq!(cp_ring.enqueue_present(mk(1, 2)), None);
-    assert_eq!(cp_ring.enqueue_present(mk(2, 3)), Some(1));
-    assert_eq!(cp_ring.pending_len(), 1);
+    assert_eq!(cp_ring.enqueue_present(mk(2, 3)), None);
+    assert_eq!(cp_ring.pending_len(), 2);
+    assert_eq!(cp_ring.peek_pending().map(|p| p.slot_index), Some(1));
+
+    assert_eq!(cp_ring.enqueue_present(mk(3, 4)), Some(1));
+    assert_eq!(cp_ring.pending_len(), 2);
     assert_eq!(cp_ring.peek_pending().map(|p| p.slot_index), Some(2));
 
-    assert_eq!(cp_ring.enqueue_present(mk(3, 4)), Some(2));
+    cp_ring.commit_bound(2);
     assert_eq!(cp_ring.pending_len(), 1);
     assert_eq!(cp_ring.peek_pending().map(|p| p.slot_index), Some(3));
+    let (ret1, n1) = cp_ring.on_post_vsync_swap();
+    assert_eq!(&ret1[..n1], &[0]);
 
     cp_ring.commit_bound(3);
     assert_eq!(cp_ring.pending_len(), 0);
     assert!(cp_ring.peek_pending().is_none());
-    let (ret1, n1) = cp_ring.on_post_vsync_swap();
-    assert_eq!(&ret1[..n1], &[0]);
+    let (ret2, n2) = cp_ring.on_post_vsync_swap();
+    assert_eq!(&ret2[..n2], &[2]);
 
+    // Reverse camera ring stays strictly depth-1 latest-frame-wins for minimum FMVSS-111 latency.
     let mut cam_ring = new_camera_dmabuf_ring();
     assert_eq!(cam_ring.max_pending(), 1);
     let cam_fds: Vec<OwnedFd> = (0..4)
