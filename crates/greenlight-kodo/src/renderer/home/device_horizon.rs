@@ -216,7 +216,8 @@ impl KodoRenderer {
             return;
         }
         let lift_y = (1.0 - ease_out_cubic_01(pair_vis)) * 12.0;
-        let em_rgb = if f.pairing.session.is_active() {
+        let session = f.pairing.visual_session;
+        let em_rgb = if session.is_active() {
             RGB_ICE_CYAN
         } else {
             [0.745, 0.800, 0.870]
@@ -225,7 +226,7 @@ impl KodoRenderer {
             center: (SCREEN_CENTER_X, 142.0 + lift_y),
             scale: 1.26,
             t_sec: f.time_s,
-            active: f.pairing.session.is_active(),
+            active: session.is_active(),
             rgb: em_rgb,
             alpha: pair_vis * day_boost,
         });
@@ -238,7 +239,7 @@ impl KodoRenderer {
             TextAlign::Center,
             rgba(RGB_WHITE, pair_vis),
         );
-        if !f.pairing.session.is_expired() {
+        if !session.is_expired() {
             self.text.push_text(
                 "On phone: Settings  ›  Bluetooth",
                 SCREEN_CENTER_X,
@@ -265,8 +266,8 @@ impl KodoRenderer {
                 rgba(RGB_ICE_CYAN, pair_vis),
             );
         }
-        if f.pairing.session.is_active() {
-            let rem = crate::state::format_mm_ss(f.pairing.session.remaining_s().ceil());
+        if session.is_active() {
+            let rem = crate::state::format_mm_ss(session.remaining_s().ceil());
             self.text.push_text(
                 rem.as_str(),
                 370.0,
@@ -303,7 +304,7 @@ impl KodoRenderer {
                 color: [0.94, 0.97, 1.0, 0.82 * pair_vis * day_boost],
                 steps: 24,
             });
-        } else if f.pairing.session.is_expired() {
+        } else if session.is_expired() {
             self.text.push_text(
                 "Pairing timed out",
                 SCREEN_CENTER_X,

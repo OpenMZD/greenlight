@@ -198,3 +198,61 @@ impl BtPairingSession {
         *self = Self::Idle;
     }
 }
+
+/// Visual hold mode active while a dismissed Pairing view smoothly animates out.
+///
+/// Decouples logical Bluetooth pairing teardown (`BtPairingSession::Idle` + 0 ms
+/// `KodoAction::CancelBtPairing` for WL1285Q radio coex) from the ~250 ms visual
+/// dismiss animation so the Pairing screen never snaps gray, vanishes `"Stop"`,
+/// flashes Layer B (Device Horizon carousel), or flashes Home Stop 0 mid-transition.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum PairingDismissHold {
+    /// No Pairing exit animation is in progress.
+    #[default]
+    None,
+    /// Dismissing Home Pairing directly back to Home Stop 0:
+    /// hold `pairing_morph_s = 1.0` while `dive_s` springs `1.0 -> 0.0` so Layer B
+    /// never flashes mid-dismiss. Clears once `dive_s <= 0.01`.
+    ToHome { session: BtPairingSession },
+    /// Dismissing Home Pairing back into Spatial Device Horizon (`dive_s = 1.0`):
+    /// keep Pairing visuals latched while `pairing_morph_s` springs `1.0 -> 0.0`.
+    /// Clears once `pairing_morph_s <= 0.01`.
+    ToDeviceHorizon { session: BtPairingSession },
+    /// Dismissing Home Pairing across screens (e.g., returning to `Settings -> Phones`):
+    /// hold `dive_s = 1.0` and `pairing_morph_s = 1.0` so the outgoing Home plane stays
+    /// visually intact on the Pairing view while `home_w` dissolves `1.0 -> 0.0`.
+    /// Clears once `home_w <= 0.01` (or immediately on Reverse / re-entering Home).
+    CrossScreen { session: BtPairingSession },
+    /// Dismissing `Screen::CarPlayStandby` (`StandbyMode::Pairing`) back to Home or Settings:
+    /// keep Pairing visuals latched while `standby_w` dissolves `1.0 -> 0.0`.
+    /// Clears once `standby_w <= 0.01`.
+    FromStandby { session: BtPairingSession },
+}
+
+impl PairingDismissHold {
+    #[inline]
+    pub const fn latched_session(self) -> Option<BtPairingSession> {
+        let session = match self {
+            Self::None => return None,
+            Self::ToHome { session }
+            | Self::ToDeviceHorizon { session }
+            | Self::CrossScreen { session }
+            | Self::FromStandby { session } => session,
+        };
+        if matches!(session, BtPairingSession::Idle) {
+            None
+        } else {
+            Some(session)
+        }
+    }
+
+    #[inline]
+    pub const fn holds_pairing_morph(self) -> bool {
+        matches!(self, Self::ToHome { .. } | Self::CrossScreen { .. })
+    }
+
+    #[inline]
+    pub const fn holds_dive(self) -> bool {
+        matches!(self, Self::CrossScreen { .. })
+    }
+}

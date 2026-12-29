@@ -65,9 +65,13 @@ impl KodoRenderer {
                     TextAlign::Center,
                     rgba(RGB_WHITE, a),
                 );
-                // Upward chevron right above "CarPlay" breadcrumb when in Spatial Device Horizon
-                if ch.dive > 0.45 && !f.pairing.horizon.is_pairing_open() {
-                    let up_a = smoothstep(0.45, 1.0, ch.dive) * 0.66 * ch.text_alpha;
+                // Upward chevron right above "CarPlay" breadcrumb strictly while Spatial Device
+                // Horizon (Layer B) is visible; never pops in during Pairing open or smooth dismiss.
+                let up_a = smoothstep(0.45, 1.0, ch.dive)
+                    * (1.0 - smoothstep(0.0, 0.48, ch.pair_m))
+                    * 0.66
+                    * ch.text_alpha;
+                if up_a > 0.01 {
                     self.ribbons.push_small_chevron_v(
                         (SCREEN_CENTER_X, HORIZON_BREADCRUMB_CHEVRON_Y),
                         (6.8, 3.2),

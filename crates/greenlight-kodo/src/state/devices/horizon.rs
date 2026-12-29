@@ -1,8 +1,8 @@
 //! Spatial Device Horizon, In-Place Bluetooth Pairing, and inline Settings phone actions.
 
 use super::super::{
-    HOME_STOP_CARPLAY, KodoAction, KodoEngine, PairingExitTarget, PairingOrigin, Screen,
-    SettingCategoryId, SettingsZone, StandbyMode,
+    BtPairingSession, HOME_STOP_CARPLAY, KodoAction, KodoEngine, PairingDismissHold,
+    PairingExitTarget, PairingOrigin, Screen, SettingCategoryId, SettingsZone, StandbyMode,
 };
 
 impl KodoEngine {
@@ -13,24 +13,71 @@ impl KodoEngine {
         }
         self.disarm_boot_auto_launch();
         self.cp_launch.pending_foreground = false;
+        self.bt.pairing_dismiss = PairingDismissHold::None;
         self.home_idx = HOME_STOP_CARPLAY;
         self.horizon.open_devices();
         let idx = self.primary_display_device_index().unwrap_or(0);
         self.dev_idx = idx;
         self.springs.dev_pos_s.snap(idx as f32);
         self.springs.dive_s.target = 1.0;
-        self.springs.pairing_morph_s.target = 0.0;
+        if self.springs.dive_s.v <= 0.18 {
+            self.springs.pairing_morph_s.snap(0.0);
+        } else {
+            self.springs.pairing_morph_s.target = 0.0;
+        }
     }
 
     /// Lift cleanly back out of Spatial Device Horizon / In-Place Pairing to Home Stop 0.
     pub(crate) fn close_device_horizon(&mut self, snap: bool) {
         self.horizon.close();
         if snap {
+            self.bt.pairing_dismiss = PairingDismissHold::None;
             self.springs.dive_s.snap(0.0);
             self.springs.pairing_morph_s.snap(0.0);
         } else {
+            if !matches!(
+                self.bt.pairing_dismiss,
+                PairingDismissHold::ToDeviceHorizon { .. }
+            ) {
+                self.bt.pairing_dismiss = PairingDismissHold::None;
+            }
             self.springs.dive_s.target = 0.0;
             self.springs.pairing_morph_s.target = 0.0;
+        }
+    }
+
+    /// Dismiss Home Pairing directly to Home Stop 0 while holding `pairing_morph_s = 1.0`
+    /// and latching `latched` so Layer B (Device Horizon) and gray/idle Pairing never flash.
+    pub(crate) fn dismiss_pairing_to_home(&mut self, latched: BtPairingSession) {
+        self.horizon.close();
+        if self.springs.dive_s.v <= 0.01 {
+            self.bt.pairing_dismiss = PairingDismissHold::None;
+            self.springs.dive_s.snap(0.0);
+            self.springs.pairing_morph_s.snap(0.0);
+        } else {
+            self.bt.pairing_dismiss = PairingDismissHold::ToHome { session: latched };
+            self.springs.dive_s.target = 0.0;
+            self.springs.pairing_morph_s.snap(1.0);
+        }
+    }
+
+    /// Immediately clear any in-flight Pairing dismiss latch and snap its held springs
+    /// (used for FMVSS 111 0 ms Reverse preemption and abrupt screen cuts).
+    pub(crate) fn clear_pairing_dismiss_immediate(&mut self) {
+        match self.bt.pairing_dismiss {
+            PairingDismissHold::None => {}
+            PairingDismissHold::ToHome { .. } | PairingDismissHold::CrossScreen { .. } => {
+                self.bt.pairing_dismiss = PairingDismissHold::None;
+                self.springs.dive_s.snap(0.0);
+                self.springs.pairing_morph_s.snap(0.0);
+            }
+            PairingDismissHold::ToDeviceHorizon { .. } => {
+                self.bt.pairing_dismiss = PairingDismissHold::None;
+                self.springs.pairing_morph_s.snap(0.0);
+            }
+            PairingDismissHold::FromStandby { .. } => {
+                self.bt.pairing_dismiss = PairingDismissHold::None;
+            }
         }
     }
 
@@ -45,6 +92,7 @@ impl KodoEngine {
         self.collapse_expanded_phone(true);
         self.bt.connecting_hold = None;
         self.bt.just_paired_hint = false;
+        self.bt.pairing_dismiss = PairingDismissHold::None;
         let from_other_screen = self.screen != Screen::Home;
         if from_other_screen {
             self.go_screen(Screen::Home);
@@ -63,6 +111,16 @@ impl KodoEngine {
             self.springs.dev_pos_s.snap(self.dev_idx as f32);
             self.springs.dive_s.snap(1.0);
             self.springs.pairing_morph_s.snap(1.0);
+        } else if !from_device_horizon
+            && (self.springs.dive_s.v <= 0.18 || self.springs.pairing_morph_s.v >= 0.95)
+        {
+            if self.springs.dive_s.v <= 0.05 {
+                self.springs.dev_pos_s.snap(self.dev_idx as f32);
+            } else {
+                self.springs.dev_pos_s.target = self.dev_idx as f32;
+            }
+            self.springs.pairing_morph_s.snap(1.0);
+            self.springs.dive_s.target = 1.0;
         } else {
             self.springs.dev_pos_s.target = self.dev_idx as f32;
             self.springs.dive_s.target = 1.0;
@@ -75,14 +133,21 @@ impl KodoEngine {
     /// Exit the bloomed Pairing Horizon cleanly back to `Settings -> Phones`, Spatial Device Horizon,
     /// or Home Stop 0, stopping 120 s Bluetooth discoverability immediately (WL1285Q coex #11).
     pub(crate) fn exit_pairing_horizon(&mut self) {
+        let latched = self.bt.pairing;
         self.stop_pairing_if_active();
         self.bt.pairing.clear_silently();
-        self.springs.pairing_morph_s.target = 0.0;
         self.bt.pairing_origin_screen = Screen::Home;
         match self.horizon.exit_pairing(!self.paired_devices.is_empty()) {
             PairingExitTarget::Settings => {
-                self.springs.dive_s.snap(0.0);
-                self.springs.pairing_morph_s.snap(0.0);
+                if self.springs.home_w.v <= 0.01 {
+                    self.bt.pairing_dismiss = PairingDismissHold::None;
+                    self.springs.dive_s.snap(0.0);
+                    self.springs.pairing_morph_s.snap(0.0);
+                } else {
+                    self.bt.pairing_dismiss = PairingDismissHold::CrossScreen { session: latched };
+                    self.springs.dive_s.target = 1.0;
+                    self.springs.pairing_morph_s.target = 1.0;
+                }
                 if let Some(cp_idx) = self.category_index(SettingCategoryId::CarPlay) {
                     self.set_cat_idx = cp_idx;
                     self.set_zone = SettingsZone::Pane;
@@ -93,11 +158,20 @@ impl KodoEngine {
             PairingExitTarget::DeviceHorizon => {
                 self.dev_idx = self.dev_idx.min(self.paired_devices.len());
                 self.springs.dive_s.target = 1.0;
+                if self.springs.pairing_morph_s.v <= 0.01 {
+                    self.bt.pairing_dismiss = PairingDismissHold::None;
+                    self.springs.pairing_morph_s.snap(0.0);
+                } else {
+                    self.bt.pairing_dismiss =
+                        PairingDismissHold::ToDeviceHorizon { session: latched };
+                    self.springs.pairing_morph_s.target = 0.0;
+                }
             }
             PairingExitTarget::Home => {
-                self.springs.dive_s.target = 0.0;
+                self.dismiss_pairing_to_home(latched);
             }
         }
+        self.sync_frame_immediate();
     }
 
     /// Expand a paired phone row inline inside `Settings -> Phones` (Connect/Disconnect | Forget).
@@ -183,8 +257,14 @@ impl KodoEngine {
 
     /// Exit the `Screen::CarPlayStandby` Pairing view cleanly back to its origin screen.
     pub(crate) fn exit_pairing_screen(&mut self) {
+        let latched = self.bt.pairing;
         self.stop_pairing_if_active();
         self.bt.pairing.clear_silently();
+        self.bt.pairing_dismiss = if self.springs.standby_w.v > 0.01 {
+            PairingDismissHold::FromStandby { session: latched }
+        } else {
+            PairingDismissHold::None
+        };
         let origin = self.bt.pairing_origin_screen;
         self.bt.pairing_origin_screen = Screen::Home;
         if origin == Screen::Settings {
@@ -192,6 +272,7 @@ impl KodoEngine {
         } else {
             self.go_screen(Screen::Home);
         }
+        self.sync_frame_immediate();
     }
 
     pub(crate) fn stop_pairing_if_active(&mut self) {

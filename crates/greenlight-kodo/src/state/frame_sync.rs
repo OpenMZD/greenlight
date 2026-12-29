@@ -220,6 +220,14 @@ impl KodoEngine {
         self.frame.pairing.standby_row_idx = self.bt.standby_row_idx;
         self.frame.pairing.standby_row_y = self.springs.standby_row_y.v;
         self.frame.pairing.session = self.bt.pairing;
+        self.frame.pairing.visual_session = if is_rev {
+            super::BtPairingSession::Idle
+        } else {
+            self.bt
+                .pairing_dismiss
+                .latched_session()
+                .unwrap_or(self.bt.pairing)
+        };
         self.frame.pairing.adapter_name = self.bt.adapter_name;
 
         // Spatial Device Horizon & Settings inline phone expansion (0 ms Reverse suppressed!)

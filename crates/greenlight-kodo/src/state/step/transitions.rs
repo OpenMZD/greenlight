@@ -1,7 +1,7 @@
 //! Reverse, Boot Veil, CarPlay rack-focus, and overlay/horizon spring transition stepping.
 
 use super::super::{
-    CARPLAY_ENTER_DISSOLVE_END, HOME_STOP_CARPLAY, KodoAction, KodoEngine,
+    CARPLAY_ENTER_DISSOLVE_END, HOME_STOP_CARPLAY, KodoAction, KodoEngine, PairingDismissHold,
     REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_HOLD_TIMEOUT_SECS,
     REVERSE_EXIT_NATIVE_DISSOLVE_SECS, ReverseExitPhase, STANDBY_RECONNECT_HINT_SECS,
     STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen,
@@ -262,10 +262,15 @@ impl KodoEngine {
         if (is_rev || base_screen != Screen::Home) && self.home_drag.is_vertical_dive() {
             self.home_drag.clear();
         }
+        if is_rev {
+            self.clear_pairing_dismiss_immediate();
+        }
+        let hold_dive = self.bt.pairing_dismiss.holds_dive();
+        let hold_morph = self.bt.pairing_dismiss.holds_pairing_morph();
         if !self.home_drag.is_vertical_dive() {
             self.springs.dive_s.target = if !is_rev
-                && base_screen == Screen::Home
-                && self.horizon.is_device_horizon_open()
+                && ((base_screen == Screen::Home && self.horizon.is_device_horizon_open())
+                    || hold_dive)
             {
                 1.0
             } else {
@@ -273,12 +278,13 @@ impl KodoEngine {
             };
         }
         self.springs.dev_pos_s.target = self.dev_idx.min(self.paired_devices.len()) as f32;
-        self.springs.pairing_morph_s.target =
-            if !is_rev && base_screen == Screen::Home && self.horizon.is_pairing_open() {
-                1.0
-            } else {
-                0.0
-            };
+        self.springs.pairing_morph_s.target = if !is_rev
+            && ((base_screen == Screen::Home && self.horizon.is_pairing_open()) || hold_morph)
+        {
+            1.0
+        } else {
+            0.0
+        };
         self.springs.phone_expand_s.target =
             if !is_rev && base_screen == Screen::Settings && self.bt.expanded_phone_idx.is_some() {
                 1.0
@@ -337,18 +343,22 @@ impl KodoEngine {
 
         // Guarantee 0ms Reverse modal/inline suppression & 1:1 Home finger-drag backdrops stay exact
         if is_rev {
+            self.clear_pairing_dismiss_immediate();
             self.springs.phone_expand_s.snap(0.0);
             self.springs.confirm_w.snap(0.0);
             self.springs.confirm_danger.snap(0.0);
             self.modals.clear_visual();
-        } else if !self.modals.is_open()
-            && !self.modals.is_dismiss_holding()
-            && self.springs.confirm_w.v <= 0.005
-            && self.springs.confirm_w.vel.abs() < 0.05
-        {
-            self.springs.confirm_w.snap(0.0);
-            self.springs.confirm_danger.snap(0.0);
-            self.modals.clear_visual();
+        } else {
+            self.step_pairing_dismiss_settle(base_screen);
+            if !self.modals.is_open()
+                && !self.modals.is_dismiss_holding()
+                && self.springs.confirm_w.v <= 0.005
+                && self.springs.confirm_w.vel.abs() < 0.05
+            {
+                self.springs.confirm_w.snap(0.0);
+                self.springs.confirm_danger.snap(0.0);
+                self.modals.clear_visual();
+            }
         }
         if self.home_drag.is_horizontal() && base_screen == Screen::Home && !is_rev {
             self.sync_home_drag_backdrops();
@@ -387,6 +397,39 @@ impl KodoEngine {
             self.cp_launch
                 .transition
                 .finish_entry_if_done(self.cp_launch.video_ready);
+        }
+    }
+
+    fn step_pairing_dismiss_settle(&mut self, base_screen: Screen) {
+        match self.bt.pairing_dismiss {
+            PairingDismissHold::None => {}
+            PairingDismissHold::ToHome { .. } => {
+                if base_screen != Screen::Home || self.springs.dive_s.v <= 0.01 {
+                    self.bt.pairing_dismiss = PairingDismissHold::None;
+                    self.springs.pairing_morph_s.snap(0.0);
+                }
+            }
+            PairingDismissHold::ToDeviceHorizon { .. } => {
+                if base_screen != Screen::Home
+                    || self.springs.pairing_morph_s.v <= 0.01
+                    || self.springs.dive_s.v <= 0.01
+                {
+                    self.bt.pairing_dismiss = PairingDismissHold::None;
+                    self.springs.pairing_morph_s.snap(0.0);
+                }
+            }
+            PairingDismissHold::CrossScreen { .. } => {
+                if base_screen == Screen::Home || self.springs.home_w.v <= 0.01 {
+                    self.bt.pairing_dismiss = PairingDismissHold::None;
+                    self.springs.dive_s.snap(0.0);
+                    self.springs.pairing_morph_s.snap(0.0);
+                }
+            }
+            PairingDismissHold::FromStandby { .. } => {
+                if base_screen == Screen::CarPlayStandby || self.springs.standby_w.v <= 0.01 {
+                    self.bt.pairing_dismiss = PairingDismissHold::None;
+                }
+            }
         }
     }
 }

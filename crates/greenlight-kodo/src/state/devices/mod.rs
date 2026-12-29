@@ -119,8 +119,11 @@ impl KodoEngine {
         bt_name: &str,
     ) {
         self.bt.pairing.sync_external(active, remaining_s, expired);
-        if active && self.screen == Screen::CarPlayStandby {
-            self.bt.standby_mode = StandbyMode::Pairing;
+        if active {
+            self.bt.pairing_dismiss = super::PairingDismissHold::None;
+            if self.screen == Screen::CarPlayStandby {
+                self.bt.standby_mode = StandbyMode::Pairing;
+            }
         }
         let trimmed = bt_name.trim();
         if !trimmed.is_empty() {
@@ -141,6 +144,7 @@ impl KodoEngine {
     /// pairing, locking the calm 10 s `"Starting CarPlay…"` handoff hold onto `paired_name` when
     /// known so multi-phone pairing never displays a previously-paired phone's name.
     pub fn on_new_bt_device_paired_named(&mut self, paired_name: Option<&str>) {
+        let latched = self.bt.pairing;
         self.bt.pairing.clear_silently();
         self.bt.standby_wait_elapsed_s = 0.0;
         self.cp_launch.explicit_launch_pending = true;
@@ -163,7 +167,7 @@ impl KodoEngine {
         }
         if self.horizon.is_pairing_open() {
             self.home_idx = HOME_STOP_CARPLAY;
-            self.close_device_horizon(false);
+            self.dismiss_pairing_to_home(latched);
         }
         if self.bt.standby_mode == StandbyMode::Pairing && !self.paired_devices.is_empty() {
             self.bt.standby_mode = StandbyMode::DeviceList;

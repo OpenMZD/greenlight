@@ -162,7 +162,10 @@ pub struct PairingFrameState {
     pub standby_mode: StandbyMode,
     pub standby_row_idx: usize,
     pub standby_row_y: f32,
+    /// Authoritative logical Bluetooth discoverability state (immediately `Idle` on Stop).
     pub session: BtPairingSession,
+    /// Visual Pairing state rendered during active display and latched across smooth exit fades.
+    pub visual_session: BtPairingSession,
     pub horizon: HorizonState,
     pub adapter_name: StackStr<32>,
     pub dive_s: f32,
@@ -181,6 +184,7 @@ impl Default for PairingFrameState {
             standby_row_idx: 0,
             standby_row_y: STANDBY_ROW_TOP,
             session: BtPairingSession::Idle,
+            visual_session: BtPairingSession::Idle,
             horizon: HorizonState::Closed,
             adapter_name: StackStr::from_str_trunc("Mazda Greenlight"),
             dive_s: 0.0,

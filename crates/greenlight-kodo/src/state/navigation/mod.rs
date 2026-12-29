@@ -5,9 +5,10 @@ mod reverse;
 
 use super::nav::NavRoute;
 use super::{
-    AudioSource, CarPlayReturnTarget, FmMode, HOME_STOP_CARPLAY, HOME_STOP_MAPS, HOME_STOP_VEHICLE,
-    KodoAction, KodoEngine, Screen, SettingRowId, SettingsZone, StandbyMode, VehicleTab,
-    VehicleZone, WAKE_REVEAL_D, WAKE_REVEAL_K, WAKE_SLEEP_D, WAKE_SLEEP_K,
+    AudioSource, BtPairingSession, CarPlayReturnTarget, FmMode, HOME_STOP_CARPLAY, HOME_STOP_MAPS,
+    HOME_STOP_VEHICLE, KodoAction, KodoEngine, PairingDismissHold, Screen, SettingRowId,
+    SettingsZone, StandbyMode, VehicleTab, VehicleZone, WAKE_REVEAL_D, WAKE_REVEAL_K, WAKE_SLEEP_D,
+    WAKE_SLEEP_K,
 };
 
 impl KodoEngine {
@@ -193,6 +194,18 @@ impl KodoEngine {
         self.transition_carplay_on_go_screen(prev_screen, scr);
 
         if was_standby && scr != Screen::CarPlayStandby && scr != Screen::Reverse {
+            if self.bt.standby_mode == StandbyMode::Pairing
+                && !matches!(
+                    self.bt.pairing_dismiss,
+                    PairingDismissHold::FromStandby { .. }
+                )
+                && !matches!(self.bt.pairing, BtPairingSession::Idle)
+                && self.springs.standby_w.v > 0.01
+            {
+                self.bt.pairing_dismiss = PairingDismissHold::FromStandby {
+                    session: self.bt.pairing,
+                };
+            }
             self.stop_pairing_if_active();
         }
         if prev_screen == Screen::Maps && scr != Screen::Maps {
@@ -258,9 +271,53 @@ impl KodoEngine {
             }
             self.set_scroll_idx = 0;
         }
+        if scr == Screen::Home
+            && matches!(
+                self.bt.pairing_dismiss,
+                PairingDismissHold::CrossScreen { .. }
+            )
+        {
+            self.clear_pairing_dismiss_immediate();
+        }
+        if scr == Screen::CarPlayStandby
+            && matches!(
+                self.bt.pairing_dismiss,
+                PairingDismissHold::FromStandby { .. }
+            )
+        {
+            self.bt.pairing_dismiss = PairingDismissHold::None;
+        }
         if scr != Screen::Home && scr != Screen::Reverse {
-            self.stop_pairing_if_active();
-            self.close_device_horizon(true);
+            if prev_screen == Screen::Home
+                && self.horizon.is_pairing_open()
+                && !matches!(
+                    self.bt.pairing_dismiss,
+                    PairingDismissHold::CrossScreen { .. }
+                )
+            {
+                let latched = self.bt.pairing;
+                self.stop_pairing_if_active();
+                self.bt.pairing.clear_silently();
+                self.bt.pairing_origin_screen = Screen::Home;
+                self.horizon.close();
+                if self.springs.home_w.v > 0.01 {
+                    self.bt.pairing_dismiss = PairingDismissHold::CrossScreen { session: latched };
+                    self.springs.dive_s.target = 1.0;
+                    self.springs.pairing_morph_s.target = 1.0;
+                } else {
+                    self.bt.pairing_dismiss = PairingDismissHold::None;
+                    self.springs.dive_s.snap(0.0);
+                    self.springs.pairing_morph_s.snap(0.0);
+                }
+            } else {
+                self.stop_pairing_if_active();
+                if !matches!(
+                    self.bt.pairing_dismiss,
+                    PairingDismissHold::CrossScreen { .. }
+                ) {
+                    self.close_device_horizon(true);
+                }
+            }
         }
         if matches!(scr, Screen::Fm | Screen::Maps | Screen::Vehicle) {
             self.cp_launch.explicit_launch_pending = false;

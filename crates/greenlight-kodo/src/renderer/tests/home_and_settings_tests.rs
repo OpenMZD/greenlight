@@ -411,46 +411,77 @@ fn walkup3_stop_pairing_never_flashes_discoverability_paused_while_timeout_does(
         active_stats.text_verts
     );
 
-    // Branch B: user presses Stop -> pairing_active=false, pairing_expired=false!
-    // During the entire ~250 ms fade-out (while pair_vis > 0.01), instruction lines stay calm
-    // (no layout jump!) and `"Pairing timed out"` + `"Pair Again"` NEVER render (`stop_f0` omits
-    // the countdown + `"Stop"` CTA relative to `active_stats`, and never jumps to `expired_stats`).
+    // Branch B: user presses Stop -> logical session is immediately Idle (`!is_active()`,
+    // `!is_expired()`, 0 ms `CancelBtPairing` emitted for WL1285Q coex), while visual_session
+    // stays latched as Active across the entire ~250 ms fade-out (preserving active cyan emblem,
+    // instructions, frozen countdown + "Stop" CTA, and morph_s = 1.0 so Layer B never flashes!).
     let (mut eng_stop, mut now) = make_settled_pairing_home();
+    let _ = eng_stop.drain_actions().count();
     eng_stop.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    assert!(
+        eng_stop
+            .drain_actions()
+            .any(|a| a == crate::state::KodoAction::CancelBtPairing { expired: false }),
+        "Stop must emit CancelBtPairing at 0 ms"
+    );
     assert!(!eng_stop.frame().pairing.session.is_active());
     assert!(!eng_stop.frame().pairing.session.is_expired());
     assert!(!eng_stop.frame().pairing.horizon.is_pairing_open());
+    assert!(eng_stop.frame().pairing.visual_session.is_active());
 
-    // Frame 0 right after Stop (pairing_morph_s is still ~0.99 -> full pairing layer visible,
-    // underlying Home still faded out):
+    // Frame 0 right after Stop: full active Pairing layout (including countdown + "Stop" + beam)
+    // stays visually intact with zero gray/empty-CTA flash or upward breadcrumb chevron pop.
     renderer.render_frame(&eng_stop, 0);
     let stop_f0 = renderer.last_stats();
-    assert!(
-        stop_f0.text_verts < active_stats.text_verts
-            && stop_f0.text_verts > expired_stats.text_verts + 100,
-        "Stop fade-out must drop Stop/countdown while preserving calm non-expired layout (stop_f0={} active={} expired={})",
-        stop_f0.text_verts,
-        active_stats.text_verts,
-        expired_stats.text_verts
+    assert_eq!(
+        stop_f0.text_verts, active_stats.text_verts,
+        "Stop Frame 0 must preserve full active Pairing text incl. Stop/countdown (stop_f0={} active={} expired={})",
+        stop_f0.text_verts, active_stats.text_verts, expired_stats.text_verts
     );
-    // Across the entire ~250 ms fade-out: pairing_expired stays false and never flashes expired copy!
-    for _ in 0..25 {
+    assert_eq!(
+        stop_f0.ribbon_verts, active_stats.ribbon_verts,
+        "Stop Frame 0 must preserve active Pairing emblem/beam ribbons with zero chevron pop (stop_f0={} active={})",
+        stop_f0.ribbon_verts, active_stats.ribbon_verts
+    );
+    // Across the entire dismiss fade-out (including a mid-fade daemon discoverable=false echo):
+    // visual_session stays Active until dive_s <= 0.01, morph_s holds 1.0 (zero Layer B carousel_a),
+    // and expired copy NEVER flashes.
+    for frame_i in 0..60 {
         now += dt as f64;
+        if frame_i == 2 {
+            eng_stop.set_pairing_state(false, 0.0, false, "Mazda Greenlight");
+        }
         eng_stop.step(dt, now);
+        let f = eng_stop.frame();
         assert!(
-            !eng_stop.frame().pairing.session.is_expired(),
-            "Stop fade-out must never flip pairing_expired=true"
+            !f.pairing.session.is_expired() && !f.pairing.visual_session.is_expired(),
+            "Stop fade-out must never flip expired=true on frame {frame_i}"
         );
+        if f.pairing.dive_s > 0.01 {
+            assert!(
+                f.pairing.visual_session.is_active(),
+                "visual_session must stay latched active while dive_s={} > 0.01 (frame {frame_i})",
+                f.pairing.dive_s
+            );
+            assert!(
+                f.pairing.morph_s >= 0.99,
+                "morph_s must hold at 1.0 during ToHome dismiss so Layer B carousel_a stays 0 (frame {frame_i}, morph_s={})",
+                f.pairing.morph_s
+            );
+        }
         renderer.render_frame(&eng_stop, 0);
         let st = renderer.last_stats();
         if eng_stop.frame().pairing.dive_s >= 0.75 {
             assert_eq!(
-                st.text_verts, stop_f0.text_verts,
-                "Stop fade-out frame must never flash expired copy or layout jump (st={} vs stop_f0={})",
-                st.text_verts, stop_f0.text_verts
+                st.text_verts, active_stats.text_verts,
+                "Stop fade-out frame must keep active Pairing text intact (frame {frame_i}: st={} vs active={})",
+                st.text_verts, active_stats.text_verts
             );
         }
     }
+    assert!(eng_stop.frame().pairing.dive_s <= 0.01);
+    assert_eq!(eng_stop.frame().pairing.morph_s, 0.0);
+    assert!(!eng_stop.frame().pairing.visual_session.is_active());
 
     // 2. CarPlayStandby::Pairing: same invariant on Stop vs timeout expiry (<= 3 lines on expiry)!
     let make_settled_standby = || {
@@ -1249,4 +1280,254 @@ fn auto_screen_off_confirm_modal_typography_bounds_gc2000_and_wake_for_nav_badge
     h.step_assert_zero_vbo_grow("AutoScreenOffInfo:committed_tap_dismiss", 55);
     assert_eq!(h.engine.frame().confirm.w, 0.0);
     assert_eq!(h.engine.frame().confirm.committed_idx, None);
+}
+
+#[test]
+fn pairing_stop_smooth_dismiss_settings_zero_home_stop0_flash() {
+    use crate::state::{HardKey, KodoAction, KodoInput, SettingCategoryId};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer::new");
+    let dt = 1.0 / 60.0;
+
+    // Settings -> Phones -> Pair Phone -> Stop: outgoing Home plane stays frozen on the
+    // exact Pairing view (dive_s == 1.0, morph_s == 1.0, active cyan + "Stop", zero Home Stop 0
+    // flash) across every frame while screen_w[0] > 0.50, then resets once screen_w[0] <= 0.01.
+    let mut eng = KodoEngine::new_live();
+    let mut now = 0.0f64;
+    for _ in 0..90 {
+        now += dt as f64;
+        eng.step(dt, now);
+    }
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), now);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+        now,
+    );
+    for _ in 0..60 {
+        now += dt as f64;
+        eng.step(dt, now);
+    }
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    for _ in 0..60 {
+        now += dt as f64;
+        eng.step(dt, now);
+    }
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(eng.frame().pairing.horizon.is_pairing_open());
+    renderer.render_frame(&eng, 0);
+    let pairing_settled_verts = renderer.last_stats().text_verts;
+
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::CancelBtPairing { expired: false })
+    );
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert!(!eng.frame().pairing.session.is_active());
+    assert!(eng.frame().pairing.visual_session.is_active());
+
+    let mut saw_outgoing_home_frame = false;
+    for frame_i in 0..70 {
+        now += dt as f64;
+        if frame_i == 2 {
+            eng.set_pairing_state(false, 0.0, false, "Mazda Greenlight");
+        }
+        eng.step(dt, now);
+        let f = eng.frame();
+        renderer.render_frame(&eng, 0);
+        let st = renderer.last_stats();
+        if f.screen_w[0] > 0.50 {
+            saw_outgoing_home_frame = true;
+            assert!(
+                f.pairing.dive_s >= 0.99 && f.pairing.morph_s >= 0.99,
+                "Settings dismiss must hold dive_s & morph_s at 1.0 while Home dissolves (frame {frame_i}: dive={} morph={})",
+                f.pairing.dive_s,
+                f.pairing.morph_s
+            );
+            assert!(f.pairing.visual_session.is_active());
+            assert_eq!(
+                st.text_verts, pairing_settled_verts,
+                "Outgoing Home plane during Settings dissolve must keep exact Pairing text, never Home Stop 0 (frame {frame_i}: got {} vs {})",
+                st.text_verts, pairing_settled_verts
+            );
+        }
+    }
+    assert!(saw_outgoing_home_frame);
+    assert!(eng.frame().screen_w[0] <= 0.01);
+    assert_eq!(eng.frame().pairing.dive_s, 0.0);
+    assert_eq!(eng.frame().pairing.morph_s, 0.0);
+    assert!(!eng.frame().pairing.visual_session.is_active());
+}
+
+#[test]
+fn pairing_stop_smooth_dismiss_standby_keeps_active_cta_across_fade() {
+    use crate::state::{HardKey, KodoAction, KodoInput, StandbyMode};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer::new");
+    let dt = 1.0 / 60.0;
+
+    // CarPlayStandby::Pairing -> Stop: emits 0 ms CancelBtPairing and keeps active cyan +
+    // "Stop" intact across every frame while standby_w > 0.50, then clears cleanly.
+    let mut sb = KodoEngine::new_live();
+    let mut s_now = 0.0f64;
+    for _ in 0..90 {
+        s_now += dt as f64;
+        sb.step(dt, s_now);
+    }
+    sb.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), s_now);
+    sb.set_pairing_state(true, 118.0, false, "Mazda Greenlight");
+    for _ in 0..90 {
+        s_now += dt as f64;
+        sb.step(dt, s_now);
+    }
+    assert_eq!(sb.frame().pairing.standby_mode, StandbyMode::Pairing);
+    renderer.render_frame(&sb, 0);
+    let sb_active_verts = renderer.last_stats().text_verts;
+
+    let _ = sb.drain_actions().count();
+    sb.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), s_now);
+    assert!(
+        sb.drain_actions()
+            .any(|a| a == KodoAction::CancelBtPairing { expired: false })
+    );
+    assert_eq!(sb.frame().screen, Screen::Home);
+    assert!(!sb.frame().pairing.session.is_active());
+    assert!(sb.frame().pairing.visual_session.is_active());
+
+    let mut saw_outgoing_standby = false;
+    for frame_i in 0..70 {
+        s_now += dt as f64;
+        if frame_i == 2 {
+            sb.set_pairing_state(false, 0.0, false, "Mazda Greenlight");
+        }
+        sb.step(dt, s_now);
+        let f = sb.frame();
+        renderer.render_frame(&sb, 0);
+        let st = renderer.last_stats();
+        if f.standby_w > 0.50 {
+            saw_outgoing_standby = true;
+            assert!(f.pairing.visual_session.is_active());
+            assert_eq!(
+                st.text_verts, sb_active_verts,
+                "Outgoing Standby Pairing plane must keep active Stop/countdown text intact (frame {frame_i}: got {} vs {})",
+                st.text_verts, sb_active_verts
+            );
+        }
+    }
+    assert!(saw_outgoing_standby);
+    assert!(sb.frame().standby_w <= 0.01);
+    assert!(!sb.frame().pairing.visual_session.is_active());
+}
+
+#[test]
+fn pairing_open_from_zero_phone_home_and_device_horizon_stop_render_zero_flash() {
+    use crate::renderer::geometry::smoothstep;
+    use crate::state::{HardKey, KodoAction, KodoInput, PairedDeviceUi};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer::new");
+    let dt = 1.0 / 60.0;
+
+    // 1. Opening Pairing directly from 0-phone Home: Layer B carousel_a stays strictly 0.0 on
+    //    every frame of open AND every frame of Stop dismiss.
+    let mut eng = KodoEngine::new_live();
+    let mut now = 0.0f64;
+    for _ in 0..90 {
+        now += dt as f64;
+        eng.step(dt, now);
+    }
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    for frame_i in 0..60 {
+        now += dt as f64;
+        eng.step(dt, now);
+        let f = eng.frame();
+        let dive = f.pairing.dive_s.clamp(0.0, 1.0);
+        let pair_m = f.pairing.morph_s.clamp(0.0, 1.0);
+        let carousel_a = smoothstep(0.18, 0.96, dive) * (1.0 - smoothstep(0.0, 0.48, pair_m));
+        assert!(
+            carousel_a <= 0.01,
+            "0-phone Home open must never flash Layer B carousel (frame {frame_i}: dive={dive} pair_m={pair_m} carousel_a={carousel_a})"
+        );
+        renderer.render_frame(&eng, 0);
+    }
+
+    // 2. Device Horizon (2 paired phones) -> Pair Phone -> Stop: keeps active cyan + "Stop"
+    //    visual_session latched across the entire morph_s 1.0 -> 0.0 cross-fade into Layer B,
+    //    with zero upward chevron pop on Frame 0, then clears cleanly once morph_s <= 0.01.
+    let mut dev_eng = KodoEngine::new_live();
+    dev_eng.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", false, false),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
+    ]);
+    let mut d_now = 0.0f64;
+    for _ in 0..90 {
+        d_now += dt as f64;
+        dev_eng.step(dt, d_now);
+    }
+    dev_eng.handle_input(KodoInput::KeyPress(HardKey::Down), d_now);
+    for _ in 0..40 {
+        d_now += dt as f64;
+        dev_eng.step(dt, d_now);
+    }
+    dev_eng.handle_input(KodoInput::CommanderRotate(2), d_now);
+    dev_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), d_now);
+    for _ in 0..60 {
+        d_now += dt as f64;
+        dev_eng.step(dt, d_now);
+    }
+    assert!(dev_eng.frame().pairing.horizon.is_pairing_open());
+    renderer.render_frame(&dev_eng, 0);
+    let dev_pair_active = renderer.last_stats();
+
+    let _ = dev_eng.drain_actions().count();
+    dev_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), d_now);
+    assert!(
+        dev_eng
+            .drain_actions()
+            .any(|a| a == KodoAction::CancelBtPairing { expired: false })
+    );
+    assert!(dev_eng.frame().pairing.horizon.is_device_horizon_open());
+    assert!(!dev_eng.frame().pairing.horizon.is_pairing_open());
+    assert!(!dev_eng.frame().pairing.session.is_active());
+    assert!(dev_eng.frame().pairing.visual_session.is_active());
+    renderer.render_frame(&dev_eng, 0);
+    let dev_stop_f0 = renderer.last_stats();
+    assert_eq!(dev_stop_f0.text_verts, dev_pair_active.text_verts);
+    assert_eq!(dev_stop_f0.ribbon_verts, dev_pair_active.ribbon_verts);
+
+    for frame_i in 0..70 {
+        d_now += dt as f64;
+        if frame_i == 2 {
+            dev_eng.set_pairing_state(false, 0.0, false, "Mazda Greenlight");
+        }
+        dev_eng.step(dt, d_now);
+        let f = dev_eng.frame();
+        if f.pairing.morph_s > 0.01 {
+            assert!(
+                f.pairing.visual_session.is_active(),
+                "DeviceHorizon dismiss must keep visual_session latched while morph_s={} > 0.01 (frame {frame_i})",
+                f.pairing.morph_s
+            );
+        }
+        renderer.render_frame(&dev_eng, 0);
+    }
+    assert!(dev_eng.frame().pairing.dive_s >= 0.99);
+    assert_eq!(dev_eng.frame().pairing.morph_s, 0.0);
+    assert!(!dev_eng.frame().pairing.visual_session.is_active());
 }

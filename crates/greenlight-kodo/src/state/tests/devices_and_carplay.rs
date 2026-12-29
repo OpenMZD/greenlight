@@ -1540,3 +1540,266 @@ fn forget_unrelated_phone_preserves_mid_connect_phone_a_state() {
     assert!(eng.paired_devices().is_empty());
     assert!(!eng.is_pending_carplay_foreground());
 }
+
+#[test]
+fn pairing_stop_smooth_dismiss_home_and_expired_latch() {
+    let dt = 1.0 / 60.0;
+
+    // 1. 0-phone Home: open -> Stop emits 0 ms CancelBtPairing, freezes visual countdown across
+    //    daemon echoes (even a late expired=true echo), holds morph_s == 1.0 until dive_s <= 0.01,
+    //    then clears latch & morph_s cleanly.
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 60, dt, 0.0);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    for _ in 0..45 {
+        t += dt as f64;
+        eng.step(dt, t);
+        assert!(eng.frame().pairing.morph_s >= 0.99);
+    }
+    let frozen_rem = eng.frame().pairing.session.remaining_s();
+    assert!(frozen_rem < 119.5 && frozen_rem > 110.0);
+    let _ = eng.drain_actions().count();
+
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::CancelBtPairing { expired: false })
+    );
+    assert!(!eng.frame().pairing.session.is_active());
+    assert!(eng.frame().pairing.visual_session.is_active());
+    assert!((eng.frame().pairing.visual_session.remaining_s() - frozen_rem).abs() < 1e-4);
+
+    for i in 0..60 {
+        t += dt as f64;
+        if i == 2 {
+            eng.set_pairing_state(false, 0.0, false, "Mazda Greenlight");
+        } else if i == 4 {
+            eng.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
+        }
+        eng.step(dt, t);
+        let f = eng.frame();
+        if f.pairing.dive_s > 0.01 {
+            assert!(f.pairing.visual_session.is_active());
+            assert!((f.pairing.visual_session.remaining_s() - frozen_rem).abs() < 1e-4);
+            assert!(f.pairing.morph_s >= 0.99);
+        }
+    }
+    assert!(eng.frame().pairing.dive_s <= 0.01);
+    assert_eq!(eng.frame().pairing.morph_s, 0.0);
+    assert!(!eng.frame().pairing.visual_session.is_active());
+
+    // 2. Back from Expired Pairing keeps Expired visuals latched during fade-out (never flashes
+    //    active "On phone: Settings > Bluetooth" instructions mid-dismiss).
+    let mut exp_eng = KodoEngine::new_live();
+    let mut et = step_frames(&mut exp_eng, 60, dt, 0.0);
+    exp_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), et);
+    et = step_frames(&mut exp_eng, 50, dt, et);
+    exp_eng.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
+    assert!(exp_eng.frame().pairing.session.is_expired());
+    exp_eng.handle_input(KodoInput::KeyPress(HardKey::Back), et);
+    assert!(!exp_eng.frame().pairing.session.is_expired());
+    assert!(exp_eng.frame().pairing.visual_session.is_expired());
+    for _ in 0..60 {
+        et += dt as f64;
+        exp_eng.step(dt, et);
+        let f = exp_eng.frame();
+        if f.pairing.dive_s > 0.01 {
+            assert!(f.pairing.visual_session.is_expired());
+            assert!(f.pairing.morph_s >= 0.99);
+        }
+    }
+    assert!(!exp_eng.frame().pairing.visual_session.is_expired());
+    assert_eq!(exp_eng.frame().pairing.morph_s, 0.0);
+}
+
+#[test]
+fn pairing_stop_smooth_dismiss_settings_and_mid_flight_navigation() {
+    let dt = 1.0 / 60.0;
+
+    let open_from_settings = |eng: &mut KodoEngine, mut t: f64| -> f64 {
+        eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+        eng.handle_input(
+            KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+            t,
+        );
+        t = step_frames(eng, 50, dt, t);
+        eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+        eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+        step_frames(eng, 50, dt, t)
+    };
+
+    // 1. Settings -> Phones -> Pair Phone -> Stop holds dive_s == 1.0 & morph_s == 1.0 until
+    //    screen_w[0] <= 0.01 so Home Stop 0 never flashes, then snaps both back to 0.0 cleanly.
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 60, dt, 0.0);
+    t = open_from_settings(&mut eng, t);
+    assert!(eng.frame().pairing.horizon.is_pairing_open());
+    let _ = eng.drain_actions().count();
+
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::CancelBtPairing { expired: false })
+    );
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    for _ in 0..70 {
+        t += dt as f64;
+        eng.step(dt, t);
+        let f = eng.frame();
+        if f.screen_w[0] > 0.01 {
+            assert!(f.pairing.dive_s >= 0.99 && f.pairing.morph_s >= 0.99);
+            assert!(f.pairing.visual_session.is_active());
+        }
+    }
+    assert!(eng.frame().screen_w[0] <= 0.01);
+    assert_eq!(eng.frame().pairing.dive_s, 0.0);
+    assert_eq!(eng.frame().pairing.morph_s, 0.0);
+    assert!(!eng.frame().pairing.visual_session.is_active());
+
+    // 2. Re-opening Pair Phone mid-Settings dismiss clears latch cleanly and re-enters Pairing
+    //    without ever flashing Home Stop 0; pressing HardKey::Home mid-Settings dismiss clears
+    //    the CrossScreen latch immediately so Home never revives dismissed Pairing.
+    t = open_from_settings(&mut eng, t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    t = step_frames(&mut eng, 4, dt, t);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert!(eng.frame().pairing.dive_s >= 0.99);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(eng.frame().pairing.horizon.is_pairing_open());
+    assert!(eng.frame().pairing.session.is_active());
+    assert!(eng.frame().pairing.dive_s >= 0.99 && eng.frame().pairing.morph_s >= 0.99);
+
+    t = step_frames(&mut eng, 20, dt, t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    t = step_frames(&mut eng, 4, dt, t);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Home), t);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(!eng.frame().pairing.visual_session.is_active());
+    assert_eq!(eng.frame().pairing.dive_s, 0.0);
+    assert_eq!(eng.frame().pairing.morph_s, 0.0);
+}
+
+#[test]
+fn pairing_dismiss_reopen_mid_flight_and_reverse_to_home_and_standby() {
+    let dt = 1.0 / 60.0;
+
+    // 1. Re-opening Pairing mid-ToHome dismiss clears latch cleanly, keeps morph_s == 1.0
+    //    (zero Layer B flash), emits StartBtPairing, and resumes live countdown.
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 60, dt, 0.0);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    t = step_frames(&mut eng, 45, dt, t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    t = step_frames(&mut eng, 6, dt, t);
+    assert!(eng.frame().pairing.dive_s > 0.25 && eng.frame().pairing.dive_s < 0.95);
+    assert!(eng.frame().pairing.morph_s >= 0.99);
+    assert!(eng.frame().pairing.visual_session.is_active());
+    let _ = eng.drain_actions().count();
+
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert!(eng.drain_actions().any(|a| a == KodoAction::StartBtPairing));
+    assert!(eng.frame().pairing.horizon.is_pairing_open());
+    assert!(eng.frame().pairing.session.is_active());
+    for _ in 0..45 {
+        t += dt as f64;
+        eng.step(dt, t);
+        assert!(eng.frame().pairing.morph_s >= 0.99);
+    }
+    assert!(eng.frame().pairing.dive_s >= 0.99);
+    assert!(eng.frame().pairing.session.remaining_s() < 119.5);
+
+    // 2. FMVSS-111 Reverse mid-ToHome dismiss clears latch & springs at 0 ms.
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    t = step_frames(&mut eng, 5, dt, t);
+    assert!(eng.frame().pairing.visual_session.is_active());
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert!(!eng.frame().pairing.visual_session.is_active());
+    assert_eq!(eng.frame().pairing.dive_s, 0.0);
+    assert_eq!(eng.frame().pairing.morph_s, 0.0);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.1);
+    let _ = step_frames(&mut eng, 3, dt, t + 0.1);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(!eng.frame().pairing.visual_session.is_active());
+    assert_eq!(eng.frame().pairing.dive_s, 0.0);
+    assert_eq!(eng.frame().pairing.morph_s, 0.0);
+
+    // 3. FMVSS-111 Reverse mid-FromStandby dismiss clears latch at 0 ms.
+    let mut sb = KodoEngine::new_live();
+    let mut st = step_frames(&mut sb, 60, dt, 0.0);
+    sb.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), st);
+    sb.set_pairing_state(true, 110.0, false, "Mazda Greenlight");
+    st = step_frames(&mut sb, 60, dt, st);
+    sb.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), st);
+    st = step_frames(&mut sb, 4, dt, st);
+    assert!(sb.frame().pairing.visual_session.is_active());
+    sb.handle_input(KodoInput::ReverseChanged { engaged: true }, st);
+    assert!(!sb.frame().pairing.visual_session.is_active());
+    sb.handle_input(KodoInput::ReverseChanged { engaged: false }, st + 0.1);
+    let _ = step_frames(&mut sb, 3, dt, st + 0.1);
+    assert_eq!(sb.frame().screen, Screen::Home);
+    assert!(!sb.frame().pairing.visual_session.is_active());
+}
+
+#[test]
+fn pairing_dismiss_reverse_mid_settings_and_device_horizon() {
+    let dt = 1.0 / 60.0;
+
+    // 1. FMVSS-111 Reverse mid-Settings (CrossScreen) dismiss clears latch & held dive/morph at
+    //    0 ms so Reverse exit lands cleanly on Settings without reviving Home Pairing.
+    let mut set_eng = KodoEngine::new_live();
+    let mut st = step_frames(&mut set_eng, 60, dt, 0.0);
+    set_eng.handle_input(KodoInput::GoScreen(Screen::Settings), st);
+    set_eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+        st,
+    );
+    st = step_frames(&mut set_eng, 50, dt, st);
+    set_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), st);
+    set_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), st);
+    st = step_frames(&mut set_eng, 50, dt, st);
+    set_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), st);
+    st = step_frames(&mut set_eng, 4, dt, st);
+    assert_eq!(set_eng.frame().screen, Screen::Settings);
+    assert!(set_eng.frame().pairing.visual_session.is_active());
+    assert!(set_eng.frame().pairing.dive_s >= 0.99);
+
+    set_eng.handle_input(KodoInput::ReverseChanged { engaged: true }, st);
+    assert!(!set_eng.frame().pairing.visual_session.is_active());
+    assert_eq!(set_eng.frame().pairing.dive_s, 0.0);
+    assert_eq!(set_eng.frame().pairing.morph_s, 0.0);
+    set_eng.handle_input(KodoInput::ReverseChanged { engaged: false }, st + 0.1);
+    let _ = step_frames(&mut set_eng, 3, dt, st + 0.1);
+    assert_eq!(set_eng.frame().screen, Screen::Settings);
+    assert!(!set_eng.frame().pairing.visual_session.is_active());
+    assert_eq!(set_eng.frame().pairing.dive_s, 0.0);
+    assert_eq!(set_eng.frame().pairing.morph_s, 0.0);
+
+    // 2. Reverse mid-ToDeviceHorizon dismiss clears morph_s & latch at 0 ms while preserving
+    //    DeviceHorizon open underneath on Reverse exit.
+    let mut dev_eng = KodoEngine::new_live();
+    dev_eng.set_paired_devices(&[
+        PairedDeviceUi::new("Phone 1", false, false),
+        PairedDeviceUi::new("Phone 2", false, false),
+    ]);
+    let mut dt_now = step_frames(&mut dev_eng, 60, dt, 0.0);
+    dev_eng.handle_input(KodoInput::KeyPress(HardKey::Down), dt_now);
+    dt_now = step_frames(&mut dev_eng, 40, dt, dt_now);
+    dev_eng.handle_input(KodoInput::CommanderRotate(2), dt_now);
+    dev_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), dt_now);
+    dt_now = step_frames(&mut dev_eng, 50, dt, dt_now);
+    dev_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), dt_now);
+    dt_now = step_frames(&mut dev_eng, 4, dt, dt_now);
+    assert!(dev_eng.frame().pairing.visual_session.is_active());
+    dev_eng.handle_input(KodoInput::ReverseChanged { engaged: true }, dt_now);
+    assert!(!dev_eng.frame().pairing.visual_session.is_active());
+    assert_eq!(dev_eng.frame().pairing.morph_s, 0.0);
+    dev_eng.handle_input(KodoInput::ReverseChanged { engaged: false }, dt_now + 0.1);
+    let _ = step_frames(&mut dev_eng, 3, dt, dt_now + 0.1);
+    assert!(dev_eng.frame().pairing.horizon.is_device_horizon_open());
+    assert!(!dev_eng.frame().pairing.horizon.is_pairing_open());
+    assert!(!dev_eng.frame().pairing.visual_session.is_active());
+    assert_eq!(dev_eng.frame().pairing.morph_s, 0.0);
+}

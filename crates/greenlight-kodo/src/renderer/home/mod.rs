@@ -206,7 +206,7 @@ impl KodoRenderer {
     ) {
         let horiz_vis =
             (1.0 - f.bg_weights[HOME_STOP_FM] * 0.72 * ch.home_fade) * ch.stage1_horiz * home_vis;
-        if ch.dive <= 0.01 && ch.pair_m <= 0.01 {
+        if ch.dive <= 0.01 {
             self.ribbons.push_home_horizon(HomeHorizonStyle {
                 bg_z: f.bg_weights[HOME_STOP_SETTINGS],
                 cobalt_tint: f.bg_weights[HOME_STOP_MAPS],
@@ -225,16 +225,18 @@ impl KodoRenderer {
             && ((0..devices.len()).any(|i| engine.is_device_carplay_connecting(i))
                 || f.carplay.status == CarPlayLinkStatus::Connecting);
 
-        let horiz_rgb = if ch.pair_m > 0.35 {
+        let pair_horiz_w = ch.dive * ch.pair_m;
+        let horiz_rgb = if pair_horiz_w > 0.35 {
             [0.490, 0.827, 0.988] // #7DD3FC sapphire-ice Pairing Horizon
         } else if any_connected || any_connecting {
             [0.431, 0.906, 0.718] // #6EE7B7 emerald-mint Connected/Connecting Horizon
         } else {
             [0.847, 0.910, 0.980] // cool silver idle Horizon
         };
-        let prog_frac = if ch.pair_m > 0.15 {
-            Some(if f.pairing.session.is_active() {
-                (f.pairing.session.remaining_s() / PAIRING_WINDOW_SECS).clamp(0.0, 1.0)
+        let vis_session = f.pairing.visual_session;
+        let prog_frac = if pair_horiz_w > 0.15 {
+            Some(if vis_session.is_active() {
+                (vis_session.remaining_s() / PAIRING_WINDOW_SECS).clamp(0.0, 1.0)
             } else {
                 0.0
             })
@@ -250,7 +252,7 @@ impl KodoRenderer {
             day_boost,
         );
         // Quiet flowing luminous bead along the Horizon while connecting a phone
-        if any_connecting && ch.pair_m < 0.20 {
+        if any_connecting && pair_horiz_w < 0.20 {
             let flow_t = (f.time_s * 0.72).rem_euclid(1.0);
             let px = 120.0 + 560.0 * flow_t;
             let hnx = (px - SCREEN_CENTER_X) / 350.0;

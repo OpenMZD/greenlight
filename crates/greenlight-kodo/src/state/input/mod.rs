@@ -288,9 +288,10 @@ impl KodoEngine {
             // Fail loudly: never strand the driver on a blank Pairing Horizon still instructing
             // "On phone: Settings › Bluetooth" with zero CTA and zero error. Exit to Home Stop 0
             // so the amber "CarPlay Unavailable" + fault banner displays immediately.
+            let latched = self.bt.pairing;
             self.bt.pairing.clear_silently();
             self.home_idx = HOME_STOP_CARPLAY;
-            self.close_device_horizon(false);
+            self.dismiss_pairing_to_home(latched);
             if self.screen != Screen::Reverse && !self.reverse.hw_engaged {
                 self.go_screen_silent(Screen::Home);
             }

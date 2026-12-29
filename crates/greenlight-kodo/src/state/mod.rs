@@ -62,7 +62,9 @@ pub use greenlight_maps::{
     GeoCoord, HudManeuver, PIXELS_PER_TILE, ViewportCamera, fractional_tile_to_geo,
     geo_to_fractional_tile,
 };
-pub use horizon::{BtPairingSession, HorizonState, PairingExitTarget, PairingOrigin};
+pub use horizon::{
+    BtPairingSession, HorizonState, PairingDismissHold, PairingExitTarget, PairingOrigin,
+};
 pub use modal_stack::{ModalOpenOutcome, ModalScope, ModalStack, modal_scope};
 pub use mzd_protocol::{
     AudioEqDescriptor, AudioEqParam, BodyLightingWipersEvent, CapabilitySupport,

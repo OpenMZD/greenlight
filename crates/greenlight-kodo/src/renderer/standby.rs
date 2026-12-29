@@ -53,7 +53,8 @@ impl KodoRenderer {
         day_boost: f32,
     ) {
         // Mode 1: 120 s timed Bluetooth discoverability (Bluetooth rune in sapphire ice)
-        let em_rgb = if f.pairing.session.is_active() {
+        let session = f.pairing.visual_session;
+        let em_rgb = if session.is_active() {
             RGB_ICE_CYAN
         } else {
             [0.745, 0.800, 0.870]
@@ -62,7 +63,7 @@ impl KodoRenderer {
             center: (SCREEN_CENTER_X, 142.0),
             scale: 1.18,
             t_sec: f.time_s,
-            active: f.pairing.session.is_active(),
+            active: session.is_active(),
             rgb: em_rgb,
             alpha: standby_vis * day_boost,
         });
@@ -77,8 +78,8 @@ impl KodoRenderer {
         );
 
         // Curved Horizon Line (y=266) with draining 120 s sapphire-ice progress whisper
-        let frac = if f.pairing.session.is_active() {
-            (f.pairing.session.remaining_s() / PAIRING_WINDOW_SECS).clamp(0.0, 1.0)
+        let frac = if session.is_active() {
+            (session.remaining_s() / PAIRING_WINDOW_SECS).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -92,7 +93,7 @@ impl KodoRenderer {
         );
 
         // Instructions below horizon (hidden when pairing timed out -> <= 3 lines total)
-        if !f.pairing.session.is_expired() {
+        if !session.is_expired() {
             self.text.push_text(
                 "On phone: Settings  ›  Bluetooth",
                 SCREEN_CENTER_X,
@@ -121,8 +122,8 @@ impl KodoRenderer {
         }
 
         // Bottom open-space action (zero box, tapered underline, optically centered on x=400)
-        if f.pairing.session.is_active() {
-            let rem = crate::state::format_mm_ss(f.pairing.session.remaining_s().ceil());
+        if session.is_active() {
+            let rem = crate::state::format_mm_ss(session.remaining_s().ceil());
             self.text.push_text(
                 rem.as_str(),
                 370.0,
@@ -159,7 +160,7 @@ impl KodoRenderer {
                 color: [0.94, 0.97, 1.0, 0.82 * standby_vis * day_boost],
                 steps: 24,
             });
-        } else if f.pairing.session.is_expired() {
+        } else if session.is_expired() {
             self.text.push_text(
                 "Pairing timed out",
                 SCREEN_CENTER_X,

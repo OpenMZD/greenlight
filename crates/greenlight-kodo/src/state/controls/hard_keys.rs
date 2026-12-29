@@ -53,7 +53,14 @@ impl KodoEngine {
                 self.go_screen(Screen::Home);
             }
             Screen::Home => {
-                if self.horizon.is_device_horizon_open() {
+                if self.horizon.is_pairing_open() {
+                    let latched = self.bt.pairing;
+                    self.stop_pairing_if_active();
+                    self.bt.pairing.clear_silently();
+                    self.bt.pairing_origin_screen = Screen::Home;
+                    self.dismiss_pairing_to_home(latched);
+                    self.home_idx = HOME_STOP_CARPLAY;
+                } else if self.horizon.is_device_horizon_open() {
                     self.stop_pairing_if_active();
                     self.close_device_horizon(false);
                     self.home_idx = HOME_STOP_CARPLAY;

@@ -101,8 +101,10 @@ impl KodoEngine {
         if !self.sleep.is_awake() {
             self.set_awake(true);
         }
-        // FMVSS 111: dismiss any non-SSP confirmation overlay & inline phone expansion at 0 ms!
+        // FMVSS 111: dismiss any non-SSP confirmation overlay, Pairing exit latch,
+        // & inline phone expansion at 0 ms!
         self.collapse_expanded_phone(true);
+        self.clear_pairing_dismiss_immediate();
         self.modals.dismiss_on_reverse();
         if self.screen != Screen::Reverse {
             self.prev_screen = self.screen;

@@ -179,6 +179,17 @@ impl KodoEngine {
             self.home_drag = HomeDragAxis::VerticalDive;
             self.disarm_boot_auto_launch();
             self.cp_launch.pending_foreground = false;
+            if matches!(
+                self.bt.pairing_dismiss,
+                super::super::PairingDismissHold::ToHome { .. }
+            ) {
+                self.bt.pairing_dismiss = super::super::PairingDismissHold::None;
+                if self.springs.dive_s.v <= 0.18 {
+                    self.springs.pairing_morph_s.snap(0.0);
+                } else {
+                    self.springs.pairing_morph_s.target = 0.0;
+                }
+            }
             if !self.horizon.is_device_horizon_open() {
                 let idx = self.primary_display_device_index().unwrap_or(0);
                 self.dev_idx = idx;
