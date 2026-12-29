@@ -6,14 +6,14 @@ use super::super::settings::SettingsRowTarget;
 use super::super::springs::rubber_band;
 use super::super::{
     AudioSource, AudioStream, FmMode, HomeDragAxis, KodoAction, KodoEngine, MaintenanceServiceId,
-    Screen, SettingKind, SettingsZone, VOL_TOUCH_Y_BOT, VOL_TOUCH_Y_TOP, VolHudDisplaySnapshot,
-    VolHudPhase, inverse_perceptual_volume_taper,
+    Screen, SettingKind, SettingsZone, VOL_TOUCH_Y_BOT, VOL_TOUCH_Y_TOP, VehicleTab,
+    VolHudDisplaySnapshot, VolHudPhase, inverse_perceptual_volume_taper,
 };
 use super::{DragMode, FULL_DIVE_PX, TouchDrag};
 use crate::layout::{
-    FM_FREQ_MIN, FM_FREQ_SPAN, audio_wave_x_to_frac, confirm_action_tracked_hit_rect,
-    confirm_list_shift_y, slider_expand_x_to_norm, vehicle_maint_slider_x_to_norm,
-    vehicle_warnings_list_metrics,
+    FM_FREQ_MIN, FM_FREQ_SPAN, HIT_VEHICLE_MAINT_3D_STAGE, audio_wave_x_to_frac,
+    confirm_action_tracked_hit_rect, confirm_list_shift_y, slider_expand_x_to_norm,
+    vehicle_maint_slider_x_to_norm, vehicle_warnings_list_metrics,
 };
 
 impl KodoEngine {
@@ -137,6 +137,10 @@ impl KodoEngine {
                 self.apply_map_pan_screen_delta(step_dx, step_dy);
                 true
             }
+            DragMode::MaintCarOrbit => {
+                self.apply_maint_car_orbit_delta(step_dx, step_dy);
+                true
+            }
             DragMode::Tap
             | DragMode::HomeSwipe
             | DragMode::DeviceSwipe
@@ -227,6 +231,24 @@ impl KodoEngine {
             drag.mode = DragMode::SetScroll;
             drag.moved = true;
             return false;
+        }
+        if self.screen == Screen::Vehicle
+            && self.vehicle_app.tab == VehicleTab::Maintenance
+            && !matches!(
+                self.nav_stack.top(),
+                NavRoute::VehicleWarningsList | NavRoute::VehicleWarningDetail(_)
+            )
+            && !self.modals.is_open()
+            && !self.is_lifecycle_op_blocking_input()
+            && drag.x0 >= HIT_VEHICLE_MAINT_3D_STAGE.x0
+            && drag.x0 < HIT_VEHICLE_MAINT_3D_STAGE.x1
+            && drag.y0 >= HIT_VEHICLE_MAINT_3D_STAGE.y0
+            && drag.y0 <= HIT_VEHICLE_MAINT_3D_STAGE.y1
+        {
+            drag.mode = DragMode::MaintCarOrbit;
+            drag.moved = true;
+            self.apply_maint_car_orbit_delta(dx, dy);
+            return true;
         }
         if self.screen == Screen::Vehicle
             && self.nav_stack.top() == NavRoute::VehicleWarningsList
@@ -337,9 +359,32 @@ impl KodoEngine {
             | DragMode::Vol
             | DragMode::SetSlider
             | DragMode::VehMaintSlider
+            | DragMode::MaintCarOrbit
             | DragMode::FmWave
             | DragMode::MapPan => {}
         }
+    }
+
+    fn apply_maint_car_orbit_delta(&mut self, dx_px: f32, dy_px: f32) {
+        if self.screen != Screen::Vehicle
+            || self.vehicle_app.tab != VehicleTab::Maintenance
+            || matches!(
+                self.nav_stack.top(),
+                NavRoute::VehicleWarningsList | NavRoute::VehicleWarningDetail(_)
+            )
+            || self.reverse.hw_engaged
+            || self.modals.is_open()
+            || self.is_lifecycle_op_blocking_input()
+        {
+            return;
+        }
+        let row_idx = self.vehicle_app.maint_focus_row.min(3) as u8;
+        self.vehicle_3d.apply_maint_orbit_delta(
+            dx_px,
+            dy_px,
+            row_idx,
+            self.vehicle_app.maint_editing,
+        );
     }
 
     pub(super) fn apply_fm_touch_x(&mut self, x: f32) {

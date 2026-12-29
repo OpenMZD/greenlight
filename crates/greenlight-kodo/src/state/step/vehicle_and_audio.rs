@@ -236,12 +236,27 @@ impl KodoEngine {
             }
         };
 
+        let maint_orbit_ctx = if matches!(
+            scene,
+            Vehicle3dTargetScene::MaintOil
+                | Vehicle3dTargetScene::MaintTires
+                | Vehicle3dTargetScene::MaintScheduled
+                | Vehicle3dTargetScene::MaintWarnings { .. }
+        ) {
+            Some((
+                self.vehicle_app.maint_focus_row.min(3) as u8,
+                self.vehicle_app.maint_editing,
+            ))
+        } else {
+            None
+        };
         let speed_mps = f32::from(self.vehicle_app.tel.speed_kph_x10) / 36.0;
         let lamps = self.vehicle_app.tel.exterior_lamp_targets();
         self.vehicle_3d.step(Vehicle3dStepInput {
             dt,
             time_s: t_sec,
             scene,
+            maint_orbit_ctx,
             speed_mps,
             lamps,
         });

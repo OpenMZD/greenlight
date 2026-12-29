@@ -440,17 +440,20 @@ impl KodoEngine {
             } else {
                 self.vehicle_app.tab
             };
-        let on_scheduled = !is_rev
+        let on_maint_scene = !is_rev
             && self.screen == Screen::Vehicle
             && effective_tab == super::VehicleTab::Maintenance
             && !matches!(
                 self.nav_stack.top(),
                 super::NavRoute::VehicleWarningsList | super::NavRoute::VehicleWarningDetail(_)
-            )
-            && self.frame.vehicle.maint_focus_row == 2;
-        self.frame.vehicle_3d =
-            self.vehicle_3d
-                .snapshot(is_rev, on_scheduled, self.vehicle_app.maint_reset_wave);
+            );
+        let on_scheduled = on_maint_scene && self.frame.vehicle.maint_focus_row == 2;
+        self.frame.vehicle_3d = self.vehicle_3d.snapshot(
+            is_rev,
+            on_maint_scene,
+            on_scheduled,
+            self.vehicle_app.maint_reset_wave,
+        );
         self.frame.warnings = self.warnings.snapshot();
     }
 

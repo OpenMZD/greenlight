@@ -34,6 +34,7 @@ pub(crate) enum DragMode {
     SetScroll,
     SetSlider,
     VehMaintSlider,
+    MaintCarOrbit,
     WarnListScroll,
     FmWave,
     MapPan,

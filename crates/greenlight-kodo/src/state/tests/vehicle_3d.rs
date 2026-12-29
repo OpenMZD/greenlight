@@ -276,7 +276,7 @@ fn maintenance_oil_tires_scheduled_presets_drilldown_lock_and_emerald_reset_scan
     assert_approx(f_oil.yaw, 2.74, 0.02, "oil yaw");
     assert_approx(f_oil.pitch, 1.06, 0.02, "oil pitch");
     assert_approx(f_oil.dist, 8.65, 0.05, "oil dist");
-    assert_approx(f_oil.cx, 180.0, 0.5, "oil cx");
+    assert_approx(f_oil.cx, 162.4, 0.5, "oil cx");
     assert_approx(f_oil.cy, 266.0, 0.5, "oil cy");
     assert!(f_oil.oil_glow > 0.95 && f_oil.tire_glow < 0.02);
 
@@ -327,7 +327,7 @@ fn maintenance_oil_tires_scheduled_presets_drilldown_lock_and_emerald_reset_scan
     assert_approx(f_tires.yaw, 2.40, 0.02, "tires yaw");
     assert_approx(f_tires.pitch, 0.42, 0.02, "tires pitch");
     assert_approx(f_tires.dist, 8.55, 0.05, "tires dist");
-    assert_approx(f_tires.cx, 182.0, 0.5, "tires cx");
+    assert_approx(f_tires.cx, 154.9, 0.5, "tires cx");
     assert_approx(f_tires.cy, 274.0, 0.5, "tires cy");
     assert!(f_tires.tire_glow > 0.95);
     let w_before = f_tires.wheel_angle;
@@ -348,7 +348,7 @@ fn maintenance_oil_tires_scheduled_presets_drilldown_lock_and_emerald_reset_scan
     assert_approx(f_sched.yaw, PI, 0.02, "scheduled yaw");
     assert_approx(f_sched.pitch, 1.48, 0.02, "scheduled pitch");
     assert_approx(f_sched.dist, 8.80, 0.05, "scheduled dist");
-    assert_approx(f_sched.cx, 178.0, 0.5, "scheduled cx");
+    assert_approx(f_sched.cx, 172.0, 0.5, "scheduled cx");
     assert_approx(f_sched.cy, 266.0, 0.5, "scheduled cy");
     assert_eq!(f_sched.scan_rgb, VEHICLE_3D_SCAN_CYAN_RGB);
     assert!((VEHICLE_3D_SCAN_Z_END..=VEHICLE_3D_SCAN_Z_START).contains(&f_sched.scan_z));
@@ -370,7 +370,7 @@ fn maintenance_warnings_preset_economy_fade_and_reverse_0ms_suppression() {
     assert_approx(f_warn_quiet.yaw, 2.58, 0.02, "warnings yaw");
     assert_approx(f_warn_quiet.pitch, 0.34, 0.02, "warnings pitch");
     assert_approx(f_warn_quiet.dist, 8.35, 0.05, "warnings dist");
-    assert_approx(f_warn_quiet.cx, 180.0, 0.5, "warnings cx");
+    assert_approx(f_warn_quiet.cx, 152.6, 0.5, "warnings cx");
     assert_approx(f_warn_quiet.cy, 274.0, 0.5, "warnings cy");
     assert!(f_warn_quiet.warn_pulse > 0.15 && f_warn_quiet.warn_pulse <= 0.36);
 
@@ -617,10 +617,12 @@ fn home_return_from_hidden_scenes_enters_as_pure_ghost_while_visible_vehicle_cro
     let mut eng = wake_engine();
     let mut t = 2.0;
 
-    // 1. From invisible `Vehicle -> Economy` (`car_alpha == 0.0`, `ghost == 0.0`), returning to
-    //    `Screen::Home` Stop 3 MUST snap `ghost = 1.0` and `POSE_HOME` on frame 1 so the car
-    //    never flashes semi-solid or flies in from `POSE_ECONOMY`.
+    // 1. From invisible solid-receded `Vehicle -> Economy` (`car_alpha == 0.0`, `ghost == 0.0`),
+    //    returning to `Screen::Home` Stop 3 MUST snap `ghost = 1.0` and `POSE_HOME` on frame 1
+    //    and fade in smoothly (zero 1-frame pop, zero solid flash, zero fly-in from POSE_ECONOMY).
     eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
+    eng.select_vehicle_tab(VehicleTab::Maintenance);
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
     eng.select_vehicle_tab(VehicleTab::Economy);
     t = step_frames(&mut eng, 90, 1.0 / 60.0, t);
     assert!(eng.frame().vehicle_3d.car_alpha <= 0.01);
@@ -634,6 +636,11 @@ fn home_return_from_hidden_scenes_enters_as_pure_ghost_while_visible_vehicle_cro
     assert_approx(f1.yaw, 0.72, 0.005, "hidden->home frame 1 yaw snapped");
     assert_approx(f1.dist, 5.95, 0.01, "hidden->home frame 1 dist snapped");
     assert_approx(f1.cy, 182.0, 0.5, "hidden->home frame 1 cy snapped");
+    assert!(
+        f1.car_alpha < 0.25,
+        "Economy->Home must fade in smoothly rather than popping on frame 1 (got {})",
+        f1.car_alpha
+    );
 
     // 2. From visible `Vehicle -> Maintenance` (`car_alpha == 1.0`, `ghost == 0.0`), returning to
     //    `Screen::Home` Stop 3 MUST preserve the smooth solid->ghost cross-morph and camera glide.
@@ -664,6 +671,8 @@ fn home_return_from_hidden_scenes_enters_as_pure_ghost_while_visible_vehicle_cro
     // 3. Immediate horizontal Home drag right after returning from invisible `Economy` (0 step
     //    ticks elapsed) MUST ALSO snap `ghost = 1.0` + `POSE_HOME` via `snap_home_car_alpha()`.
     eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
+    eng.select_vehicle_tab(VehicleTab::Maintenance);
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
     eng.select_vehicle_tab(VehicleTab::Economy);
     t = step_frames(&mut eng, 90, 1.0 / 60.0, t);
     assert!(eng.frame().vehicle_3d.car_alpha <= 0.01);
@@ -723,5 +732,358 @@ fn vehicle_3d_nan_dt_defensive_clamping_and_live_depth_buffer_fail_closed() {
     ] {
         eng.step(dt, now);
         assert_all_3d_fields_finite(&eng.frame().vehicle_3d);
+    }
+}
+
+#[test]
+fn home_mode_b_ghost_tracks_bg_weights_1_to_1_without_double_spring_lag() {
+    let mut eng = wake_engine();
+    let mut t = 2.0;
+    t = step_frames(&mut eng, 40, 1.0 / 60.0, t);
+
+    // Move to Stop 2 (Maps), settle, then rotate Stop 2 -> Stop 3 (Vehicle) -> Stop 4 (Settings).
+    for _ in 0..(HOME_STOP_VEHICLE - 1) {
+        eng.handle_input(KodoInput::CommanderRotate(1), t);
+    }
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().bg_weights[HOME_STOP_VEHICLE], 0.0);
+    assert_eq!(eng.frame().vehicle_3d.car_alpha, 0.0);
+
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    let mut saw_mid_rise = false;
+    for _ in 0..50 {
+        t += 1.0 / 60.0;
+        eng.step(1.0 / 60.0, t);
+        let f = eng.frame();
+        let bg3 = f.bg_weights[HOME_STOP_VEHICLE];
+        assert_approx(f.vehicle_3d.car_alpha, bg3, 1e-5, "rise 1:1 bg_w3");
+        assert_approx(f.vehicle_3d.ghost, 1.0, 1e-5, "rise pure ghost");
+        if bg3 > 0.15 && bg3 < 0.85 {
+            saw_mid_rise = true;
+        }
+    }
+    assert!(saw_mid_rise, "expected intermediate rising bg_w3 frames");
+
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    let mut saw_mid_fall = false;
+    for _ in 0..50 {
+        t += 1.0 / 60.0;
+        eng.step(1.0 / 60.0, t);
+        let f = eng.frame();
+        let bg3 = f.bg_weights[HOME_STOP_VEHICLE];
+        assert_approx(f.vehicle_3d.car_alpha, bg3, 1e-5, "fall 1:1 bg_w3");
+        assert_approx(f.vehicle_3d.ghost, 1.0, 1e-5, "fall pure ghost");
+        if bg3 > 0.15 && bg3 < 0.85 {
+            saw_mid_fall = true;
+        }
+    }
+    assert!(saw_mid_fall, "expected intermediate falling bg_w3 frames");
+}
+
+#[test]
+fn home_to_economy_and_hidden_exhales_in_place_as_pure_ghost_without_camera_swing() {
+    let mut eng = wake_engine();
+    let mut t = 2.0;
+    for _ in 0..HOME_STOP_VEHICLE {
+        eng.handle_input(KodoInput::CommanderRotate(1), t);
+    }
+    t = step_frames(&mut eng, 90, 1.0 / 60.0, t);
+    assert_approx(eng.frame().vehicle_3d.car_alpha, 1.0, 0.01, "home settled");
+    assert_approx(eng.frame().vehicle_3d.ghost, 1.0, 0.001, "home ghost");
+
+    // Pre-select Economy tab and enter Vehicle from Home Stop 3 Mode B Ghost.
+    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
+    eng.select_vehicle_tab(VehicleTab::Economy);
+
+    let mut saw_mid_exhale = false;
+    for frame_i in 0..90 {
+        t += 1.0 / 60.0;
+        eng.step(1.0 / 60.0, t);
+        let v3 = eng.frame().vehicle_3d;
+        assert_approx(v3.ghost, 1.0, 0.001, "Home->Economy must stay pure ghost");
+        assert_approx(v3.yaw, 0.72, 0.005, "Home->Economy yaw pinned POSE_HOME");
+        assert_approx(v3.pitch, 0.13, 0.005, "Home->Economy pitch pinned");
+        assert_approx(v3.dist, 5.95, 0.01, "Home->Economy dist pinned");
+        assert_approx(v3.cx, 400.0, 0.5, "Home->Economy cx pinned");
+        assert_approx(v3.cy, 182.0, 0.5, "Home->Economy cy pinned");
+        if frame_i < 20 && v3.car_alpha > 0.10 && v3.car_alpha < 0.90 {
+            saw_mid_exhale = true;
+        }
+    }
+    assert!(saw_mid_exhale, "expected smooth Home->Economy exhale");
+    assert!(eng.frame().vehicle_3d.car_alpha <= 0.01);
+
+    // Reverse trip Economy -> Home Stop 3 stays pure ghost at POSE_HOME and fades cleanly back in.
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t);
+    for _ in 0..90 {
+        t += 1.0 / 60.0;
+        eng.step(1.0 / 60.0, t);
+        let v3 = eng.frame().vehicle_3d;
+        assert_approx(v3.ghost, 1.0, 0.001, "Economy->Home pure ghost");
+        assert_approx(v3.yaw, 0.72, 0.005, "Economy->Home yaw POSE_HOME");
+    }
+    assert_approx(eng.frame().vehicle_3d.car_alpha, 1.0, 0.01, "home restored");
+
+    // Home Stop 3 -> Settings (Hidden) also exhales in place as pure ghost without camera swing.
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+    for _ in 0..60 {
+        t += 1.0 / 60.0;
+        eng.step(1.0 / 60.0, t);
+        let v3 = eng.frame().vehicle_3d;
+        assert_approx(v3.ghost, 1.0, 0.001, "Home->Settings pure ghost");
+        assert_approx(v3.yaw, 0.72, 0.005, "Home->Settings yaw POSE_HOME");
+    }
+    assert!(eng.frame().vehicle_3d.car_alpha <= 0.01);
+}
+
+fn drag_touch(eng: &mut KodoEngine, x0: f32, y0: f32, x1: f32, y1: f32, t: f64) -> f64 {
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: x0,
+            y: y0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: x1,
+            y: y1,
+        },
+        t + 0.02,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: x1,
+            y: y1,
+        },
+        t + 0.04,
+    );
+    t + 0.04
+}
+
+#[test]
+fn maintenance_left_stage_touch_orbit_clamps_pitch_and_isolates_right_column() {
+    let (mut eng, mut t) = setup_parked_maint_engine();
+    t = step_frames(&mut eng, 90, 1.0 / 60.0, t);
+    let base = eng.frame().vehicle_3d;
+
+    // 1. Touch drag inside left 3D stage (`x < 344, y >= 64`): immediate yaw/pitch response,
+    //    unrestricted 360 deg rotation, clamped pitch `[0.08, 1.48]`, and zero right-column leak.
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 160.0,
+            y: 260.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 260.0,
+            y: 310.0,
+        },
+        t + 0.02,
+    );
+    let after_move = eng.frame().vehicle_3d;
+    assert_approx(
+        wrap_angle_delta(after_move.yaw - base.yaw),
+        100.0 * 0.011,
+        0.02,
+        "left-stage dx=+100px rotates yaw +1.10 rad immediately",
+    );
+    assert_approx(
+        after_move.pitch,
+        (base.pitch + 50.0 * 0.008).clamp(0.08, 1.48),
+        0.02,
+        "left-stage dy=+50px updates pitch immediately",
+    );
+
+    // Extreme vertical drags clamp strictly inside [0.08, 1.48]; crossing over divider and
+    // releasing over right column (`x=520`) MUST NOT open inline editor or change focused row!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 520.0,
+            y: 470.0,
+        },
+        t + 0.04,
+    );
+    assert!(eng.frame().vehicle_3d.pitch <= 1.48 + 1e-4);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 520.0,
+            y: 20.0,
+        },
+        t + 0.06,
+    );
+    assert!(eng.frame().vehicle_3d.pitch >= 0.08 - 1e-4);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 520.0,
+            y: 136.0,
+        },
+        t + 0.08,
+    );
+    assert!(!eng.frame().vehicle.maint_editing);
+    assert_eq!(eng.frame().vehicle.maint_focus_row, 0);
+
+    // 2. Full >360 deg multi-step orbit succeeds cleanly and holds angle on release.
+    let before_spin = eng.frame().vehicle_3d.yaw;
+    t = drag_touch(&mut eng, 50.0, 260.0, 750.0, 260.0, t + 0.10);
+    assert_approx(
+        wrap_angle_delta(eng.frame().vehicle_3d.yaw - before_spin),
+        wrap_angle_delta(700.0 * 0.011),
+        0.03,
+        "unrestricted >360 deg orbit",
+    );
+    let held_yaw = eng.frame().vehicle_3d.yaw;
+    let _ = step_frames(&mut eng, 30, 1.0 / 60.0, t);
+    assert_approx(
+        eng.frame().vehicle_3d.yaw,
+        held_yaw,
+        0.01,
+        "orbit holds on release",
+    );
+}
+
+#[test]
+fn maintenance_orbit_resets_on_row_edit_exit_reverse_and_ignores_ieloop() {
+    let (mut eng, mut t) = setup_parked_maint_engine();
+    enable_ieloop(&mut eng, 0, t);
+    eng.select_vehicle_tab(VehicleTab::Maintenance);
+    t = step_frames(&mut eng, 90, 1.0 / 60.0, t);
+
+    // 1. Orbit Row 0 -> switching to Row 1 smoothly springs orbit back to 0.0 onto Row 1 preset.
+    t = drag_touch(&mut eng, 140.0, 260.0, 260.0, 310.0, t);
+    assert!(wrap_angle_delta(eng.frame().vehicle_3d.yaw - 2.74).abs() > 1.0);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.04);
+    assert_eq!(eng.frame().vehicle.maint_focus_row, 1);
+    t = step_frames(&mut eng, 90, 1.0 / 60.0, t + 0.04);
+    assert_approx(
+        eng.frame().vehicle_3d.yaw,
+        2.40,
+        0.02,
+        "row change reset yaw",
+    );
+    assert_approx(
+        eng.frame().vehicle_3d.pitch,
+        0.42,
+        0.02,
+        "row change reset pitch",
+    );
+
+    // 2. Orbit Row 1 -> enter inline edit resets orbit; orbit inside edit -> exit edit resets.
+    t = drag_touch(&mut eng, 140.0, 260.0, 240.0, 220.0, t);
+    assert!(wrap_angle_delta(eng.frame().vehicle_3d.yaw - 2.40).abs() > 0.8);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02);
+    assert!(eng.frame().vehicle.maint_editing);
+    t = step_frames(&mut eng, 90, 1.0 / 60.0, t + 0.02);
+    assert_approx(eng.frame().vehicle_3d.yaw, 2.40, 0.02, "edit enter reset");
+
+    t = drag_touch(&mut eng, 140.0, 260.0, 240.0, 220.0, t);
+    assert!(wrap_angle_delta(eng.frame().vehicle_3d.yaw - 2.40).abs() > 0.8);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.02);
+    assert!(!eng.frame().vehicle.maint_editing);
+    t = step_frames(&mut eng, 90, 1.0 / 60.0, t + 0.02);
+    assert_approx(eng.frame().vehicle_3d.yaw, 2.40, 0.02, "edit exit reset");
+
+    // 3. Orbit Row 1 -> Reverse snaps orbit offset & car_alpha to 0 at 0 ms before any step().
+    t = drag_touch(&mut eng, 150.0, 260.0, 250.0, 260.0, t);
+    assert!(wrap_angle_delta(eng.frame().vehicle_3d.yaw - 2.40).abs() > 0.8);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.02);
+    assert_eq!(eng.frame().vehicle_3d.car_alpha, 0.0);
+    assert_approx(
+        eng.frame().vehicle_3d.yaw,
+        2.40,
+        0.02,
+        "reverse 0ms orbit clear",
+    );
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.04);
+    t = step_frames(&mut eng, 40, 1.0 / 60.0, t + 0.04);
+
+    // 4. Orbit Row 1 -> leaving Maintenance (to i-ELOOP) resets orbit smoothly; i-ELOOP strictly
+    //    ignores left-stage touch drags (locked calm side profile!).
+    t = drag_touch(&mut eng, 150.0, 260.0, 250.0, 260.0, t);
+    eng.select_vehicle_tab(VehicleTab::IEloop);
+    t = step_frames(&mut eng, 90, 1.0 / 60.0, t);
+    let iel_base = eng.frame().vehicle_3d;
+    assert_approx(
+        iel_base.yaw,
+        core::f32::consts::FRAC_PI_2,
+        0.02,
+        "ieloop yaw",
+    );
+    assert_approx(iel_base.pitch, 0.025, 0.01, "ieloop pitch");
+    let _ = drag_touch(&mut eng, 160.0, 240.0, 280.0, 320.0, t);
+    assert_approx(
+        eng.frame().vehicle_3d.yaw,
+        iel_base.yaw,
+        1e-4,
+        "ieloop locked yaw",
+    );
+    assert_approx(
+        eng.frame().vehicle_3d.pitch,
+        iel_base.pitch,
+        1e-4,
+        "ieloop locked pitch",
+    );
+}
+
+#[test]
+fn maintenance_3d_presets_center_bundled_car_silhouette_at_172px_without_clipping() {
+    use crate::glcar::{BUNDLED_DEFAULT_GLCAR_BYTES, load_glcar_from_bytes};
+    use crate::renderer::vehicle_3d::{
+        Vehicle3dCameraParams, build_camera_mvp, project_world_to_screen,
+    };
+
+    let mesh = load_glcar_from_bytes(BUNDLED_DEFAULT_GLCAR_BYTES).expect("bundled glcar loads");
+    let (mut eng, mut t) = setup_parked_maint_engine();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+
+    for (row_idx, label) in [
+        (0usize, "Oil"),
+        (1, "Tires"),
+        (2, "Scheduled"),
+        (3, "Warnings"),
+    ] {
+        if row_idx > 0 {
+            eng.handle_input(KodoInput::CommanderRotate(1), t);
+        }
+        assert_eq!(eng.frame().vehicle.maint_focus_row, row_idx);
+        t = step_frames(&mut eng, 120, 1.0 / 60.0, t);
+        let v3 = eng.frame().vehicle_3d;
+        let cam = build_camera_mvp(Vehicle3dCameraParams {
+            yaw: v3.yaw,
+            pitch: v3.pitch,
+            dist: v3.dist,
+            cx: v3.cx,
+            cy: v3.cy,
+            fov_px: v3.fov,
+            scale_fit: mesh.header.scale_fit,
+        });
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        for v in &mesh.vertices {
+            let [sx, _sy, _cw] = project_world_to_screen(v.pos, &cam.mvp)
+                .expect("every car vertex projects in front of camera");
+            min_x = min_x.min(sx);
+            max_x = max_x.max(sx);
+        }
+        let mid_x = (min_x + max_x) * 0.5;
+        assert!(
+            min_x >= 4.0 && max_x <= 340.0,
+            "{label} silhouette clips left stage [0, 344]: x=[{min_x:.2}, {max_x:.2}]"
+        );
+        assert!(
+            (mid_x - 172.0).abs() <= 1.5,
+            "{label} silhouette midpoint {mid_x:.2} not centered at 172.0 +/- 1.5 px (x=[{min_x:.2}, {max_x:.2}])"
+        );
     }
 }

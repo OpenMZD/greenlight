@@ -197,6 +197,9 @@ impl KodoEngine {
                     }
                     return;
                 }
+                if d.x0 < crate::layout::VEHICLE_MAINT_DIVIDER_X {
+                    return;
+                }
                 if self.vehicle_app.maint_editing {
                     let svc = MaintenanceServiceId::from_index(self.vehicle_app.maint_focus_row);
                     let (_, row_count) = self.vehicle_app.tel.maint_schedules.edit_rows(svc);

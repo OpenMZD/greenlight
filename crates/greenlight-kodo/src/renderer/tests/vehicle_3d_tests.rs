@@ -450,28 +450,32 @@ fn vehicle_3d_suppresses_2d_fallback_flash_on_reverse_exit_small_dt_and_home_scr
         hx.engine
             .handle_input(KodoInput::CommanderRotate(1), hx.now);
     }
-    let mut saw_early_bg3 = false;
+    let mut saw_mid_bg3 = false;
     for _ in 0..48 {
         h_home_2d.now += 0.004;
         h_home_2d.engine.step(0.004, h_home_2d.now);
         h_home_3d.now += 0.004;
         h_home_3d.engine.step(0.004, h_home_3d.now);
-        if h_home_3d.engine.frame().bg_weights[HOME_STOP_VEHICLE] > 0.03
-            && h_home_3d.engine.frame().vehicle_3d.car_alpha <= 0.005
-        {
-            saw_early_bg3 = true;
+        let bg3 = h_home_3d.engine.frame().bg_weights[HOME_STOP_VEHICLE];
+        if bg3 > 0.03 {
+            saw_mid_bg3 = true;
+            assert!(
+                (h_home_3d.engine.frame().vehicle_3d.car_alpha - bg3).abs() <= 1e-4,
+                "Home Stop 2->3 scroll must track bg_w3 1:1 without double-spring lag (alpha={}, bg3={bg3})",
+                h_home_3d.engine.frame().vehicle_3d.car_alpha
+            );
             h_home_2d.renderer.render_frame(&h_home_2d.engine, 0);
             h_home_3d.renderer.render_frame(&h_home_3d.engine, 0);
             assert!(
                 h_home_3d.renderer.last_stats().ribbon_verts
                     < h_home_2d.renderer.last_stats().ribbon_verts,
-                "Home Stop 2->3 early scroll frame must omit 2D fallback kinetic pulse when 3D is enabled"
+                "Home Stop 2->3 scroll frame must omit 2D fallback kinetic pulse when 3D is enabled"
             );
         }
     }
     assert!(
-        saw_early_bg3,
-        "expected at least one early scroll frame with bg_w3 > 0.03 and car_alpha <= 0.005"
+        saw_mid_bg3,
+        "expected at least one scroll frame with bg_w3 > 0.03"
     );
 }
 

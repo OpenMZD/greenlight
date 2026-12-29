@@ -97,6 +97,9 @@ pub const VEHICLE_MAINT_SLIDER_HIT_X0: f32 = 492.0;
 pub const VEHICLE_MAINT_SLIDER_HIT_X1: f32 = 664.0;
 /// Left-half top-down Mazda3 chassis touch zone (`x = 56..328`, `y = 112..448`).
 pub const HIT_VEHICLE_MAINT_CHASSIS: HitRect = HitRect::from_bounds(56.0, 112.0, 328.0, 448.0);
+/// Left-stage 3D Maintenance touch-orbit region (`x = 0..344`, `y = 64..480`; half-open on `x1`).
+pub const HIT_VEHICLE_MAINT_3D_STAGE: HitRect =
+    HitRect::from_bounds(0.0, 64.0, VEHICLE_MAINT_DIVIDER_X, 480.0);
 
 /// Center Y coordinate of Maintenance tab summary row `idx` (`0..4`: Oil, Tires, Scheduled, Warnings).
 #[inline]

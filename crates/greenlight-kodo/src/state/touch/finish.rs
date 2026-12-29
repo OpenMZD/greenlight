@@ -52,7 +52,10 @@ impl KodoEngine {
         is_cancel: bool,
     ) -> bool {
         match d.mode {
-            DragMode::Vol | DragMode::SetSlider | DragMode::WarnListScroll => true,
+            DragMode::Vol
+            | DragMode::SetSlider
+            | DragMode::MaintCarOrbit
+            | DragMode::WarnListScroll => true,
             DragMode::MapPan => {
                 // Smooth iOS inertial deceleration on 1-finger map drag release (#24)
                 self.map.pan_vx_px = rel_vx.clamp(-2000.0, 2000.0);
