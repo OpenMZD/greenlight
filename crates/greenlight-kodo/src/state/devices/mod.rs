@@ -507,8 +507,10 @@ impl KodoEngine {
                     self.cp_launch.pending_foreground = true;
                 } else {
                     self.cp_launch.pending_foreground = false;
-                    self.stop_pairing_if_active();
-                    self.close_device_horizon(false);
+                    if !(self.screen == Screen::Home && self.horizon.is_pairing_open()) {
+                        self.stop_pairing_if_active();
+                        self.close_device_horizon(false);
+                    }
                     self.go_screen(Screen::CarPlay);
                 }
             } else {

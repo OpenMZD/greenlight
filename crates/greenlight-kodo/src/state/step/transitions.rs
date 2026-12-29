@@ -348,17 +348,14 @@ impl KodoEngine {
             self.springs.confirm_w.snap(0.0);
             self.springs.confirm_danger.snap(0.0);
             self.modals.clear_visual();
-        } else {
-            self.step_pairing_dismiss_settle(base_screen);
-            if !self.modals.is_open()
-                && !self.modals.is_dismiss_holding()
-                && self.springs.confirm_w.v <= 0.005
-                && self.springs.confirm_w.vel.abs() < 0.05
-            {
-                self.springs.confirm_w.snap(0.0);
-                self.springs.confirm_danger.snap(0.0);
-                self.modals.clear_visual();
-            }
+        } else if !self.modals.is_open()
+            && !self.modals.is_dismiss_holding()
+            && self.springs.confirm_w.v <= 0.005
+            && self.springs.confirm_w.vel.abs() < 0.05
+        {
+            self.springs.confirm_w.snap(0.0);
+            self.springs.confirm_danger.snap(0.0);
+            self.modals.clear_visual();
         }
         if self.home_drag.is_horizontal() && base_screen == Screen::Home && !is_rev {
             self.sync_home_drag_backdrops();
@@ -397,6 +394,9 @@ impl KodoEngine {
             self.cp_launch
                 .transition
                 .finish_entry_if_done(self.cp_launch.video_ready);
+        }
+        if !is_rev {
+            self.step_pairing_dismiss_settle(base_screen);
         }
     }
 

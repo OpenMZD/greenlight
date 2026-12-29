@@ -232,17 +232,12 @@ pub enum PairingDismissHold {
 impl PairingDismissHold {
     #[inline]
     pub const fn latched_session(self) -> Option<BtPairingSession> {
-        let session = match self {
-            Self::None => return None,
+        match self {
+            Self::None => None,
             Self::ToHome { session }
             | Self::ToDeviceHorizon { session }
             | Self::CrossScreen { session }
-            | Self::FromStandby { session } => session,
-        };
-        if matches!(session, BtPairingSession::Idle) {
-            None
-        } else {
-            Some(session)
+            | Self::FromStandby { session } => Some(session),
         }
     }
 

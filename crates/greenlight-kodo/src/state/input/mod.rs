@@ -369,8 +369,10 @@ impl KodoEngine {
                     && !self.modals.is_open()
                     && !self.is_lifecycle_op_blocking_input()
                 {
-                    self.stop_pairing_if_active();
-                    self.close_device_horizon(false);
+                    if !(self.screen == Screen::Home && self.horizon.is_pairing_open()) {
+                        self.stop_pairing_if_active();
+                        self.close_device_horizon(false);
+                    }
                     self.go_screen_silent(Screen::CarPlay);
                 }
             } else if self.screen == Screen::CarPlay

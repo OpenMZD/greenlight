@@ -13,7 +13,6 @@ impl KodoEngine {
         }
         self.disarm_boot_auto_launch();
         self.cp_launch.pending_foreground = false;
-        self.bt.pairing_dismiss = PairingDismissHold::None;
         self.home_idx = HOME_STOP_CARPLAY;
         self.horizon.open_devices();
         let idx = self.primary_display_device_index().unwrap_or(0);
@@ -25,19 +24,45 @@ impl KodoEngine {
         } else {
             self.springs.pairing_morph_s.target = 0.0;
         }
+        self.reconcile_pairing_dismiss_for_device_horizon();
+    }
+
+    /// Reconcile any active Home-horizon Pairing dismiss hold when opening or dragging the
+    /// Spatial Device Horizon without clobbering `FromStandby` (separate `CarPlayStandby` plane)
+    /// or dropping visual latch while Layer C is still visible (`dive_s > 0.18`).
+    pub(crate) fn reconcile_pairing_dismiss_for_device_horizon(&mut self) {
+        match self.bt.pairing_dismiss {
+            PairingDismissHold::None | PairingDismissHold::FromStandby { .. } => {}
+            PairingDismissHold::ToHome { session }
+            | PairingDismissHold::ToDeviceHorizon { session }
+            | PairingDismissHold::CrossScreen { session } => {
+                if self.springs.dive_s.v <= 0.18 {
+                    self.bt.pairing_dismiss = PairingDismissHold::None;
+                    self.springs.pairing_morph_s.snap(0.0);
+                } else {
+                    self.bt.pairing_dismiss = PairingDismissHold::ToDeviceHorizon { session };
+                    self.springs.pairing_morph_s.target = 0.0;
+                }
+            }
+        }
     }
 
     /// Lift cleanly back out of Spatial Device Horizon / In-Place Pairing to Home Stop 0.
     pub(crate) fn close_device_horizon(&mut self, snap: bool) {
         self.horizon.close();
         if snap {
-            self.bt.pairing_dismiss = PairingDismissHold::None;
+            if !matches!(
+                self.bt.pairing_dismiss,
+                PairingDismissHold::FromStandby { .. }
+            ) {
+                self.bt.pairing_dismiss = PairingDismissHold::None;
+            }
             self.springs.dive_s.snap(0.0);
             self.springs.pairing_morph_s.snap(0.0);
         } else {
             if !matches!(
                 self.bt.pairing_dismiss,
-                PairingDismissHold::ToDeviceHorizon { .. }
+                PairingDismissHold::ToDeviceHorizon { .. } | PairingDismissHold::FromStandby { .. }
             ) {
                 self.bt.pairing_dismiss = PairingDismissHold::None;
             }

@@ -1803,3 +1803,235 @@ fn pairing_dismiss_reverse_mid_settings_and_device_horizon() {
     assert!(!dev_eng.frame().pairing.visual_session.is_active());
     assert_eq!(dev_eng.frame().pairing.morph_s, 0.0);
 }
+
+#[test]
+fn pairing_from_standby_dismiss_to_settings_and_home_departure_preserves_latch() {
+    let dt = 1.0 / 60.0;
+
+    // 1. CarPlayStandby::Pairing with origin=Settings -> Stop -> Settings: prepare_screen_departure's
+    //    close_device_horizon(true) must NOT wipe FromStandby while standby_w > 0.01.
+    let mut sb = KodoEngine::new_live();
+    let mut t = step_frames(&mut sb, 60, dt, 0.0);
+    sb.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), t);
+    sb.bt.pairing_origin_screen = Screen::Settings;
+    sb.set_pairing_state(true, 114.0, false, "Mazda Greenlight");
+    t = step_frames(&mut sb, 60, dt, t);
+    assert_eq!(sb.frame().pairing.standby_mode, StandbyMode::Pairing);
+    assert!(sb.frame().standby_w >= 0.99);
+
+    sb.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(sb.frame().screen, Screen::Settings);
+    assert!(!sb.frame().pairing.session.is_active());
+    assert!(sb.frame().pairing.visual_session.is_active());
+    let mut saw_dissolve = false;
+    for _ in 0..70 {
+        t += dt as f64;
+        sb.step(dt, t);
+        if sb.frame().standby_w > 0.01 {
+            saw_dissolve = true;
+            assert!(sb.frame().pairing.visual_session.is_active());
+        }
+    }
+    assert!(saw_dissolve);
+    assert!(sb.frame().standby_w <= 0.01);
+    assert!(!sb.frame().pairing.visual_session.is_active());
+
+    // 2. CarPlayStandby::Pairing -> Stop -> Home, then mid-fade open_device_horizon() and Home -> FM
+    //    must preserve FromStandby until standby_w <= 0.01.
+    let mut sb2 = KodoEngine::new_live();
+    sb2.set_paired_devices(&[
+        PairedDeviceUi::new("Phone 1", false, false),
+        PairedDeviceUi::new("Phone 2", false, false),
+    ]);
+    let mut t2 = step_frames(&mut sb2, 60, dt, 0.0);
+    sb2.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), t2);
+    sb2.set_pairing_state(true, 112.0, false, "Mazda Greenlight");
+    t2 = step_frames(&mut sb2, 60, dt, t2);
+    sb2.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t2);
+    t2 = step_frames(&mut sb2, 3, dt, t2);
+    assert!(sb2.frame().standby_w > 0.50);
+    sb2.open_device_horizon();
+    assert!(sb2.frame().pairing.visual_session.is_active());
+    sb2.handle_input(KodoInput::KeyPress(HardKey::Music), t2);
+    assert_eq!(sb2.frame().screen, Screen::Fm);
+    assert!(sb2.frame().pairing.visual_session.is_active());
+    for _ in 0..70 {
+        t2 += dt as f64;
+        sb2.step(dt, t2);
+        if sb2.frame().standby_w > 0.01 {
+            assert!(sb2.frame().pairing.visual_session.is_active());
+        }
+    }
+    assert!(sb2.frame().standby_w <= 0.01);
+    assert!(!sb2.frame().pairing.visual_session.is_active());
+}
+
+#[test]
+fn pairing_mid_to_home_interrupted_by_device_horizon_or_dive_drag_preserves_latch() {
+    use crate::state::TouchEventKind;
+
+    let dt = 1.0 / 60.0;
+    let make_mid_to_home = || {
+        let mut eng = KodoEngine::new_live();
+        eng.set_paired_devices(&[
+            PairedDeviceUi::new("Phone 1", false, false),
+            PairedDeviceUi::new("Phone 2", false, false),
+        ]);
+        let mut t = step_frames(&mut eng, 60, dt, 0.0);
+        eng.start_pairing_horizon(Screen::Home, false);
+        t = step_frames(&mut eng, 50, dt, t);
+        eng.handle_input(KodoInput::KeyPress(HardKey::Home), t);
+        t = step_frames(&mut eng, 3, dt, t);
+        assert!(eng.frame().pairing.dive_s > 0.50);
+        assert!(eng.frame().pairing.morph_s >= 0.99);
+        assert!(eng.frame().pairing.visual_session.is_active());
+        (eng, t)
+    };
+
+    // 1. Interrupting ToHome via Down (open_device_horizon) while dive_s > 0.18 transitions the
+    //    hold to ToDeviceHorizon so visual_session stays active while morph_s fades 1.0 -> 0.0.
+    let (mut eng1, mut t1) = make_mid_to_home();
+    eng1.handle_input(KodoInput::KeyPress(HardKey::Down), t1);
+    assert!(eng1.frame().pairing.horizon.is_device_horizon_open());
+    assert!(eng1.frame().pairing.visual_session.is_active());
+    for _ in 0..70 {
+        t1 += dt as f64;
+        eng1.step(dt, t1);
+        if eng1.frame().pairing.morph_s > 0.01 {
+            assert!(eng1.frame().pairing.visual_session.is_active());
+        }
+    }
+    assert_eq!(eng1.frame().pairing.morph_s, 0.0);
+    assert!(!eng1.frame().pairing.visual_session.is_active());
+
+    // 2. Interrupting ToHome via upward DeviceDive touch drag while dive_s > 0.18 also preserves
+    //    visual_session active until morph_s <= 0.01.
+    let (mut eng2, mut t2) = make_mid_to_home();
+    eng2.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 340.0,
+        },
+        t2,
+    );
+    eng2.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 400.0,
+            y: 260.0,
+        },
+        t2 + 0.01,
+    );
+    assert!(eng2.frame().pairing.visual_session.is_active());
+    eng2.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 200.0,
+        },
+        t2 + 0.02,
+    );
+    t2 += 0.02;
+    for _ in 0..70 {
+        t2 += dt as f64;
+        eng2.step(dt, t2);
+        if eng2.frame().pairing.morph_s > 0.01 {
+            assert!(eng2.frame().pairing.visual_session.is_active());
+        }
+    }
+    assert_eq!(eng2.frame().pairing.morph_s, 0.0);
+    assert!(!eng2.frame().pairing.visual_session.is_active());
+}
+
+#[test]
+fn pairing_expired_home_carplay_auto_foreground_holds_cross_screen() {
+    let dt = 1.0 / 60.0;
+
+    // 1. Expired Home Pairing -> CarPlay auto-foreground (live IDR path):
+    //    clears logical bt.pairing out of Expired immediately, holds CrossScreen (dive=1, morph=1,
+    //    visual_session=Expired) while Home dissolves, and settles cleanly on the dissolve-end frame.
+    let mut live_eng = KodoEngine::new_live();
+    let mut lt = step_frames(&mut live_eng, 60, dt, 0.0);
+    live_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), lt);
+    lt = step_frames(&mut live_eng, 50, dt, lt);
+    live_eng.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
+    assert!(live_eng.frame().pairing.session.is_expired());
+    live_eng.handle_input(KodoInput::CarPlayConnected(true), lt);
+    assert!(live_eng.is_pending_carplay_foreground());
+    live_eng.handle_input(KodoInput::CarPlayVideoReady(true), lt + 0.02);
+    lt += 0.02;
+    assert_eq!(live_eng.frame().screen, Screen::CarPlay);
+    assert!(!live_eng.frame().pairing.horizon.is_pairing_open());
+    assert!(!live_eng.frame().pairing.session.is_expired());
+    assert!(live_eng.frame().pairing.visual_session.is_expired());
+    assert!(live_eng.frame().pairing.dive_s >= 0.99 && live_eng.frame().pairing.morph_s >= 0.99);
+
+    let mut saw_dissolve = false;
+    let mut settled_on_zero_home_w = false;
+    for _ in 0..40 {
+        lt += dt as f64;
+        live_eng.step(dt, lt);
+        let f = live_eng.frame();
+        if f.screen_w[0] > 0.01 {
+            saw_dissolve = true;
+            assert!(f.pairing.dive_s >= 0.99 && f.pairing.morph_s >= 0.99);
+            assert!(f.pairing.visual_session.is_expired());
+        } else {
+            settled_on_zero_home_w = true;
+            assert_eq!(f.pairing.dive_s, 0.0);
+            assert_eq!(f.pairing.morph_s, 0.0);
+            assert!(!f.pairing.visual_session.is_expired());
+            break;
+        }
+    }
+    assert!(saw_dissolve && settled_on_zero_home_w);
+
+    // 2. Non-live immediate CarPlayConnected(true) path (handle_carplay_connected) also clears
+    //    Expired and holds CrossScreen until dissolve completes.
+    let mut sim_eng = KodoEngine::new();
+    let mut st = step_frames(&mut sim_eng, 60, dt, 0.0);
+    sim_eng.handle_input(KodoInput::CarPlayConnected(false), st);
+    sim_eng.start_pairing_horizon(Screen::Home, false);
+    st = step_frames(&mut sim_eng, 50, dt, st);
+    sim_eng.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
+    sim_eng.handle_input(KodoInput::CarPlayConnected(true), st);
+    assert_eq!(sim_eng.frame().screen, Screen::CarPlay);
+    assert!(!sim_eng.frame().pairing.horizon.is_pairing_open());
+    assert!(!sim_eng.frame().pairing.session.is_expired());
+    assert!(sim_eng.frame().pairing.visual_session.is_expired());
+    assert!(sim_eng.frame().pairing.dive_s >= 0.99 && sim_eng.frame().pairing.morph_s >= 0.99);
+    let _ = step_frames(&mut sim_eng, 40, dt, st);
+    assert_eq!(sim_eng.frame().pairing.dive_s, 0.0);
+    assert_eq!(sim_eng.frame().pairing.morph_s, 0.0);
+    assert!(!sim_eng.frame().pairing.visual_session.is_expired());
+}
+
+#[test]
+fn pairing_idle_latched_dismiss_blocks_late_expired_echo() {
+    let dt = 1.0 / 60.0;
+
+    // Idle-latched dismiss blocks a late expired=true daemon echo from flashing "Pairing timed out".
+    let mut idle_eng = KodoEngine::new_live();
+    let mut it = step_frames(&mut idle_eng, 60, dt, 0.0);
+    idle_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), it);
+    it = step_frames(&mut idle_eng, 50, dt, it);
+    idle_eng.set_pairing_state(false, 0.0, false, "Mazda Greenlight");
+    assert!(!idle_eng.frame().pairing.session.is_active());
+    idle_eng.handle_input(KodoInput::KeyPress(HardKey::Back), it);
+    assert!(!idle_eng.frame().pairing.horizon.is_pairing_open());
+    for i in 0..60 {
+        it += dt as f64;
+        if i == 2 {
+            idle_eng.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
+        }
+        idle_eng.step(dt, it);
+        if idle_eng.frame().pairing.dive_s > 0.01 {
+            assert!(
+                !idle_eng.frame().pairing.visual_session.is_expired(),
+                "Idle-latched dismiss must block late expired=true echo on frame {i}"
+            );
+        }
+    }
+    assert_eq!(idle_eng.frame().pairing.morph_s, 0.0);
+}
