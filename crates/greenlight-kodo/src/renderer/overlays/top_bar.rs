@@ -423,13 +423,9 @@ impl KodoRenderer {
         let in_tabs = f.vehicle.zone == VehicleZone::Tabs;
         let dim_tab = day_mix(0.62, 0.78, f.day_w);
         let tabs_all: &[VehicleTab] = if has_ieloop {
-            &[
-                VehicleTab::IEloop,
-                VehicleTab::Economy,
-                VehicleTab::Maintenance,
-            ]
+            &VehicleTab::ALL
         } else {
-            &[VehicleTab::Economy, VehicleTab::Maintenance]
+            &VehicleTab::ALL[1..]
         };
         for &tab in tabs_all {
             let tx = vehicle_tab_x_for(tab.index(), has_ieloop);

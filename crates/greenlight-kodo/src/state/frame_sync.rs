@@ -59,6 +59,13 @@ impl KodoEngine {
         self.springs.bg_w3.snap(w3);
         self.springs.bg_w4.snap(w4);
         self.springs.cp_bg_vis.snap(cp_vis);
+        if self.screen == Screen::Home
+            && !self.reverse.hw_engaged
+            && !self.horizon.is_device_horizon_open()
+            && !self.horizon.is_pairing_open()
+        {
+            self.vehicle_3d.snap_home_car_alpha(w3);
+        }
     }
 
     /// Mirrors discrete and immediate fields into `self.frame` right after `handle_input()`
@@ -123,7 +130,7 @@ impl KodoEngine {
         self.sync_pairing_and_confirm_frame(is_rev);
         self.sync_audio_and_volume_frame();
         self.sync_map_frame();
-        self.sync_vehicle_and_warnings_frame();
+        self.sync_vehicle_and_warnings_frame(is_rev);
     }
 
     fn sync_reverse_and_carplay_frame(&mut self, is_rev: bool) {
@@ -406,7 +413,7 @@ impl KodoEngine {
         };
     }
 
-    fn sync_vehicle_and_warnings_frame(&mut self) {
+    fn sync_vehicle_and_warnings_frame(&mut self, is_rev: bool) {
         self.frame.vehicle.tab = self.vehicle_app.tab;
         self.frame.vehicle.zone = self.vehicle_app.zone;
         self.frame.vehicle.action_idx = self.vehicle_app.action_idx;
@@ -427,6 +434,23 @@ impl KodoEngine {
         self.frame.vehicle.maint_reset_wave = self.vehicle_app.maint_reset_wave;
         self.frame.vehicle.tel = self.vehicle_app.tel;
         self.frame.vehicle.imperial = self.vehicle_app.tel.is_imperial_units(&self.vehicle_state);
+        let effective_tab =
+            if !self.vehicle_has_ieloop() && self.vehicle_app.tab == super::VehicleTab::IEloop {
+                super::VehicleTab::Maintenance
+            } else {
+                self.vehicle_app.tab
+            };
+        let on_scheduled = !is_rev
+            && self.screen == Screen::Vehicle
+            && effective_tab == super::VehicleTab::Maintenance
+            && !matches!(
+                self.nav_stack.top(),
+                super::NavRoute::VehicleWarningsList | super::NavRoute::VehicleWarningDetail(_)
+            )
+            && self.frame.vehicle.maint_focus_row == 2;
+        self.frame.vehicle_3d =
+            self.vehicle_3d
+                .snapshot(is_rev, on_scheduled, self.vehicle_app.maint_reset_wave);
         self.frame.warnings = self.warnings.snapshot();
     }
 

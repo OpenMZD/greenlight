@@ -10,6 +10,7 @@ mod nav_and_reverse_matrix;
 mod reverse_and_boot;
 mod settings_oem;
 mod touch_and_controls;
+mod vehicle_3d;
 mod vehicle_app;
 mod volume_and_maps;
 mod warnings;

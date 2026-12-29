@@ -3,12 +3,14 @@
 //! history ring, and Mazda3 Maintenance schedules + cluster sync planner.
 
 mod economy;
+mod lamps;
 mod maint_cluster_sync;
 mod maintenance;
 mod stability;
 mod telemetry;
 
 pub use economy::{EconomySkylineRing, RecentDriveEntry, RecentDrivesRing, SkylineBucket};
+pub use lamps::{BRAKE_PRESSURE_ACTIVE_KPA, ExteriorLampTargets};
 pub use maint_cluster_sync::{MaintenanceClusterSyncPlan, encode_mazda_maint_period_days};
 pub use maintenance::{
     KodoMaintenanceSchedules, MAINT_EDIT_ROWS_MAX, MaintenanceEditRowKind, MaintenanceHealth,

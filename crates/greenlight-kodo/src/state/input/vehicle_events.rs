@@ -2,7 +2,7 @@
 
 use mzd_protocol::{
     EEM_VALID_PULSES, EnergyEconomyEvent, IgnitionState, MAINT_VALID_OIL_DTR_ACTIVE,
-    MaintenanceEvent, PowertrainTelemetry, VehicleGear,
+    MaintenanceEvent, PowertrainTelemetry, VehicleDynamicsEvent, VehicleGear,
 };
 
 use super::super::{
@@ -98,6 +98,14 @@ impl KodoEngine {
         if let Some(raw_fuel) = pt.fuel_level_raw {
             self.vehicle_app.tel.ingest_fuel_level_raw(raw_fuel);
         }
+    }
+
+    pub(super) fn handle_vehicle_dynamics_updated(&mut self, ev: VehicleDynamicsEvent) {
+        self.vehicle_app.tel.dynamics = if ev.valid_mask == 0 {
+            VehicleDynamicsEvent::default()
+        } else {
+            ev
+        };
     }
 
     pub(super) fn handle_utc_day_updated(&mut self, day: Option<u32>) {

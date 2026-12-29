@@ -44,17 +44,21 @@ pub enum Screen {
 }
 
 /// Active tab inside the native 3-tab Kodo Obsidian Vehicle app (`Screen::Vehicle`).
+///
+/// Ordered `i-ELOOP -> Maintenance -> Economy` (or `Maintenance -> Economy` on non-i-ELOOP trims)
+/// so the two 3D vehicle tabs sit adjacent for continuous camera morphing while `Economy` fades
+/// the 3D stage cleanly out of the way.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum VehicleTab {
     #[default]
     IEloop = 0,
-    Economy = 1,
-    Maintenance = 2,
+    Maintenance = 1,
+    Economy = 2,
 }
 
 impl VehicleTab {
-    pub const ALL: [Self; 3] = [Self::IEloop, Self::Economy, Self::Maintenance];
+    pub const ALL: [Self; 3] = [Self::IEloop, Self::Maintenance, Self::Economy];
 
     #[inline]
     pub const fn index(self) -> usize {
@@ -65,8 +69,8 @@ impl VehicleTab {
     pub const fn from_index(idx: usize) -> Self {
         match idx {
             0 => Self::IEloop,
-            1 => Self::Economy,
-            _ => Self::Maintenance,
+            1 => Self::Maintenance,
+            _ => Self::Economy,
         }
     }
 
@@ -74,18 +78,18 @@ impl VehicleTab {
     pub const fn title(self) -> &'static str {
         match self {
             Self::IEloop => "i-ELOOP",
-            Self::Economy => "Economy",
             Self::Maintenance => "Maintenance",
+            Self::Economy => "Economy",
         }
     }
 
-    /// Number of interactive items on this tab in summary view (`0`, `2`, or `4`).
+    /// Number of interactive items on this tab in summary view (`0`, `4`, or `2`).
     #[inline]
     pub const fn action_count(self) -> usize {
         match self {
             Self::IEloop => 0,
-            Self::Economy => 2,
             Self::Maintenance => 4,
+            Self::Economy => 2,
         }
     }
 }

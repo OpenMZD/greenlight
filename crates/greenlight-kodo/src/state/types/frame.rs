@@ -4,6 +4,7 @@ use super::super::data::{SETTINGS_CATS, StackStr, settings_cat_x};
 use super::super::horizon::{BtPairingSession, HorizonState};
 use super::super::nav::NavRoute;
 use super::super::vehicle::{EconomyChartView, FuelEconomyUnit, KodoVehicleTelemetry};
+use super::super::vehicle_3d::Vehicle3dFrame;
 use super::super::warnings::ActiveWarningsSnapshot;
 use super::{
     AudioSource, AudioStream, BootVeilPhase, CarPlayLinkStatus, ConfirmKind, FmMode,
@@ -315,7 +316,7 @@ impl Default for VolumeFrameState {
     }
 }
 
-/// Per-frame Native Kodo Vehicle App snapshot (`i-ELOOP` / `Economy` / `Maintenance`).
+/// Per-frame Native Kodo Vehicle App snapshot (`i-ELOOP` / `Maintenance` / `Economy`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VehicleFrameState {
     pub tab: VehicleTab,
@@ -477,6 +478,7 @@ pub struct KodoFrameState {
     pub volume: VolumeFrameState,
     pub map: MapFrameState,
     pub vehicle: VehicleFrameState,
+    pub vehicle_3d: Vehicle3dFrame,
     pub warnings: ActiveWarningsSnapshot,
     pub clock: ClockFrameState,
 }
@@ -553,6 +555,7 @@ impl Default for KodoFrameState {
             volume: VolumeFrameState::default(),
             map: MapFrameState::default(),
             vehicle: VehicleFrameState::default(),
+            vehicle_3d: Vehicle3dFrame::default(),
             warnings: ActiveWarningsSnapshot::default(),
             clock: ClockFrameState::default(),
         }

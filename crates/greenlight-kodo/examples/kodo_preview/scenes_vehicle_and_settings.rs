@@ -193,7 +193,7 @@ fn run_vehicle_parity_settings_and_maint(
     let mut v_maint = make_parity_engine(wt);
     v_maint.handle_input(KodoInput::GoScreen(Screen::Vehicle), *wt);
     step_settled(&mut v_maint, 25, wt);
-    v_maint.handle_input(KodoInput::CommanderRotate(2), *wt);
+    v_maint.handle_input(KodoInput::CommanderRotate(1), *wt);
     step_settled(&mut v_maint, 35, wt);
     v_maint.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), *wt);
     step_settled(&mut v_maint, 50, wt);
@@ -258,7 +258,7 @@ fn run_vehicle_parity_settings_and_maint(
     v_maint_off.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Off), *wt);
     v_maint_off.handle_input(KodoInput::GoScreen(Screen::Vehicle), *wt);
     step_settled(&mut v_maint_off, 25, wt);
-    v_maint_off.handle_input(KodoInput::CommanderRotate(2), *wt);
+    v_maint_off.handle_input(KodoInput::CommanderRotate(1), *wt);
     step_settled(&mut v_maint_off, 55, wt);
     assert_eq!(v_maint_off.frame().vehicle.tab, VehicleTab::Maintenance);
     h.shot(
@@ -361,7 +361,7 @@ pub fn run_vehicle_parity_suite(h: &mut PreviewHarness, prefix_mode: bool) -> Re
     v_eco.handle_input(KodoInput::EnergyEconomyUpdated(eco_drive), wt);
     v_eco.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
     step_settled(&mut v_eco, 30, &mut wt);
-    v_eco.handle_input(KodoInput::CommanderRotate(1), wt);
+    v_eco.handle_input(KodoInput::CommanderRotate(2), wt);
     step_settled(&mut v_eco, 60, &mut wt);
     assert_eq!(v_eco.frame().vehicle.tab, VehicleTab::Economy);
     h.shot(

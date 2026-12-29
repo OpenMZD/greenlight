@@ -25,8 +25,13 @@ const KCGL_PFA_ACCELERATED: c_int = 73;
 const KCGL_PFA_NO_RECOVERY: c_int = 72;
 const KCGL_PFA_COLOR_SIZE: c_int = 8;
 const KCGL_PFA_ALPHA_SIZE: c_int = 11;
+const KCGL_PFA_DEPTH_SIZE: c_int = 12;
 const KCGL_PFA_OPENGL_PROFILE: c_int = 99;
 const KCGL_OGLP_VERSION_LEGACY: c_int = 0x1000;
+
+const GL_RENDERBUFFER: GLuint = 0x8D41;
+const GL_DEPTH_COMPONENT16: GLuint = 0x81A5;
+const GL_DEPTH_ATTACHMENT: GLuint = 0x8D00;
 
 pub struct OffscreenMacGl {
     lib: *mut c_void,
@@ -67,8 +72,32 @@ impl OffscreenMacGl {
         let set_cur: unsafe extern "C" fn(CGLContextObj) -> CGLError =
             unsafe { core::mem::transmute(libc::dlsym(lib, c"CGLSetCurrentContext".as_ptr())) };
 
-        // Try hardware-accelerated Legacy 2.1 first (matches GLSL ES 1.00 / 1.20 directly!),
-        // then fall back to generic profile if headless VM has no HW accel.
+        // Try hardware-accelerated Legacy 2.1 with 16-bit depth first (matches GLSL ES 1.00 /
+        // 1.20 + EGL_DEPTH_SIZE=16 directly), falling back gracefully if headless VM refuses.
+        let attrs_hw_depth: [c_int; 11] = [
+            KCGL_PFA_OPENGL_PROFILE,
+            KCGL_OGLP_VERSION_LEGACY,
+            KCGL_PFA_COLOR_SIZE,
+            24,
+            KCGL_PFA_ALPHA_SIZE,
+            8,
+            KCGL_PFA_DEPTH_SIZE,
+            16,
+            KCGL_PFA_ACCELERATED,
+            KCGL_PFA_NO_RECOVERY,
+            0,
+        ];
+        let attrs_any_depth: [c_int; 9] = [
+            KCGL_PFA_OPENGL_PROFILE,
+            KCGL_OGLP_VERSION_LEGACY,
+            KCGL_PFA_COLOR_SIZE,
+            24,
+            KCGL_PFA_ALPHA_SIZE,
+            8,
+            KCGL_PFA_DEPTH_SIZE,
+            16,
+            0,
+        ];
         let attrs_hw: [c_int; 9] = [
             KCGL_PFA_OPENGL_PROFILE,
             KCGL_OGLP_VERSION_LEGACY,
@@ -92,9 +121,13 @@ impl OffscreenMacGl {
 
         let mut pf: CGLPixelFormatObj = core::ptr::null_mut();
         let mut npix: c_int = 0;
-        let mut err = unsafe { choose(attrs_hw.as_ptr(), &mut pf, &mut npix) };
-        if err != 0 || pf.is_null() {
-            err = unsafe { choose(attrs_any.as_ptr(), &mut pf, &mut npix) };
+        let candidates: [&[c_int]; 4] = [&attrs_hw_depth, &attrs_any_depth, &attrs_hw, &attrs_any];
+        let mut err: CGLError = 0;
+        for attrs in candidates {
+            err = unsafe { choose(attrs.as_ptr(), &mut pf, &mut npix) };
+            if err == 0 && !pf.is_null() {
+                break;
+            }
         }
         if err != 0 || pf.is_null() {
             return Err(format!("CGLChoosePixelFormat failed: err={err}"));
@@ -136,12 +169,75 @@ impl Drop for OffscreenMacGl {
     }
 }
 
+type GlDeleteRenderbuffersFn = unsafe extern "C" fn(GLsizei, *const GLuint);
+
 pub struct PreviewHarness {
     // Field drop order: `renderer` drops BEFORE `_host` so GL resources destroy while CGL is current.
     pub renderer: KodoRenderer,
     pub target_fbo: GLuint,
+    pub has_depth_buffer: bool,
+    target_depth_rbo: GLuint,
+    delete_renderbuffers: Option<GlDeleteRenderbuffersFn>,
     out_dir: PathBuf,
     _host: OffscreenMacGl,
+}
+
+impl Drop for PreviewHarness {
+    fn drop(&mut self) {
+        if self.target_depth_rbo != 0
+            && let Some(del) = self.delete_renderbuffers
+        {
+            unsafe { del(1, &self.target_depth_rbo) };
+        }
+    }
+}
+
+unsafe fn attach_depth16_renderbuffer(
+    host: &OffscreenMacGl,
+    gl: &Gl,
+) -> (GLuint, Option<GlDeleteRenderbuffersFn>, bool) {
+    let gen_p = host.proc_addr("glGenRenderbuffers");
+    let bind_p = host.proc_addr("glBindRenderbuffer");
+    let storage_p = host.proc_addr("glRenderbufferStorage");
+    let fb_rb_p = host.proc_addr("glFramebufferRenderbuffer");
+    let del_p = host.proc_addr("glDeleteRenderbuffers");
+    if gen_p.is_null() || bind_p.is_null() || storage_p.is_null() || fb_rb_p.is_null() {
+        return (0, None, false);
+    }
+    let gen_rb: unsafe extern "C" fn(GLsizei, *mut GLuint) = unsafe { core::mem::transmute(gen_p) };
+    let bind_rb: unsafe extern "C" fn(GLuint, GLuint) = unsafe { core::mem::transmute(bind_p) };
+    let rb_storage: unsafe extern "C" fn(GLuint, GLuint, GLsizei, GLsizei) =
+        unsafe { core::mem::transmute(storage_p) };
+    let fb_rb: unsafe extern "C" fn(GLuint, GLuint, GLuint, GLuint) =
+        unsafe { core::mem::transmute(fb_rb_p) };
+    let del_rb: Option<GlDeleteRenderbuffersFn> = if del_p.is_null() {
+        None
+    } else {
+        Some(unsafe { core::mem::transmute::<*const c_void, GlDeleteRenderbuffersFn>(del_p) })
+    };
+
+    let mut rbo: GLuint = 0;
+    unsafe {
+        gen_rb(1, &mut rbo);
+        bind_rb(GL_RENDERBUFFER, rbo);
+        rb_storage(
+            GL_RENDERBUFFER,
+            GL_DEPTH_COMPONENT16,
+            SCREEN_W as GLsizei,
+            SCREEN_H as GLsizei,
+        );
+        fb_rb(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rbo);
+        bind_rb(GL_RENDERBUFFER, 0);
+        if (gl.check_framebuffer_status)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE {
+            return (rbo, del_rb, true);
+        }
+        // Fallback cleanly to color-only FBO if driver rejects 16-bit depth renderbuffer.
+        fb_rb(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+        if let Some(del) = del_rb {
+            del(1, &rbo);
+        }
+    }
+    (0, del_rb, false)
 }
 
 impl PreviewHarness {
@@ -150,16 +246,10 @@ impl PreviewHarness {
 
         let host = OffscreenMacGl::new()?;
         let gl = Gl::load_with(|name| host.proc_addr(name))?;
-        println!(
-            "GL Context: {} | Renderer: {} | is_gles={}",
-            gl.version_string(),
-            gl.renderer_string(),
-            gl.is_gles
-        );
 
         let mut target_fbo: GLuint = 0;
         let mut target_tex: GLuint = 0;
-        unsafe {
+        let (target_depth_rbo, delete_renderbuffers, has_depth_buffer) = unsafe {
             (gl.gen_textures)(1, &mut target_tex);
             (gl.bind_texture)(GL_TEXTURE_2D, target_tex);
             (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -184,11 +274,21 @@ impl PreviewHarness {
                 target_tex,
                 0,
             );
+            let depth = attach_depth16_renderbuffer(&host, &gl);
             let st = (gl.check_framebuffer_status)(GL_FRAMEBUFFER);
             if st != GL_FRAMEBUFFER_COMPLETE {
                 return Err(format!("Offscreen 800x480 FBO incomplete: 0x{st:x}"));
             }
-        }
+            depth
+        };
+
+        println!(
+            "GL Context: {} | Renderer: {} | is_gles={} | depth16={}",
+            gl.version_string(),
+            gl.renderer_string(),
+            gl.is_gles,
+            has_depth_buffer
+        );
 
         let atlas = MsdfAtlas::builtin();
         println!(
@@ -204,12 +304,20 @@ impl PreviewHarness {
         // (live KodoRenderer::new() initializes both textures to pure opaque black per FMVSS 111!).
         renderer.seed_demo_textures(false);
 
-        Ok(Self {
+        let harness = Self {
             renderer,
             target_fbo,
+            has_depth_buffer,
+            target_depth_rbo,
+            delete_renderbuffers,
             out_dir,
             _host: host,
-        })
+        };
+        println!(
+            "Preview FBO: {}x{} | depth16={}",
+            SCREEN_W, SCREEN_H, harness.has_depth_buffer
+        );
+        Ok(harness)
     }
 
     pub fn render(&mut self, eng: &KodoEngine) {

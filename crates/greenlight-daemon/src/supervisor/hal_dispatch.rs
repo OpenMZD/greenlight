@@ -190,17 +190,7 @@ impl SupervisorCtx {
                 pty,
                 stereo,
                 ..
-            } => apply_hal_tuner_event(
-                &mut self.engine,
-                HalTunerUpdate {
-                    band,
-                    freq_khz,
-                    station: station.as_deref(),
-                    radio_text: radio_text.as_deref(),
-                    pty: pty.as_deref(),
-                    stereo,
-                },
-            ),
+            } => self.handle_hal_tuner(band, freq_khz, station, radio_text, pty, stereo),
             HalEvent::BtSspRequest {
                 address,
                 name,
@@ -235,12 +225,11 @@ impl SupervisorCtx {
             } => {
                 self.handle_hal_vehicle_motion(speed_kph_x10, gear, parking_brake, clock.elapsed_s);
             }
-            HalEvent::EnergyEconomy(ev) => self
-                .engine
-                .handle_input(KodoInput::EnergyEconomyUpdated(ev), clock.elapsed_s),
+            HalEvent::EnergyEconomy(ev) => {
+                self.forward_kodo_input(KodoInput::EnergyEconomyUpdated(ev), clock.elapsed_s)
+            }
             HalEvent::Maintenance(ev) => {
-                self.engine
-                    .handle_input(KodoInput::MaintenanceUpdated(ev), clock.elapsed_s);
+                self.forward_kodo_input(KodoInput::MaintenanceUpdated(ev), clock.elapsed_s);
                 self.sync_maint_cluster();
             }
             HalEvent::Powertrain(pt) => self.handle_hal_powertrain(pt, clock.elapsed_s),
@@ -264,15 +253,18 @@ impl SupervisorCtx {
                 apply_gnss_maps_action(action, &mut self.map_rt, &mut self.engine, clock.elapsed_s);
             }
             HalEvent::TimeObservation(obs) => self.handle_hal_time_observation(obs, clock.now_ms),
-            HalEvent::VehicleWarnings(ev) => self
-                .engine
-                .handle_input(KodoInput::VehicleWarningsUpdated(ev), clock.elapsed_s),
-            HalEvent::SafetyAndAdas(ev) => self
-                .engine
-                .handle_input(KodoInput::SafetyAdasUpdated(ev), clock.elapsed_s),
-            HalEvent::BodyLightingWipers(ev) => self
-                .engine
-                .handle_input(KodoInput::BodyLightingWipersUpdated(ev), clock.elapsed_s),
+            HalEvent::VehicleWarnings(ev) => {
+                self.forward_kodo_input(KodoInput::VehicleWarningsUpdated(ev), clock.elapsed_s)
+            }
+            HalEvent::SafetyAndAdas(ev) => {
+                self.forward_kodo_input(KodoInput::SafetyAdasUpdated(ev), clock.elapsed_s)
+            }
+            HalEvent::BodyLightingWipers(ev) => {
+                self.forward_kodo_input(KodoInput::BodyLightingWipersUpdated(ev), clock.elapsed_s)
+            }
+            HalEvent::VehicleDynamics(ev) => {
+                self.forward_kodo_input(KodoInput::VehicleDynamicsUpdated(ev), clock.elapsed_s)
+            }
             // Variants consumed via `< 50 ns` `state.shm` seqlock or intentionally unused by Guest UI.
             HalEvent::Reverse { .. }
             | HalEvent::Camera { .. }
@@ -282,10 +274,36 @@ impl SupervisorCtx {
             | HalEvent::VehicleCapabilities(_)
             | HalEvent::KeylessAndDriver(_)
             | HalEvent::ParkingSensors(_)
-            | HalEvent::VehicleDynamics(_)
             | HalEvent::HudStatus(_)
             | HalEvent::VehicleClock(_) => {}
         }
+    }
+
+    #[inline]
+    fn forward_kodo_input(&mut self, input: KodoInput, elapsed_s: f64) {
+        self.engine.handle_input(input, elapsed_s);
+    }
+
+    fn handle_hal_tuner(
+        &mut self,
+        band: RadioBand,
+        freq_khz: u32,
+        station: Option<String>,
+        radio_text: Option<String>,
+        pty: Option<String>,
+        stereo: bool,
+    ) {
+        apply_hal_tuner_event(
+            &mut self.engine,
+            HalTunerUpdate {
+                band,
+                freq_khz,
+                station: station.as_deref(),
+                radio_text: radio_text.as_deref(),
+                pty: pty.as_deref(),
+                stereo,
+            },
+        );
     }
 
     fn handle_hal_volume_ui(&mut self, ui: mzd_protocol::VolumeUiEvent, elapsed_s: f64) {

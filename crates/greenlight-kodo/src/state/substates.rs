@@ -272,7 +272,7 @@ pub(crate) struct VehicleAppState {
 impl Default for VehicleAppState {
     fn default() -> Self {
         Self {
-            tab: VehicleTab::Economy,
+            tab: VehicleTab::Maintenance,
             zone: VehicleZone::Tabs,
             action_idx: 0,
             eco_chart_view: EconomyChartView::Skyline15Min,

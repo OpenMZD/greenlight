@@ -3,8 +3,9 @@
 use crate::layout::SettingsListLayout;
 
 use super::super::{
-    AudioSource, FmMode, IeloopElectricalState, KodoAction, KodoEngine, MapOrientation, Screen,
-    SettingsZone, StandbyMode, VehicleZone, freq_to_x, preset_center_x, station_for_freq,
+    AudioSource, FmMode, IeloopElectricalState, KodoAction, KodoEngine, MapOrientation, NavRoute,
+    Screen, SettingsZone, StandbyMode, Vehicle3dStepInput, Vehicle3dTargetScene, VehicleTab,
+    VehicleZone, freq_to_x, preset_center_x, station_for_freq,
 };
 
 impl KodoEngine {
@@ -156,6 +157,82 @@ impl KodoEngine {
             .unwrap_or(0.0);
         self.springs.vehicle_regen_glow.target = if regen_active { 1.0 } else { 0.0 };
         self.springs.vehicle_supply_glow.target = if supply_active { 1.0 } else { 0.0 };
+    }
+
+    pub(super) fn step_vehicle_3d_rig(
+        &mut self,
+        dt: f32,
+        t_sec: f32,
+        base_screen: Screen,
+        is_rev: bool,
+    ) {
+        let scene = if is_rev {
+            Vehicle3dTargetScene::Reverse
+        } else {
+            match base_screen {
+                Screen::Home => {
+                    let horizon_open =
+                        self.horizon.is_device_horizon_open() || self.horizon.is_pairing_open();
+                    Vehicle3dTargetScene::Home {
+                        vehicle_bg_w: if horizon_open {
+                            0.0
+                        } else {
+                            self.springs.bg_w3.v
+                        },
+                    }
+                }
+                Screen::Vehicle => {
+                    let in_warnings_subpage = matches!(
+                        self.nav_stack.top(),
+                        NavRoute::VehicleWarningsList | NavRoute::VehicleWarningDetail(_)
+                    );
+                    if in_warnings_subpage {
+                        Vehicle3dTargetScene::Economy
+                    } else {
+                        let active_tab = if !self.vehicle_has_ieloop()
+                            && self.vehicle_app.tab == VehicleTab::IEloop
+                        {
+                            VehicleTab::Maintenance
+                        } else {
+                            self.vehicle_app.tab
+                        };
+                        match active_tab {
+                            VehicleTab::IEloop => Vehicle3dTargetScene::IEloop {
+                                regen_active: self.springs.vehicle_regen_glow.target > 0.5,
+                            },
+                            VehicleTab::Maintenance => {
+                                match self.vehicle_app.maint_focus_row.min(3) {
+                                    0 => Vehicle3dTargetScene::MaintOil,
+                                    1 => Vehicle3dTargetScene::MaintTires,
+                                    2 => Vehicle3dTargetScene::MaintScheduled,
+                                    _ => Vehicle3dTargetScene::MaintWarnings {
+                                        active_warning_count: self.warnings.active_mask.count_ones()
+                                            as usize,
+                                    },
+                                }
+                            }
+                            VehicleTab::Economy => Vehicle3dTargetScene::Economy,
+                        }
+                    }
+                }
+                Screen::CarPlay
+                | Screen::Fm
+                | Screen::Maps
+                | Screen::Settings
+                | Screen::CarPlayStandby
+                | Screen::Reverse => Vehicle3dTargetScene::Hidden,
+            }
+        };
+
+        let speed_mps = f32::from(self.vehicle_app.tel.speed_kph_x10) / 36.0;
+        let lamps = self.vehicle_app.tel.exterior_lamp_targets();
+        self.vehicle_3d.step(Vehicle3dStepInput {
+            dt,
+            time_s: t_sec,
+            scene,
+            speed_mps,
+            lamps,
+        });
     }
 
     pub(super) fn update_settings_spring_targets(

@@ -236,8 +236,8 @@ fn assert_back_equiv_fm_and_maps(base: &KodoEngine, t: f64) {
 fn assert_back_equiv_vehicle(base: &KodoEngine, t: f64) {
     for (tab_idx, expected_tab) in [
         (0usize, VehicleTab::IEloop),
-        (1, VehicleTab::Economy),
-        (2, VehicleTab::Maintenance),
+        (1, VehicleTab::Maintenance),
+        (2, VehicleTab::Economy),
     ] {
         let mut e = base.clone();
         e.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
@@ -273,7 +273,7 @@ fn assert_back_equiv_vehicle(base: &KodoEngine, t: f64) {
     e.vehicle_telemetry_mut().maint_schedules.oil_flexible = false;
     e.vehicle_telemetry_mut().maint_schedules.oil.enabled = true;
     e.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
-    e.handle_input(KodoInput::CommanderRotate(2), t);
+    e.handle_input(KodoInput::CommanderRotate(1), t);
     e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
     e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
     assert_eq!(
@@ -684,7 +684,7 @@ fn wave32a_nav_stack_lifecycle_maint_detail_single_back_and_reverse_preservation
     eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 1.0);
     let t = step_frames(&mut eng, 20, 1.0 / 60.0, 1.0);
 
-    tap_at(&mut eng, VEHICLE_TAB_XS_3[2], VEHICLE_TAB_Y, t, t + 0.02);
+    tap_at(&mut eng, VEHICLE_TAB_XS_3[1], VEHICLE_TAB_Y, t, t + 0.02);
     assert_eq!(eng.nav_route(), NavRoute::Vehicle(VehicleTab::Maintenance));
     tap_at(&mut eng, 560.0, vehicle_maint_row_y(0), t + 0.05, t + 0.07);
     assert!(eng.frame().vehicle.maint_editing);
@@ -717,7 +717,7 @@ fn wave32a_nav_stack_lifecycle_maint_detail_single_back_and_reverse_preservation
 
     tap_at(
         &mut eng,
-        VEHICLE_TAB_XS_3[2],
+        VEHICLE_TAB_XS_3[1],
         VEHICLE_TAB_Y,
         t + 0.25,
         t + 0.27,
@@ -808,8 +808,7 @@ fn wave32a_audit_regressions_pairing_origin_reverse_ieloop_replace_top_and_focus
     let mut rev_eng = wake_engine();
     assert!(!rev_eng.vehicle_has_ieloop());
     rev_eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 2.0);
-    assert_eq!(rev_eng.frame().vehicle.tab, VehicleTab::Economy);
-    rev_eng.handle_input(KodoInput::CommanderRotate(1), 2.02);
+    assert_eq!(rev_eng.frame().vehicle.tab, VehicleTab::Maintenance);
     rev_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.04);
     rev_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.06);
     assert!(rev_eng.frame().vehicle.maint_editing);
@@ -1151,7 +1150,7 @@ fn assert_reverse_matrix_core_and_vehicle(base: &KodoEngine, t0: f64) {
     );
 
     // 5. Vehicle & 6. VehicleMaintDetail
-    for (tab_idx, tab_name) in [(0i8, "IEloop"), (1, "Economy"), (2, "Maintenance")] {
+    for (tab_idx, tab_name) in [(0i8, "IEloop"), (1, "Maintenance"), (2, "Economy")] {
         run_reverse_matrix_case(
             base,
             t0,
@@ -1173,7 +1172,7 @@ fn assert_reverse_matrix_core_and_vehicle(base: &KodoEngine, t0: f64) {
             e.vehicle_telemetry_mut().maint_schedules.oil_flexible = false;
             e.vehicle_telemetry_mut().maint_schedules.oil.enabled = true;
             e.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
-            e.handle_input(KodoInput::CommanderRotate(2), t);
+            e.handle_input(KodoInput::CommanderRotate(1), t);
             e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
             e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
         },
@@ -1187,7 +1186,7 @@ fn assert_reverse_matrix_core_and_vehicle(base: &KodoEngine, t0: f64) {
             e.vehicle_telemetry_mut().maint_schedules.oil_flexible = false;
             e.vehicle_telemetry_mut().maint_schedules.oil.enabled = true;
             e.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
-            e.handle_input(KodoInput::CommanderRotate(2), t);
+            e.handle_input(KodoInput::CommanderRotate(1), t);
             e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
             e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
             e.handle_input(KodoInput::CommanderRotate(2), t);

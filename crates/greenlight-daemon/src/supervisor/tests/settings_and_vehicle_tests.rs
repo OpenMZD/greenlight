@@ -1035,7 +1035,6 @@ fn setup_flexible_oil_editor_engine() -> KodoEngine {
         1.1,
     );
     engine.handle_input(KodoInput::GoScreen(Screen::Vehicle), 1.2);
-    engine.handle_input(KodoInput::CommanderRotate(2), 1.2);
     engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.2);
     engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.2);
     engine.handle_input(KodoInput::CommanderRotate(1), 1.2); // Focus Mode row

@@ -1,12 +1,12 @@
 //! Zero-allocation live Vehicle telemetry snapshot & electrical/i-stop/oil/economy classifiers.
 
 use mzd_protocol::{
-    EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS,
+    BodyLightingWipersEvent, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS,
     EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, EEM_VALID_PULSES, EEM_VALID_UNITS,
     EnergyEconomyEvent, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_DENY_DPF,
     ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN, ISTOP_FLAG_PT_READY, ISTOP_FLAG_READY,
-    IgnitionState, MAINT_VALID_OLS_VARIANT, MaintenanceEvent, PowertrainTelemetry, VehicleGear,
-    VehicleSettingKey,
+    IgnitionState, MAINT_VALID_OLS_VARIANT, MaintenanceEvent, PowertrainTelemetry,
+    VehicleDynamicsEvent, VehicleGear, VehicleSettingKey,
 };
 
 use super::super::data::KodoVehicleState;
@@ -23,6 +23,10 @@ pub struct KodoVehicleTelemetry {
     pub eco: EnergyEconomyEvent,
     pub maint: MaintenanceEvent,
     pub powertrain: PowertrainTelemetry,
+    /// Merged `EvtBodyLightingWipers` (`0x001A`) snapshot driving hardware-verified exterior lamps.
+    pub body_lighting: BodyLightingWipersEvent,
+    /// Latest `EvtVehicleDynamics` (`0x001D`, `10 Hz` `0x0116`) snapshot driving live brake lamps.
+    pub dynamics: VehicleDynamicsEvent,
     /// Calibrated ATOD ADC 12 V rail in millivolts (`StateSnapshot::battery_mv_opt` / `HalEvent::Power`).
     pub battery_mv: Option<u16>,
     /// Live UTC epoch day (`unix_s / 86400`) when wall clock is valid (`>= 2020-01-01`).
@@ -57,6 +61,8 @@ impl Default for KodoVehicleTelemetry {
             eco: EnergyEconomyEvent::default(),
             maint,
             powertrain: PowertrainTelemetry::default(),
+            body_lighting: BodyLightingWipersEvent::default(),
+            dynamics: VehicleDynamicsEvent::default(),
             battery_mv: None,
             utc_day: None,
             speed_kph_x10: 0,

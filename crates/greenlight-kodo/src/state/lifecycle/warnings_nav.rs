@@ -37,6 +37,7 @@ impl KodoEngine {
         } else {
             self.warnings.raw_body_lighting.merge_from(&ev);
         }
+        self.vehicle_app.tel.body_lighting = self.warnings.raw_body_lighting;
         self.recompute_warnings();
     }
 
@@ -44,6 +45,8 @@ impl KodoEngine {
     /// (called on HAL disconnect/reconnect or ACC-off/sleep).
     pub(crate) fn clear_vehicle_warnings(&mut self) {
         self.warnings.clear_all();
+        self.vehicle_app.tel.body_lighting = BodyLightingWipersEvent::default();
+        self.vehicle_app.tel.dynamics = mzd_protocol::VehicleDynamicsEvent::default();
         if matches!(self.nav_stack.top(), NavRoute::VehicleWarningDetail(_)) {
             let _ = self.nav_stack.pop();
         }

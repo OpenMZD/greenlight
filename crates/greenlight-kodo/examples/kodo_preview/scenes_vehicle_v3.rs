@@ -274,7 +274,7 @@ fn run_economy_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(), Str
     };
     e5.handle_input(KodoInput::EnergyEconomyUpdated(eco_trip), *wt);
     e5.handle_input(KodoInput::GoScreen(Screen::Vehicle), *wt);
-    e5.handle_input(KodoInput::CommanderRotate(1), *wt);
+    e5.handle_input(KodoInput::CommanderRotate(2), *wt);
     // Feed 4 realistic cruise 0x0107 packets (~38.4 MPG current)
     let mut cur_odo = eco_trip.odo_pulse_total;
     let mut cur_fuel = eco_trip.fuel_pulse_total;
@@ -357,7 +357,7 @@ fn run_economy_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(), Str
     e6.handle_input(KodoInput::EnergyEconomyUpdated(eco_trip6), *wt);
     e6.handle_input(KodoInput::GoScreen(Screen::Vehicle), *wt);
     step_settled(&mut e6, 15, wt);
-    e6.handle_input(KodoInput::CommanderRotate(1), *wt);
+    e6.handle_input(KodoInput::CommanderRotate(2), *wt);
     e6.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), *wt);
     e6.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), *wt);
     step_settled(&mut e6, 65, wt);
@@ -404,7 +404,7 @@ fn run_maintenance_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(),
     e7.handle_input(KodoInput::MaintenanceSchedulesLoaded(scheds), *wt);
     e7.handle_input(KodoInput::GoScreen(Screen::Vehicle), *wt);
     step_settled(&mut e7, 15, wt);
-    e7.handle_input(KodoInput::CommanderRotate(2), *wt);
+    e7.handle_input(KodoInput::CommanderRotate(1), *wt);
     e7.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), *wt);
     step_settled(&mut e7, 65, wt);
     assert_eq!(e7.frame().vehicle.tab, VehicleTab::Maintenance);
@@ -430,7 +430,7 @@ fn run_maintenance_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(),
     e8.handle_input(KodoInput::MaintenanceSchedulesLoaded(scheds_fixed), *wt);
     e8.handle_input(KodoInput::GoScreen(Screen::Vehicle), *wt);
     step_settled(&mut e8, 15, wt);
-    e8.handle_input(KodoInput::CommanderRotate(2), *wt);
+    e8.handle_input(KodoInput::CommanderRotate(1), *wt);
     e8.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), *wt);
     e8.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), *wt);
     e8.handle_input(KodoInput::CommanderRotate(2), *wt); // Focus Distance Interval row

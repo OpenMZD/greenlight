@@ -142,6 +142,7 @@ pub(super) fn open_kodo_gles_host(
     paint_home_frame1: bool,
 ) -> Result<Box<KodoGlesHost>, String> {
     let mut host = KodoGlesHost::try_open()?;
+    engine.set_has_depth_buffer(host.has_depth_buffer());
     if init_rev {
         host.warm_reverse_path();
         if let Err(e) = host.render_and_swap_with_camera(engine, None, None, None) {

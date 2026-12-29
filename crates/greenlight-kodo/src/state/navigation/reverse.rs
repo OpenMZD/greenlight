@@ -129,6 +129,7 @@ impl KodoEngine {
         self.springs.wake.snap(1.0);
         self.springs.phone_expand_s.snap(0.0);
         self.springs.confirm_w.snap(0.0);
+        self.vehicle_3d.snap_for_reverse();
         let rev_active_visual = self.reverse.cold_boot
             || self.reverse.had_lock_this_session
             || self.reverse.camera.is_live()

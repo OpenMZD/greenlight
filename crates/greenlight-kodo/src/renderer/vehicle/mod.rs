@@ -189,7 +189,7 @@ impl KodoRenderer {
             _ => {
                 let active_tab =
                     if !f.vehicle.ieloop_equipped && f.vehicle.tab == VehicleTab::IEloop {
-                        VehicleTab::Economy
+                        VehicleTab::Maintenance
                     } else {
                         f.vehicle.tab
                     };

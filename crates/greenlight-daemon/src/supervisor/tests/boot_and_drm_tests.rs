@@ -1252,3 +1252,85 @@ fn post_drm_reclaim_refreshes_snapshot_so_reverse_toggle_during_claim_is_never_r
     .expect_err("reclaim Err must propagate");
     assert_eq!(err, "reopen failed");
 }
+
+#[test]
+fn gl_config_depth16_initializes_cleanly_and_falls_back_to_depth0_when_rejected() {
+    use crate::kodo_host::linux_gles::{KODO_3D_GL_CONFIG, open_display_with_depth_fallback_with};
+    use mzd_display::{GlConfig, GlDisplay};
+
+    assert_eq!(
+        KODO_3D_GL_CONFIG,
+        GlConfig {
+            depth_bits: 16,
+            stencil_bits: 0,
+        }
+    );
+
+    // 1. Unit contract: depth16 success -> has_depth_buffer=true; depth16 failure -> depth0 fallback.
+    let mut seen = Vec::new();
+    let (val, has_depth) = open_display_with_depth_fallback_with(|cfg| -> Result<u8, &str> {
+        seen.push(cfg);
+        Ok(16)
+    })
+    .expect("depth16 path succeeds");
+    assert_eq!(val, 16);
+    assert!(has_depth);
+    assert_eq!(seen, vec![KODO_3D_GL_CONFIG]);
+
+    let mut seen_fb = Vec::new();
+    let (val_fb, has_depth_fb) = open_display_with_depth_fallback_with(|cfg| -> Result<u8, &str> {
+        seen_fb.push(cfg);
+        if cfg.depth_bits > 0 {
+            Err("no depth16 config")
+        } else {
+            Ok(0)
+        }
+    })
+    .expect("depth0 fallback succeeds");
+    assert_eq!(val_fb, 0);
+    assert!(!has_depth_fb);
+    assert_eq!(
+        seen_fb,
+        vec![
+            GlConfig {
+                depth_bits: 16,
+                stencil_bits: 0,
+            },
+            GlConfig {
+                depth_bits: 0,
+                stencil_bits: 0,
+            },
+        ]
+    );
+
+    let err = open_display_with_depth_fallback_with(|_| -> Result<(), &str> { Err("egl broken") })
+        .expect_err("double failure must propagate");
+    assert!(err.contains("depth16 open failed") && err.contains("depth0 fallback failed"));
+
+    // 2. Real platform GL/GLES2 surface verification: GlDisplay::open_sim_shm with depth_bits=16
+    //    (CGL on macOS, Mesa GLES2 surfaceless EGL on Linux when libEGL is installed).
+    let dir = std::env::temp_dir().join(format!("greenlight-depth16-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let shm_path = dir.join("display.shm");
+    let _shm_host = mzd_protocol::DisplayShmHost::create(&shm_path)
+        .expect("DisplayShmHost::create must succeed");
+    match GlDisplay::open_sim_shm(&shm_path, KODO_3D_GL_CONFIG) {
+        Ok(mut display) => {
+            assert_eq!((display.width(), display.height()), (800, 480));
+            display
+                .swap_buffers()
+                .expect("depth_bits=16 surface swap_buffers must succeed");
+            drop(display);
+        }
+        #[cfg(target_os = "linux")]
+        Err(mzd_display::DisplayError::LibraryLoad(msg))
+            if std::env::var("MZD_REQUIRE_REAL_3PROC_TEST").ok().as_deref() != Some("1") =>
+        {
+            // Minimal Linux cross-build containers and CI unit steps before libegl1 install
+            // lack libEGL.so.1; verify fail-closed LibraryLoad cleanly rather than panicking.
+            assert!(!msg.is_empty());
+        }
+        Err(err) => panic!("GlDisplay::open_sim_shm(depth_bits=16) must initialize cleanly: {err}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

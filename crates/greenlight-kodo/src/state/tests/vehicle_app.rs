@@ -147,7 +147,7 @@ fn assert_vehicle_maint_resets(eng: &mut KodoEngine, t: f64) -> f32 {
     };
 
     // Tap Economy tab -> tap Reset Average Fuel -> Cancel emits 0 actions -> Confirm emits MAINT_ACTION_RESET_AVG_FUEL!
-    tap_at(eng, VEHICLE_TAB_XS_3[1], VEHICLE_TAB_Y, t, t + 0.02);
+    tap_at(eng, VEHICLE_TAB_XS_3[2], VEHICLE_TAB_Y, t, t + 0.02);
     assert_eq!(eng.frame().vehicle.tab, VehicleTab::Economy);
     let (rx, ry) = HIT_VEHICLE_ECO_RESET.center();
     tap_at(eng, rx, ry, t + 0.05, t + 0.07);
@@ -173,7 +173,7 @@ fn assert_vehicle_maint_resets(eng: &mut KodoEngine, t: f64) -> f32 {
     assert_eq!(eng.vehicle_telemetry().regen_wh_accum, 0.0);
 
     // Tap Maintenance tab & verify confirm-gated resets emit valid wire payloads (`value_u8 == 0`!)
-    tap_at(eng, VEHICLE_TAB_XS_3[2], VEHICLE_TAB_Y, t + 0.25, t + 0.27);
+    tap_at(eng, VEHICLE_TAB_XS_3[1], VEHICLE_TAB_Y, t + 0.25, t + 0.27);
     assert_eq!(eng.frame().vehicle.tab, VehicleTab::Maintenance);
     let expected = [
         (0usize, MAINT_ACTION_RESET_OIL_DETERIORATION, 0u8),
@@ -323,10 +323,12 @@ fn wave29_vehicle_app_3_tab_navigation_touch_confirm_resets_and_telemetry_math()
     assert_eq!(eng.frame().vehicle.zone, VehicleZone::Tabs);
 
     eng.handle_input(KodoInput::CommanderRotate(1), t);
-    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Economy);
-    eng.handle_input(KodoInput::CommanderRotate(1), t);
     assert_eq!(eng.frame().vehicle.tab, VehicleTab::Maintenance);
     eng.handle_input(KodoInput::CommanderRotate(1), t);
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Economy);
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Economy);
+    eng.handle_input(KodoInput::CommanderRotate(-1), t);
     assert_eq!(eng.frame().vehicle.tab, VehicleTab::Maintenance);
 
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
@@ -737,17 +739,17 @@ fn wave30_equipment_honest_trim_gating_and_dynamic_2tab_redirect() {
     assert!(!eng.vehicle_telemetry().istop_equipped());
     assert!(!eng.vehicle_telemetry().oil_level_sensor_equipped());
 
-    // Entering Screen::Vehicle lands directly on Economy (NEVER hidden IEloop!)
+    // Entering Screen::Vehicle lands directly on Maintenance (NEVER hidden IEloop!)
     eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 1.1);
-    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Economy);
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Maintenance);
     eng.handle_input(KodoInput::CommanderRotate(-1), 1.2);
-    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Economy);
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Maintenance);
     eng.handle_input(KodoInput::CommanderRotate(1), 1.3);
-    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Maintenance);
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Economy);
     eng.handle_input(KodoInput::CommanderRotate(1), 1.4);
-    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Maintenance);
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Economy);
 
-    // Touch tap on 2-tab Economy X returns cleanly to Economy
+    // Touch tap on 2-tab Maintenance X returns cleanly to Maintenance
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
@@ -764,9 +766,9 @@ fn wave30_equipment_honest_trim_gating_and_dynamic_2tab_redirect() {
         },
         1.52,
     );
-    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Economy);
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Maintenance);
 
-    // Live equipment switch: if car reports i-ELOOP, user enters IEloop, then equipment drops -> auto-redirects to Economy!
+    // Live equipment switch: if car reports i-ELOOP, user enters IEloop, then equipment drops -> auto-redirects to Maintenance!
     eng.handle_input(
         KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
             valid_mask: EEM_VALID_REGEN_EQUIP,
@@ -786,7 +788,7 @@ fn wave30_equipment_honest_trim_gating_and_dynamic_2tab_redirect() {
         }),
         1.8,
     );
-    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Economy);
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Maintenance);
 }
 
 #[test]
@@ -911,6 +913,8 @@ fn wave30_economy_skyline_dfco_and_recent_drives() {
 
     // Touch toggle switches Skyline15Min <-> RecentDrives cleanly
     eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
+    eng.handle_input(KodoInput::CommanderRotate(1), t); // Maintenance -> Economy (no i-ELOOP)
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Economy);
     t = step_frames(&mut eng, 5, 1.0 / 60.0, t);
     assert_eq!(
         eng.frame().vehicle.eco_chart_view,
@@ -1033,7 +1037,7 @@ fn wave30_maintenance_concept_c_drilldown_sliders_cluster_sync_and_interlock() {
 
     // Open Tire Rotation Concept C drill-down -> confirm reset -> emits MaintenanceAction(0) + MaintenanceSchedulesUpdated!
     eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 1.15);
-    eng.handle_input(KodoInput::CommanderRotate(1), 1.16); // Economy -> Maintenance (no i-ELOOP)
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Maintenance);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.17); // Actions (row 0 = Oil)
     eng.handle_input(KodoInput::CommanderRotate(1), 1.18); // Focus Tire Rotation
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.19); // Enter drill-down

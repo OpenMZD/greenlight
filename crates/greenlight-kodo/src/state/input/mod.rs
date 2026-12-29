@@ -133,6 +133,7 @@ impl KodoEngine {
             KodoInput::VehicleWarningsUpdated(ev) => self.apply_vehicle_warnings(ev),
             KodoInput::SafetyAdasUpdated(ev) => self.apply_safety_adas(ev),
             KodoInput::BodyLightingWipersUpdated(ev) => self.apply_body_lighting_wipers(ev),
+            KodoInput::VehicleDynamicsUpdated(ev) => self.handle_vehicle_dynamics_updated(ev),
             KodoInput::ClearVehicleWarnings => self.clear_vehicle_warnings(),
         }
 

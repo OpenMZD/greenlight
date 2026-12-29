@@ -189,14 +189,9 @@ fn wave29_vehicle_app_all_tabs_zero_gl_errors_zero_vbo_grow_and_settings_badges(
     );
     check_vehicle_frames(&mut h, "Vehicle/i-ELOOP unobserved", 8, true);
 
-    // 2. Economy tab
+    // 2. Maintenance tab + inline drill-down + ConfirmKind::MaintenanceReset
     h.engine
         .handle_input(KodoInput::EnergyEconomyUpdated(eco_regen), h.now);
-    h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
-    assert_eq!(h.engine.frame().vehicle.tab, VehicleTab::Economy);
-    check_vehicle_frames(&mut h, "Vehicle/Economy", 15, true);
-
-    // 3. Maintenance tab + inline drill-down + ConfirmKind::MaintenanceReset
     h.engine.handle_input(
         KodoInput::VehicleMotionUpdated {
             speed_kph_x10: 0,
@@ -219,10 +214,14 @@ fn wave29_vehicle_app_all_tabs_zero_gl_errors_zero_vbo_grow_and_settings_badges(
         .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
     assert!(h.engine.frame().confirm.active.is_some());
     check_vehicle_frames(&mut h, "Vehicle/Maintenance Confirm", 12, true);
-    h.engine
-        .handle_input(KodoInput::KeyPress(HardKey::Back), h.now);
-    h.engine
-        .handle_input(KodoInput::KeyPress(HardKey::Back), h.now);
+    for key in [HardKey::Back, HardKey::Back, HardKey::Up] {
+        h.engine.handle_input(KodoInput::KeyPress(key), h.now);
+    }
+
+    // 3. Economy tab
+    h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+    assert_eq!(h.engine.frame().vehicle.tab, VehicleTab::Economy);
+    check_vehicle_frames(&mut h, "Vehicle/Economy", 15, true);
 
     // 4. Home Stop 3 + Settings -> Vehicle badges
     h.engine
@@ -492,8 +491,8 @@ fn wave30_vehicle_v3_all_4_ieloop_states_skyline_recent_drives_and_drilldown_zer
     );
     check_vehicle_frames(&mut h, "W30/i-ELOOP Cold DcDcStandby", 12, false);
 
-    // Economy Skyline + Metric L/100km DFCO + Recent Drives toggle
-    h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+    // Economy Skyline + Metric L/100km DFCO + Recent Drives toggle (while driving!)
+    h.engine.handle_input(KodoInput::CommanderRotate(2), h.now);
     assert_eq!(h.engine.frame().vehicle.tab, VehicleTab::Economy);
     check_vehicle_frames(&mut h, "W30/Economy Skyline", 12, false);
     h.engine.handle_input(
@@ -516,7 +515,7 @@ fn wave30_vehicle_v3_all_4_ieloop_states_skyline_recent_drives_and_drilldown_zer
     h.engine
         .handle_input(KodoInput::KeyPress(HardKey::Up), h.now);
 
-    // Maintenance summary + Fixed Oil & Tire Rotation drill-downs
+    // Maintenance summary + Fixed Oil & Tire Rotation drill-downs (parked)
     h.engine.handle_input(
         KodoInput::VehicleMotionUpdated {
             speed_kph_x10: 0,
@@ -525,7 +524,7 @@ fn wave30_vehicle_v3_all_4_ieloop_states_skyline_recent_drives_and_drilldown_zer
         },
         h.now,
     );
-    h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+    h.engine.handle_input(KodoInput::CommanderRotate(-1), h.now);
     assert_eq!(h.engine.frame().vehicle.tab, VehicleTab::Maintenance);
     h.engine
         .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
@@ -543,7 +542,7 @@ fn wave30_vehicle_v3_all_4_ieloop_states_skyline_recent_drives_and_drilldown_zer
     h.engine
         .handle_input(KodoInput::KeyPress(HardKey::Back), h.now);
     h.engine
-        .handle_input(KodoInput::KeyPress(HardKey::Up), h.now);
+        .handle_input(KodoInput::KeyPress(HardKey::Back), h.now);
 
     // 2-tab non-i-ELOOP trim redirect
     h.engine.handle_input(

@@ -11,7 +11,7 @@ use super::dmabuf_ipc::PacedDmabufClient;
 use greenlight_kodo::msdf::MsdfAtlas;
 use greenlight_kodo::renderer::gl::{GLuint, Gl};
 use greenlight_kodo::renderer::{FrameDrawStats, KodoRenderer};
-use mzd_display::{DisplayBackendKind, GlDisplay, SwapTelemetry};
+use mzd_display::{DisplayBackendKind, GlConfig, GlDisplay, SwapTelemetry};
 use mzd_dmabuf_egl::EglDmabufImporter;
 use mzd_protocol::{DmabufPresent, DmabufRegV2};
 use std::os::fd::{OwnedFd, RawFd};
@@ -31,6 +31,18 @@ pub(crate) use super::carplay_dmabuf::{
 
 #[cfg(target_os = "linux")]
 const ETNAVIV_RENDER_NODE: &str = "/dev/dri/renderD128";
+
+/// Primary GLES2 / GL surface config requesting a 16-bit hardware depth buffer for 3D Vehicle rendering.
+pub(crate) const KODO_3D_GL_CONFIG: GlConfig = GlConfig {
+    depth_bits: 16,
+    stencil_bits: 0,
+};
+
+/// 2D fallback surface config if a driver refuses `EGL_DEPTH_SIZE = 16` (3D renderer falls back to 2D art).
+const KODO_2D_FALLBACK_GL_CONFIG: GlConfig = GlConfig {
+    depth_bits: 0,
+    stencil_bits: 0,
+};
 
 /// Per-frame render + swap telemetry returned by [`KodoGlesHost::render_and_swap_with_camera`]
 /// and non-blocking demand-driven CarPlay flip completion helpers.
@@ -73,6 +85,7 @@ pub struct KodoGlesHost {
     carplay: CarPlayDmabufPool,
     camera: CameraDmabufPool,
     display: GlDisplay,
+    has_depth_buffer: bool,
     profile_init: bool,
     profile_frames_logged: u8,
     frames_swapped: u32,
@@ -80,18 +93,20 @@ pub struct KodoGlesHost {
 }
 
 impl KodoGlesHost {
-    /// Open the active GLES2/GL display surface via `mzd_display::GlDisplay::open()`.
+    /// Open the active GLES2/GL display surface via `mzd_display::GlDisplay::open_with_config`
+    /// requesting `depth_bits = 16, stencil_bits = 0` (with explicit fallback to `depth_bits = 0`
+    /// so `has_depth_buffer()` tells the renderer whether 3D occlusion is safe).
     ///
     /// Returns `Err(...)` if real Mazda Linux has no `renderD128` within 500 ms (outside
-    /// `mzd-vm`) or if `GlDisplay::open()` fails so `greenlightd` fails loudly and yields
-    /// DRM ownership cleanly to Layer-1 `mzdd`.
+    /// `mzd-vm`) or if both depth-16 and depth-0 opens fail so `greenlightd` fails loudly and
+    /// yields DRM ownership cleanly to Layer-1 `mzdd`.
     pub fn try_open() -> Result<Self, String> {
         let profile = std::env::var_os("GREENLIGHT_KODO_PROFILE_INIT").is_some();
         let t_open = Instant::now();
         let wait_ms = wait_for_etnaviv_render_node()?;
 
         let t_surf = Instant::now();
-        let display = GlDisplay::open().map_err(|e| e.to_string())?;
+        let (display, has_depth_buffer) = open_display_with_depth_fallback()?;
         let surf_ms = t_surf.elapsed().as_secs_f64() * 1000.0;
 
         let t_gl = Instant::now();
@@ -131,8 +146,9 @@ impl KodoGlesHost {
             display.renderer_info()
         );
         gl_log!(
-            "GREENLIGHT_KODO_GLES2_READY: {} | oes_ext={} | bgra_ext={} | dmabuf_importer={} | cam_dmabuf={} | direct_overlay={}",
+            "GREENLIGHT_KODO_GLES2_READY: {} | depth_buf={} | oes_ext={} | bgra_ext={} | dmabuf_importer={} | cam_dmabuf={} | direct_overlay={}",
             display.renderer_info(),
+            has_depth_buffer,
             renderer.gl().has_external_oes,
             renderer.gl().has_bgra_ext,
             carplay.has_importer(),
@@ -145,11 +161,16 @@ impl KodoGlesHost {
             carplay,
             camera,
             display,
+            has_depth_buffer,
             profile_init: profile,
             profile_frames_logged: 0,
             frames_swapped: 0,
             post_warm_frames: 0,
         })
+    }
+
+    pub fn has_depth_buffer(&self) -> bool {
+        self.has_depth_buffer
     }
 
     pub fn is_post_warm_ready(&self) -> bool {
@@ -338,6 +359,27 @@ impl Drop for KodoGlesHost {
         self.carplay.teardown(&mut self.renderer, &mut self.display);
         self.camera.teardown(&mut self.renderer);
     }
+}
+
+pub(crate) fn open_display_with_depth_fallback_with<T, E: std::fmt::Display>(
+    mut open_fn: impl FnMut(GlConfig) -> Result<T, E>,
+) -> Result<(T, bool), String> {
+    match open_fn(KODO_3D_GL_CONFIG) {
+        Ok(display) => Ok((display, true)),
+        Err(e_depth) => {
+            gl_warn!(
+                "GREENLIGHT_KODO_DEPTH16_FALLBACK: GlDisplay::open_with_config(depth=16) failed ({e_depth}); retrying depth=0 (3D vehicle falls back to 2D art)"
+            );
+            let display = open_fn(KODO_2D_FALLBACK_GL_CONFIG).map_err(|e_fallback| {
+                format!("depth16 open failed ({e_depth}); depth0 fallback failed ({e_fallback})")
+            })?;
+            Ok((display, false))
+        }
+    }
+}
+
+fn open_display_with_depth_fallback() -> Result<(GlDisplay, bool), String> {
+    open_display_with_depth_fallback_with(GlDisplay::open_with_config)
 }
 
 fn wait_for_etnaviv_render_node() -> Result<f64, String> {

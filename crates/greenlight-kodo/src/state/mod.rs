@@ -25,6 +25,7 @@ mod touch;
 pub mod transitions;
 mod types;
 pub mod vehicle;
+pub mod vehicle_3d;
 pub mod warnings;
 
 #[cfg(test)]
@@ -66,8 +67,8 @@ pub use modal_stack::{ModalOpenOutcome, ModalScope, ModalStack, modal_scope};
 pub use mzd_protocol::{
     AudioEqDescriptor, AudioEqParam, BodyLightingWipersEvent, CapabilitySupport,
     EnergyEconomyEvent, HalHello, IgnitionState, MaintenanceAction, MaintenanceEvent,
-    PowertrainTelemetry, SafetyAdasEvent, UsbUpdateMode, VehicleGear, VehicleSettingDescriptor,
-    VehicleSettingKey, VehicleSettingValue, VehicleWarningsEvent,
+    PowertrainTelemetry, SafetyAdasEvent, UsbUpdateMode, VehicleDynamicsEvent, VehicleGear,
+    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VehicleWarningsEvent,
 };
 pub use nav::{NAV_STACK_CAP, NavRoute, NavStack};
 pub use pose::{
@@ -84,6 +85,11 @@ pub use springs::{
 pub use transitions::{CarPlayTransition, SleepLifecycle};
 pub use types::*;
 pub use vehicle::*;
+pub use vehicle_3d::{
+    VEHICLE_3D_SCAN_CYAN_RGB, VEHICLE_3D_SCAN_EMERALD_RGB, VEHICLE_3D_SCAN_INACTIVE_Z,
+    VEHICLE_3D_SCAN_Z_END, VEHICLE_3D_SCAN_Z_START, VEHICLE_3D_TIRES_SPIN_RAD_S, Vehicle3dFrame,
+    exp_ramp, wrap_angle_delta,
+};
 pub use warnings::*;
 
 pub(crate) use substates::{
@@ -92,6 +98,7 @@ pub(crate) use substates::{
     VolHudDisplaySnapshot, VolumeEngineState, WarningsState,
 };
 use touch::TouchDrag;
+pub(crate) use vehicle_3d::{Vehicle3dRigState, Vehicle3dStepInput, Vehicle3dTargetScene};
 
 #[derive(Clone)]
 pub struct KodoEngine {
@@ -148,6 +155,7 @@ pub struct KodoEngine {
     pub(crate) bt: BtStandbyState,
     pub(crate) usb_prompts: UsbPromptTracker,
     pub(crate) vehicle_app: VehicleAppState,
+    pub(crate) vehicle_3d: Vehicle3dRigState,
     pub(crate) warnings: WarningsState,
     pub(crate) audio: AudioEngineState,
     pub(crate) vol: VolumeEngineState,
@@ -228,6 +236,7 @@ impl KodoEngine {
             bt: BtStandbyState::default(),
             usb_prompts: UsbPromptTracker::default(),
             vehicle_app: VehicleAppState::default(),
+            vehicle_3d: Vehicle3dRigState::new(true),
             warnings: WarningsState::default(),
             audio: AudioEngineState::default(),
             vol: VolumeEngineState::default(),
@@ -275,6 +284,9 @@ impl KodoEngine {
         engine.frame.clock.outside_temp_f = None;
         engine.frame.clock.valid = false;
         engine.frame.clock.date_label.clear();
+        // Fail closed in live automotive mode until `KodoGlesHost` confirms a 16-bit depth buffer.
+        engine.vehicle_3d.set_has_depth_buffer(false);
+        engine.frame.vehicle_3d.has_depth_buffer = false;
         let os_text = engine.system_os_text;
         if let Some(r) = engine.find_setting_row_mut(SettingRowId::SystemOsVersion) {
             r.kind = SettingKind::Info {
@@ -529,6 +541,14 @@ impl KodoEngine {
         &mut self.vehicle_app.tel
     }
 
+    /// Record whether the active GL/EGL host allocated a hardware depth buffer (`depth_bits >= 16`).
+    /// When false, the 3D vehicle renderer falls back cleanly to 2D art rather than corrupting
+    /// occlusion.
+    pub fn set_has_depth_buffer(&mut self, available: bool) {
+        self.vehicle_3d.set_has_depth_buffer(available);
+        self.frame.vehicle_3d.has_depth_buffer = available;
+    }
+
     /// True when the active vehicle is equipped with i-ELOOP (`0x0148 REGEN_Types == 2`).
     #[inline]
     pub fn vehicle_has_ieloop(&self) -> bool {
@@ -539,13 +559,13 @@ impl KodoEngine {
     pub(crate) fn ensure_valid_vehicle_tab(&mut self, snap_spring: bool) {
         let has_ieloop = self.vehicle_has_ieloop();
         if !has_ieloop && self.vehicle_app.tab == VehicleTab::IEloop {
-            self.vehicle_app.tab = VehicleTab::Economy;
+            self.vehicle_app.tab = VehicleTab::Maintenance;
             self.vehicle_app.action_idx = 0;
             self.vehicle_app.maint_editing = false;
             self.vehicle_app.maint_adjusting = false;
             if matches!(self.nav_stack.top(), NavRoute::Vehicle(VehicleTab::IEloop)) {
                 self.nav_stack
-                    .replace_top(NavRoute::Vehicle(VehicleTab::Economy));
+                    .replace_top(NavRoute::Vehicle(VehicleTab::Maintenance));
             }
         }
         let tx = crate::layout::vehicle_tab_x_for(self.vehicle_app.tab.index(), has_ieloop);

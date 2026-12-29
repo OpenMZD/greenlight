@@ -6,9 +6,9 @@ use crate::tokens::TOP_BAR_Y;
 /// Vehicle single-row top-bar tab baseline Y (`34 px` = `TOP_BAR_Y`) and tapered cyan underline Y (`54 px`).
 pub const VEHICLE_TAB_Y: f32 = TOP_BAR_Y;
 pub const VEHICLE_TAB_BEAM_Y: f32 = 54.0;
-/// Horizontal centers of the 3-tab layout (`i-ELOOP`, `Economy`, `Maintenance`) when i-ELOOP is equipped.
-pub const VEHICLE_TAB_XS_3: [f32; 3] = [188.0, 342.0, 512.0];
-/// Horizontal centers of the 2-tab layout (`Economy`, `Maintenance`) on non-i-ELOOP trims.
+/// Horizontal centers of the 3-tab layout (`i-ELOOP`, `Maintenance`, `Economy`) when i-ELOOP is equipped.
+pub const VEHICLE_TAB_XS_3: [f32; 3] = [188.0, 352.0, 518.0];
+/// Horizontal centers of the 2-tab layout (`Maintenance`, `Economy`) on non-i-ELOOP trims.
 pub const VEHICLE_TAB_XS_2: [f32; 2] = [268.0, 452.0];
 /// Canonical 3-tab horizontal centers alias (matches [`VEHICLE_TAB_XS_3`]).
 pub const VEHICLE_TAB_XS: [f32; 3] = VEHICLE_TAB_XS_3;
@@ -25,7 +25,7 @@ pub const fn vehicle_tab_x(idx: usize) -> f32 {
     }
 }
 
-/// Equipment-aware center X coordinate of Vehicle tab `idx` (`0=i-ELOOP, 1=Economy, 2=Maintenance`).
+/// Equipment-aware center X coordinate of Vehicle tab `idx` (`0=i-ELOOP, 1=Maintenance, 2=Economy`).
 #[inline]
 pub const fn vehicle_tab_x_for(idx: usize, has_ieloop: bool) -> f32 {
     if has_ieloop {
@@ -37,7 +37,7 @@ pub const fn vehicle_tab_x_for(idx: usize, has_ieloop: bool) -> f32 {
     }
 }
 
-/// Map a touch `x` inside [`HIT_VEHICLE_TABS`] to tab index (`0=i-ELOOP, 1=Economy, 2=Maintenance`).
+/// Map a touch `x` inside [`HIT_VEHICLE_TABS`] to tab index (`0=i-ELOOP, 1=Maintenance, 2=Economy`).
 #[inline]
 pub fn vehicle_tab_index_at_x_for(x: f32, has_ieloop: bool) -> Option<usize> {
     if x < HIT_VEHICLE_TABS.x0 || x > HIT_VEHICLE_TABS.x1 {

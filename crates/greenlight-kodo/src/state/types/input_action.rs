@@ -3,8 +3,8 @@
 use greenlight_maps::HudManeuver;
 use mzd_protocol::{
     AudioEqParam, BodyLightingWipersEvent, EnergyEconomyEvent, IgnitionState, MaintenanceAction,
-    MaintenanceEvent, PowertrainTelemetry, SafetyAdasEvent, UsbUpdateMode, VehicleGear,
-    VehicleSettingKey, VehicleWarningsEvent,
+    MaintenanceEvent, PowertrainTelemetry, SafetyAdasEvent, UsbUpdateMode, VehicleDynamicsEvent,
+    VehicleGear, VehicleSettingKey, VehicleWarningsEvent,
 };
 
 use super::super::data::{KodoVehicleState, SettingCategoryId, StackStr};
@@ -183,6 +183,8 @@ pub enum KodoInput {
     SafetyAdasUpdated(SafetyAdasEvent),
     /// Normalized cabin lighting, wiper, and fluid status (`EvtBodyLightingWipers`, `0x001A`).
     BodyLightingWipersUpdated(BodyLightingWipersEvent),
+    /// Normalized `10 Hz` IMU and hydraulic brake pressure snapshot (`EvtVehicleDynamics`, `0x001D`).
+    VehicleDynamicsUpdated(VehicleDynamicsEvent),
     /// Clear all cached vehicle warning snapshots and reset ignition-cycle modal acknowledgments
     /// (called on HAL disconnect/reconnect or ACC-off/sleep).
     ClearVehicleWarnings,

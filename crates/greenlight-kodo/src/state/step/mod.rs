@@ -91,6 +91,7 @@ impl KodoEngine {
         );
 
         self.finalize_step_transitions(dt, base_screen, is_rev, cp_timeline);
+        self.step_vehicle_3d_rig(dt, t_sec, base_screen, is_rev);
         let raw_curtain = self.screen_curtain.step(dt);
 
         // Compute 3D projective poses (subtle -3% Z-recede on ACC-OFF exhale and manual Screen Off;
