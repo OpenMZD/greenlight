@@ -9,8 +9,8 @@ use crate::glcar_write::{
 use crate::math::{cross3, dist3, dot3, face_normal_or_zero, len3, normalize3};
 use std::collections::BTreeMap;
 
-/// Outward surface-normal offset (`+2.0 mm`) eliminating depth-buffer Z-fighting on GC2000.
-const FEATURE_LINE_NORMAL_OFFSET_M: f32 = 0.002;
+/// Outward surface-normal offset (`+2.4 mm`) eliminating depth-buffer Z-fighting on GC2000.
+const FEATURE_LINE_NORMAL_OFFSET_M: f32 = 0.0024;
 /// Minimum edge length (`12 mm`) for dihedral body creases to skip noisy micro-slivers.
 const MIN_BODY_CREASE_LEN_M: f32 = 0.012;
 /// Smooth vertex-normal agreement threshold: edges shaded smoothly across both faces are skipped.

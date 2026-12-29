@@ -140,6 +140,12 @@ impl KodoRenderer {
         let v = IeloopVisual::from_frame(f);
         let (front_x, wheel_y_front) = if let Some(v3d) = self.vehicle_3d_active_frame() {
             self.draw_ieloop_road_over_3d(f, &v, &v3d, style)
+        } else if self.vehicle_3d_uses_3d_pipeline(f) {
+            // 3D pipeline owns the car silhouette; on transient zero-alpha frames (Reverse exit,
+            // Economy -> i-ELOOP at small dt, or live NV12 CarPlay dissolve) keep only the curved
+            // horizon road so 2D wireframe art never flashes in.
+            self.draw_ieloop_horizon_road(f, &v, (210.0, 604.0), ROAD_Y_APEX, style);
+            (210.0, 288.0)
         } else {
             self.draw_ieloop_road_and_car_2d(f, &v, style)
         };

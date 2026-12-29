@@ -17,6 +17,8 @@ pub static BUFFER_SUB_DATA_BYTES: AtomicUsize = AtomicUsize::new(0);
 pub static DRAW_ARRAYS_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static DRAW_ELEMENTS_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static DEPTH_CLEAR_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static CLEAR_DEPTHF_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static CLEAR_DEPTH_D_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static ELEMENT_BUFFER_DATA_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static DEPTH_TEST_ENABLED: AtomicUsize = AtomicUsize::new(0);
 pub static CULL_FACE_ENABLED: AtomicUsize = AtomicUsize::new(0);
@@ -62,6 +64,8 @@ pub fn reset_counters() {
     DRAW_ARRAYS_CALLS.store(0, Ordering::SeqCst);
     DRAW_ELEMENTS_CALLS.store(0, Ordering::SeqCst);
     DEPTH_CLEAR_CALLS.store(0, Ordering::SeqCst);
+    CLEAR_DEPTHF_CALLS.store(0, Ordering::SeqCst);
+    CLEAR_DEPTH_D_CALLS.store(0, Ordering::SeqCst);
     ELEMENT_BUFFER_DATA_CALLS.store(0, Ordering::SeqCst);
     DEPTH_TEST_ENABLED.store(0, Ordering::SeqCst);
     CULL_FACE_ENABLED.store(0, Ordering::SeqCst);
@@ -147,8 +151,12 @@ unsafe extern "C" fn mock_clear(mask: GLbitfield) {
     }
 }
 unsafe extern "C" fn mock_clear_color(_: GLfloat, _: GLfloat, _: GLfloat, _: GLfloat) {}
-unsafe extern "C" fn mock_clear_depthf(_: GLfloat) {}
-unsafe extern "C" fn mock_clear_depth_d(_: f64) {}
+unsafe extern "C" fn mock_clear_depthf(_: GLfloat) {
+    CLEAR_DEPTHF_CALLS.fetch_add(1, Ordering::SeqCst);
+}
+unsafe extern "C" fn mock_clear_depth_d(_: f64) {
+    CLEAR_DEPTH_D_CALLS.fetch_add(1, Ordering::SeqCst);
+}
 unsafe extern "C" fn mock_color_mask(_: GLboolean, _: GLboolean, _: GLboolean, _: GLboolean) {}
 unsafe extern "C" fn mock_compile_shader(_: GLuint) {}
 unsafe extern "C" fn mock_create_program() -> GLuint {
@@ -377,13 +385,9 @@ pub fn make_gl(mode: usize) -> Gl {
         "glCheckFramebufferStatus" => mock_check_framebuffer_status as *const c_void,
         "glClear" => mock_clear as *const c_void,
         "glClearColor" => mock_clear_color as *const c_void,
-        "glClearDepthf" => {
-            if mode == MODE_DESKTOP_GL21 {
-                core::ptr::null()
-            } else {
-                mock_clear_depthf as *const c_void
-            }
-        }
+        // Return non-null for both symbols even on desktop GL 2.1 (mirrors Mesa/GLX trampolines)
+        // so `Gl::load_with` must select `glClearDepth` on `!is_gles` and `glClearDepthf` on ES.
+        "glClearDepthf" => mock_clear_depthf as *const c_void,
         "glClearDepth" => mock_clear_depth_d as *const c_void,
         "glColorMask" => mock_color_mask as *const c_void,
         "glCompileShader" => mock_compile_shader as *const c_void,

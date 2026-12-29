@@ -20,6 +20,7 @@ use crate::glcar::{
     DEFAULT_USER_MODELS_DIR, GlCarError, GlCarHeader, GlCarMesh, bundled_default_glcar,
     discover_user_glcar_packs, load_glcar_from_file,
 };
+use crate::state::KodoFrameState;
 
 pub(crate) use math::{Vehicle3dCamera, project_world_to_screen};
 #[cfg(test)]
@@ -208,5 +209,18 @@ impl KodoRenderer {
     #[inline]
     pub(super) fn vehicle_3d_active_frame(&self) -> Option<Vehicle3dActiveFrame> {
         self.vehicle_3d.active_frame
+    }
+
+    /// True when the 3D vehicle pipeline is enabled and has not permanently failed.
+    ///
+    /// Distinct from [`Self::vehicle_3d_active_frame`]: remains `true` on transient zero-alpha
+    /// frames (`Reverse -> Vehicle`, `Economy -> i-ELOOP / Maintenance` at small `dt`, `Home`
+    /// Stop 2 -> Stop 3 scroll entry, or live NV12 CarPlay dissolves) so 100%-opacity 2D fallback
+    /// car/chassis/pulse art never flashes in on depth16 hardware. Triggers zero lazy GL init.
+    #[inline]
+    pub(super) fn vehicle_3d_uses_3d_pipeline(&self, f: &KodoFrameState) -> bool {
+        f.vehicle_3d.has_depth_buffer
+            && !matches!(self.vehicle_3d.program, LazySlot::Failed)
+            && !matches!(self.vehicle_3d.mesh, LazyMeshSlot::Failed)
     }
 }

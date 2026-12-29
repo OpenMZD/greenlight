@@ -168,15 +168,15 @@ impl KodoRenderer {
         let is_chg12v = v.is_chg12v();
 
         let alt_fill = if is_regen {
-            [14.0 / 255.0, 42.0 / 255.0, 68.0 / 255.0, 0.96 * vis]
+            [14.0 / 255.0, 42.0 / 255.0, 68.0 / 255.0, vis]
         } else if is_direct {
             if is_chg12v {
-                [46.0 / 255.0, 34.0 / 255.0, 14.0 / 255.0, 0.96 * vis]
+                [46.0 / 255.0, 34.0 / 255.0, 14.0 / 255.0, vis]
             } else {
-                [30.0 / 255.0, 41.0 / 255.0, 59.0 / 255.0, 0.96 * vis]
+                [30.0 / 255.0, 41.0 / 255.0, 59.0 / 255.0, vis]
             }
         } else {
-            [10.0 / 255.0, 15.0 / 255.0, 24.0 / 255.0, 0.92 * vis]
+            [6.0 / 255.0, 9.0 / 255.0, 14.0 / 255.0, vis]
         };
         let alt_stroke = if is_regen {
             rgba(RGB_SKY_BRIGHT, vis)
@@ -266,7 +266,7 @@ impl KodoRenderer {
             cap_x,
             cap_y,
             cap_r,
-            [4.0 / 255.0, 7.0 / 255.0, 12.0 / 255.0, 0.96 * vis],
+            [6.0 / 255.0, 9.0 / 255.0, 14.0 / 255.0, vis],
         );
         if is_cold {
             self.ribbons.push_radial_glow(
@@ -422,15 +422,15 @@ impl KodoRenderer {
         let load_active = v.supply_i > 0.15 || v.bypass_i > 0.15 || !is_engine_off;
 
         let load_fill = if load_supply_active {
-            [10.0 / 255.0, 44.0 / 255.0, 36.0 / 255.0, 0.96 * vis]
+            [10.0 / 255.0, 44.0 / 255.0, 36.0 / 255.0, vis]
         } else if is_direct {
             if is_chg12v {
-                [46.0 / 255.0, 34.0 / 255.0, 14.0 / 255.0, 0.96 * vis]
+                [46.0 / 255.0, 34.0 / 255.0, 14.0 / 255.0, vis]
             } else {
-                [30.0 / 255.0, 41.0 / 255.0, 59.0 / 255.0, 0.96 * vis]
+                [30.0 / 255.0, 41.0 / 255.0, 59.0 / 255.0, vis]
             }
         } else {
-            [10.0 / 255.0, 15.0 / 255.0, 24.0 / 255.0, 0.92 * vis]
+            [6.0 / 255.0, 9.0 / 255.0, 14.0 / 255.0, vis]
         };
         let load_stroke = if load_supply_active {
             rgba(RGB_EMERALD_BRIGHT, vis)
@@ -460,7 +460,8 @@ impl KodoRenderer {
             false,
         );
 
-        // L0 IEEE/ANSI zig-zag electric load resistor (single zero-alloc 9-segment polyline).
+        // L0 IEEE/ANSI zig-zag electric load resistor: 9 round-capped segments eliminate acute
+        // hairpin miter pinching cleanly with zero heap allocations.
         let res_col = if load_supply_active {
             rgba(RGB_MINT_SOFT, vis)
         } else if is_direct {
@@ -472,13 +473,14 @@ impl KodoRenderer {
         } else {
             [186.0 / 255.0, 206.0 / 255.0, 230.0 / 255.0, 0.50 * vis]
         };
-        for (i, &(dx, dy)) in IELOOP_RESISTOR_PTS.iter().enumerate() {
-            if i == 0 {
-                self.ribbons.begin_path(cab_x + dx, cab_y + dy, res_col);
-            } else {
-                self.ribbons.path_line_to(cab_x + dx, cab_y + dy, res_col);
-            }
+        for seg in IELOOP_RESISTOR_PTS.windows(2) {
+            self.ribbons.push_segment(
+                (cab_x + seg[0].0, cab_y + seg[0].1),
+                (cab_x + seg[1].0, cab_y + seg[1].1),
+                2.3,
+                res_col,
+                true,
+            );
         }
-        self.ribbons.stroke_path(2.3, false, true);
     }
 }

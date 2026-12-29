@@ -232,12 +232,12 @@ impl KodoRenderer {
         let on_ieloop = f.screen == Screen::Vehicle
             && f.vehicle.ieloop_equipped
             && f.vehicle.tab == VehicleTab::IEloop;
-        let fit = if on_ieloop {
-            mesh.header.ieloop_overlay_fit
-        } else {
-            [0.0, 0.0]
-        };
         let ghost = f.vehicle_3d.ghost.clamp(0.0, 1.0);
+        let fit_w = if on_ieloop { 1.0 - ghost } else { 0.0 };
+        let fit = [
+            mesh.header.ieloop_overlay_fit[0] * fit_w,
+            mesh.header.ieloop_overlay_fit[1] * fit_w,
+        ];
         let idle_breath = if f.screen == Screen::Home && ghost > 0.5 {
             (f.time_s * 0.58).sin() * 0.025 * ghost
         } else {
@@ -381,7 +381,7 @@ fn draw_car_mesh_gles2(
         (gl.disable)(GL_DEPTH_TEST);
         (gl.disable)(GL_CULL_FACE);
         (gl.enable)(GL_BLEND);
-        (gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
         draw_count
     }

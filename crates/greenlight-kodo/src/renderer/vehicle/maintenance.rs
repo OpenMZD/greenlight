@@ -138,7 +138,7 @@ impl KodoRenderer {
             push_3d_lamp_blooms(&mut self.ribbons, &v3d, f, style.day_boost);
             push_3d_oil_engine_bars(&mut self.ribbons, &v3d, f, style.day_boost);
             push_maint_3d_seam_scrim(&mut self.ribbons, style.vis);
-        } else {
+        } else if !self.vehicle_3d_uses_3d_pipeline(f) {
             push_top_down_mazda_chassis(
                 &mut self.ribbons,
                 &ChassisArtSpec {
@@ -500,7 +500,7 @@ impl KodoRenderer {
 
         self.ribbons.push_tapered_h_beam(BeamSpec {
             center: (559.0, wy + 34.0),
-            span_radius: 191.0,
+            span_radius: 100.0,
             taper_power: 1.3,
             half_w: 1.8,
             falloff_rate: 1.2,
@@ -574,7 +574,7 @@ impl KodoRenderer {
 
         self.ribbons.push_tapered_h_beam(BeamSpec {
             center: (559.0, wy + 34.0),
-            span_radius: 191.0,
+            span_radius: 100.0,
             taper_power: 1.0,
             half_w: 1.4,
             falloff_rate: 1.0,

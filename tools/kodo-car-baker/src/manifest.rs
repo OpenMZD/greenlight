@@ -40,7 +40,7 @@ impl Default for VehicleManifest {
             ieloop_overlay_fit: [0.0, 0.0],
             extract_creases: true,
             crease_angle_deg: 32.0,
-            feature_line_width_m: 0.008,
+            feature_line_width_m: 0.0144,
         }
     }
 }

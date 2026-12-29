@@ -282,23 +282,42 @@ pub(super) fn push_3d_tire_floor_rails(
     }
 }
 
-/// Soft obsidian gradient scrim (`x = 316..352 -> solid 352..800`) protecting the Maintenance
-/// right-hand 4-row column and inline editor from any 3D car bleed.
+/// Soft obsidian gradient scrim (`x = 308..354 -> solid 354..800`, feathered at top `y = 54..72`
+/// and extending cleanly to `y = 480.0`) protecting the Maintenance right-hand 4-row column and
+/// inline editor from any 3D car bleed.
 pub(in crate::renderer) fn push_maint_3d_seam_scrim(rb: &mut RibbonBatcher, vis: f32) {
     let v = vis.clamp(0.0, 1.0);
     if v <= 0.005 {
         return;
     }
-    let y0 = 64.0f32;
-    let y1 = SCREEN_H as f32;
+    let y_top = 54.0f32;
+    let y_mid = 74.0f32;
+    let y_bot = SCREEN_H as f32;
     let x_right = SCREEN_W as f32;
     let clear = [0.0, 0.0, 0.0, 0.0];
-    let solid = [0.0, 0.0, 0.0, 0.94 * v];
+    let solid = [0.0, 0.0, 0.0, 0.96 * v];
+    // Top feathered transition band below the top bar so no hard horizontal step appears at y=64.
     rb.push_quad_4col(
-        [(308.0, y0), (354.0, y0), (308.0, y1), (354.0, y1)],
+        [
+            (308.0, y_top),
+            (354.0, y_top),
+            (308.0, y_mid),
+            (354.0, y_mid),
+        ],
+        [clear, clear, clear, solid],
+    );
+    rb.push_gradient_rect(354.0, y_top, x_right, y_mid, clear, solid);
+    // Main vertical obsidian seam & solid backing cleanly all the way down to y = 480.0.
+    rb.push_quad_4col(
+        [
+            (308.0, y_mid),
+            (354.0, y_mid),
+            (308.0, y_bot),
+            (354.0, y_bot),
+        ],
         [clear, solid, clear, solid],
     );
-    rb.push_gradient_rect(354.0, y0, x_right, y1, solid, solid);
+    rb.push_gradient_rect(354.0, y_mid, x_right, y_bot, solid, solid);
 }
 
 #[inline]

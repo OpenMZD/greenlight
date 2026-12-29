@@ -180,7 +180,7 @@ void main() {
         // 12: feature_line (baked architectural creases, window surrounds, hood/shoulder lines)
         float faceWeight = 0.42 + 0.34 * smoothstep(0.05, 0.65, ndotv);
         vec3 creaseTint = mix(vec3(0.68, 0.80, 0.94), u_accent, 0.18 + 0.48 * u_warnPulse);
-        col = vec3(0.006, 0.010, 0.016) + creaseTint * faceWeight * 0.72;
+        col = vec3(0.006, 0.010, 0.016) + creaseTint * faceWeight * 0.60;
     }
 
     // Per-pixel nose-to-tail diagnostic / reset scan ribbon across body, trim, metal, and creases.
@@ -189,7 +189,7 @@ void main() {
         float d2 = d * d;
         float band = exp(-d2 * 10.5);
         float halo = exp(-d2 * 2.2) * 0.32;
-        col += u_scanCol * (band * 0.72 + halo);
+        col += u_scanCol * (band * 0.58 + halo);
     }
 
     // Mode B Horizon Ghost: pure ethereal Kodo teal-silver Fresnel roofline silhouette.

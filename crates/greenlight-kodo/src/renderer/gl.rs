@@ -221,25 +221,7 @@ impl Gl {
         let has_program_binary = extensions.contains("GL_OES_get_program_binary");
         let has_bgra_ext = !is_gles || extensions.contains("GL_EXT_texture_format_BGRA8888");
 
-        let clear_depthf_ptr = loader("glClearDepthf");
-        let clear_depthf: Option<unsafe extern "C" fn(GLfloat)> = if clear_depthf_ptr.is_null() {
-            None
-        } else {
-            #[allow(clippy::missing_transmute_annotations)]
-            Some(unsafe { core::mem::transmute(clear_depthf_ptr) })
-        };
-        let clear_depth_d: Option<unsafe extern "C" fn(f64)> = if clear_depthf.is_some() {
-            None
-        } else {
-            let p = loader("glClearDepth");
-            if p.is_null() {
-                return Err(
-                    "Missing required depth-clear symbol: glClearDepthf / glClearDepth".into(),
-                );
-            }
-            #[allow(clippy::missing_transmute_annotations)]
-            Some(unsafe { core::mem::transmute(p) })
-        };
+        let (clear_depthf, clear_depth_d) = resolve_clear_depth_fns(is_gles, &mut loader)?;
 
         Ok(Self {
             is_gles,
@@ -497,4 +479,42 @@ unsafe fn cstr_to_string(ptr: *const u8) -> String {
     }
     let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
     String::from_utf8_lossy(slice).into_owned()
+}
+
+type ClearDepthFns = (
+    Option<unsafe extern "C" fn(GLfloat)>,
+    Option<unsafe extern "C" fn(f64)>,
+);
+
+/// Context-aware depth-clear resolution: prefers core `glClearDepthf` on OpenGL ES 2.0 and core
+/// `glClearDepth` on desktop OpenGL (avoiding Mesa/GLX non-null `glClearDepthf` trampolines that
+/// raise `GL_INVALID_OPERATION` on desktop GL 2.1 contexts without `GL_ARB_ES2_compatibility`).
+fn resolve_clear_depth_fns<F>(is_gles: bool, loader: &mut F) -> Result<ClearDepthFns, String>
+where
+    F: FnMut(&str) -> *const c_void,
+{
+    let (primary, fallback) = if is_gles {
+        ("glClearDepthf", "glClearDepth")
+    } else {
+        ("glClearDepth", "glClearDepthf")
+    };
+    let p_primary = loader(primary);
+    let (use_f32, ptr) = if !p_primary.is_null() {
+        (is_gles, p_primary)
+    } else {
+        let p_fallback = loader(fallback);
+        if p_fallback.is_null() {
+            return Err(format!(
+                "Missing required depth-clear symbol: {primary} / {fallback}"
+            ));
+        }
+        (!is_gles, p_fallback)
+    };
+    if use_f32 {
+        #[allow(clippy::missing_transmute_annotations)]
+        Ok((Some(unsafe { core::mem::transmute(ptr) }), None))
+    } else {
+        #[allow(clippy::missing_transmute_annotations)]
+        Ok((None, Some(unsafe { core::mem::transmute(ptr) })))
+    }
 }

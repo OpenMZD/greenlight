@@ -133,15 +133,15 @@ impl KodoRenderer {
         self.ribbons
             .push_rounded_rect_fill(494.0, 203.0, 506.0, 208.5, 1.5, lug_col);
 
-        // Obsidian backing fill calibrated per electrical mode.
+        // Opaque obsidian backing fill calibrated per electrical mode so 3D geometry never bleeds behind text.
         let batt_bg = if is_charging_12v {
-            [42.0 / 255.0, 31.0 / 255.0, 13.0 / 255.0, 0.96 * vis]
+            [42.0 / 255.0, 31.0 / 255.0, 13.0 / 255.0, vis]
         } else if v.is_direct() {
-            [18.0 / 255.0, 25.0 / 255.0, 36.0 / 255.0, 0.96 * vis]
+            [18.0 / 255.0, 25.0 / 255.0, 36.0 / 255.0, vis]
         } else if is_engine_off {
-            [10.0 / 255.0, 14.0 / 255.0, 22.0 / 255.0, 0.92 * vis]
+            [6.0 / 255.0, 9.0 / 255.0, 14.0 / 255.0, vis]
         } else {
-            [8.0 / 255.0, 18.0 / 255.0, 22.0 / 255.0, 0.95 * vis]
+            [8.0 / 255.0, 18.0 / 255.0, 22.0 / 255.0, vis]
         };
         self.ribbons
             .push_rounded_rect_fill(BATT_X0, BATT_Y0, BATT_X1, BATT_Y1, BATT_RAD, batt_bg);

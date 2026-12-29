@@ -263,8 +263,10 @@ impl KodoRenderer {
         let day_boost = 1.0 + 0.25 * f.day_w;
 
         // PASS 4.5: Generic GLES2 3D vehicle (Mode B Horizon Ghost on Home Stop 3, smooth
-        // cross-morph into i-ELOOP locked side profile and Maintenance left stage).
-        if !plan.in_reverse_screen {
+        // cross-morph into i-ELOOP locked side profile and Maintenance left stage). Skipped
+        // whenever Pass 3 sampled live external-OES CarPlay NV12 video so GC2000 never stacks a
+        // depth clear + 2-pass Z-prepass + Maintenance seam scrim on top of UNBLUR_EXT_FRAG.
+        if !plan.in_reverse_screen && !self.last_stats.sampled_ext_carplay_composite() {
             self.render_vehicle_3d_layer(f, target_fbo, plane_gate * native_reveal, day_boost);
         }
 

@@ -360,3 +360,203 @@ fn ieloop_concept_b_battery_fill_65pct_ticks_fallback_and_resistor_geometry() {
     let st_none = h.renderer.last_stats();
     assert!(st_none.draw_calls <= 7 && st_none.ribbon_verts > 0 && st_none.text_verts > 0);
 }
+
+#[test]
+fn vehicle_3d_suppresses_2d_fallback_flash_on_reverse_exit_small_dt_and_home_scroll() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Measure reference 2D fallback ribbon counts on i-ELOOP and Maintenance (`has_depth_buffer = false`).
+    let mut h_2d = Gc2000TestHarness::new();
+    seed_ieloop_3d_engine(&mut h_2d, Some(780));
+    h_2d.engine.set_has_depth_buffer(false);
+    h_2d.engine
+        .handle_input(KodoInput::GoScreen(Screen::Vehicle), h_2d.now);
+    h_2d.step_only(90);
+    h_2d.renderer.render_frame(&h_2d.engine, 0);
+    let ieloop_2d_verts = h_2d.renderer.last_stats().ribbon_verts;
+
+    h_2d.engine.select_vehicle_tab(VehicleTab::Maintenance);
+    h_2d.step_only(40);
+    h_2d.renderer.render_frame(&h_2d.engine, 0);
+    let maint_2d_verts = h_2d.renderer.last_stats().ribbon_verts;
+
+    // 1. Reverse -> Vehicle (i-ELOOP & Maintenance) frames 0..5 with has_depth_buffer=true:
+    //    must never flash 100%-opacity 2D fallback wireframe car or 2D top-down chassis!
+    let mut h = Gc2000TestHarness::new();
+    seed_ieloop_3d_engine(&mut h, Some(780));
+    for (tab, fallback_verts, label) in [
+        (VehicleTab::IEloop, ieloop_2d_verts, "Reverse->i-ELOOP"),
+        (VehicleTab::Maintenance, maint_2d_verts, "Reverse->Maint"),
+    ] {
+        h.engine
+            .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
+        h.engine.select_vehicle_tab(tab);
+        h.step_only(60);
+        h.engine
+            .handle_input(KodoInput::ReverseChanged { engaged: true }, h.now);
+        h.step_only(12);
+        h.engine
+            .handle_input(KodoInput::ReverseChanged { engaged: false }, h.now);
+        for frame_idx in 0..6 {
+            h.now += 0.004;
+            h.engine.step(0.004, h.now);
+            h.renderer.render_frame(&h.engine, 0);
+            let verts = h.renderer.last_stats().ribbon_verts;
+            assert!(
+                verts + 600 < fallback_verts,
+                "{label} frame {frame_idx} flashed 2D fallback art (verts={verts}, 2d={fallback_verts})"
+            );
+        }
+    }
+
+    // 2. Economy -> i-ELOOP & Economy -> Maintenance on a fast 4 ms input-woken frame:
+    //    car_alpha <= 0.005, yet 2D fallback wireframe/chassis must stay suppressed!
+    for (tab, fallback_verts, label) in [
+        (VehicleTab::IEloop, ieloop_2d_verts, "Economy->i-ELOOP"),
+        (VehicleTab::Maintenance, maint_2d_verts, "Economy->Maint"),
+    ] {
+        h.engine.select_vehicle_tab(VehicleTab::Economy);
+        h.step_only(90);
+        assert!(h.engine.frame().vehicle_3d.car_alpha <= 0.005);
+        h.engine.select_vehicle_tab(tab);
+        h.now += 0.004;
+        h.engine.step(0.004, h.now);
+        assert!(h.engine.frame().vehicle_3d.car_alpha <= 0.005);
+        h.renderer.render_frame(&h.engine, 0);
+        let verts = h.renderer.last_stats().ribbon_verts;
+        assert!(
+            verts + 600 < fallback_verts,
+            "{label} at dt=4ms flashed 2D fallback art (verts={verts}, 2d={fallback_verts})"
+        );
+    }
+
+    // 3. Home Stop 2 -> Stop 3 initial scroll frames: 2D kinetic pulse stays off when 3D is active.
+    let mut h_home_2d = Gc2000TestHarness::new();
+    h_home_2d.engine.set_has_depth_buffer(false);
+    let mut h_home_3d = Gc2000TestHarness::new();
+    h_home_3d.engine.set_has_depth_buffer(true);
+    for hx in [&mut h_home_2d, &mut h_home_3d] {
+        hx.engine
+            .handle_input(KodoInput::GoScreen(Screen::Home), hx.now);
+        hx.step_only(45);
+        while hx.engine.frame().home_idx < HOME_STOP_VEHICLE - 1 {
+            hx.engine
+                .handle_input(KodoInput::CommanderRotate(1), hx.now);
+        }
+        hx.step_only(45);
+        hx.engine
+            .handle_input(KodoInput::CommanderRotate(1), hx.now);
+    }
+    let mut saw_early_bg3 = false;
+    for _ in 0..48 {
+        h_home_2d.now += 0.004;
+        h_home_2d.engine.step(0.004, h_home_2d.now);
+        h_home_3d.now += 0.004;
+        h_home_3d.engine.step(0.004, h_home_3d.now);
+        if h_home_3d.engine.frame().bg_weights[HOME_STOP_VEHICLE] > 0.03
+            && h_home_3d.engine.frame().vehicle_3d.car_alpha <= 0.005
+        {
+            saw_early_bg3 = true;
+            h_home_2d.renderer.render_frame(&h_home_2d.engine, 0);
+            h_home_3d.renderer.render_frame(&h_home_3d.engine, 0);
+            assert!(
+                h_home_3d.renderer.last_stats().ribbon_verts
+                    < h_home_2d.renderer.last_stats().ribbon_verts,
+                "Home Stop 2->3 early scroll frame must omit 2D fallback kinetic pulse when 3D is enabled"
+            );
+        }
+    }
+    assert!(
+        saw_early_bg3,
+        "expected at least one early scroll frame with bg_w3 > 0.03 and car_alpha <= 0.005"
+    );
+}
+
+#[test]
+fn vehicle_3d_to_live_external_carplay_honors_gc2000_nv12_ribbon_budget() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = Gc2000TestHarness::new();
+    seed_ieloop_3d_engine(&mut h, Some(780));
+    h.engine
+        .handle_input(KodoInput::CarPlayConnected(true), h.now);
+    h.engine
+        .handle_input(KodoInput::CarPlayVideoReady(true), h.now);
+    h.renderer.set_external_carplay_texture(Some((91, true)));
+
+    for (label, setup_tab) in [
+        ("Vehicle(i-ELOOP,3D)->CarPlay", Some(VehicleTab::IEloop)),
+        (
+            "Vehicle(Maintenance,3D)->CarPlay",
+            Some(VehicleTab::Maintenance),
+        ),
+        ("Home(Stop3,3D)->CarPlay", None),
+    ] {
+        if let Some(tab) = setup_tab {
+            h.engine
+                .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
+            h.engine.select_vehicle_tab(tab);
+        } else {
+            h.engine
+                .handle_input(KodoInput::GoScreen(Screen::Home), h.now);
+            while h.engine.frame().home_idx < HOME_STOP_VEHICLE {
+                h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+            }
+        }
+        h.step_only(60);
+        h.renderer.render_frame(&h.engine, 0);
+        assert_gc2000_frame_budget(label, h.renderer.last_stats());
+
+        h.engine
+            .handle_input(KodoInput::GoScreen(Screen::CarPlay), h.now);
+        let mut saw_ext_dissolve = false;
+        for step_idx in 0..35 {
+            h.step_only(1);
+            mock_gl::reset_counters();
+            h.renderer.render_frame(&h.engine, 0);
+            let st = h.renderer.last_stats();
+            assert_gc2000_frame_budget(label, st);
+            if st.sampled_ext_carplay_composite() {
+                saw_ext_dissolve = true;
+                assert_eq!(
+                    mock_gl::DRAW_ELEMENTS_CALLS.load(Ordering::SeqCst),
+                    0,
+                    "{label} step {step_idx} must skip 3D draw_elements over live NV12 CarPlay"
+                );
+                assert_eq!(
+                    mock_gl::DEPTH_CLEAR_CALLS.load(Ordering::SeqCst),
+                    0,
+                    "{label} step {step_idx} must skip depth clear over live NV12 CarPlay"
+                );
+            }
+        }
+        assert!(
+            saw_ext_dissolve,
+            "{label} must exercise live external-OES CarPlay dissolve frames"
+        );
+    }
+}
+
+#[test]
+fn gl_clear_depth_dispatch_prefers_core_symbol_for_desktop_vs_gles2_contexts() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Desktop OpenGL 2.1 (`!is_gles`) must pick `glClearDepth` even when `glClearDepthf` is non-null.
+    let gl_desktop = mock_gl::make_gl(mock_gl::MODE_DESKTOP_GL21);
+    assert!(!gl_desktop.is_gles);
+    mock_gl::reset_counters();
+    unsafe {
+        gl_desktop.clear_depth(1.0);
+    }
+    assert_eq!(mock_gl::CLEAR_DEPTH_D_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(mock_gl::CLEAR_DEPTHF_CALLS.load(Ordering::SeqCst), 0);
+
+    // OpenGL ES 2.0 (`is_gles`) must pick `glClearDepthf` even when `glClearDepth` is non-null.
+    let gl_es = mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000);
+    assert!(gl_es.is_gles);
+    mock_gl::reset_counters();
+    unsafe {
+        gl_es.clear_depth(1.0);
+    }
+    assert_eq!(mock_gl::CLEAR_DEPTHF_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(mock_gl::CLEAR_DEPTH_D_CALLS.load(Ordering::SeqCst), 0);
+}
