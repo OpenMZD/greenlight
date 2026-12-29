@@ -12,7 +12,7 @@ use super::settings_maint::{apply_canonical_setting_change, volume_action_to_hal
 use crate::guest_storage::AsyncGuestStorageFlusher;
 use crate::media;
 use crate::pairing::{TimezoneChoice, format_local_clock_and_date};
-use greenlight_carplay::ContinuityCommand;
+use greenlight_carplay::{CarPlayUiUrl, ContinuityCommand};
 use greenlight_kodo::state::{
     AudioSource, AudioStream as KodoAudioStream, KodoAction, KodoInput, KodoMaintenanceSchedules,
     KodoSettingValue, VolHudPhase,
@@ -99,7 +99,7 @@ impl SupervisorCtx {
         match act {
             KodoAction::FocusCarPlay { deep_link_maps } => {
                 self.subsys.focus_carplay(
-                    deep_link_maps,
+                    deep_link_maps.then_some(CarPlayUiUrl::Maps),
                     clock.now_ms,
                     &mut self.engine,
                     clock.elapsed_s,

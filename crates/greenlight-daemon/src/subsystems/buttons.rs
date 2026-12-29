@@ -266,6 +266,25 @@ impl GuestSubsystems {
             self.push_continuity(ContinuityCommand::RequestKeyframe);
             return true;
         }
+        if self.modes.carplay_connected() {
+            let pending_deep_link = match key {
+                CarKey::Music if self.modes.main_audio_owner() == Entity::Controller => {
+                    Some(CarPlayUiUrl::NowPlaying)
+                }
+                CarKey::Nav if self.modes.turn_by_turn_owner() != Some(Entity::Accessory) => {
+                    Some(CarPlayUiUrl::Maps)
+                }
+                _ => None,
+            };
+            if let Some(url) = pending_deep_link {
+                gl_log!(
+                    "BUTTON_ROUTE: key={key:?} pressed=true action=EnterCarPlay(pending_fg, {url:?}) screen={cur_screen:?} cp_conn=true main_audio={:?}",
+                    self.modes.main_audio_owner(),
+                );
+                self.focus_carplay(Some(url), now_ms, engine, now_s);
+                return true;
+            }
+        }
         self.focus.clear_pending_foreground();
         engine.clear_pending_carplay_foreground();
         if self.modes.carplay_connected() {
@@ -328,7 +347,7 @@ impl GuestSubsystems {
                     engine.handle_input(KodoInput::KeyPress(HardKey::Home), now_s);
                     let resulting = engine.frame().screen;
                     if resulting == Screen::CarPlay {
-                        self.focus_carplay(false, now_ms, engine, now_s);
+                        self.focus_carplay(None, now_ms, engine, now_s);
                     } else {
                         self.sync_local_screen_owner(resulting, now_ms, engine, now_s);
                     }
@@ -343,12 +362,7 @@ impl GuestSubsystems {
                 self.sync_local_screen_owner(resulting, now_ms, engine, now_s);
             }
             RouteAction::EnterCarPlay { request_ui } => {
-                self.focus_carplay(
-                    matches!(request_ui, Some(CarPlayUiUrl::Maps)),
-                    now_ms,
-                    engine,
-                    now_s,
-                );
+                self.focus_carplay(request_ui, now_ms, engine, now_s);
             }
             RouteAction::CarPlayRequestUi(url) => {
                 self.push_continuity(ContinuityCommand::RequestUi {

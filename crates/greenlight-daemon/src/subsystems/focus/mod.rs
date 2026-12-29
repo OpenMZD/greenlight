@@ -488,7 +488,7 @@ impl CarPlayFocusController {
 
     pub(super) fn focus_carplay(
         &mut self,
-        deep_link_maps: bool,
+        request_ui: Option<CarPlayUiUrl>,
         clock: FocusClock,
         modes: &mut ModeArbitrator,
         engine: &mut KodoEngine,
@@ -507,7 +507,7 @@ impl CarPlayFocusController {
             return;
         }
         let target_grace_until = clock.now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS);
-        if !deep_link_maps
+        if request_ui.is_none()
             && matches!(
                 self.focus,
                 CarPlayFocus::Foreground { entering_until_ms } if entering_until_ms == target_grace_until
@@ -526,11 +526,10 @@ impl CarPlayFocusController {
             ..Default::default()
         };
         out.push_continuity(ContinuityCommand::ChangeModes { request: req });
-        let url = if deep_link_maps {
-            CarPlayUiUrl::Maps.as_url_str().to_string()
-        } else {
-            String::new()
-        };
+        let url = request_ui
+            .as_ref()
+            .map_or("", CarPlayUiUrl::as_url_str)
+            .to_string();
         out.push_continuity(ContinuityCommand::RequestUi { url });
         out.push_continuity(ContinuityCommand::RequestKeyframe);
         out.push_directive(DaemonDirective::StopNativeUsbAudio);

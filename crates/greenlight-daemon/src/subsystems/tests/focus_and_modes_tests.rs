@@ -196,7 +196,7 @@ fn greenlight_73_explicit_back_out_survives_continuity_eof_and_reenters_on_focus
     // 6. Explicit user re-entry (e.g. CarPlay Home tile or Favorites toggle) enters cleanly!
     subsys.outbox_continuity.clear();
     subsys.outbox_directives.clear();
-    subsys.focus_carplay(false, 6_000, &mut engine, 6.0);
+    subsys.focus_carplay(None, 6_000, &mut engine, 6.0);
     assert!(!subsys.is_carplay_backgrounded());
     assert_eq!(engine.frame().screen, Screen::CarPlay);
     assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
@@ -297,7 +297,7 @@ fn greenlight_73_physical_home_favorites_oem_return_and_explicit_disconnect_all_
 
     // (c) Re-enter CarPlay, then user taps Mazda OEM Return icon inside CarPlay
     //     (ModesChanged permanent screen_owner = Accessory after focus grace expires)
-    subsys.focus_carplay(false, 5_000, &mut engine, 5.0);
+    subsys.focus_carplay(None, 5_000, &mut engine, 5.0);
     assert_eq!(engine.frame().screen, Screen::CarPlay);
     let after_grace_ms = 5_000 + CARPLAY_FOCUS_GRACE_MS + 100;
     subsys.on_continuity_event(
@@ -337,7 +337,7 @@ fn greenlight_73_physical_home_favorites_oem_return_and_explicit_disconnect_all_
     assert_eq!(engine.frame().screen, Screen::Home);
 
     // (d) Explicit Disconnect -> same phone bounces back -> stays on Settings (no focus steal)
-    subsys.focus_carplay(false, after_grace_ms + 2_000, &mut engine, 9.0);
+    subsys.focus_carplay(None, after_grace_ms + 2_000, &mut engine, 9.0);
     assert_eq!(engine.frame().screen, Screen::CarPlay);
     subsys.on_disconnect_carplay_session(
         Some("AA:BB:CC:DD:EE:FF".into()),
@@ -1383,7 +1383,7 @@ fn wave12_pending_carplay_foreground_race_triggers_and_cold_idr_abort() {
     eng8.handle_input(KodoInput::GoScreen(Screen::Settings), 1.6);
     subsys8.sync_local_screen_owner(Screen::Settings, 1_600, &mut eng8, 1.6);
     eng8.handle_input(KodoInput::CarPlayVideoReady(false), 1.7);
-    subsys8.focus_carplay(false, 2_000, &mut eng8, 2.0);
+    subsys8.focus_carplay(None, 2_000, &mut eng8, 2.0);
     assert_eq!(eng8.frame().screen, Screen::CarPlay);
     assert_eq!(subsys8.modes.screen_owner(), Entity::Controller);
     let _ = eng8.drain_actions().count();
@@ -1438,7 +1438,7 @@ fn carplay_oem_return_icon_restores_stateful_target_and_preserves_critical_modal
     assert_eq!(eng.frame().vehicle.maint_focus_row, 2);
     subsys.sync_local_screen_owner(Screen::Vehicle, 1_650, &mut eng, 1.65);
 
-    subsys.focus_carplay(false, 2_000, &mut eng, 2.0);
+    subsys.focus_carplay(None, 2_000, &mut eng, 2.0);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
 
     let after_grace_ms = 2_000 + CARPLAY_FOCUS_GRACE_MS + 100;
@@ -1464,7 +1464,7 @@ fn carplay_oem_return_icon_restores_stateful_target_and_preserves_critical_modal
     assert_eq!(eng.frame().home_idx, HOME_STOP_VEHICLE);
     subsys.sync_local_screen_owner(Screen::Home, 7_050, &mut eng, 7.05);
 
-    subsys.focus_carplay(false, 7_200, &mut eng, 7.2);
+    subsys.focus_carplay(None, 7_200, &mut eng, 7.2);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
     let oem_ms = 7_200 + CARPLAY_FOCUS_GRACE_MS + 100;
     subsys.on_continuity_event(
@@ -1478,12 +1478,7 @@ fn carplay_oem_return_icon_restores_stateful_target_and_preserves_critical_modal
     assert_eq!(eng.frame().screen, Screen::Home);
     assert_eq!(eng.frame().home_idx, HOME_STOP_VEHICLE);
 
-    subsys.focus_carplay(
-        false,
-        oem_ms + 500,
-        &mut eng,
-        (oem_ms + 500) as f64 / 1000.0,
-    );
+    subsys.focus_carplay(None, oem_ms + 500, &mut eng, (oem_ms + 500) as f64 / 1000.0);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
     subsys.return_from_carplay(oem_ms + 700, &mut eng, (oem_ms + 700) as f64 / 1000.0);
     assert_eq!(eng.frame().screen, Screen::Home);
@@ -1493,7 +1488,7 @@ fn carplay_oem_return_icon_restores_stateful_target_and_preserves_critical_modal
     //    - OEM yield exits to saved Home Stop 3 keeping CriticalWarning intact.
     //    - Involuntary disconnect exits to Home Stop 0 keeping CriticalWarning intact.
     subsys.focus_carplay(
-        false,
+        None,
         oem_ms + 1_000,
         &mut eng,
         (oem_ms + 1_000) as f64 / 1000.0,
@@ -1524,7 +1519,7 @@ fn carplay_oem_return_icon_restores_stateful_target_and_preserves_critical_modal
     );
 
     subsys.focus_carplay(
-        false,
+        None,
         modal_oem_ms + 500,
         &mut eng,
         (modal_oem_ms + 500) as f64 / 1000.0,
@@ -1575,7 +1570,7 @@ fn involuntary_carplay_drop_from_vehicle_lands_on_home_stop_0_and_resumes_on_rec
     assert_eq!(eng.frame().vehicle.tab, VehicleTab::Maintenance);
     subsys.sync_local_screen_owner(Screen::Vehicle, 1_650, &mut eng, 1.65);
 
-    subsys.focus_carplay(false, 2_000, &mut eng, 2.0);
+    subsys.focus_carplay(None, 2_000, &mut eng, 2.0);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
 
     // Involuntary drop while active in CarPlay MUST land on Home Stop 0 so live reconnect status

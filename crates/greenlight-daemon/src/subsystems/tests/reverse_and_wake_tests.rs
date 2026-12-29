@@ -30,7 +30,7 @@ fn wave19c_reverse_exit_arms_carplay_focus_grace_against_late_borrow_modes_chang
         &mut eng,
         0.1,
     );
-    subsys.focus_carplay(false, 200, &mut eng, 0.2);
+    subsys.focus_carplay(None, 200, &mut eng, 0.2);
     // Clear initial focus grace as settled CarPlay does when Controller confirms screen.
     subsys.on_continuity_event(
         ContinuityEvent::ModesChanged {

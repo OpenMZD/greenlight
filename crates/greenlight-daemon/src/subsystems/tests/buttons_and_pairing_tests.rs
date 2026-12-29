@@ -5,8 +5,8 @@
 use super::mode_snapshot;
 use crate::subsystems::*;
 use greenlight_carplay::{
-    ButtonRouterConfig, CarPlayHidAction, ContinuityCommand, ContinuityEvent, Entity,
-    ModeStateSnapshot,
+    ButtonRouterConfig, CarPlayHidAction, CarPlayUiUrl, ContinuityCommand, ContinuityEvent, Entity,
+    ModeStateSnapshot, ModeTransferType,
 };
 use greenlight_kodo::state::{
     AudioSource, HardKey, KodoAction, KodoEngine, KodoInput, PairedDeviceUi, Screen, StackStr,
@@ -978,4 +978,220 @@ fn forget_unrelated_device_preserves_mid_connect_handoff_and_quiesce_recovery() 
     ));
     policy.on_unrelated_device_forgotten("02:00:00:00:00:aa");
     assert_eq!(policy, CarPlayReconnectPolicy::UserDisconnected);
+}
+
+#[test]
+fn music_nav_and_plain_enter_carplay_preserve_request_ui_deeplink_in_one_press() {
+    let mut eng = KodoEngine::new_live();
+    eng.step(0.5, 0.5);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // Connect live CarPlay and grant mainAudio ownership to Controller.
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: ModeStateSnapshot {
+                carplay_connected: true,
+                screen_owner: Entity::Controller,
+                screen_permanent_owner: Entity::Controller,
+                screen_borrowed: false,
+                main_audio_owner: Entity::Controller,
+                main_audio_permanent_owner: Entity::Controller,
+                main_audio_borrowed: false,
+                turn_by_turn: None,
+                phone_call: None,
+                speech: None,
+                reverse_active: false,
+            },
+        },
+        1_100,
+        &mut eng,
+        1.1,
+    );
+    assert_eq!(subsys.modes.main_audio_owner(), Entity::Controller);
+
+    let assert_enter_carplay_with_url =
+        |subsys: &mut GuestSubsystems, eng: &KodoEngine, expected_url: &str| {
+            let cmds: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+            assert_eq!(eng.frame().screen, Screen::CarPlay);
+            assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+            assert_eq!(
+                cmds.len(),
+                3,
+                "expected exact [ChangeModes(Take Controller), RequestUi, RequestKeyframe], got {cmds:?}"
+            );
+            assert!(
+                matches!(
+                    &cmds[0],
+                    ContinuityCommand::ChangeModes { request }
+                        if request.screen.is_some_and(|s| {
+                            s.transfer == ModeTransferType::Take && s.entity == Entity::Controller
+                        })
+                ),
+                "first command must take Screen for Controller, got {:?}",
+                cmds[0]
+            );
+            assert_eq!(
+                cmds[1],
+                ContinuityCommand::RequestUi {
+                    url: expected_url.to_string(),
+                }
+            );
+            assert_eq!(cmds[2], ContinuityCommand::RequestKeyframe);
+            assert!(
+                subsys
+                    .outbox_directives
+                    .contains(&DaemonDirective::StopNativeUsbAudio)
+            );
+        };
+
+    // 1. From Greenlight Home, Vehicle, and Settings, ONE physical CarKey::Music press enters
+    //    CarPlay AND deep-links directly to "nowplaying:".
+    for (idx, screen) in [Screen::Home, Screen::Vehicle, Screen::Settings]
+        .into_iter()
+        .enumerate()
+    {
+        let base_ms = 2_000 + (idx as u64) * 1_000;
+        let base_s = base_ms as f64 / 1000.0;
+        subsys.return_from_carplay(base_ms, &mut eng, base_s);
+        if screen != Screen::Home {
+            eng.handle_input(KodoInput::GoScreen(screen), base_s + 0.05);
+            subsys.sync_local_screen_owner(screen, base_ms + 50, &mut eng, base_s + 0.05);
+        }
+        assert_eq!(eng.frame().screen, screen);
+        assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
+        subsys.outbox_continuity.clear();
+        subsys.outbox_directives.clear();
+
+        subsys.handle_button(CarKey::Music, true, base_ms + 200, &mut eng, base_s + 0.2);
+        assert_enter_carplay_with_url(&mut subsys, &eng, "nowplaying:");
+    }
+
+    // 2. From Greenlight Settings, ONE physical CarKey::Nav press deep-links to "maps:".
+    subsys.return_from_carplay(5_000, &mut eng, 5.0);
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), 5.05);
+    subsys.sync_local_screen_owner(Screen::Settings, 5_050, &mut eng, 5.05);
+    subsys.outbox_continuity.clear();
+    subsys.outbox_directives.clear();
+    subsys.handle_button(CarKey::Nav, true, 5_200, &mut eng, 5.2);
+    assert_enter_carplay_with_url(&mut subsys, &eng, "maps:");
+
+    // 3. Plain Home -> CarPlay entry still emits empty RequestUi { url: "" }.
+    subsys.return_from_carplay(6_000, &mut eng, 6.0);
+    subsys.outbox_continuity.clear();
+    subsys.outbox_directives.clear();
+    subsys.focus_carplay(None, 6_200, &mut eng, 6.2);
+    assert_enter_carplay_with_url(&mut subsys, &eng, "");
+}
+
+#[test]
+fn focus_carplay_explicit_deeplink_not_suppressed_by_same_ms_dedup_or_pending_foreground() {
+    let mut eng = KodoEngine::new_live();
+    eng.step(0.5, 0.5);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // 1. Pending foreground (connected, waiting on first IDR on Home) + Controller mainAudio:
+    //    pressing CarKey::Music enters CarPlay with "nowplaying:" directly with zero Take(Accessory).
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: ModeStateSnapshot {
+                carplay_connected: true,
+                screen_owner: Entity::Controller,
+                screen_permanent_owner: Entity::Controller,
+                screen_borrowed: false,
+                main_audio_owner: Entity::Controller,
+                main_audio_permanent_owner: Entity::Controller,
+                main_audio_borrowed: false,
+                turn_by_turn: None,
+                phone_call: None,
+                speech: None,
+                reverse_active: false,
+            },
+        },
+        1_050,
+        &mut eng,
+        1.05,
+    );
+    assert!(subsys.is_pending_carplay_foreground());
+    assert_eq!(eng.frame().screen, Screen::Home);
+    subsys.outbox_continuity.clear();
+    subsys.outbox_directives.clear();
+
+    subsys.handle_button(CarKey::Music, true, 1_100, &mut eng, 1.1);
+    assert!(!subsys.is_pending_carplay_foreground());
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    let pending_cmds: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+    assert!(
+        !pending_cmds.iter().any(|c| matches!(
+            c,
+            ContinuityCommand::ChangeModes { request }
+                if request.screen.is_some_and(|s| s.entity == Entity::Accessory)
+        )),
+        "pending-foreground Music deep-link must not emit spurious Take(Accessory): {pending_cmds:?}"
+    );
+    assert!(pending_cmds.contains(&ContinuityCommand::RequestUi {
+        url: "nowplaying:".to_string(),
+    }));
+    assert!(pending_cmds.contains(&ContinuityCommand::RequestKeyframe));
+
+    // 2. Same-ms dedup suppresses duplicate plain focus_carplay(None) at identical now_ms,
+    //    but NEVER suppresses explicit Some(NowPlaying) or Some(Maps) deep-links!
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 2.0);
+    subsys.outbox_continuity.clear();
+    subsys.focus_carplay(None, 2_000, &mut eng, 2.0);
+    assert!(
+        subsys
+            .outbox_continuity
+            .contains(&ContinuityCommand::RequestUi { url: String::new() })
+    );
+    subsys.outbox_continuity.clear();
+
+    subsys.focus_carplay(None, 2_000, &mut eng, 2.0);
+    assert!(
+        subsys.outbox_continuity.is_empty(),
+        "duplicate same-ms plain focus_carplay(None) must still be deduped"
+    );
+
+    subsys.focus_carplay(Some(CarPlayUiUrl::NowPlaying), 2_000, &mut eng, 2.0);
+    assert!(
+        subsys
+            .outbox_continuity
+            .contains(&ContinuityCommand::RequestUi {
+                url: "nowplaying:".to_string(),
+            }),
+        "explicit Some(NowPlaying) must never be suppressed by same-ms dedup"
+    );
+    subsys.outbox_continuity.clear();
+
+    subsys.focus_carplay(Some(CarPlayUiUrl::Maps), 2_000, &mut eng, 2.0);
+    assert!(
+        subsys
+            .outbox_continuity
+            .contains(&ContinuityCommand::RequestUi {
+                url: "maps:".to_string(),
+            }),
+        "explicit Some(Maps) must never be suppressed by same-ms dedup"
+    );
 }

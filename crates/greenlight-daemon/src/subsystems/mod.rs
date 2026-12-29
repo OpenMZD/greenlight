@@ -61,8 +61,8 @@ use oem_icons::OemIconStore;
 
 use crate::clock_sync::PhoneTimeUpdate;
 use greenlight_carplay::{
-    ButtonRouter, ButtonRouterConfig, CallTimerTracker, ContinuityCommand, Entity, ModeArbitrator,
-    NightModeOverride, NightModeSync, OemIconSet,
+    ButtonRouter, ButtonRouterConfig, CallTimerTracker, CarPlayUiUrl, ContinuityCommand, Entity,
+    ModeArbitrator, NightModeOverride, NightModeSync, OemIconSet,
 };
 use greenlight_kodo::state::{KodoEngine, KodoInput, Screen};
 use mzd_protocol::{BluetoothDevice, GnssFixObservation, HalCommand, HudGuidanceSource};
@@ -456,7 +456,7 @@ impl GuestSubsystems {
 
     pub fn focus_carplay(
         &mut self,
-        deep_link_maps: bool,
+        request_ui: Option<CarPlayUiUrl>,
         now_ms: u64,
         engine: &mut KodoEngine,
         now_s: f64,
@@ -466,7 +466,7 @@ impl GuestSubsystems {
             directives: &mut self.outbox_directives,
         };
         self.focus.focus_carplay(
-            deep_link_maps,
+            request_ui,
             FocusClock { now_ms, now_s },
             &mut self.modes,
             engine,
