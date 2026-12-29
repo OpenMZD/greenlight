@@ -269,22 +269,33 @@ impl KodoGlesHost {
             && self.frames_swapped.is_multiple_of(2);
 
         if (!rev_hw && self.frames_swapped >= 2) || settled_reverse_idle {
+            let mut warmed_step = false;
             if !self.renderer.is_all_warmed()
                 && (settled_home_idle
                     || settled_direct_cp
                     || settled_stealth_dark
                     || settled_reverse_idle)
             {
-                self.renderer.warm_next_deferred();
+                warmed_step = self.renderer.warm_next_deferred();
             } else if !self.renderer.are_external_nv12_variants_warmed()
                 && self.renderer.is_deferred_warm_allowed()
             {
                 if settled_direct_cp {
-                    self.carplay.warm_next_live_nv12_variant(&mut self.renderer);
+                    warmed_step = self.carplay.warm_next_live_nv12_variant(&mut self.renderer);
                 } else if settled_home_idle || settled_stealth_dark || settled_reverse_idle {
-                    self.carplay
+                    warmed_step = self
+                        .carplay
                         .warm_next_registered_nv12_slot0(settled_stealth_dark, &mut self.renderer);
                 }
+            }
+            if !warmed_step
+                && !rev_hw
+                && self.renderer.is_all_warmed()
+                && !self.renderer.is_vehicle_3d_warmed()
+                && self.renderer.is_vehicle_3d_warm_allowed()
+                && (settled_home_idle || settled_direct_cp || settled_stealth_dark)
+            {
+                self.renderer.warm_next_vehicle_3d_deferred();
             }
         }
     }

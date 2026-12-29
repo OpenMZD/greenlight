@@ -8,9 +8,9 @@ use std::time::Instant;
 
 use super::math::{Vehicle3dCameraParams, build_camera_mvp};
 use super::overlays::push_3d_tire_floor_rails;
-use super::shaders::{CAR_FRAG, CAR_VERT};
+use super::shaders::{CAR_DEPTH_FRAG, CAR_DEPTH_VERT, CAR_FRAG, CAR_VERT};
 use super::{
-    LazyMeshSlot, Vehicle3dActiveFrame, Vehicle3dMeshGpu, Vehicle3dProgram,
+    LazyMeshSlot, Vehicle3dActiveFrame, Vehicle3dDepthProgram, Vehicle3dMeshGpu, Vehicle3dProgram,
     load_resolved_glcar_mesh,
 };
 use crate::glcar::GlCarMesh;
@@ -25,18 +25,18 @@ use crate::state::{
 use crate::{SCREEN_H, SCREEN_W};
 
 /// Kodo cyan accent RGB (`#38BDF8`) used on steady Vehicle views.
-const ACCENT_CYAN: [f32; 3] = [0.22, 0.74, 0.97];
+pub(super) const ACCENT_CYAN: [f32; 3] = [0.22, 0.74, 0.97];
 /// Kodo crimson accent RGB (`#F87171`) used on `Maintenance -> Warnings`.
 const ACCENT_CRIMSON: [f32; 3] = [0.97, 0.44, 0.44];
 
 /// Effective per-frame 3D vehicle uniform snapshot passed into the GLES2 draw pass.
-struct CarDrawUniforms {
-    mvp: [f32; 16],
-    cam_pos: [f32; 3],
-    accent: [f32; 3],
-    car_alpha: f32,
-    ghost: f32,
-    oil_glow: f32,
+pub(super) struct CarDrawUniforms {
+    pub(super) mvp: [f32; 16],
+    pub(super) cam_pos: [f32; 3],
+    pub(super) accent: [f32; 3],
+    pub(super) car_alpha: f32,
+    pub(super) ghost: f32,
+    pub(super) oil_glow: f32,
 }
 
 fn flatten_wheel_centers(wc: [[f32; 3]; 4]) -> [f32; 12] {
@@ -120,7 +120,7 @@ fn select_car_accent(f: &KodoFrameState) -> [f32; 3] {
 }
 
 impl KodoRenderer {
-    fn ensure_vehicle_3d_program(&mut self) -> Option<Vehicle3dProgram> {
+    pub(super) fn ensure_vehicle_3d_program(&mut self) -> Option<Vehicle3dProgram> {
         match self.vehicle_3d.program {
             LazySlot::Ready(p) => Some(p),
             LazySlot::Failed => None,
@@ -168,7 +168,40 @@ impl KodoRenderer {
         }
     }
 
-    fn ensure_vehicle_3d_mesh(&mut self) -> bool {
+    pub(super) fn ensure_vehicle_3d_depth_program(&mut self) -> Option<Vehicle3dDepthProgram> {
+        match self.vehicle_3d.depth_program {
+            LazySlot::Ready(p) => Some(p),
+            LazySlot::Failed => None,
+            LazySlot::Uninit => {
+                let t0 = Instant::now();
+                match self.gl.compile_program(
+                    "vehicle_3d_depth",
+                    CAR_DEPTH_VERT,
+                    CAR_DEPTH_FRAG,
+                    &[(0, "a_pos"), (1, "a_wheel")],
+                ) {
+                    Ok(prog) => {
+                        let p = Vehicle3dDepthProgram {
+                            u_mvp: self.gl.uniform_loc(prog, "u_mvp"),
+                            u_wheel_angle: self.gl.uniform_loc(prog, "u_wheelAngle"),
+                            u_wheel_centers: self.gl.uniform_loc(prog, "u_wheelCenters"),
+                            prog,
+                        };
+                        self.log_lazy_ms("vehicle_3d_depth_prog", t0);
+                        self.vehicle_3d.depth_program = LazySlot::Ready(p);
+                        Some(p)
+                    }
+                    Err(e) => {
+                        eprintln!("KODO_SHADER_ERR(vehicle_3d_depth): {e}");
+                        self.vehicle_3d.depth_program = LazySlot::Failed;
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn ensure_vehicle_3d_mesh(&mut self) -> bool {
         match self.vehicle_3d.mesh {
             LazyMeshSlot::Ready(_) => true,
             LazyMeshSlot::Failed => false,
@@ -219,8 +252,19 @@ impl KodoRenderer {
             return;
         }
 
+        let ghost = f.vehicle_3d.ghost.clamp(0.0, 1.0);
+        let steady_opaque = ghost <= 0.01 && car_alpha >= 0.99;
+
         let Some(prog) = self.ensure_vehicle_3d_program() else {
             return;
+        };
+        let depth_prog = if steady_opaque {
+            None
+        } else {
+            let Some(dp) = self.ensure_vehicle_3d_depth_program() else {
+                return;
+            };
+            Some(dp)
         };
         if !self.ensure_vehicle_3d_mesh() {
             return;
@@ -232,7 +276,6 @@ impl KodoRenderer {
         let on_ieloop = f.screen == Screen::Vehicle
             && f.vehicle.ieloop_equipped
             && f.vehicle.tab == VehicleTab::IEloop;
-        let ghost = f.vehicle_3d.ghost.clamp(0.0, 1.0);
         let fit_w = if on_ieloop { 1.0 - ghost } else { 0.0 };
         let fit = [
             mesh.header.ieloop_overlay_fit[0] * fit_w,
@@ -283,7 +326,7 @@ impl KodoRenderer {
             ghost,
             oil_glow: f.vehicle_3d.oil_glow * (0.80 + 0.20 * (f.time_s * 2.8).sin()),
         };
-        let draws = draw_car_mesh_gles2(&self.gl, target_fbo, prog, mesh, f, &uniforms);
+        let draws = draw_car_mesh_gles2(&self.gl, target_fbo, prog, depth_prog, mesh, f, &uniforms);
         self.last_stats.draw_calls += draws;
     }
 }
@@ -292,12 +335,12 @@ fn draw_car_mesh_gles2(
     gl: &Gl,
     target_fbo: GLuint,
     prog: Vehicle3dProgram,
+    depth_prog: Option<Vehicle3dDepthProgram>,
     mesh: &Vehicle3dMeshGpu,
     f: &KodoFrameState,
     u: &CarDrawUniforms,
 ) -> u32 {
     let stride = (8 * size_of::<f32>()) as GLsizei;
-    let steady_opaque = u.ghost <= 0.01 && u.car_alpha >= 0.99;
 
     unsafe {
         (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
@@ -313,36 +356,15 @@ fn draw_car_mesh_gles2(
         (gl.cull_face)(GL_BACK);
         (gl.front_face)(GL_CCW);
 
-        (gl.use_program)(prog.prog);
         (gl.bind_buffer)(GL_ARRAY_BUFFER, mesh.vbo);
         (gl.bind_buffer)(GL_ELEMENT_ARRAY_BUFFER, mesh.ibo);
 
-        (gl.enable_vertex_attrib_array)(0);
-        (gl.enable_vertex_attrib_array)(1);
-        (gl.enable_vertex_attrib_array)(2);
-        (gl.enable_vertex_attrib_array)(3);
-        (gl.vertex_attrib_pointer)(0, 3, GL_FLOAT, GL_FALSE, stride, core::ptr::null());
-        (gl.vertex_attrib_pointer)(1, 3, GL_FLOAT, GL_FALSE, stride, (3 * 4) as *const c_void);
-        (gl.vertex_attrib_pointer)(2, 1, GL_FLOAT, GL_FALSE, stride, (6 * 4) as *const c_void);
-        (gl.vertex_attrib_pointer)(3, 1, GL_FLOAT, GL_FALSE, stride, (7 * 4) as *const c_void);
-
-        upload_car_uniforms(gl, prog, mesh, f, u);
-
-        let draw_count = if steady_opaque {
-            // Fast 1-pass opaque draw on steady i-ELOOP / Maintenance frames.
-            (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-            (gl.depth_mask)(GL_TRUE);
-            (gl.depth_func)(GL_LEQUAL);
-            (gl.disable)(GL_BLEND);
-            (gl.draw_elements)(
-                GL_TRIANGLES,
-                mesh.index_count,
-                GL_UNSIGNED_SHORT,
-                core::ptr::null(),
-            );
-            1
-        } else {
-            // 2-pass hidden-line occlusion: Pass A depth-only Z-prepass -> Pass B blended front.
+        let draw_count = if let Some(dprog) = depth_prog {
+            // Pass A: Minimal depth-only Z-prepass (`CAR_DEPTH_VERT`/`CAR_DEPTH_FRAG`, zero
+            // varyings, zero normal/material fetch, 1-instruction constant frag output).
+            (gl.use_program)(dprog.prog);
+            bind_depth_car_attribs(gl, stride);
+            upload_depth_car_uniforms(gl, dprog, mesh, &u.mvp, f.vehicle_3d.wheel_angle);
             (gl.color_mask)(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
             (gl.depth_mask)(GL_TRUE);
             (gl.depth_func)(GL_LESS);
@@ -354,6 +376,10 @@ fn draw_car_mesh_gles2(
                 core::ptr::null(),
             );
 
+            // Pass B: Front-surface blended pass using pre-populated 16-bit depth (`GL_LEQUAL`).
+            (gl.use_program)(prog.prog);
+            bind_full_car_attribs(gl, stride);
+            upload_car_uniforms(gl, prog, mesh, f, u);
             (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             (gl.depth_mask)(GL_FALSE);
             (gl.depth_func)(GL_LEQUAL);
@@ -366,9 +392,55 @@ fn draw_car_mesh_gles2(
                 core::ptr::null(),
             );
             2
+        } else {
+            // Fast 1-pass opaque draw on steady i-ELOOP / Maintenance frames.
+            (gl.use_program)(prog.prog);
+            bind_full_car_attribs(gl, stride);
+            upload_car_uniforms(gl, prog, mesh, f, u);
+            (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            (gl.depth_mask)(GL_TRUE);
+            (gl.depth_func)(GL_LEQUAL);
+            (gl.disable)(GL_BLEND);
+            (gl.draw_elements)(
+                GL_TRIANGLES,
+                mesh.index_count,
+                GL_UNSIGNED_SHORT,
+                core::ptr::null(),
+            );
+            1
         };
 
-        // Unconditionally restore all 2D Kodo GLES2 pipeline state.
+        restore_post_car_gl_state(gl);
+        draw_count
+    }
+}
+
+pub(super) unsafe fn bind_depth_car_attribs(gl: &Gl, stride: GLsizei) {
+    unsafe {
+        (gl.disable_vertex_attrib_array)(3);
+        (gl.disable_vertex_attrib_array)(2);
+        (gl.enable_vertex_attrib_array)(0);
+        (gl.enable_vertex_attrib_array)(1);
+        (gl.vertex_attrib_pointer)(0, 3, GL_FLOAT, GL_FALSE, stride, core::ptr::null());
+        (gl.vertex_attrib_pointer)(1, 1, GL_FLOAT, GL_FALSE, stride, (7 * 4) as *const c_void);
+    }
+}
+
+pub(super) unsafe fn bind_full_car_attribs(gl: &Gl, stride: GLsizei) {
+    unsafe {
+        (gl.enable_vertex_attrib_array)(0);
+        (gl.enable_vertex_attrib_array)(1);
+        (gl.enable_vertex_attrib_array)(2);
+        (gl.enable_vertex_attrib_array)(3);
+        (gl.vertex_attrib_pointer)(0, 3, GL_FLOAT, GL_FALSE, stride, core::ptr::null());
+        (gl.vertex_attrib_pointer)(1, 3, GL_FLOAT, GL_FALSE, stride, (3 * 4) as *const c_void);
+        (gl.vertex_attrib_pointer)(2, 1, GL_FLOAT, GL_FALSE, stride, (6 * 4) as *const c_void);
+        (gl.vertex_attrib_pointer)(3, 1, GL_FLOAT, GL_FALSE, stride, (7 * 4) as *const c_void);
+    }
+}
+
+pub(super) unsafe fn restore_post_car_gl_state(gl: &Gl) {
+    unsafe {
         (gl.disable_vertex_attrib_array)(3);
         (gl.disable_vertex_attrib_array)(2);
         (gl.disable_vertex_attrib_array)(1);
@@ -382,12 +454,24 @@ fn draw_car_mesh_gles2(
         (gl.disable)(GL_CULL_FACE);
         (gl.enable)(GL_BLEND);
         (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-
-        draw_count
     }
 }
 
-unsafe fn upload_car_uniforms(
+pub(super) unsafe fn upload_depth_car_uniforms(
+    gl: &Gl,
+    prog: Vehicle3dDepthProgram,
+    mesh: &Vehicle3dMeshGpu,
+    mvp: &[f32; 16],
+    wheel_angle: f32,
+) {
+    unsafe {
+        (gl.uniform_matrix_4fv)(prog.u_mvp, 1, GL_FALSE, mvp.as_ptr());
+        (gl.uniform_1f)(prog.u_wheel_angle, wheel_angle);
+        (gl.uniform_3fv)(prog.u_wheel_centers, 4, mesh.wheel_centers_flat.as_ptr());
+    }
+}
+
+pub(super) unsafe fn upload_car_uniforms(
     gl: &Gl,
     prog: Vehicle3dProgram,
     mesh: &Vehicle3dMeshGpu,

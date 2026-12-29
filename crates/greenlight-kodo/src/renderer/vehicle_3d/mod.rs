@@ -9,6 +9,7 @@
 mod draw;
 mod math;
 mod overlays;
+mod prewarm;
 pub mod shaders;
 
 use std::path::{Path, PathBuf};
@@ -51,6 +52,15 @@ pub(super) struct Vehicle3dProgram {
     pub(super) u_warn_pulse: GLint,
     pub(super) u_car_alpha: GLint,
     pub(super) u_ghost: GLint,
+}
+
+/// Minimal compiled GLSL ES 1.00 depth-only shader program for Pass A Z-prepass (`glColorMask(FALSE)`).
+#[derive(Clone, Copy)]
+pub(super) struct Vehicle3dDepthProgram {
+    pub(super) prog: GLuint,
+    pub(super) u_mvp: GLint,
+    pub(super) u_wheel_angle: GLint,
+    pub(super) u_wheel_centers: GLint,
 }
 
 /// Static GPU buffers (`GL_ARRAY_BUFFER` + `GL_ELEMENT_ARRAY_BUFFER`) and parsed header for one
@@ -101,7 +111,9 @@ impl LazyMeshSlot {
 /// Private-field owner of all lazy 3D vehicle GPU resources inside [`KodoRenderer`].
 pub(super) struct Vehicle3dResources {
     pub(super) program: LazySlot<Vehicle3dProgram>,
+    pub(super) depth_program: LazySlot<Vehicle3dDepthProgram>,
     pub(super) mesh: LazyMeshSlot,
+    pub(super) predraw_warmed_mask: u8,
     pub(super) custom_pack_path: Option<PathBuf>,
     pub(super) preloaded_mesh: Option<GlCarMesh>,
     pub(super) active_frame: Option<Vehicle3dActiveFrame>,
@@ -111,7 +123,9 @@ impl Vehicle3dResources {
     pub(super) fn new() -> Self {
         Self {
             program: LazySlot::Uninit,
+            depth_program: LazySlot::Uninit,
             mesh: LazyMeshSlot::Uninit,
+            predraw_warmed_mask: 0,
             custom_pack_path: None,
             preloaded_mesh: None,
             active_frame: None,
@@ -135,8 +149,13 @@ impl Vehicle3dResources {
             if let Some(p) = self.program.get() {
                 (gl.delete_program)(p.prog);
             }
+            if let Some(dp) = self.depth_program.get() {
+                (gl.delete_program)(dp.prog);
+            }
         }
         self.program = LazySlot::Uninit;
+        self.depth_program = LazySlot::Uninit;
+        self.predraw_warmed_mask = 0;
     }
 }
 
@@ -205,6 +224,44 @@ impl KodoRenderer {
         self.vehicle_3d.program.is_ready()
     }
 
+    /// True once the minimal depth-only GLSL ES 1.00 Z-prepass program has been lazily compiled.
+    #[inline]
+    pub fn is_vehicle_3d_depth_program_ready(&self) -> bool {
+        self.vehicle_3d.depth_program.is_ready()
+    }
+
+    /// True when the most recent frame is settled post-reveal and permits incremental 3D vehicle
+    /// shader/mesh prewarming (strictly `false` during Boot Veil, Reverse, scroll, or `!depth16`).
+    #[inline]
+    pub fn is_vehicle_3d_warm_allowed(&self) -> bool {
+        self.warmup.vehicle_3d_warm_allowed
+    }
+
+    /// True once all 3D vehicle GPU resources (`program`, `depth_program`, static `mesh`, and
+    /// 1x1 offscreen ISA predraws) are initialized (or permanently failed).
+    #[inline]
+    pub fn is_vehicle_3d_warmed(&self) -> bool {
+        if matches!(self.vehicle_3d.program, LazySlot::Failed)
+            || matches!(self.vehicle_3d.depth_program, LazySlot::Failed)
+            || matches!(self.vehicle_3d.mesh, LazyMeshSlot::Failed)
+        {
+            return true;
+        }
+        self.vehicle_3d.program.is_ready()
+            && self.vehicle_3d.depth_program.is_ready()
+            && self.vehicle_3d.mesh.is_ready()
+            && self.vehicle_3d.predraw_warmed_mask == 0b11
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn vehicle_3d_program_ids(&self) -> (Option<GLuint>, Option<GLuint>) {
+        (
+            self.vehicle_3d.program.get().map(|p| p.prog),
+            self.vehicle_3d.depth_program.get().map(|p| p.prog),
+        )
+    }
+
     /// Returns the active 3D vehicle frame context if the 3D car rendered on the current frame.
     #[inline]
     pub(super) fn vehicle_3d_active_frame(&self) -> Option<Vehicle3dActiveFrame> {
@@ -221,6 +278,7 @@ impl KodoRenderer {
     pub(super) fn vehicle_3d_uses_3d_pipeline(&self, f: &KodoFrameState) -> bool {
         f.vehicle_3d.has_depth_buffer
             && !matches!(self.vehicle_3d.program, LazySlot::Failed)
+            && !matches!(self.vehicle_3d.depth_program, LazySlot::Failed)
             && !matches!(self.vehicle_3d.mesh, LazyMeshSlot::Failed)
     }
 }

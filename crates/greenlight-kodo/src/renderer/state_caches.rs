@@ -40,6 +40,7 @@ pub(super) struct WarmupState {
     pub(super) profile_init: bool,
     pub(super) all_warmed: bool,
     pub(super) deferred_warm_allowed: bool,
+    pub(super) vehicle_3d_warm_allowed: bool,
     pub(super) vbo_ring_warmed_slots: u8,
     pub(super) predraw_warmed_mask: u8,
     pub(super) ext_nv12_warmed_mask: u8,
@@ -54,6 +55,7 @@ impl WarmupState {
             profile_init,
             all_warmed: false,
             deferred_warm_allowed: true,
+            vehicle_3d_warm_allowed: false,
             vbo_ring_warmed_slots: 0,
             predraw_warmed_mask: 0,
             ext_nv12_warmed_mask: 0,
@@ -167,6 +169,15 @@ impl WarmupState {
         } else {
             self.deferred_warm_allowed = false;
         }
+
+        // Post-reveal 3D vehicle prewarm gate: strictly blocked during Boot Veil, cold-boot
+        // First Breath reveal, FMVSS 111 Reverse, active scroll, or non-depth16 hosts.
+        self.vehicle_3d_warm_allowed = self.deferred_warm_allowed
+            && f.vehicle_3d.has_depth_buffer
+            && !in_rev_now
+            && !f.boot_veil_visible()
+            && f.screen != Screen::Reverse
+            && (settled_home_for_warm || settled_cp_for_warm || settled_stealth_dark);
 
         FrameMotion {
             active_scroll,

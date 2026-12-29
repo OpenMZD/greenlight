@@ -514,53 +514,58 @@ impl CarPlayDmabufPool {
         Self::send_release_indices(ipc, &retired[..count]);
     }
 
-    pub(super) fn warm_next_live_nv12_variant(&mut self, renderer: &mut KodoRenderer) {
+    pub(super) fn warm_next_live_nv12_variant(&mut self, renderer: &mut KodoRenderer) -> bool {
         if self.nv12_pacer.next_action(None, false) == Nv12PrewarmAction::WarmNextVariant {
-            renderer.warm_next_external_nv12_variant();
+            return renderer.warm_next_external_nv12_variant();
         }
+        false
     }
 
     pub(super) fn warm_next_registered_nv12_slot0(
         &mut self,
         stealth_dark: bool,
         renderer: &mut KodoRenderer,
-    ) {
+    ) -> bool {
         if self.ring.has_bound_frame() {
-            return;
+            return false;
         }
         let Some((pool_gen, frame_desc)) = self.prewarm_slot0 else {
-            return;
+            return false;
         };
         if !(self.ring.is_live() && self.ring.generation() == pool_gen) {
-            return;
+            return false;
         }
         let Some(ref mut importer) = self.importer else {
             self.prewarm_slot0 = None;
             self.nv12_pacer.reset();
-            return;
+            return false;
         };
         let warm_variant = match self.nv12_pacer.next_action(Some(pool_gen), stealth_dark) {
-            Nv12PrewarmAction::Idle => return,
+            Nv12PrewarmAction::Idle => return false,
             Nv12PrewarmAction::BindSlot0Only => false,
             Nv12PrewarmAction::WarmNextVariant => true,
         };
         match importer.bind_frame(pool_gen, &frame_desc, self.tex_ext) {
             Ok(target) if target.is_external_oes() => {
                 if warm_variant {
-                    let _ = renderer.warm_next_external_nv12_variant_with_tex(self.tex_ext);
+                    let ran = renderer.warm_next_external_nv12_variant_with_tex(self.tex_ext);
                     if renderer.are_external_nv12_variants_warmed() {
                         self.prewarm_slot0 = None;
                     }
+                    return ran;
                 }
+                true
             }
             Ok(_) => {
                 self.prewarm_slot0 = None;
                 self.nv12_pacer.reset();
+                false
             }
             Err(e) => {
                 gl_warn!("GREENLIGHT_KODO_NV12_PREWARM_ERR: {e}");
                 self.prewarm_slot0 = None;
                 self.nv12_pacer.reset();
+                false
             }
         }
     }

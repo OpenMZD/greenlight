@@ -560,3 +560,170 @@ fn gl_clear_depth_dispatch_prefers_core_symbol_for_desktop_vs_gles2_contexts() {
     assert_eq!(mock_gl::CLEAR_DEPTHF_CALLS.load(Ordering::SeqCst), 1);
     assert_eq!(mock_gl::CLEAR_DEPTH_D_CALLS.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn vehicle_3d_depth_prepass_uses_minimal_depth_program_and_drop_frees_both_programs() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    mock_gl::reset_counters();
+    let (main_prog_id, depth_prog_id);
+    {
+        let mut h = Gc2000TestHarness::new();
+        seed_ieloop_3d_engine(&mut h, Some(780));
+        h.engine
+            .handle_input(KodoInput::GoScreen(Screen::Home), h.now);
+        while h.engine.frame().home_idx < HOME_STOP_VEHICLE {
+            h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+        }
+        h.step_only(90);
+
+        mock_gl::reset_counters();
+        h.renderer.render_frame(&h.engine, 0);
+        assert!(h.renderer.is_vehicle_3d_program_ready());
+        assert!(h.renderer.is_vehicle_3d_depth_program_ready());
+        let (mp, dp) = h.renderer.vehicle_3d_program_ids();
+        main_prog_id = mp.expect("main 3D program ready");
+        depth_prog_id = dp.expect("depth-only 3D program ready");
+        assert_ne!(
+            main_prog_id, depth_prog_id,
+            "Pass A depth prepass must bind a dedicated minimal shader program"
+        );
+
+        let log = mock_gl::take_draw_elements_log();
+        assert_eq!(log.len(), 2, "Mode B Ghost must execute exactly 2 passes");
+        // Pass A: depth-only program, ONLY a_pos (0) + a_wheel (1) enabled, colorMask=FALSE, depthMask=TRUE
+        assert_eq!(log[0].fbo, 0);
+        assert_eq!(log[0].prog, depth_prog_id);
+        assert_eq!(
+            log[0].vaa_mask, 0b0011,
+            "Pass A must enable ONLY a_pos + a_wheel (zero a_norm/a_mat fetch)"
+        );
+        assert!(!log[0].color_mask_r, "Pass A must mask color writes");
+        assert!(log[0].depth_mask, "Pass A must write depth");
+        assert!(log[0].count > 1000);
+
+        // Pass B: main CAR_FRAG program, all 4 attribs enabled, colorMask=TRUE, depthMask=FALSE
+        assert_eq!(log[1].fbo, 0);
+        assert_eq!(log[1].prog, main_prog_id);
+        assert_eq!(log[1].vaa_mask, 0b1111);
+        assert!(log[1].color_mask_r, "Pass B must enable color writes");
+        assert!(
+            !log[1].depth_mask,
+            "Pass B must lock depth writes (GL_LEQUAL)"
+        );
+        assert_eq!(log[1].count, log[0].count);
+
+        // Steady 1-pass opaque i-ELOOP binds ONLY main program with colorMask=TRUE, depthMask=TRUE.
+        h.engine
+            .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
+        h.engine.select_vehicle_tab(VehicleTab::IEloop);
+        h.step_only(90);
+        mock_gl::reset_counters();
+        h.renderer.render_frame(&h.engine, 0);
+        let log_opaque = mock_gl::take_draw_elements_log();
+        assert_eq!(log_opaque.len(), 1);
+        assert_eq!(log_opaque[0].prog, main_prog_id);
+        assert_eq!(log_opaque[0].vaa_mask, 0b1111);
+        assert!(log_opaque[0].color_mask_r && log_opaque[0].depth_mask);
+
+        mock_gl::reset_counters();
+    }
+
+    // Dropping KodoRenderer must delete BOTH main and depth-only 3D shader programs.
+    let deleted = mock_gl::take_deleted_programs();
+    assert!(
+        deleted.contains(&main_prog_id),
+        "KodoRenderer::drop must delete main 3D program {main_prog_id}"
+    );
+    assert!(
+        deleted.contains(&depth_prog_id),
+        "KodoRenderer::drop must delete depth-only 3D program {depth_prog_id}"
+    );
+}
+
+#[test]
+fn vehicle_3d_post_reveal_prewarm_respects_boot_veil_reverse_and_depth_buffer_gates() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    mock_gl::reset_counters();
+    let mut h = Gc2000TestHarness::new();
+    h.engine.set_has_depth_buffer(true);
+
+    // 1. Cold Boot Veil strictly blocks 3D prewarm even while core shaders warm post-revealFade.
+    h.engine
+        .set_paired_devices(&[PairedDeviceUi::new("Driver iPhone", false, true)]);
+    assert!(h.engine.try_arm_boot_veil());
+    h.renderer.warm_boot_veil_fast_path();
+    h.step_render(25);
+    h.warm_all();
+    assert!(h.renderer.is_all_warmed());
+    assert!(!h.renderer.is_vehicle_3d_warm_allowed());
+    assert!(!h.renderer.warm_next_vehicle_3d_deferred());
+    assert!(!h.renderer.is_vehicle_3d_program_ready());
+    assert!(!h.renderer.is_vehicle_3d_depth_program_ready());
+    assert!(!h.renderer.is_vehicle_3d_mesh_uploaded());
+
+    // 2. FMVSS 111 Reverse strictly blocks 3D prewarm.
+    h.engine
+        .handle_input(KodoInput::ReverseChanged { engaged: true }, h.now);
+    h.engine.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        h.now,
+    );
+    h.step_render(40);
+    assert!(!h.renderer.is_vehicle_3d_warm_allowed());
+    assert!(!h.renderer.warm_next_vehicle_3d_deferred());
+    assert!(!h.renderer.is_vehicle_3d_program_ready());
+
+    // 3. Exit Reverse and dismiss Boot Veil into settled Home Stop 0 with depth16 OFF -> 3D prewarm stays blocked.
+    h.engine
+        .handle_input(KodoInput::ReverseChanged { engaged: false }, h.now);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    h.engine.set_has_depth_buffer(false);
+    h.step_render(90);
+    assert!(
+        !h.engine.frame().boot_veil_visible(),
+        "Boot Veil must have exited into settled Home"
+    );
+    assert!(!h.renderer.is_vehicle_3d_warm_allowed());
+    assert!(!h.renderer.warm_next_vehicle_3d_deferred());
+    assert!(!h.renderer.is_vehicle_3d_program_ready());
+
+    // 4. Enable depth16 on settled Home Stop 0 -> incremental 5-step post-reveal 3D warmup runs!
+    h.engine.set_has_depth_buffer(true);
+    h.step_render(15);
+    assert!(h.renderer.is_vehicle_3d_warm_allowed());
+    mock_gl::reset_counters();
+    let mut steps = 0usize;
+    while h.renderer.warm_next_vehicle_3d_deferred() {
+        steps += 1;
+        assert!(steps <= 8, "3D deferred prewarm must terminate cleanly");
+    }
+    assert_eq!(
+        steps, 5,
+        "expected 5 incremental steps (main prog, depth prog, mesh, main ISA, depth ISA)"
+    );
+    assert!(h.renderer.is_vehicle_3d_warmed());
+    assert!(h.renderer.is_vehicle_3d_program_ready());
+    assert!(h.renderer.is_vehicle_3d_depth_program_ready());
+    assert!(h.renderer.is_vehicle_3d_mesh_uploaded());
+    assert_eq!(mock_gl::DEPTH_CLEAR_CALLS.load(Ordering::SeqCst), 0);
+    let predraw_log = mock_gl::take_draw_elements_log();
+    assert_eq!(predraw_log.len(), 2);
+    assert!(
+        predraw_log.iter().all(|e| e.fbo != 0 && e.count == 3),
+        "ISA predraws must target offscreen fbo_c with 3 indices (1 triangle), got {predraw_log:?}"
+    );
+
+    // 5. Scrolling to Home Stop 3 now incurs ZERO shader compile and ZERO IBO upload!
+    while h.engine.frame().home_idx < HOME_STOP_VEHICLE {
+        h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+    }
+    h.step_only(90);
+    mock_gl::reset_counters();
+    h.renderer.render_frame(&h.engine, 0);
+    assert_eq!(mock_gl::ELEMENT_BUFFER_DATA_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(mock_gl::DRAW_ELEMENTS_CALLS.load(Ordering::SeqCst), 2);
+}

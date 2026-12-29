@@ -34,6 +34,11 @@ pub static LAST_UPLOAD_TEX_ID: AtomicU32 = AtomicU32::new(0);
 pub static LAST_UNPACK_ALIGN: AtomicUsize = AtomicUsize::new(0);
 
 static BOUND_ARRAY_VBO: AtomicU32 = AtomicU32::new(0);
+static BOUND_FBO: AtomicU32 = AtomicU32::new(0);
+static CURRENT_PROG: AtomicU32 = AtomicU32::new(0);
+static ENABLED_VAA_MASK: AtomicU32 = AtomicU32::new(0);
+static COLOR_MASK_R: AtomicU32 = AtomicU32::new(1);
+static DEPTH_MASK_ON: AtomicU32 = AtomicU32::new(1);
 static ACTIVE_TEX_UNIT: AtomicU32 = AtomicU32::new(0);
 static BOUND_TEX_2D: [AtomicU32; 4] = [
     AtomicU32::new(0),
@@ -42,6 +47,19 @@ static BOUND_TEX_2D: [AtomicU32; 4] = [
     AtomicU32::new(0),
 ];
 pub static SUB_DATA_LOG: Mutex<Vec<(GLuint, GLintptr)>> = Mutex::new(Vec::new());
+/// Captured `glDrawElements` call state for pass-A / pass-B / predraw verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawElementsCall {
+    pub fbo: GLuint,
+    pub prog: GLuint,
+    pub vaa_mask: u32,
+    pub color_mask_r: bool,
+    pub depth_mask: bool,
+    pub count: GLsizei,
+}
+
+pub static DRAW_ELEMENTS_LOG: Mutex<Vec<DrawElementsCall>> = Mutex::new(Vec::new());
+pub static DELETED_PROGRAMS: Mutex<Vec<GLuint>> = Mutex::new(Vec::new());
 
 pub fn bound_tex_2d(unit: usize) -> GLuint {
     BOUND_TEX_2D[unit].load(Ordering::SeqCst)
@@ -49,6 +67,16 @@ pub fn bound_tex_2d(unit: usize) -> GLuint {
 
 pub fn take_sub_data_log() -> Vec<(GLuint, GLintptr)> {
     let mut log = SUB_DATA_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    core::mem::take(&mut *log)
+}
+
+pub fn take_draw_elements_log() -> Vec<DrawElementsCall> {
+    let mut log = DRAW_ELEMENTS_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    core::mem::take(&mut *log)
+}
+
+pub fn take_deleted_programs() -> Vec<GLuint> {
+    let mut log = DELETED_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
     core::mem::take(&mut *log)
 }
 
@@ -83,6 +111,19 @@ pub fn reset_counters() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    DRAW_ELEMENTS_LOG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    DELETED_PROGRAMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    BOUND_FBO.store(0, Ordering::SeqCst);
+    CURRENT_PROG.store(0, Ordering::SeqCst);
+    ENABLED_VAA_MASK.store(0, Ordering::SeqCst);
+    COLOR_MASK_R.store(1, Ordering::SeqCst);
+    DEPTH_MASK_ON.store(1, Ordering::SeqCst);
 }
 
 fn alloc_id() -> GLuint {
@@ -102,7 +143,9 @@ unsafe extern "C" fn mock_bind_buffer(target: GLenum, vbo: GLuint) {
         BOUND_ELEMENT_VBO.store(vbo, Ordering::SeqCst);
     }
 }
-unsafe extern "C" fn mock_bind_framebuffer(_: GLenum, _: GLuint) {}
+unsafe extern "C" fn mock_bind_framebuffer(_: GLenum, fbo: GLuint) {
+    BOUND_FBO.store(fbo, Ordering::SeqCst);
+}
 unsafe extern "C" fn mock_bind_texture(target: GLenum, tex: GLuint) {
     if target == GL_TEXTURE_2D {
         let unit = ACTIVE_TEX_UNIT.load(Ordering::SeqCst) as usize;
@@ -157,7 +200,9 @@ unsafe extern "C" fn mock_clear_depthf(_: GLfloat) {
 unsafe extern "C" fn mock_clear_depth_d(_: f64) {
     CLEAR_DEPTH_D_CALLS.fetch_add(1, Ordering::SeqCst);
 }
-unsafe extern "C" fn mock_color_mask(_: GLboolean, _: GLboolean, _: GLboolean, _: GLboolean) {}
+unsafe extern "C" fn mock_color_mask(r: GLboolean, _: GLboolean, _: GLboolean, _: GLboolean) {
+    COLOR_MASK_R.store(u32::from(r != 0), Ordering::SeqCst);
+}
 unsafe extern "C" fn mock_compile_shader(_: GLuint) {}
 unsafe extern "C" fn mock_create_program() -> GLuint {
     alloc_id()
@@ -168,8 +213,16 @@ unsafe extern "C" fn mock_create_shader(_: GLenum) -> GLuint {
 unsafe extern "C" fn mock_cull_face(_: GLenum) {}
 unsafe extern "C" fn mock_delete_handles(_: GLsizei, _: *const GLuint) {}
 unsafe extern "C" fn mock_delete_handle(_: GLuint) {}
+unsafe extern "C" fn mock_delete_program(prog: GLuint) {
+    DELETED_PROGRAMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(prog);
+}
 unsafe extern "C" fn mock_depth_func(_: GLenum) {}
-unsafe extern "C" fn mock_depth_mask(_: GLboolean) {}
+unsafe extern "C" fn mock_depth_mask(flag: GLboolean) {
+    DEPTH_MASK_ON.store(u32::from(flag != 0), Ordering::SeqCst);
+}
 unsafe extern "C" fn mock_disable(cap: GLenum) {
     if cap == GL_DEPTH_TEST {
         DEPTH_TEST_ENABLED.store(0, Ordering::SeqCst);
@@ -177,12 +230,27 @@ unsafe extern "C" fn mock_disable(cap: GLenum) {
         CULL_FACE_ENABLED.store(0, Ordering::SeqCst);
     }
 }
-unsafe extern "C" fn mock_disable_vaa(_: GLuint) {}
+unsafe extern "C" fn mock_disable_vaa(idx: GLuint) {
+    if idx < 32 {
+        ENABLED_VAA_MASK.fetch_and(!(1u32 << idx), Ordering::SeqCst);
+    }
+}
 unsafe extern "C" fn mock_draw_arrays(_: GLenum, _: GLint, _: GLsizei) {
     DRAW_ARRAYS_CALLS.fetch_add(1, Ordering::SeqCst);
 }
-unsafe extern "C" fn mock_draw_elements(_: GLenum, _: GLsizei, _: GLenum, _: *const c_void) {
+unsafe extern "C" fn mock_draw_elements(_: GLenum, count: GLsizei, _: GLenum, _: *const c_void) {
     DRAW_ELEMENTS_CALLS.fetch_add(1, Ordering::SeqCst);
+    DRAW_ELEMENTS_LOG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(DrawElementsCall {
+            fbo: BOUND_FBO.load(Ordering::SeqCst),
+            prog: CURRENT_PROG.load(Ordering::SeqCst),
+            vaa_mask: ENABLED_VAA_MASK.load(Ordering::SeqCst),
+            color_mask_r: COLOR_MASK_R.load(Ordering::SeqCst) != 0,
+            depth_mask: DEPTH_MASK_ON.load(Ordering::SeqCst) != 0,
+            count,
+        });
 }
 unsafe extern "C" fn mock_enable(cap: GLenum) {
     if cap == GL_DEPTH_TEST {
@@ -191,7 +259,11 @@ unsafe extern "C" fn mock_enable(cap: GLenum) {
         CULL_FACE_ENABLED.store(1, Ordering::SeqCst);
     }
 }
-unsafe extern "C" fn mock_enable_vaa(_: GLuint) {}
+unsafe extern "C" fn mock_enable_vaa(idx: GLuint) {
+    if idx < 32 {
+        ENABLED_VAA_MASK.fetch_or(1u32 << idx, Ordering::SeqCst);
+    }
+}
 unsafe extern "C" fn mock_finish() {}
 unsafe extern "C" fn mock_fb_tex_2d(_: GLenum, _: GLenum, _: GLenum, _: GLuint, _: GLint) {}
 unsafe extern "C" fn mock_front_face(_: GLenum) {}
@@ -358,7 +430,9 @@ unsafe extern "C" fn mock_uniform_matrix_4fv(
     _: *const GLfloat,
 ) {
 }
-unsafe extern "C" fn mock_use_program(_: GLuint) {}
+unsafe extern "C" fn mock_use_program(prog: GLuint) {
+    CURRENT_PROG.store(prog, Ordering::SeqCst);
+}
 unsafe extern "C" fn mock_vertex_attrib_pointer(
     _: GLuint,
     _: GLint,
@@ -397,7 +471,8 @@ pub fn make_gl(mode: usize) -> Gl {
         "glDeleteBuffers" | "glDeleteFramebuffers" | "glDeleteTextures" => {
             mock_delete_handles as *const c_void
         }
-        "glDeleteProgram" | "glDeleteShader" => mock_delete_handle as *const c_void,
+        "glDeleteProgram" => mock_delete_program as *const c_void,
+        "glDeleteShader" => mock_delete_handle as *const c_void,
         "glDepthFunc" => mock_depth_func as *const c_void,
         "glDepthMask" => mock_depth_mask as *const c_void,
         "glDisable" => mock_disable as *const c_void,
