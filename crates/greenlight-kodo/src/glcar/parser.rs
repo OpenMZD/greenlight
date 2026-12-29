@@ -8,7 +8,7 @@ use super::{
     VERT_FLAG_FEATURE_LINE, bundled_default_glcar,
 };
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -88,21 +88,13 @@ pub fn load_glcar_from_bytes(bytes: &[u8]) -> Result<GlCarMesh, GlCarError> {
 }
 
 /// Safely load a `.glcar` pack from a regular non-symlink file capped at `MAX_GLCAR_FILE_BYTES`.
+///
+/// On Unix, opens atomically with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` so symlinks, FIFOs,
+/// and special device nodes cannot race or block the compositor before `fstat` validation.
 pub fn load_glcar_from_file(path: &Path) -> Result<GlCarMesh, GlCarError> {
-    let lstat = fs::symlink_metadata(path).map_err(|e| GlCarError::Io(e.to_string()))?;
-    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
-        return Err(GlCarError::UnsafeFilePath);
-    }
-    if lstat.len() > MAX_GLCAR_FILE_BYTES as u64 {
-        return Err(GlCarError::FileTooLarge {
-            len: usize::try_from(lstat.len()).unwrap_or(usize::MAX),
-            max: MAX_GLCAR_FILE_BYTES,
-        });
-    }
-
-    let file = File::open(path).map_err(|e| GlCarError::Io(e.to_string()))?;
+    let file = open_regular_no_follow(path)?;
     let fstat = file.metadata().map_err(|e| GlCarError::Io(e.to_string()))?;
-    if !fstat.file_type().is_file() || !same_file_identity(&lstat, &fstat) {
+    if !fstat.file_type().is_file() {
         return Err(GlCarError::UnsafeFilePath);
     }
     if fstat.len() > MAX_GLCAR_FILE_BYTES as u64 {
@@ -123,6 +115,35 @@ pub fn load_glcar_from_file(path: &Path) -> Result<GlCarMesh, GlCarError> {
         });
     }
     load_glcar_from_bytes(&buf)
+}
+
+#[cfg(unix)]
+fn open_regular_no_follow(path: &Path) -> Result<File, GlCarError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                GlCarError::UnsafeFilePath
+            } else {
+                GlCarError::Io(err.to_string())
+            }
+        })
+}
+
+#[cfg(not(unix))]
+fn open_regular_no_follow(path: &Path) -> Result<File, GlCarError> {
+    let lstat = fs::symlink_metadata(path).map_err(|e| GlCarError::Io(e.to_string()))?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(GlCarError::UnsafeFilePath);
+    }
+    OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(|e| GlCarError::Io(e.to_string()))
 }
 
 /// Scan `dir` for valid user-dropped `*.glcar` packs, skipping symlinks, oversized, or corrupt files.
@@ -403,17 +424,6 @@ fn read_vec3(bytes: &[u8], off: usize, field: &'static str) -> Result<[f32; 3], 
         read_finite_f32(bytes, off + 4, field)?,
         read_finite_f32(bytes, off + 8, field)?,
     ])
-}
-
-#[cfg(unix)]
-fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    a.dev() == b.dev() && a.ino() == b.ino()
-}
-
-#[cfg(not(unix))]
-fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    a.len() == b.len()
 }
 
 const CRC32_TABLE: [u32; 256] = {

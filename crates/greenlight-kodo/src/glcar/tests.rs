@@ -302,6 +302,18 @@ fn file_loader_and_discovery_skip_corrupt_oversized_and_symlink_packs() {
             load_glcar_from_file(&link_path),
             Err(GlCarError::UnsafeFilePath)
         );
+
+        // 6. Named pipe (FIFO) MUST fail immediately via O_NONBLOCK without hanging.
+        let fifo_path = dir.join("trap.glcar");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        assert_eq!(
+            load_glcar_from_file(&fifo_path),
+            Err(GlCarError::UnsafeFilePath)
+        );
     }
 
     let loaded = load_glcar_from_file(&valid_path).expect("load valid file");

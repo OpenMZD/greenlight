@@ -182,7 +182,7 @@ fn add_front_headlamps_and_fogs(
             f_wrap(s * 1.04, 0.642, 0.005),
             f_wrap(s * 1.16, 0.728, 0.005),
         ];
-        for i in 0..4 {
+        for i in 0..3 {
             if s > 0.0 {
                 b.push_flat_quad(
                     hl_top[i],
@@ -202,6 +202,12 @@ fn add_front_headlamps_and_fogs(
                     0,
                 );
             }
+        }
+        // Tapered fender tip is a single non-degenerate triangle (hl_top[4] == hl_bot[4]).
+        if s > 0.0 {
+            b.push_flat_tri(hl_top[3], hl_top[4], hl_bot[3], MAT_LAMP_HEAD_LENS, 0);
+        } else {
+            b.push_flat_tri(hl_top[3], hl_bot[3], hl_top[4], MAT_LAMP_HEAD_LENS, 0);
         }
         b.add_tube_3d(
             &[
@@ -348,7 +354,7 @@ fn add_rear_end(b: &mut MeshBuilder, surf: &BodySurface) -> ([f32; 3], [f32; 3],
             r_wrap(s * 1.00, 0.892, 0.005),
             r_wrap(s * 1.16, 0.955, 0.005),
         ];
-        for i in 0..4 {
+        for i in 0..3 {
             if s > 0.0 {
                 b.push_flat_quad(
                     tl_top[i],
@@ -368,6 +374,12 @@ fn add_rear_end(b: &mut MeshBuilder, surf: &BodySurface) -> ([f32; 3], [f32; 3],
                     0,
                 );
             }
+        }
+        // Tapered rear-quarter tip is a single triangle (tl_top[4] == tl_bot[4]).
+        if s > 0.0 {
+            b.push_flat_tri(tl_top[3], tl_bot[3], tl_top[4], MAT_LAMP_TAIL_HOUSING, 0);
+        } else {
+            b.push_flat_tri(tl_top[3], tl_top[4], tl_bot[3], MAT_LAMP_TAIL_HOUSING, 0);
         }
         let (rv0, rv1, rv2, rv3) = (
             r_wrap(s * 0.36, 0.916, 0.008),

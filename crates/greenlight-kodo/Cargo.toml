@@ -9,7 +9,7 @@ description = "Greenlight OS Kodo Obsidian v1.3 60 FPS GLES2 UI compositor, phys
 mzd-protocol.workspace = true
 greenlight-maps.workspace = true
 
-[dev-dependencies]
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [features]

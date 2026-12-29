@@ -358,6 +358,11 @@ fn read_vec3_accessor(ctx: &GltfContext<'_>, acc_idx: usize) -> Result<Vec<[f32;
         .accessors
         .get(acc_idx)
         .ok_or_else(|| format!("accessor {acc_idx} out of bounds"))?;
+    if acc.get("sparse").is_some() {
+        return Err(format!(
+            "unsupported sparse glTF accessor {acc_idx}; export dense buffers"
+        ));
+    }
     let comp_type = acc
         .get("componentType")
         .and_then(JsonValue::as_u32)
@@ -375,13 +380,10 @@ fn read_vec3_accessor(ctx: &GltfContext<'_>, acc_idx: usize) -> Result<Vec<[f32;
         .get("count")
         .and_then(JsonValue::as_usize)
         .ok_or_else(|| "accessor missing count".to_owned())?;
-    let (base, stride, end) = accessor_slice_bounds(ctx, acc, 12)?;
+    let (base, stride) = accessor_checked_bounds(ctx, acc, count, 12)?;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let off = base + i * stride;
-        if off + 12 > end {
-            return Err("VEC3 accessor exceeds bufferView".to_owned());
-        }
         out.push([
             read_f32_le(ctx.bin, off)?,
             read_f32_le(ctx.bin, off + 4)?,
@@ -396,6 +398,20 @@ fn read_index_accessor(ctx: &GltfContext<'_>, acc_idx: usize) -> Result<Vec<u32>
         .accessors
         .get(acc_idx)
         .ok_or_else(|| format!("index accessor {acc_idx} out of bounds"))?;
+    if acc.get("sparse").is_some() {
+        return Err(format!(
+            "unsupported sparse glTF index accessor {acc_idx}; export dense buffers"
+        ));
+    }
+    let acc_type = acc
+        .get("type")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "index accessor missing type".to_owned())?;
+    if acc_type != "SCALAR" {
+        return Err(format!(
+            "expected SCALAR index accessor {acc_idx}, got {acc_type}"
+        ));
+    }
     let comp_type = acc
         .get("componentType")
         .and_then(JsonValue::as_u32)
@@ -410,13 +426,10 @@ fn read_index_accessor(ctx: &GltfContext<'_>, acc_idx: usize) -> Result<Vec<u32>
         COMP_U32 => 4usize,
         other => return Err(format!("unsupported index componentType {other}")),
     };
-    let (base, stride, end) = accessor_slice_bounds(ctx, acc, elem_size)?;
+    let (base, stride) = accessor_checked_bounds(ctx, acc, count, elem_size)?;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let off = base + i * stride;
-        if off + elem_size > end {
-            return Err("index accessor exceeds bufferView".to_owned());
-        }
         let val = match comp_type {
             COMP_U8 => u32::from(ctx.bin[off]),
             COMP_U16 => u32::from(u16::from_le_bytes([ctx.bin[off], ctx.bin[off + 1]])),
@@ -428,11 +441,12 @@ fn read_index_accessor(ctx: &GltfContext<'_>, acc_idx: usize) -> Result<Vec<u32>
     Ok(out)
 }
 
-fn accessor_slice_bounds(
+fn accessor_checked_bounds(
     ctx: &GltfContext<'_>,
     acc: &JsonValue,
+    count: usize,
     elem_bytes: usize,
-) -> Result<(usize, usize, usize), String> {
+) -> Result<(usize, usize), String> {
     let bv_idx = acc
         .get("bufferView")
         .and_then(JsonValue::as_usize)
@@ -441,6 +455,15 @@ fn accessor_slice_bounds(
         .buffer_views
         .get(bv_idx)
         .ok_or_else(|| format!("bufferView {bv_idx} out of bounds"))?;
+    let buffer_idx = bv
+        .get("buffer")
+        .and_then(JsonValue::as_usize)
+        .ok_or_else(|| "bufferView missing buffer index".to_owned())?;
+    if buffer_idx != 0 {
+        return Err(format!(
+            "unsupported external or non-zero glTF buffer {buffer_idx} in .glb"
+        ));
+    }
     let bv_off = bv
         .get("byteOffset")
         .and_then(JsonValue::as_usize)
@@ -469,7 +492,19 @@ fn accessor_slice_bounds(
     let base = bv_off
         .checked_add(acc_off)
         .ok_or_else(|| "accessor byteOffset overflow".to_owned())?;
-    Ok((base, stride, bv_end))
+    if count > 0 {
+        let last_off = (count - 1)
+            .checked_mul(stride)
+            .and_then(|span| base.checked_add(span))
+            .and_then(|off| off.checked_add(elem_bytes))
+            .ok_or_else(|| "accessor span overflow".to_owned())?;
+        if last_off > bv_end {
+            return Err("accessor count exceeds bufferView bounds".to_owned());
+        }
+    } else if base > bv_end {
+        return Err("accessor byteOffset exceeds bufferView bounds".to_owned());
+    }
+    Ok((base, stride))
 }
 
 fn node_local_matrix(node: &JsonValue) -> Result<[f32; 16], String> {
@@ -479,10 +514,7 @@ fn node_local_matrix(node: &JsonValue) -> Result<[f32; 16], String> {
         }
         let mut m = [0.0f32; 16];
         for (dst, src) in m.iter_mut().zip(arr.iter()) {
-            *dst = src
-                .as_f64()
-                .ok_or_else(|| "non-numeric entry in node matrix".to_owned())?
-                as f32;
+            *dst = json_finite_f32(src, "node matrix")?;
         }
         return Ok(m);
     }
@@ -490,6 +522,17 @@ fn node_local_matrix(node: &JsonValue) -> Result<[f32; 16], String> {
     let r = read_json_vec4(node.get("rotation"), [0.0, 0.0, 0.0, 1.0])?;
     let s = read_json_vec3(node.get("scale"), [1.0, 1.0, 1.0])?;
     Ok(trs_to_mat4(t, r, s))
+}
+
+fn json_finite_f32(val: &JsonValue, label: &str) -> Result<f32, String> {
+    let raw = val
+        .as_f64()
+        .ok_or_else(|| format!("non-numeric entry in {label}"))?;
+    let f = raw as f32;
+    if !f.is_finite() {
+        return Err(format!("non-finite f32 entry in {label}"));
+    }
+    Ok(f)
 }
 
 fn read_json_vec3(val: Option<&JsonValue>, default: [f32; 3]) -> Result<[f32; 3], String> {
@@ -500,9 +543,9 @@ fn read_json_vec3(val: Option<&JsonValue>, default: [f32; 3]) -> Result<[f32; 3]
         return Err("expected 3-element JSON array".to_owned());
     }
     Ok([
-        arr[0].as_f64().ok_or("bad vec3[0]")? as f32,
-        arr[1].as_f64().ok_or("bad vec3[1]")? as f32,
-        arr[2].as_f64().ok_or("bad vec3[2]")? as f32,
+        json_finite_f32(&arr[0], "vec3")?,
+        json_finite_f32(&arr[1], "vec3")?,
+        json_finite_f32(&arr[2], "vec3")?,
     ])
 }
 
@@ -514,10 +557,10 @@ fn read_json_vec4(val: Option<&JsonValue>, default: [f32; 4]) -> Result<[f32; 4]
         return Err("expected 4-element JSON array".to_owned());
     }
     Ok([
-        arr[0].as_f64().ok_or("bad vec4[0]")? as f32,
-        arr[1].as_f64().ok_or("bad vec4[1]")? as f32,
-        arr[2].as_f64().ok_or("bad vec4[2]")? as f32,
-        arr[3].as_f64().ok_or("bad vec4[3]")? as f32,
+        json_finite_f32(&arr[0], "vec4")?,
+        json_finite_f32(&arr[1], "vec4")?,
+        json_finite_f32(&arr[2], "vec4")?,
+        json_finite_f32(&arr[3], "vec4")?,
     ])
 }
 

@@ -93,10 +93,22 @@ fn collect_edge_adjacency(mesh: &BakedMesh) -> BTreeMap<(PosKey, PosKey), EdgeAd
         if va.wheel_id != 0 || !matches!(va.mat_id, MAT_BODY | MAT_GLASS) {
             continue;
         }
-        let tn = face_normal_or_zero(va.pos, vb.pos, vc.pos);
-        if tn == [0.0, 0.0, 0.0] {
+        let raw_tn = face_normal_or_zero(va.pos, vb.pos, vc.pos);
+        if raw_tn == [0.0, 0.0, 0.0] {
             continue;
         }
+        // Align geometric face normal with vertex normal orientation so even an inverted
+        // user-authored glass pane emits outward-offset feature_line ribbons.
+        let tri_vnorm = normalize3([
+            va.norm[0] + vb.norm[0] + vc.norm[0],
+            va.norm[1] + vb.norm[1] + vc.norm[1],
+            va.norm[2] + vb.norm[2] + vc.norm[2],
+        ]);
+        let tn = if dot3(raw_tn, tri_vnorm) < 0.0 {
+            [-raw_tn[0], -raw_tn[1], -raw_tn[2]]
+        } else {
+            raw_tn
+        };
         for (v0, v1) in [(va, vb), (vb, vc), (vc, va)] {
             let ka = snap_pos(v0.pos);
             let kb = snap_pos(v1.pos);

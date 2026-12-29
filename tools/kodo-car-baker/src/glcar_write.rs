@@ -9,6 +9,7 @@ pub const GLCAR_HEADER_BYTES: usize = 304;
 pub const GLCAR_MAX_VERTICES: usize = 65_535;
 pub const GLCAR_WARN_TRIS: usize = 12_000;
 pub const GLCAR_MAX_TRIS: usize = 16_384;
+pub const MAX_GLCAR_FILE_BYTES: usize = 512 * 1024;
 pub const GLCAR_MAX_MAT_ID: u8 = 12;
 pub const GLCAR_MAX_WHEEL_ID: u8 = 4;
 pub const VERT_FLAG_FEATURE_LINE: u16 = 1 << 0;
@@ -135,7 +136,23 @@ pub fn pack_glcar(mesh: &BakedMesh, manifest: &VehicleManifest) -> Result<BakeSu
     });
     let (lamp_bloom_anchors, lamp_bloom_valid_mask) = resolve_lamp_anchors(mesh, manifest);
 
-    let total_bytes = GLCAR_HEADER_BYTES + mesh.vertices.len() * 16 + mesh.indices.len() * 2;
+    let total_bytes = mesh
+        .vertices
+        .len()
+        .checked_mul(16)
+        .and_then(|v| {
+            mesh.indices
+                .len()
+                .checked_mul(2)
+                .and_then(|i| v.checked_add(i))
+        })
+        .and_then(|p| p.checked_add(GLCAR_HEADER_BYTES))
+        .ok_or_else(|| "packed .glcar size overflow".to_owned())?;
+    if total_bytes > MAX_GLCAR_FILE_BYTES {
+        return Err(format!(
+            "packed .glcar size {total_bytes} bytes exceeds runtime limit {MAX_GLCAR_FILE_BYTES} bytes (512 KiB)"
+        ));
+    }
     let mut out = Vec::with_capacity(total_bytes);
     out.extend_from_slice(&GLCAR_MAGIC);
     out.extend_from_slice(&GLCAR_VERSION.to_le_bytes());

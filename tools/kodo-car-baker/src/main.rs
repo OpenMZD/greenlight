@@ -4,6 +4,7 @@
 mod creases;
 mod glb_read;
 mod glb_write;
+mod glcar_inspect;
 mod glcar_write;
 mod json;
 mod manifest;
@@ -16,14 +17,14 @@ mod mesh_builder;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_hardening;
 
 use creases::{append_auto_feature_lines, weld_mesh};
 use glb_read::load_glb_bytes;
 use glb_write::write_glb_bytes;
-use glcar_write::{
-    BakeSummary, GLCAR_HEADER_BYTES, GLCAR_MAGIC, GLCAR_VERSION, MATERIAL_NAMES, crc32_ieee,
-    pack_glcar,
-};
+use glcar_inspect::validate_and_inspect_glcar;
+use glcar_write::{BakeSummary, MATERIAL_NAMES, pack_glcar};
 use manifest::parse_manifest;
 use mazda3_details::build_default_mazda3;
 use std::env;
@@ -157,100 +158,50 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         return Err("inspect requires <pack.glcar>".to_owned());
     };
     let bytes = fs::read(path_str).map_err(|e| format!("failed reading '{path_str}': {e}"))?;
-    if bytes.len() < GLCAR_HEADER_BYTES {
-        return Err("file smaller than 304-byte GLCAR1 header".to_owned());
-    }
-    if bytes[0..8] != GLCAR_MAGIC {
-        return Err("invalid GLCAR1 magic".to_owned());
-    }
-    let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    if version != GLCAR_VERSION {
-        return Err(format!("unsupported version {version}"));
-    }
-    let stored_crc = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-    let calc_crc = crc32_ieee(&bytes[16..]);
-    if stored_crc != calc_crc {
-        return Err(format!(
-            "CRC32 mismatch: header 0x{stored_crc:08x} != computed 0x{calc_crc:08x}"
-        ));
-    }
-    let id = read_cstr(&bytes[16..48])?;
-    let name = read_cstr(&bytes[48..112])?;
-    let scale = f32::from_le_bytes([bytes[112], bytes[113], bytes[114], bytes[115]]);
-    let bmin = read_vec3_le(&bytes[116..128]);
-    let bmax = read_vec3_le(&bytes[128..140]);
-    let engine = read_vec3_le(&bytes[188..200]);
-    let lamp_mask = u32::from_le_bytes([bytes[284], bytes[285], bytes[286], bytes[287]]);
-    let v_count = u32::from_le_bytes([bytes[296], bytes[297], bytes[298], bytes[299]]) as usize;
-    let i_count = u32::from_le_bytes([bytes[300], bytes[301], bytes[302], bytes[303]]) as usize;
-    let expected_len = GLCAR_HEADER_BYTES + v_count * 16 + i_count * 2;
-    if bytes.len() != expected_len {
-        return Err(format!(
-            "size mismatch: file {} bytes != expected {expected_len}",
-            bytes.len()
-        ));
-    }
+    let info = validate_and_inspect_glcar(&bytes)?;
 
-    let mut mat_counts = [0usize; 13];
-    let mut wheel_counts = [0usize; 5];
-    for vi in 0..v_count {
-        let base = GLCAR_HEADER_BYTES + vi * 16;
-        let m = usize::from(bytes[base + 12]);
-        let w = usize::from(bytes[base + 13]);
-        if m < mat_counts.len() {
-            mat_counts[m] += 1;
-        }
-        if w < wheel_counts.len() {
-            wheel_counts[w] += 1;
-        }
-    }
-
-    println!("id:           {id}");
-    println!("display_name: {name}");
+    println!("id:           {}", info.id);
+    println!("display_name: {}", info.display_name);
     println!(
         "bytes:        {} ({:.1} KiB)",
-        bytes.len(),
-        bytes.len() as f64 / 1024.0
+        info.byte_len,
+        info.byte_len as f64 / 1024.0
     );
-    println!("crc32:        0x{stored_crc:08x} (OK)");
-    println!("scale_fit:    {scale:.3}");
+    println!("crc32:        0x{:08x} (OK)", info.crc32);
+    println!("scale_fit:    {:.3}", info.scale_fit);
     println!(
         "bbox_min:     [{:.4}, {:.4}, {:.4}]",
-        bmin[0], bmin[1], bmin[2]
+        info.bbox_min[0], info.bbox_min[1], info.bbox_min[2]
     );
     println!(
         "bbox_max:     [{:.4}, {:.4}, {:.4}]",
-        bmax[0], bmax[1], bmax[2]
+        info.bbox_max[0], info.bbox_max[1], info.bbox_max[2]
     );
     println!(
         "engine_bay:   [{:.4}, {:.4}, {:.4}]",
-        engine[0], engine[1], engine[2]
+        info.engine_bay_anchor[0], info.engine_bay_anchor[1], info.engine_bay_anchor[2]
     );
-    println!("vertices:     {v_count}");
-    println!("triangles:    {}", i_count / 3);
-    println!("lamp_mask:    0x{lamp_mask:02x}");
+    println!("vertices:     {}", info.vertex_count);
+    println!("triangles:    {}", info.index_count / 3);
+    println!("lamp_mask:    0x{:02x}", info.lamp_bloom_valid_mask);
     println!(
         "wheels:       body={} fl={} fr={} rl={} rr={}",
-        wheel_counts[0], wheel_counts[1], wheel_counts[2], wheel_counts[3], wheel_counts[4]
+        info.wheel_counts[0],
+        info.wheel_counts[1],
+        info.wheel_counts[2],
+        info.wheel_counts[3],
+        info.wheel_counts[4]
     );
     println!("materials:");
-    for (idx, (&cnt, &label)) in mat_counts.iter().zip(MATERIAL_NAMES.iter()).enumerate() {
+    for (idx, (&cnt, &label)) in info
+        .mat_counts
+        .iter()
+        .zip(MATERIAL_NAMES.iter())
+        .enumerate()
+    {
         println!("  [{idx:2}] {label:<18} {cnt} verts");
     }
     Ok(())
-}
-
-fn read_vec3_le(slice: &[u8]) -> [f32; 3] {
-    [
-        f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]),
-        f32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]),
-        f32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]),
-    ]
-}
-
-fn read_cstr(slice: &[u8]) -> Result<&str, String> {
-    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    std::str::from_utf8(&slice[..end]).map_err(|_| "invalid UTF-8 in header string".to_owned())
 }
 
 fn required_flag(args: &[String], flag: &str) -> Result<PathBuf, String> {

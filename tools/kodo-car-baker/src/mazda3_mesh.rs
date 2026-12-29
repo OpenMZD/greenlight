@@ -507,17 +507,31 @@ fn add_wheel_well_tubs_and_lips(b: &mut MeshBuilder) {
         }
         let disc_ctr = b.push_vert([x_in, WHEEL_AXLE_Y, z_ax], [s, 0.0, 0.0], MAT_TRIM_DARK, 0);
         for i in 0..segs {
-            b.mesh.indices.extend_from_slice(&[
-                out_ring[i],
-                in_ring[i],
-                in_ring[i + 1],
-                out_ring[i],
-                in_ring[i + 1],
-                out_ring[i + 1],
-                disc_ctr,
-                disc_ring[i],
-                disc_ring[i + 1],
-            ]);
+            if s > 0.0 {
+                b.mesh.indices.extend_from_slice(&[
+                    out_ring[i],
+                    in_ring[i],
+                    in_ring[i + 1],
+                    out_ring[i],
+                    in_ring[i + 1],
+                    out_ring[i + 1],
+                    disc_ctr,
+                    disc_ring[i + 1],
+                    disc_ring[i],
+                ]);
+            } else {
+                b.mesh.indices.extend_from_slice(&[
+                    out_ring[i],
+                    in_ring[i + 1],
+                    in_ring[i],
+                    out_ring[i],
+                    out_ring[i + 1],
+                    in_ring[i + 1],
+                    disc_ctr,
+                    disc_ring[i],
+                    disc_ring[i + 1],
+                ]);
+            }
         }
         let mut lip_pts = Vec::with_capacity(15);
         for i in 0..=14 {
@@ -577,7 +591,7 @@ fn add_roof_spoiler_edge_and_mirrors(b: &mut MeshBuilder) {
                 let bv = verts[(i + 1) * stride + j];
                 let c = verts[(i + 1) * stride + j + 1];
                 let d = verts[i * stride + j + 1];
-                b.mesh.indices.extend_from_slice(&[a, bv, c, a, c, d]);
+                b.mesh.indices.extend_from_slice(&[a, c, bv, a, d, c]);
             }
         }
     }

@@ -212,11 +212,11 @@ fn push_closed_band(b: &mut MeshBuilder, row0: &[u32], row1: &[u32], pos_side: b
         if pos_side {
             b.mesh
                 .indices
-                .extend_from_slice(&[row0[k], row1[k], row1[kn], row0[k], row1[kn], row0[kn]]);
+                .extend_from_slice(&[row0[k], row1[kn], row1[k], row0[k], row0[kn], row1[kn]]);
         } else {
             b.mesh
                 .indices
-                .extend_from_slice(&[row0[k], row1[kn], row1[k], row0[k], row0[kn], row1[kn]]);
+                .extend_from_slice(&[row0[k], row1[k], row1[kn], row0[k], row1[kn], row0[kn]]);
         }
     }
 }
@@ -248,9 +248,9 @@ fn push_wheel_disc(
     for k in 0..segs {
         let kn = (k + 1) % segs;
         if s > 0.0 {
-            b.mesh.indices.extend_from_slice(&[ctr, ring[k], ring[kn]]);
-        } else {
             b.mesh.indices.extend_from_slice(&[ctr, ring[kn], ring[k]]);
+        } else {
+            b.mesh.indices.extend_from_slice(&[ctr, ring[k], ring[kn]]);
         }
     }
 }

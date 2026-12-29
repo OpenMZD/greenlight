@@ -40,7 +40,7 @@ fn add_front_windshield(b: &mut MeshBuilder, surf: &BodySurface) {
             grid.push(b.push_vert(pos, nrm, MAT_GLASS, 0));
         }
     }
-    push_grid_quads(b, &grid, nx, nz, false);
+    push_grid_quads(b, &grid, nx, nz, true);
 }
 
 fn side_dlo_y_bounds(z: f32) -> (f32, f32) {
@@ -124,7 +124,7 @@ fn add_side_pillar_bar(
     }
     let n = left_col.len().min(right_col.len());
     for i in 0..n.saturating_sub(1) {
-        if side > 0.0 {
+        if side < 0.0 {
             b.mesh.indices.extend_from_slice(&[
                 left_col[i],
                 right_col[i],
@@ -172,7 +172,7 @@ fn add_rear_hatch_window(b: &mut MeshBuilder, surf: &BodySurface) {
             grid.push(b.push_vert(pos, nrm, MAT_GLASS, 0));
         }
     }
-    push_grid_quads(b, &grid, nx, nz, true);
+    push_grid_quads(b, &grid, nx, nz, false);
 }
 
 fn add_rear_diffuser_panel(b: &mut MeshBuilder, surf: &BodySurface) {
@@ -198,11 +198,11 @@ fn add_rear_diffuser_panel(b: &mut MeshBuilder, surf: &BodySurface) {
     for i in 0..nx {
         b.mesh.indices.extend_from_slice(&[
             top_ids[i],
+            bot_ids[i + 1],
             bot_ids[i],
-            bot_ids[i + 1],
             top_ids[i],
-            bot_ids[i + 1],
             top_ids[i + 1],
+            bot_ids[i + 1],
         ]);
     }
     b.add_ribbon_polyline(&seam_pts, &seam_norms, 0.0040, MAT_FEATURE_LINE);

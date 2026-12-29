@@ -207,8 +207,13 @@ fn validate_manifest(m: &VehicleManifest) -> Result<(), String> {
     {
         return Err("manifest 'id' must contain only [a-z0-9_-]".to_owned());
     }
-    if m.display_name.is_empty() || m.display_name.len() > 64 {
-        return Err("manifest 'display_name' must be 1..=64 bytes".to_owned());
+    if m.display_name.is_empty()
+        || m.display_name.len() > 64
+        || m.display_name.chars().any(char::is_control)
+    {
+        return Err(
+            "manifest 'display_name' must be 1..=64 bytes with no control characters".to_owned(),
+        );
     }
     if !(0.05..=10.0).contains(&m.scale_fit) || !m.scale_fit.is_finite() {
         return Err("manifest 'scale_fit' must be finite and within 0.05..=10.0".to_owned());
@@ -268,9 +273,26 @@ fn parse_f32(val: &str, line_no: usize) -> Result<f32, String> {
     Ok(n)
 }
 
+fn split_strict_csv(inner: &str, line_no: usize) -> Result<Vec<&str>, String> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let body = trimmed.strip_suffix(',').unwrap_or(trimmed);
+    let mut parts = Vec::new();
+    for raw in body.split(',') {
+        let item = raw.trim();
+        if item.is_empty() {
+            return Err(format!("manifest line {line_no}: empty array element"));
+        }
+        parts.push(item);
+    }
+    Ok(parts)
+}
+
 fn parse_vec2(val: &str, line_no: usize) -> Result<[f32; 2], String> {
     let inner = strip_brackets(val, line_no)?;
-    let parts: Vec<&str> = inner.split(',').filter(|s| !s.trim().is_empty()).collect();
+    let parts = split_strict_csv(inner, line_no)?;
     if parts.len() != 2 {
         return Err(format!("manifest line {line_no}: expected [f32, f32]"));
     }
@@ -279,7 +301,7 @@ fn parse_vec2(val: &str, line_no: usize) -> Result<[f32; 2], String> {
 
 fn parse_vec3(val: &str, line_no: usize) -> Result<[f32; 3], String> {
     let inner = strip_brackets(val, line_no)?;
-    let parts: Vec<&str> = inner.split(',').filter(|s| !s.trim().is_empty()).collect();
+    let parts = split_strict_csv(inner, line_no)?;
     if parts.len() != 3 {
         return Err(format!("manifest line {line_no}: expected [f32, f32, f32]"));
     }
@@ -291,16 +313,28 @@ fn parse_vec3(val: &str, line_no: usize) -> Result<[f32; 3], String> {
 }
 
 fn parse_vec3_array4(val: &str, line_no: usize) -> Result<[[f32; 3]; 4], String> {
-    let inner = strip_brackets(val, line_no)?;
+    let mut rest = strip_brackets(val, line_no)?.trim();
     let mut items = Vec::new();
-    let mut start = None;
-    for (i, ch) in inner.char_indices() {
-        if ch == '[' {
-            start = Some(i);
-        } else if ch == ']'
-            && let Some(s) = start.take()
-        {
-            items.push(parse_vec3(&inner[s..=i], line_no)?);
+    while !rest.is_empty() {
+        if !rest.starts_with('[') {
+            return Err(format!(
+                "manifest line {line_no}: expected '[' in wheel_centers array"
+            ));
+        }
+        let Some(end) = rest.find(']') else {
+            return Err(format!(
+                "manifest line {line_no}: unterminated nested '[' in wheel_centers"
+            ));
+        };
+        items.push(parse_vec3(&rest[..=end], line_no)?);
+        rest = rest[end + 1..].trim();
+        if !rest.is_empty() {
+            let Some(after_comma) = rest.strip_prefix(',') else {
+                return Err(format!(
+                    "manifest line {line_no}: expected ',' between wheel_centers entries"
+                ));
+            };
+            rest = after_comma.trim();
         }
     }
     if items.len() != 4 {

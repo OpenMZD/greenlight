@@ -269,13 +269,15 @@ impl<'a> Parser<'a> {
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
                     b'u' => {
-                        let code = self.parse_hex4()?;
-                        let ch = char::from_u32(u32::from(code))
-                            .ok_or_else(|| "unsupported surrogate escape in JSON".to_owned())?;
+                        let ch = self.parse_unicode_escape()?;
                         out.push(ch);
                     }
                     _ => return Err(format!("invalid JSON escape '\\{}'", esc as char)),
                 }
+            } else if b < 0x20 {
+                return Err(format!(
+                    "unescaped control character 0x{b:02x} in JSON string"
+                ));
             } else if b < 0x80 {
                 out.push(b as char);
             } else {
@@ -301,6 +303,28 @@ impl<'a> Parser<'a> {
             }
         }
         Err("unterminated JSON string".to_owned())
+    }
+
+    fn parse_unicode_escape(&mut self) -> Result<char, String> {
+        let code = self.parse_hex4()?;
+        if (0xD800..=0xDBFF).contains(&code) {
+            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                return Err("unpaired high UTF-16 surrogate in JSON string".to_owned());
+            }
+            self.pos += 2;
+            let low = self.parse_hex4()?;
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return Err("invalid low UTF-16 surrogate in JSON string".to_owned());
+            }
+            let cp = 0x10000 + ((u32::from(code - 0xD800) << 10) | u32::from(low - 0xDC00));
+            char::from_u32(cp)
+                .ok_or_else(|| "invalid Unicode scalar from surrogate pair".to_owned())
+        } else if (0xDC00..=0xDFFF).contains(&code) {
+            Err("unpaired low UTF-16 surrogate in JSON string".to_owned())
+        } else {
+            char::from_u32(u32::from(code))
+                .ok_or_else(|| "invalid Unicode escape in JSON string".to_owned())
+        }
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {

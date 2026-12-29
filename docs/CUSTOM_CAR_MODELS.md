@@ -144,8 +144,8 @@ cargo run --manifest-path tools/kodo-car-baker/Cargo.toml -- \
 cargo run --manifest-path tools/kodo-car-baker/Cargo.toml -- \
   inspect my-car.glcar
 
-# 3. Preview all camera presets on desktop before deploying to the car
-cargo run -p greenlight-kodo --bin kodo_preview -- --car my-car.glcar
+# 3. Render desktop preview PNG frames (requires preview feature)
+cargo run --release -p greenlight-kodo --features preview --example kodo_preview -- /tmp/kodo-preview
 ```
 
 To regenerate the shipped default `mazda3-bm-hatch` source pack and `.glcar` binary deterministically:

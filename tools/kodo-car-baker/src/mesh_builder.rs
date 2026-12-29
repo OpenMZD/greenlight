@@ -2,7 +2,7 @@
 //! Shared triangle/tube/ribbon mesh builder and body-hull surface raycasters.
 
 use crate::glcar_write::{BakedMesh, MAT_FEATURE_LINE, RawVertex, VERT_FLAG_FEATURE_LINE};
-use crate::math::{add3, cross3, len3, normalize3, scale3, sub3, tri_normal};
+use crate::math::{add3, cross3, dot3, len3, normalize3, scale3, sub3, tri_normal};
 use std::f32::consts::PI;
 
 pub type Tri3 = [[f32; 3]; 3];
@@ -86,16 +86,41 @@ impl MeshBuilder {
         }
         let mut rings = Vec::with_capacity(pts.len());
         let denom = (pts.len() - 1) as f32;
+        let mut prev_b: Option<[f32; 3]> = None;
         for (i, &pt) in pts.iter().enumerate() {
-            let p_prev = pts[i.saturating_sub(1)];
-            let p_next = pts[(i + 1).min(pts.len() - 1)];
-            let t = normalize3(sub3(p_next, p_prev));
-            let up = if t[1].abs() > 0.92 {
-                [0.0, 0.0, 1.0]
+            let (p_prev, p_next) = if closed {
+                (
+                    pts[(i + pts.len() - 1) % pts.len()],
+                    pts[(i + 1) % pts.len()],
+                )
             } else {
-                [0.0, 1.0, 0.0]
+                (pts[i.saturating_sub(1)], pts[(i + 1).min(pts.len() - 1)])
             };
-            let b = normalize3(cross3(t, up));
+            let t = normalize3(sub3(p_next, p_prev));
+            let b = match prev_b {
+                Some(pb) => {
+                    let proj = sub3(pb, scale3(t, dot3(pb, t)));
+                    if len3(proj) > 1e-4 {
+                        normalize3(proj)
+                    } else {
+                        let up = if t[1].abs() > 0.92 {
+                            [0.0, 0.0, 1.0]
+                        } else {
+                            [0.0, 1.0, 0.0]
+                        };
+                        normalize3(cross3(t, up))
+                    }
+                }
+                None => {
+                    let up = if t[1].abs() > 0.92 {
+                        [0.0, 0.0, 1.0]
+                    } else {
+                        [0.0, 1.0, 0.0]
+                    };
+                    normalize3(cross3(t, up))
+                }
+            };
+            prev_b = Some(b);
             let n0 = cross3(b, t);
             let r = radius_fn((i as f32) / denom);
             let mut ring = Vec::with_capacity(segs);
