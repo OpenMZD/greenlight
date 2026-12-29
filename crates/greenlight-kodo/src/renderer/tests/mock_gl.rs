@@ -36,6 +36,11 @@ pub static LAST_VIEWPORT_H: AtomicUsize = AtomicUsize::new(0);
 /// Fault injection for `glCheckFramebufferStatus`: 0 = complete, 1 = fail BGRA-attached FBO,
 /// 2 = fail all depth-attached FBOs.
 pub static FORCE_INCOMPLETE_DEPTH_FBO: AtomicUsize = AtomicUsize::new(0);
+/// Fault injection for `glCheckFramebufferStatus` on default/fallback targets:
+/// `0` = normal, `1` = FBO 0 returns `GL_FRAMEBUFFER_UNDEFINED` (0x8219),
+/// `2` = FBO 0 returns `GL_FRAMEBUFFER_UNDEFINED` AND non-zero FBOs return
+/// `GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT` (0x8CD6).
+pub static FORCE_INCOMPLETE_FBO0: AtomicUsize = AtomicUsize::new(0);
 /// Fault injection for `GL_MAX_TEXTURE_SIZE` / `GL_MAX_RENDERBUFFER_SIZE` (`0` = default 8192).
 pub static FORCE_MAX_SURFACE_DIM: AtomicUsize = AtomicUsize::new(0);
 /// Fault injection for `glGetError` (`0` = `GL_NO_ERROR`; when non-zero, returned `FORCE_GL_ERROR_COUNT`
@@ -284,6 +289,7 @@ pub fn reset_counters() {
     LAST_VIEWPORT_W.store(0, Ordering::SeqCst);
     LAST_VIEWPORT_H.store(0, Ordering::SeqCst);
     FORCE_INCOMPLETE_DEPTH_FBO.store(0, Ordering::SeqCst);
+    FORCE_INCOMPLETE_FBO0.store(0, Ordering::SeqCst);
     FORCE_MAX_SURFACE_DIM.store(0, Ordering::SeqCst);
     FORCE_GL_ERROR_ONCE.store(0, Ordering::SeqCst);
     FORCE_GL_ERROR_COUNT.store(0, Ordering::SeqCst);
@@ -415,6 +421,16 @@ unsafe extern "C" fn mock_buffer_sub_data(
         .push((vbo, offset));
 }
 unsafe extern "C" fn mock_check_framebuffer_status(_: GLenum) -> GLenum {
+    let fbo0_mode = FORCE_INCOMPLETE_FBO0.load(Ordering::SeqCst);
+    let bound = BOUND_FBO.load(Ordering::SeqCst);
+    if fbo0_mode != 0 {
+        if bound == 0 {
+            return 0x8219; // GL_FRAMEBUFFER_UNDEFINED
+        }
+        if fbo0_mode >= 2 {
+            return 0x8CD6; // GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+        }
+    }
     let mode = FORCE_INCOMPLETE_DEPTH_FBO.load(Ordering::SeqCst);
     let has_depth = FBO_HAS_DEPTH_ATTACH.load(Ordering::SeqCst) != 0;
     if has_depth {

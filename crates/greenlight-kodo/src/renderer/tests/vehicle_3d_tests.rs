@@ -1687,3 +1687,102 @@ fn vehicle_3d_ssaa_blit_shader_strict_gles100_budget() {
     assert!(CAR_SSAA_BLIT_FRAG.contains("precision mediump float;"));
     assert!(CAR_SSAA_BLIT_FRAG.contains("texture2D(u_tex, v_uv)"));
 }
+
+#[test]
+fn vehicle_3d_ssaa_blit_prewarm_falls_back_cleanly_when_fbo0_undefined() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Case 1: Surfaceless / non-zero default_framebuffer() host (SimMacos CGL / SimLinux
+    // EGL_NO_SURFACE) where FBO 0 returns GL_FRAMEBUFFER_UNDEFINED and fbo_c is warmed ->
+    // Step 11 must fall back to fbo_c (never issuing glDrawArrays on FBO 0) and restore GL state.
+    mock_gl::reset_counters();
+    let mut h = Gc2000TestHarness::new();
+    h.engine.set_has_depth_buffer(true);
+    h.warm_all();
+    h.step_render(90);
+    assert!(h.renderer.is_vehicle_3d_warm_allowed());
+    mock_gl::reset_counters();
+    mock_gl::FORCE_INCOMPLETE_FBO0.store(1, Ordering::SeqCst);
+    let mut steps = 0usize;
+    while h.renderer.warm_next_vehicle_3d_deferred() {
+        steps += 1;
+        assert!(steps <= 16);
+    }
+    assert_eq!(steps, 11);
+    assert!(h.renderer.is_vehicle_3d_warmed());
+    let (sf_fbo, sf_tex, _, _, _) = h
+        .renderer
+        .vehicle_3d_ssaa_fbo_ids()
+        .expect("SSAA FBO must still allocate when FBO 0 is undefined");
+    let blit_prog = h
+        .renderer
+        .vehicle_3d_ssaa_blit_program_id()
+        .expect("SSAA blit program ready");
+    let arrays_log = mock_gl::take_draw_arrays_log();
+    assert_eq!(arrays_log.len(), 1);
+    assert_ne!(
+        arrays_log[0].fbo, 0,
+        "surfaceless host must never draw SSAA blit prewarm onto undefined FBO 0"
+    );
+    assert_ne!(arrays_log[0].fbo, sf_fbo);
+    assert_eq!(arrays_log[0].prog, blit_prog);
+    assert_eq!(arrays_log[0].tex0, sf_tex);
+    assert_eq!((arrays_log[0].vp_w, arrays_log[0].vp_h), (1, 1));
+    assert!(arrays_log[0].blend() && arrays_log[0].scissor_test());
+    assert!(!arrays_log[0].depth_test() && !arrays_log[0].cull_face());
+    assert_eq!(
+        (arrays_log[0].blend_src, arrays_log[0].blend_dst),
+        (GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
+    );
+    assert_post_prewarm_gl_state_restored();
+
+    // Case 2: FBO 0 undefined AND blur_abc not yet initialized -> Step 11 skips safely with
+    // zero glDrawArrays calls (zero GL_INVALID_FRAMEBUFFER_OPERATION) and restores GL state.
+    mock_gl::reset_counters();
+    let mut h2 = Gc2000TestHarness::new();
+    h2.engine.set_has_depth_buffer(true);
+    h2.step_render(90);
+    assert!(h2.renderer.is_vehicle_3d_warm_allowed());
+    mock_gl::reset_counters();
+    mock_gl::FORCE_INCOMPLETE_FBO0.store(1, Ordering::SeqCst);
+    let mut steps2 = 0usize;
+    while h2.renderer.warm_next_vehicle_3d_deferred() {
+        steps2 += 1;
+        assert!(steps2 <= 16);
+    }
+    assert_eq!(steps2, 11);
+    assert!(h2.renderer.is_vehicle_3d_warmed());
+    assert!(mock_gl::take_draw_arrays_log().is_empty());
+    assert_post_prewarm_gl_state_restored();
+    mock_gl::reset_counters();
+}
+
+#[test]
+fn vehicle_3d_ssaa_blit_prewarm_skips_when_both_fbo0_and_fbo_c_incomplete() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    mock_gl::reset_counters();
+    let mut h = Gc2000TestHarness::new();
+    h.engine.set_has_depth_buffer(true);
+    h.warm_all();
+    h.step_render(90);
+    assert!(h.renderer.is_vehicle_3d_warm_allowed());
+    mock_gl::reset_counters();
+    mock_gl::FORCE_INCOMPLETE_FBO0.store(1, Ordering::SeqCst);
+    // Run Steps 1..10 so SSAA FBO allocates and all 4 3D pipelines prewarm cleanly.
+    for _ in 0..10 {
+        assert!(h.renderer.warm_next_vehicle_3d_deferred());
+    }
+    assert!(!h.renderer.is_vehicle_3d_warmed());
+    let _ = mock_gl::take_draw_arrays_log();
+    // Now make BOTH FBO 0 and fallback fbo_c fail completeness for Step 11.
+    mock_gl::FORCE_INCOMPLETE_FBO0.store(2, Ordering::SeqCst);
+    assert!(h.renderer.warm_next_vehicle_3d_deferred());
+    assert!(!h.renderer.warm_next_vehicle_3d_deferred());
+    assert!(h.renderer.is_vehicle_3d_warmed());
+    assert!(
+        mock_gl::take_draw_arrays_log().is_empty(),
+        "Step 11 must skip glDrawArrays when both FBO 0 and fallback fbo_c are incomplete"
+    );
+    assert_post_prewarm_gl_state_restored();
+    mock_gl::reset_counters();
+}

@@ -274,6 +274,45 @@ impl KodoRenderer {
         }
     }
 
+    /// Picks a complete destination framebuffer for the 1x1 transparent SSAA blit ISA prewarm.
+    ///
+    /// Prefers window-system FBO 0 when complete (exact XRGB8888 Y-flip / alpha-mask `etnaviv`
+    /// ISA key match on real DRM/GBM so the first live Home Stop 3 or Vehicle frame incurs
+    /// 0 ms blit shader compile on an empty Mesa disk cache). On surfaceless / non-zero
+    /// `default_framebuffer()` hosts (macOS CGL `SimMacos`, Linux `EGL_NO_SURFACE`) where FBO 0
+    /// is undefined, falls back to RGBA texture-backed `fbo_c` (verifying completeness) or
+    /// returns `None` if unavailable so prewarm never emits `GL_INVALID_FRAMEBUFFER_OPERATION`.
+    fn select_ssaa_blit_prewarm_target(&self) -> Option<(GLuint, GLsizei, GLsizei, f32, f32)> {
+        let gl = &self.gl;
+        let fbo0_complete = unsafe {
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            (gl.check_framebuffer_status)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE
+        };
+        if fbo0_complete {
+            return Some((
+                0,
+                SCREEN_W as GLsizei,
+                SCREEN_H as GLsizei,
+                -1.0 + 2.0 / (SCREEN_W as f32),
+                -1.0 + 2.0 / (SCREEN_H as f32),
+            ));
+        }
+        if let Some((_, _, fbo_c)) = self.fbos.blur_abc.get() {
+            let fbo_c_complete = unsafe {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_c.fbo);
+                (gl.check_framebuffer_status)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE
+            };
+            if fbo_c_complete {
+                return Some((fbo_c.fbo, 1, 1, 1.0, 1.0));
+            }
+        }
+        unsafe {
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+        }
+        None
+    }
+
     fn predraw_vehicle_3d_ssaa_blit_isa(&mut self) {
         let Some(sf) = self.vehicle_3d.ssaa_fbo.get() else {
             return;
@@ -281,17 +320,15 @@ impl KodoRenderer {
         let Some(blit) = self.vehicle_3d.ssaa_blit_program.get() else {
             return;
         };
-        // Prewarm the SSAA downsample blit directly against window-system FBO 0 (exact XRGB8888
-        // Y-flip / alpha-mask `etnaviv` ISA key match so the first live Home Stop 3 or Vehicle
-        // frame incurs 0 ms blit shader compile on an empty Mesa disk cache).
-        //
-        // First clear the 2x2 corner of `ssaa_fbo` to strictly transparent `(0, 0, 0, 0)` so all
-        // 4 `GL_LINEAR` taps read zero, then blend a single 1x1 scissored pixel at `(0, 0)` onto
-        // FBO 0 with `GL_ONE, GL_ONE_MINUS_SRC_ALPHA` (`dst' = 0 + 1 * dst = dst`: zero visible
-        // pixels modified, zero depth clear on FBO 0, zero swap).
+        let Some((dst_fbo, vp_w, vp_h, ndc_x1, ndc_y1)) = self.select_ssaa_blit_prewarm_target()
+        else {
+            return;
+        };
         let gl = &self.gl;
-        let ndc_x1 = -1.0 + 2.0 / (SCREEN_W as f32);
-        let ndc_y1 = -1.0 + 2.0 / (SCREEN_H as f32);
+        // First clear the 2x2 corner of `ssaa_fbo` to strictly transparent `(0, 0, 0, 0)` so all
+        // 4 `GL_LINEAR` taps read zero, then blend a single 1x1 scissored pixel at `(0, 0)` with
+        // `GL_ONE, GL_ONE_MINUS_SRC_ALPHA` (`dst' = 0 + 1 * dst = dst`: zero visible pixels
+        // modified, zero depth clear on FBO 0, zero swap).
         let u_max = 2.0 / (sf.width as f32);
         let v_max = 2.0 / (sf.height as f32);
         unsafe {
@@ -302,8 +339,8 @@ impl KodoRenderer {
             (gl.clear_color)(0.0, 0.0, 0.0, 0.0);
             (gl.clear)(GL_COLOR_BUFFER_BIT);
 
-            (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-            (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, dst_fbo);
+            (gl.viewport)(0, 0, vp_w, vp_h);
             (gl.enable)(GL_SCISSOR_TEST);
             (gl.scissor)(0, 0, 1, 1);
             (gl.disable)(GL_DEPTH_TEST);
