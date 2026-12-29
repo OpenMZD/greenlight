@@ -27,8 +27,22 @@ impl TempDirGuard {
             .unwrap_or_default()
             .as_nanos()
             % 1_000_000;
-        let dir =
-            std::env::temp_dir().join(format!("gl-v1-{tag}-{}-{seq}-{ns}", std::process::id()));
+        let leaf = format!("gl-v1-{tag}-{}-{seq}-{ns}", std::process::id());
+        // On Linux CI runners `/tmp` often lives on root ext4 where `mzdd-core`'s `syncfs(2)`
+        // flushes the entire root dirty page cache. Prefer `/dev/shm` tmpfs (matching real
+        // `/run/mzd`) when writable, falling back cleanly to `std::env::temp_dir()`.
+        #[cfg(target_os = "linux")]
+        {
+            let shm = Path::new("/dev/shm");
+            if shm.is_dir() {
+                let shm_dir = shm.join(&leaf);
+                let _ = fs::remove_dir_all(&shm_dir);
+                if fs::create_dir_all(&shm_dir).is_ok() {
+                    return Self(shm_dir);
+                }
+            }
+        }
+        let dir = std::env::temp_dir().join(&leaf);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
@@ -203,7 +217,7 @@ pub fn send_cmd_expect_ack(
     collected_events: &mut Vec<HalEvent>,
 ) {
     let id = client.send_cmd_ack(cmd).expect("send hal cmd");
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(8);
     let mut frames = Vec::new();
     while Instant::now() < deadline {
         client.drain_hal(&mut frames);
@@ -223,7 +237,11 @@ pub fn send_cmd_expect_ack(
         }
         client.wait_readable(20);
     }
-    panic!("timed out waiting for HAL Ack id={id}");
+    panic!(
+        "timed out waiting for HAL Ack id={id} (connected={}, events={})",
+        client.is_connected(),
+        collected_events.len()
+    );
 }
 
 pub fn wait_guest_ready(injector: &mut MzdGuestClient, timeout: Duration) {
