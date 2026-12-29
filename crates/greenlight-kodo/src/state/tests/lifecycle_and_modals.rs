@@ -1417,3 +1417,420 @@ fn wave25c_usb_bundle_install_action_label_uses_upgrade_only_for_installed_green
         "Install"
     );
 }
+
+#[test]
+fn confirm_touch_down_selects_immediately_slide_off_restores_and_stationary_glide_never_self_cancels()
+ {
+    use crate::layout::{confirm_action_y, confirm_list_shift_y};
+
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+
+    // 1. Open 2-row ClearPairings (settled on Cancel idx=0, focus_y=201.0, shift_y=+12.48).
+    eng.open_confirm(ConfirmKind::ClearPairings);
+    t = step_frames(&mut eng, 35, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().confirm.focus_idx, 0);
+    let initial_shift = confirm_list_shift_y(eng.frame().confirm.focus_y);
+    assert!((initial_shift - 12.48).abs() < 0.1);
+
+    // Touch-Down on unselected row 1 (Clear All) at live shifted center immediately selects it
+    // and starts gliding focus_y + center-pull shift toward row 1.
+    let row1_visual_y = confirm_action_y(2, 1) + initial_shift;
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 580.0,
+            y: row1_visual_y,
+        },
+        t,
+    );
+    assert_eq!(eng.frame().confirm.active, Some(ConfirmKind::ClearPairings));
+    assert_eq!(eng.frame().confirm.focus_idx, 1);
+    assert!((eng.springs.confirm_focus_y.target - confirm_action_y(2, 1)).abs() < 1e-4);
+    assert!(eng.drain_actions().next().is_none());
+
+    t = step_frames(&mut eng, 4, 1.0 / 60.0, t);
+    assert!(
+        eng.frame().confirm.focus_y > confirm_action_y(2, 0) + 10.0,
+        "focus_y should already glide toward row 1 on touch-down"
+    );
+    assert!(confirm_list_shift_y(eng.frame().confirm.focus_y) < initial_shift - 3.0);
+
+    // Slide off left of divider -> restores original focus 0; slide back onto row 1 -> re-selects 1.
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 300.0,
+            y: row1_visual_y,
+        },
+        t + 0.01,
+    );
+    assert_eq!(eng.frame().confirm.focus_idx, 0);
+    assert!((eng.springs.confirm_focus_y.target - confirm_action_y(2, 0)).abs() < 1e-4);
+
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 580.0,
+            y: row1_visual_y,
+        },
+        t + 0.02,
+    );
+    assert_eq!(eng.frame().confirm.focus_idx, 1);
+
+    // Slide up onto row 0 and release -> cancels tap cleanly, restores focus 0, keeps modal open.
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 580.0,
+            y: 170.0,
+        },
+        t + 0.03,
+    );
+    assert_eq!(eng.frame().confirm.focus_idx, 0);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 580.0,
+            y: 170.0,
+        },
+        t + 0.04,
+    );
+    assert_eq!(eng.frame().confirm.active, Some(ConfirmKind::ClearPairings));
+    assert_eq!(eng.frame().confirm.focus_idx, 0);
+    assert!(eng.drain_actions().next().is_none());
+
+    // Touch-Down on row 1 followed by TouchEventKind::Cancel restores focus 0 cleanly.
+    t = step_frames(&mut eng, 35, 1.0 / 60.0, t + 0.04);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 580.0,
+            y: row1_visual_y,
+        },
+        t,
+    );
+    assert_eq!(eng.frame().confirm.focus_idx, 1);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Cancel,
+            x: 580.0,
+            y: row1_visual_y,
+        },
+        t + 0.01,
+    );
+    assert_eq!(eng.frame().confirm.active, Some(ConfirmKind::ClearPairings));
+    assert_eq!(eng.frame().confirm.focus_idx, 0);
+    assert!(eng.drain_actions().next().is_none());
+
+    // 2. 3-row UsbOsBundlePrompt: holding stationary near outer edge of row 2 (y=365) while row 2
+    //    glides ~50 px upward toward center must NEVER self-cancel.
+    eng.cancel_confirm();
+    t = step_frames(&mut eng, 50, 1.0 / 60.0, t + 0.02);
+    eng.set_system_lifecycle(SystemLifecycleUiState::default());
+    let bundle = UsbOsBundleUi::new("Greenlight", "2.1.0", "fp-stationary-3row", true);
+    eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), t);
+    t = step_frames(&mut eng, 35, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().confirm.focus_idx, 0);
+    let _ = eng.drain_actions().count();
+
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 580.0,
+            y: 365.0,
+        },
+        t,
+    );
+    assert_eq!(eng.frame().confirm.focus_idx, 2);
+    // Hold stationary for 750 ms (45 frames) so focus_y finishes gliding from 162 -> 318 (shift +24.96 -> -24.96).
+    t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
+    assert!((eng.frame().confirm.focus_y - confirm_action_y(3, 2)).abs() < 1.5);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 580.0,
+            y: 365.0,
+        },
+        t,
+    );
+    assert_eq!(
+        eng.frame().confirm.focus_idx,
+        2,
+        "stationary finger must never self-cancel across 3-row center-pull glide"
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 580.0,
+            y: 365.0,
+        },
+        t + 0.01,
+    );
+    assert!(eng.frame().confirm.active.is_none());
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::RequestUsbOsUpdate {
+            mode: UsbUpdateMode::Install
+        }]
+    );
+}
+
+#[test]
+fn confirm_fast_zero_ms_tap_animates_focus_shift_through_hold_and_dissolve() {
+    use crate::layout::{confirm_action_y, confirm_list_shift_y};
+
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+
+    eng.open_confirm(ConfirmKind::ClearPairings);
+    t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
+    assert!(eng.frame().confirm.w > 0.99);
+    assert_eq!(eng.frame().confirm.focus_idx, 0);
+    assert_eq!(eng.frame().confirm.committed_idx, None);
+    let start_shift = confirm_list_shift_y(eng.frame().confirm.focus_y);
+    let tap_y = confirm_action_y(2, 1) + start_shift;
+
+    // 0 ms fast tap (Down + Up at exact same timestamp, 0 frames stepped in between).
+    let _ = eng.drain_actions().count();
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 580.0,
+            y: tap_y,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 580.0,
+            y: tap_y,
+        },
+        t,
+    );
+
+    // Zero action latency: ClearPairings emits immediately while visual overlay arms 85 ms hold.
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::RequestClearPairings]
+    );
+    assert!(eng.frame().confirm.active.is_none());
+    assert_eq!(eng.frame().confirm.visual, Some(ConfirmKind::ClearPairings));
+    assert_eq!(eng.frame().confirm.committed_idx, Some(1));
+    assert!((eng.springs.confirm_focus_y.target - confirm_action_y(2, 1)).abs() < 1e-4);
+    assert!((eng.springs.confirm_danger.target - 1.0).abs() < 1e-4);
+
+    // During the 85 ms confirm beat (~67 ms = 4 frames): confirm_w holds high while focus_y
+    // actively springs toward row 1 and pulls the list toward vertical center.
+    t = step_frames(&mut eng, 4, 1.0 / 60.0, t);
+    assert!(
+        eng.frame().confirm.w > 0.98,
+        "expected confirm_w held during 85 ms beat, got {}",
+        eng.frame().confirm.w
+    );
+    assert_eq!(eng.frame().confirm.committed_idx, Some(1));
+    let mid_hold_y = eng.frame().confirm.focus_y;
+    assert!(
+        mid_hold_y > confirm_action_y(2, 0) + 12.0,
+        "focus_y must glide toward row 1 during hold, got {mid_hold_y}"
+    );
+    assert!(confirm_list_shift_y(mid_hold_y) < start_shift - 3.5);
+    assert!(eng.frame().confirm.danger > 0.10);
+
+    // Past 85 ms hold (next 8 frames): cohesive dissolve runs while focus_y keeps gliding.
+    t = step_frames(&mut eng, 8, 1.0 / 60.0, t);
+    assert!((eng.springs.confirm_w.k - 260.0).abs() < 1e-4);
+    assert!((eng.springs.confirm_w.d - 31.0).abs() < 1e-4);
+    assert!(eng.frame().confirm.w > 0.05 && eng.frame().confirm.w < 0.85);
+    assert!(eng.frame().confirm.focus_y > mid_hold_y + 15.0);
+    assert_eq!(eng.frame().confirm.committed_idx, Some(1));
+
+    // Settles cleanly to 0.0 with visual and committed_idx cleared.
+    t = step_frames(&mut eng, 50, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().confirm.w, 0.0);
+    assert!(eng.frame().confirm.visual.is_none());
+    assert_eq!(eng.frame().confirm.committed_idx, None);
+
+    // Tapping row 0 (Cancel) while focused on row 1 also commits idx=0 cleanly without firing Clear.
+    eng.open_confirm(ConfirmKind::ClearPairings);
+    t = step_frames(&mut eng, 35, 1.0 / 60.0, t);
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    t = step_frames(&mut eng, 35, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().confirm.focus_idx, 1);
+    let cancel_visual_y =
+        confirm_action_y(2, 0) + confirm_list_shift_y(eng.frame().confirm.focus_y);
+    let _ = eng.drain_actions().count();
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 580.0,
+            y: cancel_visual_y,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 580.0,
+            y: cancel_visual_y,
+        },
+        t,
+    );
+    assert!(eng.drain_actions().next().is_none());
+    assert_eq!(eng.frame().confirm.committed_idx, Some(0));
+    assert!((eng.springs.confirm_focus_y.target - confirm_action_y(2, 0)).abs() < 1e-4);
+    assert!((eng.springs.confirm_danger.target - 0.0).abs() < 1e-4);
+}
+
+#[test]
+fn confirm_dismiss_hold_preempted_at_0ms_by_reverse_and_reset_by_next_modal_or_unplug() {
+    use crate::layout::{confirm_action_y, confirm_list_shift_y};
+
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+
+    // 1. FMVSS 111 Reverse mid-dismiss-hold zeroes everything in 0 ms (before even stepping!).
+    eng.open_confirm(ConfirmKind::ClearPairings);
+    t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
+    let tap_y = confirm_action_y(2, 1) + confirm_list_shift_y(eng.frame().confirm.focus_y);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 580.0,
+            y: tap_y,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 580.0,
+            y: tap_y,
+        },
+        t,
+    );
+    t = step_frames(&mut eng, 2, 1.0 / 60.0, t);
+    assert!(eng.modals.is_dismiss_holding());
+    assert!(eng.frame().confirm.w > 0.98);
+    assert_eq!(eng.frame().confirm.committed_idx, Some(1));
+
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    assert_eq!(eng.frame().confirm.w, 0.0);
+    assert_eq!(eng.frame().confirm.danger, 0.0);
+    assert!(eng.frame().confirm.active.is_none());
+    assert!(eng.frame().confirm.visual.is_none());
+    assert_eq!(eng.frame().confirm.committed_idx, None);
+    assert!(!eng.modals.is_dismiss_holding());
+    t = step_frames(&mut eng, 2, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().confirm.w, 0.0);
+    assert!(eng.frame().confirm.visual.is_none());
+    assert_eq!(eng.frame().confirm.committed_idx, None);
+
+    // 2. Opening a second modal (CriticalWarning) mid-dismiss-hold resets hold & committed_idx,
+    //    and snaps focus_y + danger cleanly to the incoming modal's default targets.
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
+    eng.open_confirm(ConfirmKind::ClearPairings);
+    t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
+    let tap_y2 = confirm_action_y(2, 1) + confirm_list_shift_y(eng.frame().confirm.focus_y);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 580.0,
+            y: tap_y2,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 580.0,
+            y: tap_y2,
+        },
+        t,
+    );
+    t = step_frames(&mut eng, 2, 1.0 / 60.0, t);
+    assert!(eng.modals.is_dismiss_holding());
+    assert_eq!(eng.frame().confirm.committed_idx, Some(1));
+
+    let crit = ConfirmKind::CriticalWarning {
+        id: WarningId::OilPressure,
+    };
+    eng.open_confirm(crit);
+    assert_eq!(eng.frame().confirm.active, Some(crit));
+    assert_eq!(eng.frame().confirm.committed_idx, None);
+    assert!(!eng.modals.is_dismiss_holding());
+    assert!((eng.frame().confirm.focus_y - confirm_action_y(2, 0)).abs() < 1e-4);
+    assert_eq!(eng.frame().confirm.danger, crit.beam_danger_target(0));
+
+    // Also verify opening a non-danger modal mid-hold resets danger cleanly to 0.0.
+    eng.cancel_confirm();
+    t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
+    eng.open_confirm(ConfirmKind::ClearPairings);
+    t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
+    let tap_y3 = confirm_action_y(2, 1) + confirm_list_shift_y(eng.frame().confirm.focus_y);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 580.0,
+            y: tap_y3,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 580.0,
+            y: tap_y3,
+        },
+        t,
+    );
+    t = step_frames(&mut eng, 3, 1.0 / 60.0, t);
+    assert!(eng.frame().confirm.danger > 0.05);
+    eng.open_confirm(ConfirmKind::RebootToStock);
+    assert_eq!(eng.frame().confirm.active, Some(ConfirmKind::RebootToStock));
+    assert_eq!(eng.frame().confirm.committed_idx, None);
+    assert!(!eng.modals.is_dismiss_holding());
+    assert_eq!(eng.frame().confirm.danger, 0.0);
+
+    // 3. Programmatic modal close while a finger is held on a row consumes release cleanly
+    //    without leaking a click into the background screen.
+    eng.cancel_confirm();
+    t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
+    eng.set_system_lifecycle(SystemLifecycleUiState::default());
+    let bundle = UsbOsBundleUi::new("Greenlight", "2.2.0", "fp-unplug-mid-touch", true);
+    eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), t);
+    t = step_frames(&mut eng, 25, 1.0 / 60.0, t);
+    let screen_before = eng.frame().screen;
+    let home_idx_before = eng.frame().home_idx;
+    let _ = eng.drain_actions().count();
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 580.0,
+            y: confirm_action_y(3, 2) + confirm_list_shift_y(eng.frame().confirm.focus_y),
+        },
+        t,
+    );
+    eng.handle_input(KodoInput::UsbOsBundleChanged(None), t + 0.01);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 680.0,
+            y: 340.0,
+        },
+        t + 0.02,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 680.0,
+            y: 340.0,
+        },
+        t + 0.03,
+    );
+    assert_eq!(eng.frame().screen, screen_before);
+    assert_eq!(eng.frame().home_idx, home_idx_before);
+    assert!(eng.drain_actions().next().is_none());
+}

@@ -2,10 +2,12 @@
 
 use super::super::data::HOME_ITEMS;
 use super::super::{KodoEngine, Screen};
-use super::{DragMode, FULL_DIVE_PX, MAX_SET_FLING_VY, SET_SCROLL_STOP_VY, TouchDrag};
+use super::{
+    ConfirmTouchPress, DragMode, FULL_DIVE_PX, MAX_SET_FLING_VY, SET_SCROLL_STOP_VY, TouchDrag,
+};
 use crate::layout::{
-    HIT_CARPLAY_OEM_RETURN, HIT_OVERLAY_ACTION_BAND, HIT_TOP_BACK, confirm_touch_action_idx,
-    top_back_hit_rect,
+    HIT_CARPLAY_OEM_RETURN, HIT_OVERLAY_ACTION_BAND, HIT_TOP_BACK, confirm_action_tracked_hit_rect,
+    confirm_list_shift_y, top_back_hit_rect,
 };
 
 impl KodoEngine {
@@ -15,6 +17,11 @@ impl KodoEngine {
         };
         self.home_drag.clear();
         self.map.dragging = false;
+
+        if let Some(press) = d.confirm_press {
+            self.finish_confirm_touch(d, press, x, y, is_cancel);
+            return;
+        }
 
         let (rel_vx, rel_vy) = if is_cancel {
             (0.0, 0.0)
@@ -156,28 +163,9 @@ impl KodoEngine {
             return;
         }
 
-        // B3 Spatial-Split Focus Confirmation / USB Overlay touch parity:
-        // Right-column 78 px vertical rows with same-row touch-down == touch-up drag-across guard.
-        // Tapping top-left `<` back zone also routes straight into `navigate_back()`.
-        if let Some(kind) = self.modals.active() {
-            let back_rect = top_back_hit_rect(self.screen).unwrap_or(HIT_TOP_BACK);
-            if back_rect.contains_half_open(d.x0, d.y0) && back_rect.contains_half_open(x, y) {
-                self.navigate_back();
-                return;
-            }
-            let count = kind.action_count();
-            if let (Some(down_idx), Some(up_idx)) = (
-                confirm_touch_action_idx(count, d.x0, d.y0),
-                confirm_touch_action_idx(count, x, y),
-            ) && down_idx == up_idx
-            {
-                self.set_confirm_focus_idx(up_idx);
-                if up_idx == 0 {
-                    self.cancel_confirm();
-                } else {
-                    self.confirm_focused_overlay();
-                }
-            }
+        // Defensive guard: a touch that did not originate on the active confirmation modal never
+        // leaks into background screens.
+        if self.modals.is_open() {
             return;
         }
 
@@ -206,6 +194,54 @@ impl KodoEngine {
             Screen::Home => self.tap_home(x, y),
             Screen::Settings => self.tap_settings(d, x, y),
             Screen::Fm => self.tap_fm(x, y),
+        }
+    }
+
+    /// Finish a touch gesture that began on an open B3 Focus Confirmation overlay.
+    ///
+    /// Commits immediately on release inside the tracked shifted row (zero action latency), or
+    /// restores the pre-touch focus index on slide-off / `TouchEventKind::Cancel`.
+    fn finish_confirm_touch(
+        &mut self,
+        d: TouchDrag,
+        press: ConfirmTouchPress,
+        x: f32,
+        y: f32,
+        is_cancel: bool,
+    ) {
+        if self.screen == Screen::Reverse || self.is_lifecycle_op_blocking_input() {
+            return;
+        }
+        let Some(active_kind) = self.modals.active() else {
+            return;
+        };
+        if active_kind != press.kind {
+            return;
+        }
+        if let Some(down_idx) = press.down_idx {
+            let live_shift_y = confirm_list_shift_y(self.springs.confirm_focus_y.v);
+            let tracked = confirm_action_tracked_hit_rect(
+                active_kind.action_count(),
+                down_idx,
+                press.down_shift_y,
+                live_shift_y,
+            );
+            if !is_cancel && tracked.contains(x, y) {
+                self.set_confirm_focus_idx(down_idx);
+                self.confirm_focused_overlay();
+            } else {
+                self.set_confirm_focus_idx(press.prev_focus_idx);
+            }
+            return;
+        }
+        let tap_dx = x - d.x0;
+        let tap_dy = y - d.y0;
+        if is_cancel || (tap_dx * tap_dx + tap_dy * tap_dy) > (22.0 * 22.0) {
+            return;
+        }
+        let back_rect = top_back_hit_rect(self.screen).unwrap_or(HIT_TOP_BACK);
+        if back_rect.contains_half_open(d.x0, d.y0) && back_rect.contains_half_open(x, y) {
+            self.navigate_back();
         }
     }
 }

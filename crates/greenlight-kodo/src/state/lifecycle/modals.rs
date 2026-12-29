@@ -9,12 +9,27 @@ use super::super::{
 };
 
 impl KodoEngine {
+    fn lock_confirm_targets(&mut self, kind: ConfirmKind, focus_idx: u8) {
+        self.springs.confirm_focus_y.target =
+            crate::layout::confirm_action_y(kind.action_count(), focus_idx);
+        self.springs.confirm_danger.target = kind.beam_danger_target(focus_idx);
+    }
+
+    fn sync_active_confirm_targets(&mut self) {
+        if let Some(kind) = self.modals.active() {
+            let focus_idx = self.modals.focus_idx();
+            self.lock_confirm_targets(kind, focus_idx);
+        }
+    }
+
     pub(crate) fn set_confirm_focus_idx(&mut self, idx: u8) {
         self.modals.set_focus_idx(idx);
+        self.sync_active_confirm_targets();
     }
 
     pub(crate) fn step_confirm_focus(&mut self, delta: i32) {
         self.modals.step_focus(delta);
+        self.sync_active_confirm_targets();
     }
 
     /// Open the Reusable Zero-Box Focus Confirmation Overlay (0 ms preempted by hardware Reverse!).
@@ -60,7 +75,9 @@ impl KodoEngine {
 
     /// Close any open confirmation overlay cleanly (emitting `RespondSspConfirm { accepted: false }` if SSP).
     pub fn cancel_confirm(&mut self) {
-        if let Some((kind, _)) = self.modals.take_active() {
+        self.modals.clear_committed_dismiss();
+        if let Some((kind, focus_idx)) = self.modals.take_active() {
+            self.lock_confirm_targets(kind, focus_idx);
             match kind {
                 ConfirmKind::SspPasskey { .. } => {
                     self.push_action(KodoAction::RespondSspConfirm { accepted: false });
@@ -90,6 +107,10 @@ impl KodoEngine {
         let Some((kind, focus_idx)) = self.modals.take_active() else {
             return;
         };
+        // Lock beam & danger spring targets onto the chosen item and arm the 85 ms visual
+        // confirmation beat so fast taps visibly select and shift the item as it dissolves.
+        self.lock_confirm_targets(kind, focus_idx);
+        self.modals.arm_committed_dismiss(focus_idx);
         let accepted = focus_idx > 0;
         match kind {
             ConfirmKind::SspPasskey { .. } => {

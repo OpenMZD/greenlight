@@ -237,7 +237,12 @@ impl KodoEngine {
         };
     }
 
-    pub(super) fn update_overlay_and_horizon_targets(&mut self, base_screen: Screen, is_rev: bool) {
+    pub(super) fn update_overlay_and_horizon_targets(
+        &mut self,
+        dt: f32,
+        base_screen: Screen,
+        is_rev: bool,
+    ) {
         self.springs.standby_row_y.target =
             STANDBY_ROW_TOP + (self.bt.standby_row_idx as f32) * STANDBY_ROW_PITCH;
         self.springs.cp_w.target = if base_screen == Screen::CarPlay {
@@ -282,7 +287,10 @@ impl KodoEngine {
             };
         self.springs.phone_inline_action_s.target = (self.bt.phone_inline_action.min(1)) as f32;
         // Alert open/dismiss spring: calm inhale (k=210, d=28), snappier exhale (k=260, d=31).
-        if !is_rev && self.modals.is_open() {
+        // After an explicit action selection, hold confirm_w briefly (85 ms) while confirm_focus_y
+        // actively springs toward the chosen row and pulls it toward vertical center.
+        let confirm_holding = !is_rev && self.modals.tick_dismiss_hold(dt);
+        if !is_rev && (self.modals.is_open() || confirm_holding) {
             self.springs.confirm_w.k = 210.0;
             self.springs.confirm_w.d = 28.0;
             self.springs.confirm_w.target = 1.0;
@@ -334,6 +342,7 @@ impl KodoEngine {
             self.springs.confirm_danger.snap(0.0);
             self.modals.clear_visual();
         } else if !self.modals.is_open()
+            && !self.modals.is_dismiss_holding()
             && self.springs.confirm_w.v <= 0.005
             && self.springs.confirm_w.vel.abs() < 0.05
         {

@@ -6,6 +6,10 @@
 
 use super::ConfirmKind;
 
+/// Visual-only post-selection confirmation beat (85 ms) held before `confirm_w` begins its
+/// cohesive dissolve so even fast taps visibly select and shift the chosen row toward center.
+pub const CONFIRM_DISMISS_HOLD_SECS: f32 = 0.085;
+
 /// Lifetime & precedence scope of a Pass-3 confirmation overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModalScope {
@@ -51,13 +55,16 @@ pub enum ModalOpenOutcome {
     ParkedBehindCritical { decline_superseded_ssp: bool },
 }
 
-/// Zero-allocation Pass-3 confirmation overlay stack (`active`, `visual`, `paused`, `focus_idx`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Zero-allocation Pass-3 confirmation overlay stack (`active`, `visual`, `paused`, `focus_idx`,
+/// plus committed-dismiss visual selection & 85 ms hold timer).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ModalStack {
     active: Option<ConfirmKind>,
     visual: Option<ConfirmKind>,
     paused: Option<ConfirmKind>,
     focus_idx: u8,
+    committed_idx: Option<u8>,
+    dismiss_hold_s: f32,
 }
 
 impl ModalStack {
@@ -68,6 +75,8 @@ impl ModalStack {
             visual: None,
             paused: None,
             focus_idx: 0,
+            committed_idx: None,
+            dismiss_hold_s: 0.0,
         }
     }
 
@@ -104,6 +113,48 @@ impl ModalStack {
     #[inline]
     pub const fn focus_right(self) -> bool {
         self.focus_idx > 0
+    }
+
+    #[inline]
+    pub const fn committed_idx(self) -> Option<u8> {
+        self.committed_idx
+    }
+
+    #[inline]
+    pub const fn dismiss_hold_s(self) -> f32 {
+        self.dismiss_hold_s
+    }
+
+    #[inline]
+    pub fn is_dismiss_holding(self) -> bool {
+        self.dismiss_hold_s > 0.0
+    }
+
+    /// Arm the brief post-selection visual hold beat after a user action selection.
+    #[inline]
+    pub fn arm_committed_dismiss(&mut self, idx: u8) {
+        self.committed_idx = Some(idx);
+        self.dismiss_hold_s = CONFIRM_DISMISS_HOLD_SECS;
+    }
+
+    /// Clear any committed-selection highlight and dismiss hold timer.
+    #[inline]
+    pub fn clear_committed_dismiss(&mut self) {
+        self.committed_idx = None;
+        self.dismiss_hold_s = 0.0;
+    }
+
+    /// Advance the post-selection visual hold timer by `dt` seconds.
+    /// Returns `true` while the overlay should remain held at full visibility before dissolving.
+    #[inline]
+    pub fn tick_dismiss_hold(&mut self, dt: f32) -> bool {
+        if self.active.is_some() || self.visual.is_none() || self.dismiss_hold_s <= 0.0 {
+            self.dismiss_hold_s = 0.0;
+            return false;
+        }
+        let safe_dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        self.dismiss_hold_s = (self.dismiss_hold_s - safe_dt).max(0.0);
+        self.dismiss_hold_s > 0.0
     }
 
     /// Set the focused action index, clamped to the active modal's action count.
@@ -160,6 +211,8 @@ impl ModalStack {
         let default_focus_idx = kind.default_focus_idx();
         self.active = Some(kind);
         self.visual = Some(kind);
+        self.committed_idx = None;
+        self.dismiss_hold_s = 0.0;
         self.set_focus_idx(default_focus_idx);
         ModalOpenOutcome::Opened {
             default_focus_idx,
@@ -189,6 +242,8 @@ impl ModalStack {
     #[inline]
     pub fn clear_visual(&mut self) {
         self.visual = None;
+        self.committed_idx = None;
+        self.dismiss_hold_s = 0.0;
     }
 
     #[inline]
@@ -217,16 +272,20 @@ impl ModalStack {
     /// from both `active` and `paused` (suppressing `CriticalWarning` without acknowledging it).
     pub fn dismiss_on_reverse(&mut self) {
         self.visual = None;
+        self.committed_idx = None;
+        self.dismiss_hold_s = 0.0;
         self.dismiss_matching(|k| modal_scope(k) != ModalScope::BluetoothHandshake);
     }
 
     /// Step-3 lifecycle op screen preempts all non-SSP overlays in both `active` and `paused`.
     pub fn dismiss_on_lifecycle_op(&mut self) {
+        self.dismiss_hold_s = 0.0;
         self.dismiss_matching(|k| modal_scope(k) != ModalScope::BluetoothHandshake);
     }
 
     /// ACC-off / sleep dismisses stationary USB prompts (`ModalScope::GlobalPrompt`).
     pub fn dismiss_on_sleep(&mut self) {
+        self.dismiss_hold_s = 0.0;
         self.dismiss_matching(|k| modal_scope(k) == ModalScope::GlobalPrompt);
     }
 
@@ -246,10 +305,14 @@ impl ModalStack {
         }
     }
 
-    /// Effective modal rendered while fading out (`confirm_w > 0.005`).
+    /// Effective modal rendered while holding or fading out (`confirm_w > 0.005`).
     #[inline]
     pub fn effective_visual(self, confirm_w: f32) -> Option<ConfirmKind> {
         self.active
-            .or(if confirm_w > 0.005 { self.visual } else { None })
+            .or(if confirm_w > 0.005 || self.dismiss_hold_s > 0.0 {
+                self.visual
+            } else {
+                None
+            })
     }
 }

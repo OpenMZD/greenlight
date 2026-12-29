@@ -1219,4 +1219,34 @@ fn auto_screen_off_confirm_modal_typography_bounds_gc2000_and_wake_for_nav_badge
         .set_setting_cycle_silent(CAT_DISPLAY, DISPLAY_ROW_AUTO_SCREEN_OFF, 1);
     h.step_assert_zero_vbo_grow("DisplaySettingsBackToOn", 4);
     assert_eq!(h.renderer.last_stats().ribbon_verts, enabled_ribbon_verts);
+
+    // Verify fast-tap committed dismiss on row 1 (Enable) renders cleanly with center-shift
+    // within GC2000 budget and zero VBO grow across both the 85 ms hold and dissolve.
+    h.engine
+        .set_setting_cycle_silent(CAT_DISPLAY, DISPLAY_ROW_AUTO_SCREEN_OFF, 0);
+    h.engine
+        .open_confirm(ConfirmKind::AutoScreenOffInfo { pending_idx: 1 });
+    h.step_assert_zero_vbo_grow("AutoScreenOffInfo:reopen", 30);
+    let tap_y = crate::layout::confirm_action_y(2, 1)
+        + crate::layout::confirm_list_shift_y(h.engine.frame().confirm.focus_y);
+    h.engine.handle_input(
+        KodoInput::Touch {
+            kind: crate::state::TouchEventKind::Down,
+            x: 580.0,
+            y: tap_y,
+        },
+        h.now,
+    );
+    h.engine.handle_input(
+        KodoInput::Touch {
+            kind: crate::state::TouchEventKind::Up,
+            x: 580.0,
+            y: tap_y,
+        },
+        h.now,
+    );
+    assert_eq!(h.engine.frame().confirm.committed_idx, Some(1));
+    h.step_assert_zero_vbo_grow("AutoScreenOffInfo:committed_tap_dismiss", 55);
+    assert_eq!(h.engine.frame().confirm.w, 0.0);
+    assert_eq!(h.engine.frame().confirm.committed_idx, None);
 }

@@ -122,6 +122,9 @@ pub const HIT_OVERLAY_ACTION_BAND: HitRect =
 pub const HIT_CONFIRM_ACTION_LIST: HitRect =
     HitRect::from_bounds(CONFIRM_B3_DIVIDER_X, 123.0, SCREEN_W_F, 357.0);
 
+/// Subtle center-pull vertical translation factor for B3 confirmation dialogs (`32%` toward `y = 240`).
+pub const CONFIRM_CENTER_PULL_FACTOR: f32 = 0.32;
+
 /// Canonical row center Y for B3 vertical Confirm / USB Overlay actions (`78 px` pitch centered in `480 px`):
 /// - 2 actions: `[201.0, 279.0]`
 /// - 3 actions: `[162.0, 240.0, 318.0]`
@@ -137,26 +140,48 @@ pub const fn confirm_action_y(action_count: u8, focus_idx: u8) -> f32 {
     first_y + (idx as f32) * CONFIRM_B3_ROW_PITCH
 }
 
-/// Canonical touch hit-rect for B3 Confirm / USB Overlay action row `idx` (`388 x 78 px`).
+/// Subtle vertical translation applied uniformly to the B3 confirmation action stack and focus
+/// beam so the focused row glides gently toward vertical center (`y = 240.0`).
+///
+/// - 2 actions (`201.0 / 279.0`): shifts `+12.48 px` / `-12.48 px`
+/// - 3 actions (`162.0 / 240.0 / 318.0`): shifts `+24.96 px` / `0.0 px` / `-24.96 px`
 #[inline]
-pub const fn confirm_action_hit_rect(action_count: u8, idx: u8) -> HitRect {
-    let cy = confirm_action_y(action_count, idx);
+pub const fn confirm_list_shift_y(focus_y: f32) -> f32 {
+    (240.0 - focus_y) * CONFIRM_CENTER_PULL_FACTOR
+}
+
+/// Shifted touch hit-rect for B3 Confirm / USB Overlay action row `idx` (`388 x 78 px`)
+/// accounting for [`confirm_list_shift_y`].
+#[inline]
+pub const fn confirm_action_hit_rect_shifted(action_count: u8, idx: u8, shift_y: f32) -> HitRect {
+    let cy = confirm_action_y(action_count, idx) + shift_y;
     let half_h = CONFIRM_B3_ROW_PITCH * 0.5;
     HitRect::from_bounds(CONFIRM_B3_DIVIDER_X, cy - half_h, SCREEN_W_F, cy + half_h)
 }
 
-/// Map a touchscreen coordinate `(x, y)` to a B3 Confirm / USB Overlay row index (`0..count`),
-/// returning `None` if outside the right-column action rows.
+/// Canonical touch hit-rect for B3 Confirm / USB Overlay action row `idx` (`388 x 78 px`).
 #[inline]
-pub const fn confirm_touch_action_idx(action_count: u8, x: f32, y: f32) -> Option<u8> {
+pub const fn confirm_action_hit_rect(action_count: u8, idx: u8) -> HitRect {
+    confirm_action_hit_rect_shifted(action_count, idx, 0.0)
+}
+
+/// Map a touchscreen coordinate `(x, y)` to a B3 Confirm / USB Overlay row index (`0..count`),
+/// accounting for the live vertical center-pull offset `shift_y = confirm_list_shift_y(focus_y)`.
+#[inline]
+pub const fn confirm_touch_action_idx_shifted(
+    action_count: u8,
+    x: f32,
+    y: f32,
+    shift_y: f32,
+) -> Option<u8> {
     let count = if action_count >= 3 { 3 } else { 2 };
-    if x < CONFIRM_B3_DIVIDER_X || x > SCREEN_W_F {
+    if !(x >= CONFIRM_B3_DIVIDER_X && x <= SCREEN_W_F) {
         return None;
     }
     let half_h = CONFIRM_B3_ROW_PITCH * 0.5;
-    let top = confirm_action_y(count, 0) - half_h;
-    let bot = confirm_action_y(count, count - 1) + half_h;
-    if y < top || y > bot {
+    let top = confirm_action_y(count, 0) + shift_y - half_h;
+    let bot = confirm_action_y(count, count - 1) + shift_y + half_h;
+    if !(y >= top && y <= bot) {
         return None;
     }
     let raw = ((y - top) / CONFIRM_B3_ROW_PITCH) as u8;
@@ -165,4 +190,28 @@ pub const fn confirm_touch_action_idx(action_count: u8, x: f32, y: f32) -> Optio
     } else {
         Some(raw)
     }
+}
+
+/// Active touch-tracking hit-rect for confirm action row `idx` spanning the swept vertical
+/// union between its position at touch-down (`down_shift_y`) and its live position
+/// (`live_shift_y`), so a stationary finger never self-cancels while the row glides toward center.
+#[inline]
+pub const fn confirm_action_tracked_hit_rect(
+    action_count: u8,
+    idx: u8,
+    down_shift_y: f32,
+    live_shift_y: f32,
+) -> HitRect {
+    let down = confirm_action_hit_rect_shifted(action_count, idx, down_shift_y);
+    let live = confirm_action_hit_rect_shifted(action_count, idx, live_shift_y);
+    let y0 = if down.y0 < live.y0 { down.y0 } else { live.y0 };
+    let y1 = if down.y1 > live.y1 { down.y1 } else { live.y1 };
+    HitRect::from_bounds(CONFIRM_B3_DIVIDER_X, y0, SCREEN_W_F, y1)
+}
+
+/// Map a touchscreen coordinate `(x, y)` to a B3 Confirm / USB Overlay row index (`0..count`),
+/// returning `None` if outside the right-column action rows.
+#[inline]
+pub const fn confirm_touch_action_idx(action_count: u8, x: f32, y: f32) -> Option<u8> {
+    confirm_touch_action_idx_shifted(action_count, x, y, 0.0)
 }

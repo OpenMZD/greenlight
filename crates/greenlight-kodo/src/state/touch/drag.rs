@@ -11,8 +11,9 @@ use super::super::{
 };
 use super::{DragMode, FULL_DIVE_PX, TouchDrag};
 use crate::layout::{
-    FM_FREQ_MIN, FM_FREQ_SPAN, audio_wave_x_to_frac, slider_expand_x_to_norm,
-    vehicle_maint_slider_x_to_norm, vehicle_warnings_list_metrics,
+    FM_FREQ_MIN, FM_FREQ_SPAN, audio_wave_x_to_frac, confirm_action_tracked_hit_rect,
+    confirm_list_shift_y, slider_expand_x_to_norm, vehicle_maint_slider_x_to_norm,
+    vehicle_warnings_list_metrics,
 };
 
 impl KodoEngine {
@@ -36,10 +37,31 @@ impl KodoEngine {
         drag.x = x;
         drag.y = y;
 
-        // Never start background Home/Settings drags while Confirm or Step-3 overlay is open!
+        // Never start background Home/Settings drags while Confirm or Step-3 overlay is open
+        // (or while tracking a press that originated on a Confirm overlay).
         if self.screen != Screen::Reverse
-            && (self.modals.is_open() || self.is_lifecycle_op_blocking_input())
+            && (self.modals.is_open()
+                || self.is_lifecycle_op_blocking_input()
+                || drag.confirm_press.is_some())
         {
+            if !self.is_lifecycle_op_blocking_input()
+                && let Some(press) = drag.confirm_press
+                && let Some(down_idx) = press.down_idx
+                && self.modals.active() == Some(press.kind)
+            {
+                let live_shift_y = confirm_list_shift_y(self.springs.confirm_focus_y.v);
+                let tracked = confirm_action_tracked_hit_rect(
+                    press.kind.action_count(),
+                    down_idx,
+                    press.down_shift_y,
+                    live_shift_y,
+                );
+                if tracked.contains(x, y) {
+                    self.set_confirm_focus_idx(down_idx);
+                } else {
+                    self.set_confirm_focus_idx(press.prev_focus_idx);
+                }
+            }
             self.drag = Some(drag);
             return;
         }

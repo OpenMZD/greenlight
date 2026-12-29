@@ -49,7 +49,7 @@ impl KodoEngine {
 
         self.update_plane_weight_targets(base_screen, cp_timeline.keep_outgoing);
         self.step_maps_and_settings_inertia(dt, set_layout, set_dragging);
-        self.update_overlay_and_horizon_targets(base_screen, is_rev);
+        self.update_overlay_and_horizon_targets(dt, base_screen, is_rev);
 
         // Continuous live Home backdrop weights driven by home_scroll.v
         self.update_home_backdrop_targets(base_screen, is_rev);

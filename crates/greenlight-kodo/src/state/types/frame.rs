@@ -202,6 +202,8 @@ pub struct ConfirmFrameState {
     pub w: f32,
     pub focus_right: bool,
     pub focus_idx: u8,
+    /// Action index explicitly selected during committed dismiss (`None` while open or on Reverse).
+    pub committed_idx: Option<u8>,
     pub focus_y: f32,
     pub focus_vel: f32,
     pub danger: f32,
@@ -217,6 +219,7 @@ impl Default for ConfirmFrameState {
             w: 0.0,
             focus_right: false,
             focus_idx: 0,
+            committed_idx: None,
             focus_y: 201.0,
             focus_vel: 0.0,
             danger: 0.0,

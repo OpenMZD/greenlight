@@ -307,3 +307,68 @@ fn every_interactive_visual_anchor_lands_strictly_inside_its_hit_rect() {
     verify_maps_standby_and_confirm_anchors();
     verify_vehicle_and_warnings_anchors();
 }
+
+#[test]
+fn confirm_center_pull_shift_symmetry_shifted_hit_rects_and_tracked_union() {
+    // 2-row symmetry: focus 0 (201.0) pulls +12.48 px down toward 240.0; focus 1 (279.0) pulls -12.48 px up.
+    let s2_0 = confirm_list_shift_y(confirm_action_y(2, 0));
+    let s2_1 = confirm_list_shift_y(confirm_action_y(2, 1));
+    assert!((s2_0 - 12.48).abs() < 1e-4, "expected +12.48, got {s2_0}");
+    assert!((s2_1 + 12.48).abs() < 1e-4, "expected -12.48, got {s2_1}");
+    assert!((s2_0 + s2_1).abs() < 1e-5);
+
+    // 3-row symmetry: focus 0 (162.0) pulls +24.96 px; focus 1 (240.0) stays 0.0; focus 2 (318.0) pulls -24.96 px.
+    let s3_0 = confirm_list_shift_y(confirm_action_y(3, 0));
+    let s3_1 = confirm_list_shift_y(confirm_action_y(3, 1));
+    let s3_2 = confirm_list_shift_y(confirm_action_y(3, 2));
+    assert!((s3_0 - 24.96).abs() < 1e-4, "expected +24.96, got {s3_0}");
+    assert!(s3_1.abs() < 1e-5, "expected 0.0, got {s3_1}");
+    assert!((s3_2 + 24.96).abs() < 1e-4, "expected -24.96, got {s3_2}");
+    assert!((s3_0 + s3_2).abs() < 1e-5);
+
+    // Shifted hit-rects stay strictly inside 800x480, contiguous, and match shifted touch mapping.
+    for count in [2u8, 3u8] {
+        for focus in 0..count {
+            let shift = confirm_list_shift_y(confirm_action_y(count, focus));
+            for idx in 0..count {
+                let r = confirm_action_hit_rect_shifted(count, idx, shift);
+                assert!(r.within_viewport(), "count={count} focus={focus} idx={idx}");
+                assert!(r.width() >= TOUCH_TARGET_MIN && r.height() >= TOUCH_TARGET_MIN);
+                let (cx, cy) = r.center();
+                assert_eq!(
+                    confirm_touch_action_idx_shifted(count, cx, cy, shift),
+                    Some(idx)
+                );
+                if idx + 1 < count {
+                    let next = confirm_action_hit_rect_shifted(count, idx + 1, shift);
+                    assert!((r.y1 - next.y0).abs() < 1e-4);
+                }
+            }
+            assert_eq!(
+                confirm_touch_action_idx_shifted(count, 200.0, 240.0, shift),
+                None
+            );
+            assert_eq!(
+                confirm_touch_action_idx_shifted(count, f32::NAN, 240.0, shift),
+                None
+            );
+            assert_eq!(
+                confirm_touch_action_idx_shifted(count, 580.0, f32::NAN, shift),
+                None
+            );
+            assert_eq!(
+                confirm_touch_action_idx_shifted(count, 580.0, 240.0, f32::NAN),
+                None
+            );
+        }
+    }
+
+    // Swept union for 3-row Install (idx 2) gliding from focus=0 (+24.96) to focus=2 (-24.96):
+    // stationary finger near outer edge (y=365) stays inside, while row 1 center (y=215) is outside.
+    let tracked = confirm_action_tracked_hit_rect(3, 2, s3_0, s3_2);
+    assert!(tracked.contains(580.0, 365.0));
+    assert!(tracked.contains(580.0, 293.0));
+    assert!(!tracked.contains(580.0, 215.0));
+    assert!(!tracked.contains(580.0, 390.0));
+    assert!(!tracked.contains(380.0, 318.0));
+}

@@ -14,14 +14,14 @@ mod screens;
 
 use super::data::{HOME_STOP_CARPLAY, VehicleSettingsGroup};
 use super::{
-    AudioSource, KodoEngine, LifecycleOpState, MaintenanceEditRowKind, MaintenanceServiceId,
-    Screen, TouchEventKind, VehicleTab, VehicleZone, VolHudPhase,
+    AudioSource, ConfirmKind, KodoEngine, LifecycleOpState, MaintenanceEditRowKind,
+    MaintenanceServiceId, Screen, TouchEventKind, VehicleTab, VehicleZone, VolHudPhase,
 };
 use crate::layout::{
     HIT_AUDIO_WAVE, HIT_HOME_CARPLAY_STATUS, HIT_MAPS_CARPLAY_STATUS, HIT_MID_CALL_TIMER,
     HIT_SUB_CARPLAY_STATUS, HIT_VOL_CRESCENT, VEHICLE_MAINT_SLIDER_HIT_X0,
-    VEHICLE_MAINT_SLIDER_HIT_X1, slider_expanded_hit_rect, vehicle_maint_edit_row_at,
-    vehicle_maint_slider_x_to_norm,
+    VEHICLE_MAINT_SLIDER_HIT_X1, confirm_list_shift_y, confirm_touch_action_idx_shifted,
+    slider_expanded_hit_rect, vehicle_maint_edit_row_at, vehicle_maint_slider_x_to_norm,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +64,14 @@ pub(crate) struct TouchSample {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub(crate) struct ConfirmTouchPress {
+    pub kind: ConfirmKind,
+    pub down_idx: Option<u8>,
+    pub prev_focus_idx: u8,
+    pub down_shift_y: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct TouchDrag {
     pub x0: f32,
     pub y0: f32,
@@ -86,6 +94,7 @@ pub(crate) struct TouchDrag {
     pub slider_cat_idx: usize,
     pub slider_row_idx: usize,
     pub started_on_lifecycle_failed: bool,
+    pub confirm_press: Option<ConfirmTouchPress>,
 }
 
 impl TouchDrag {
@@ -267,6 +276,7 @@ impl KodoEngine {
             slider_row_idx: 0,
             started_on_lifecycle_failed: self.screen != Screen::Reverse
                 && matches!(self.lifecycle.op_state, LifecycleOpState::Failed { .. }),
+            confirm_press: None,
         };
         drag.push_sample(now_s, x, y);
 
@@ -302,8 +312,24 @@ impl KodoEngine {
             return;
         }
 
-        // If Confirmation Overlay is active (and not in Reverse), capture cleanly!
-        if self.screen != Screen::Reverse && self.modals.is_open() {
+        // If Confirmation Overlay is active (and not in Reverse), capture cleanly and apply
+        // immediate tactile touch-down selection feedback on the tapped action row.
+        if self.screen != Screen::Reverse
+            && let Some(kind) = self.modals.active()
+        {
+            let prev_focus_idx = self.modals.focus_idx();
+            let down_shift_y = confirm_list_shift_y(self.springs.confirm_focus_y.v);
+            let down_idx =
+                confirm_touch_action_idx_shifted(kind.action_count(), x, y, down_shift_y);
+            if let Some(idx) = down_idx {
+                self.set_confirm_focus_idx(idx);
+            }
+            drag.confirm_press = Some(ConfirmTouchPress {
+                kind,
+                down_idx,
+                prev_focus_idx,
+                down_shift_y,
+            });
             self.drag = Some(drag);
             return;
         }
