@@ -359,6 +359,7 @@ fn seed_vehicle_v3_schedules_and_history(eng: &mut KodoEngine, now: f64) {
     eng.handle_input(
         KodoInput::MaintenanceSchedulesLoaded(KodoMaintenanceSchedules {
             oil_flexible: false,
+            oil_user_disabled: false,
             oil: MaintenanceScheduleSlot {
                 enabled: true,
                 interval_km: 12_070,

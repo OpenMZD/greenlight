@@ -85,6 +85,7 @@ fn make_base_vehicle(wt: &mut f64) -> KodoEngine {
     e.handle_input(
         KodoInput::MaintenanceSchedulesLoaded(KodoMaintenanceSchedules {
             oil_flexible: false,
+            oil_user_disabled: false,
             oil: MaintenanceScheduleSlot {
                 enabled: true,
                 interval_km: 12_070,

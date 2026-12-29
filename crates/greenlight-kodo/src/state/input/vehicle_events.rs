@@ -81,16 +81,15 @@ impl KodoEngine {
                 self.vehicle_app.tel.maint_schedules,
             ));
         }
-        // Only auto-enable the read-only Flexible Oil readout when `oil_flexible == true` AND
-        // the ECU broadcasts a valid live `oil_life_pct` (never auto-seeds fixed baselines or
-        // pushes cluster `0x0145`/`0x0131` TX).
+        // Only auto-enable the read-only Flexible Oil readout when `oil_flexible == true`, the
+        // ECU broadcasts a valid live `oil_life_pct`, and the driver has not explicitly opted out
+        // (`!oil_user_disabled`) — never auto-seeds fixed baselines or pushes cluster TX.
         if self.vehicle_app.tel.maint_schedules.oil_flexible
             && ev.oil_life_pct().is_some()
             && !self.vehicle_app.tel.maint_schedules.oil.enabled
-            && !self.vehicle_app.tel.oil_flex_auto_synced
+            && !self.vehicle_app.tel.maint_schedules.oil_user_disabled
         {
             self.vehicle_app.tel.maint_schedules.oil.enabled = true;
-            self.vehicle_app.tel.oil_flex_auto_synced = true;
         }
     }
 

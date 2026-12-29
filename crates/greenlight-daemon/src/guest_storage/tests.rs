@@ -295,3 +295,55 @@ fn wave30_recent_drives_and_maintenance_schedules_roundtrip_and_legacy_compat() 
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn schema_v1_to_v2_upgrade_resets_legacy_auto_seeded_maintenance_slots_and_persists_oil_opt_out() {
+    let dir = tmp_dir("maint-v1-migrate");
+
+    // Realistic v2.0.0-rc6 schema:1 settings.json with silently auto-seeded Oil & Tires slots.
+    let v1_json = r#"{
+        "schema": 1,
+        "day_brightness_pct": 84,
+        "night_mode": "night",
+        "maintenance_schedules": {
+            "oil_flexible": false,
+            "oil": { "enabled": true, "interval_km": 8047, "interval_months": 6, "last_reset_odo_km": 96000, "last_reset_utc_day": 20700 },
+            "tires": { "enabled": true, "interval_km": 8047, "interval_months": 0, "last_reset_odo_km": 95000 },
+            "scheduled": { "enabled": true, "interval_km": 12070, "interval_months": 12, "last_reset_odo_km": 94000, "last_reset_utc_day": 20650 }
+        }
+    }"#;
+    fs::write(dir.join(SETTINGS_FILE_NAME), v1_json).unwrap();
+
+    let mut store = GuestStorage::open(dir.clone(), 4 * 1024 * 1024);
+    assert_eq!(store.settings().schema, CURRENT_SETTINGS_SCHEMA);
+    assert_eq!(store.settings().day_brightness_pct, 84);
+    assert_eq!(store.settings().night_mode, "night");
+    let migrated = store.settings().maintenance_schedules.to_kodo();
+    assert!(!migrated.has_any_fixed_schedule_enabled());
+    assert!(!migrated.oil.enabled);
+    assert!(!migrated.tires.enabled);
+    assert!(!migrated.scheduled.enabled);
+    assert_eq!(migrated.oil.last_reset_odo_km, None);
+    assert_eq!(migrated.tires.last_reset_odo_km, None);
+    assert_eq!(migrated.scheduled.last_reset_odo_km, None);
+
+    // Future schema:2 user-opted-in schedules + explicit Oil opt-out MUST survive reboots intact.
+    let mut opted_in = KodoMaintenanceSchedules {
+        oil_user_disabled: true,
+        ..KodoMaintenanceSchedules::default()
+    };
+    opted_in.tires.enabled = true;
+    opted_in.tires.last_reset_odo_km = Some(98_420);
+    assert!(store.set_maintenance_schedules(opted_in));
+    assert!(store.flush().unwrap());
+
+    let reloaded = GuestStorage::open(dir.clone(), 4 * 1024 * 1024);
+    assert_eq!(reloaded.settings().schema, CURRENT_SETTINGS_SCHEMA);
+    let kept = reloaded.settings().maintenance_schedules.to_kodo();
+    assert!(kept.tires.enabled);
+    assert_eq!(kept.tires.last_reset_odo_km, Some(98_420));
+    assert!(kept.oil_user_disabled);
+    assert!(!kept.oil.enabled);
+
+    let _ = fs::remove_dir_all(&dir);
+}

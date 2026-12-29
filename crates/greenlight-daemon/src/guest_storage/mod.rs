@@ -14,9 +14,9 @@ mod schema;
 
 pub use async_flusher::AsyncGuestStorageFlusher;
 pub use schema::{
-    CachedPairedDevice, DEFAULT_TIMEZONE, FmPreset, GuestSettings, MAX_CACHED_PAIRED_DEVICES,
-    MAX_RADIO_PRESETS, MAX_RECENT_DRIVES, PersistedMaintenanceSchedules, PersistedMaintenanceSlot,
-    PersistedRecentDrive,
+    CURRENT_SETTINGS_SCHEMA, CachedPairedDevice, DEFAULT_TIMEZONE, FmPreset, GuestSettings,
+    MAX_CACHED_PAIRED_DEVICES, MAX_RADIO_PRESETS, MAX_RECENT_DRIVES, PersistedMaintenanceSchedules,
+    PersistedMaintenanceSlot, PersistedRecentDrive,
 };
 
 use greenlight_kodo::state::KodoMaintenanceSchedules;

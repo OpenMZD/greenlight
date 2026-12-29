@@ -93,6 +93,7 @@ pub fn run_maint_single_back_suite(h: &mut PreviewHarness) -> Result<(), String>
     e.handle_input(
         KodoInput::MaintenanceSchedulesLoaded(KodoMaintenanceSchedules {
             oil_flexible: false,
+            oil_user_disabled: false,
             oil: MaintenanceScheduleSlot {
                 enabled: true,
                 interval_km: 12_070,

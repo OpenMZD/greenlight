@@ -367,6 +367,7 @@ fn run_economy_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(), Str
 fn run_maintenance_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(), String> {
     let scheds = KodoMaintenanceSchedules {
         oil_flexible: true,
+        oil_user_disabled: false,
         oil: MaintenanceScheduleSlot {
             enabled: true,
             interval_km: 8_047,

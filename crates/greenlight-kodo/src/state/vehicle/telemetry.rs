@@ -45,8 +45,6 @@ pub struct KodoVehicleTelemetry {
     /// Slosh-damped `0x011B` fuel gauge level (0.25 L/unit) preventing 1 Hz driving range bounce.
     pub fuel_level_smoothed: Option<f32>,
     fuel_refuel_streak: i8,
-    /// Latches once Flexible Oil readout has been auto-enabled from valid live `0x0157` oil life.
-    pub(crate) oil_flex_auto_synced: bool,
 }
 
 impl Default for KodoVehicleTelemetry {
@@ -78,7 +76,6 @@ impl Default for KodoVehicleTelemetry {
             maint_schedules: KodoMaintenanceSchedules::default(),
             fuel_level_smoothed: None,
             fuel_refuel_streak: 0,
-            oil_flex_auto_synced: false,
         }
     }
 }
@@ -429,7 +426,7 @@ impl KodoVehicleTelemetry {
         let high_load = self
             .elec_load_watts()
             .is_some_and(|w| match self.bus_volts() {
-                Some(v) if v > 1.0 => (f32::from(w) / v) >= 50.0,
+                Some(v) if v >= 8.0 => (f32::from(w) / v) >= 50.0,
                 _ => w >= 650,
             });
         if high_load {
@@ -583,6 +580,14 @@ mod tests {
             tel.electrical_state(),
             IeloopElectricalState::Direct12V(Direct12vSub::Normal)
         );
+        // Corrupt low-voltage glitch (`1.001 V < 8.0 V` sanity floor) falls back to 650 W threshold
+        tel.battery_mv = Some(1_001);
+        tel.eco.elec_load_iel_raw = 100;
+        assert_eq!(
+            tel.electrical_state(),
+            IeloopElectricalState::Direct12V(Direct12vSub::Normal)
+        );
+        tel.battery_mv = Some(14_000);
 
         // 2. Charging 12V (`o17`) takes precedence over High Load
         tel.eco.elec_load_iel_raw = 750;

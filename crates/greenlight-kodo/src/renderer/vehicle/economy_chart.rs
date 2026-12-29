@@ -361,7 +361,7 @@ impl KodoRenderer {
                 count += 1;
             }
         }
-        if let Some(now_v) = m.this_drive_opt.or(m.avg_opt) {
+        if let Some(now_v) = m.this_drive_opt {
             vals[count] = now_v;
             labels[count] = "This Drive";
             count += 1;

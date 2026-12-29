@@ -37,6 +37,7 @@ pub struct EconomySkylineRing {
     pub instant_l_per_100km: Option<f32>,
     pub instant_is_dfco: bool,
     pub dfco_hold_s: f32,
+    dfco_flush_on_fuel: bool,
     pending_fuel_l: f32,
     inst_dirty: bool,
     last_odo_pulse: Option<u32>,
@@ -59,6 +60,7 @@ impl Default for EconomySkylineRing {
             instant_l_per_100km: None,
             instant_is_dfco: false,
             dfco_hold_s: 0.0,
+            dfco_flush_on_fuel: false,
             pending_fuel_l: 0.0,
             inst_dirty: false,
             last_odo_pulse: None,
@@ -84,6 +86,7 @@ impl EconomySkylineRing {
         self.inst_packets = [(0.0, 0.0); INST_PULSE_WINDOW];
         self.inst_packets_len = 0;
         self.consec_zero_fuel_moving = 0;
+        self.dfco_flush_on_fuel = false;
         self.pending_fuel_l = 0.0;
         self.inst_dirty = false;
     }
@@ -147,9 +150,11 @@ impl EconomySkylineRing {
 
         let pkt_fuel = l + self.pending_fuel_l;
         self.pending_fuel_l = 0.0;
-        if self.instant_is_dfco && pkt_fuel > 0.000_05 {
-            // Flush zero-fuel coast packets when fuel resumes so instant MPG recovers immediately.
+        if (self.instant_is_dfco || self.dfco_flush_on_fuel) && pkt_fuel > 0.000_05 {
+            // Flush zero-fuel coast packets when fuel resumes (even if `step()` already exited
+            // DFCO on throttle press or deceleration below 10 km/h) so instant MPG recovers cleanly.
             self.inst_packets_len = 0;
+            self.dfco_flush_on_fuel = false;
         }
         self.push_inst_packet(km, pkt_fuel);
         if km >= 0.002 && pkt_fuel <= 0.000_05 {
@@ -170,7 +175,11 @@ impl EconomySkylineRing {
         pt: &PowertrainTelemetry,
         eco: &EnergyEconomyEvent,
     ) {
-        let dt = dt.clamp(0.0, 0.1);
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
         if let Some(rw) = regen_w
             && rw > 0
         {
@@ -203,6 +212,7 @@ impl EconomySkylineRing {
                 self.dfco_hold_s = (self.dfco_hold_s + dt).min(10.0);
                 if dfco_sustained || self.dfco_hold_s >= 0.45 {
                     self.instant_is_dfco = true;
+                    self.dfco_flush_on_fuel = true;
                     self.instant_l_per_100km = Some(0.0);
                     self.inst_dirty = false;
                 }
@@ -211,6 +221,17 @@ impl EconomySkylineRing {
                 self.dfco_hold_s = 0.0;
                 self.instant_is_dfco = false;
                 if was_dfco {
+                    // Strip trailing zero-fuel coast packets on DFCO exit so immediate throttle
+                    // reapplication never spikes MPG over stale coast distance, and clear `0.0`
+                    // if no fueled packets remain in the ring.
+                    while self.inst_packets_len > 0
+                        && self.inst_packets[self.inst_packets_len - 1].1 <= 0.000_05
+                    {
+                        self.inst_packets_len -= 1;
+                    }
+                    if self.inst_packets_len == 0 {
+                        self.instant_l_per_100km = None;
+                    }
                     self.inst_dirty = true;
                 }
             }
@@ -231,6 +252,8 @@ impl EconomySkylineRing {
                         Some(prev) if prev > 0.1 => prev * 0.35 + raw_l100 * 0.65,
                         _ => raw_l100,
                     });
+                } else if self.instant_l_per_100km.is_some_and(|v| v <= 0.05) {
+                    self.instant_l_per_100km = None;
                 }
                 self.inst_dirty = false;
             }

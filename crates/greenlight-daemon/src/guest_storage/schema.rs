@@ -9,6 +9,7 @@ use mzd_protocol::NightModePolicy;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_TIMEZONE: &str = "America/Chicago";
+pub const CURRENT_SETTINGS_SCHEMA: u32 = 2;
 pub const MAX_RADIO_PRESETS: usize = 12;
 pub const MAX_CACHED_PAIRED_DEVICES: usize = 6;
 pub const MAX_RECENT_DRIVES: usize = RECENT_DRIVES_MAX;
@@ -136,6 +137,8 @@ impl PersistedMaintenanceSlot {
 #[serde(default)]
 pub struct PersistedMaintenanceSchedules {
     pub oil_flexible: bool,
+    #[serde(default)]
+    pub oil_user_disabled: bool,
     pub oil: PersistedMaintenanceSlot,
     pub tires: PersistedMaintenanceSlot,
     pub scheduled: PersistedMaintenanceSlot,
@@ -151,6 +154,7 @@ impl PersistedMaintenanceSchedules {
     pub fn to_kodo(&self) -> KodoMaintenanceSchedules {
         let mut s = KodoMaintenanceSchedules {
             oil_flexible: self.oil_flexible,
+            oil_user_disabled: self.oil_user_disabled,
             oil: self.oil.to_kodo(),
             tires: self.tires.to_kodo(),
             scheduled: self.scheduled.to_kodo(),
@@ -163,6 +167,7 @@ impl PersistedMaintenanceSchedules {
         sched.sanitize();
         Self {
             oil_flexible: sched.oil_flexible,
+            oil_user_disabled: sched.oil_user_disabled,
             oil: PersistedMaintenanceSlot::from_kodo(sched.oil),
             tires: PersistedMaintenanceSlot::from_kodo(sched.tires),
             scheduled: PersistedMaintenanceSlot::from_kodo(sched.scheduled),
@@ -197,9 +202,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_legacy_schema() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct GuestSettings {
+    #[serde(default = "default_legacy_schema")]
     pub schema: u32,
     pub day_brightness_pct: u8,
     pub night_brightness_pct: u8,
@@ -227,7 +237,7 @@ pub struct GuestSettings {
 impl Default for GuestSettings {
     fn default() -> Self {
         Self {
-            schema: 1,
+            schema: CURRENT_SETTINGS_SCHEMA,
             day_brightness_pct: 70,
             night_brightness_pct: 35,
             night_trim_step: 0,
@@ -251,7 +261,14 @@ impl Default for GuestSettings {
 
 impl GuestSettings {
     pub fn sanitize(&mut self) {
-        self.schema = 1;
+        if self.schema < CURRENT_SETTINGS_SCHEMA {
+            // Schema v1 -> v2 opt-in Maintenance migration: legacy releases defaulted Oil and
+            // Tires ON and silently auto-seeded baselines on boot. Reset all legacy slots to
+            // disabled with cleared baselines so upgrading existing vehicles never pushes
+            // unconfigured 0x0145/0x0131 cluster writes until the driver explicitly opts in.
+            self.maintenance_schedules = PersistedMaintenanceSchedules::default();
+        }
+        self.schema = CURRENT_SETTINGS_SCHEMA;
         self.day_brightness_pct = self.day_brightness_pct.clamp(5, 100);
         self.night_brightness_pct = self.night_brightness_pct.clamp(1, 100);
         self.night_trim_step = self.night_trim_step.clamp(-5, 5);

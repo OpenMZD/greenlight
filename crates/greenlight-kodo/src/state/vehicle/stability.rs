@@ -106,6 +106,15 @@ pub struct StabilizedChannel {
     hold_elapsed_s: f32,
 }
 
+#[inline]
+fn sanitize_dt(dt: f32) -> f32 {
+    if dt.is_finite() {
+        dt.clamp(0.0, 0.1)
+    } else {
+        0.0
+    }
+}
+
 impl StabilizedChannel {
     #[inline]
     pub const fn new() -> Self {
@@ -171,6 +180,7 @@ impl StabilizedChannel {
         if !raw.is_finite() {
             return;
         }
+        let dt = sanitize_dt(dt);
         if !self.initialized {
             self.snap_quantized(raw, cfg);
             return;
@@ -294,14 +304,15 @@ impl ElectricalModeHold {
             self.pending_s = 0.0;
             return self.held;
         }
+        let dt = sanitize_dt(dt);
         if self.pending == Some(raw) {
-            self.pending_s += dt.clamp(0.0, 0.1);
+            self.pending_s += dt;
             if self.pending_s >= ELEC_MODE_HOLD_S {
                 self.snap(raw);
             }
         } else {
             self.pending = Some(raw);
-            self.pending_s = dt.clamp(0.0, 0.1);
+            self.pending_s = dt;
         }
         self.held
     }
@@ -329,7 +340,7 @@ impl DisplayStabilityFilter {
         cap_v: Option<f32>,
         regen_w: Option<u16>,
     ) {
-        let dt = dt.clamp(0.0, 0.1);
+        let dt = sanitize_dt(dt);
         match load_w {
             Some(w) => self.load_w.update(f32::from(w), dt, &LOAD_W_CFG),
             None => self.load_w.clear(),
@@ -448,7 +459,7 @@ pub const IELOOP_WHEEL_OMEGA_MAX_RAD_S: f32 = 7.6;
 /// Smoothly capped visual wheel angular velocity (`rad/s`) from true ground speed (`m/s`).
 #[inline]
 pub fn ieloop_visual_wheel_omega(speed_mps: f32) -> f32 {
-    if speed_mps <= 0.05 {
+    if !speed_mps.is_finite() || speed_mps <= 0.05 {
         return 0.0;
     }
     // Mazda3 205/60R16 / 215/45R18 rolling radius ≈ 0.326 m
@@ -485,5 +496,53 @@ mod tests {
             omega_200 < max_safe_omega,
             "200 km/h omega {omega_200:.3} rad/s must stay strictly below 60 fps anti-alias cap {max_safe_omega:.3}"
         );
+
+        // Non-finite speeds fail closed to 0.0
+        assert_eq!(ieloop_visual_wheel_omega(f32::NAN), 0.0);
+        assert_eq!(ieloop_visual_wheel_omega(f32::INFINITY), 0.0);
+        assert_eq!(ieloop_visual_wheel_omega(f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn stability_filters_reject_nan_negative_and_huge_dt() {
+        let mut filt = DisplayStabilityFilter::default();
+        filt.step(
+            0.016,
+            Some(340),
+            Some(72.0),
+            Some(13.9),
+            Some(21.4),
+            Some(0),
+        );
+        let _ = filt.step_electrical_state(0.016, IeloopElectricalState::CapacitorSupply);
+
+        for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 100.0] {
+            filt.step(
+                bad_dt,
+                Some(360),
+                Some(74.0),
+                Some(14.0),
+                Some(21.6),
+                Some(500),
+            );
+            let mode = filt.step_electrical_state(bad_dt, IeloopElectricalState::Regenerating);
+            assert!(filt.display_load_w().is_some());
+            assert!(filt.display_cap_pct().is_some());
+            assert!(filt.display_bus_v().is_some_and(f32::is_finite));
+            assert!(filt.display_cap_v().is_some_and(f32::is_finite));
+            assert!(filt.display_cap_frac().is_some_and(f32::is_finite));
+            assert!(matches!(
+                mode,
+                IeloopElectricalState::CapacitorSupply | IeloopElectricalState::Regenerating
+            ));
+        }
+
+        // Direct StabilizedChannel::update also defends against NaN/negative dt
+        let mut ch = StabilizedChannel::new();
+        ch.update(13.9, 0.016, &VOLT_CFG);
+        ch.update(14.2, f32::NAN, &VOLT_CFG);
+        ch.update(14.2, -10.0, &VOLT_CFG);
+        assert!(ch.committed().is_some_and(f32::is_finite));
+        assert!(ch.display().is_some_and(f32::is_finite));
     }
 }

@@ -977,6 +977,7 @@ fn assert_maint_period_and_sync_plan() {
     }
     let off_sched = KodoMaintenanceSchedules {
         oil_flexible: false,
+        oil_user_disabled: false,
         oil: MaintenanceScheduleSlot {
             enabled: false,
             ..sched.oil
@@ -1640,17 +1641,116 @@ fn maintenance_opt_in_zero_boot_seed_and_oil_flexible_persist() {
         Some(20_808)
     );
 
-    // Disable Oil explicitly -> subsequent 0x0157 Flexible packet MUST NOT re-enable it
+    // Disable Oil explicitly -> sets persisted `oil_user_disabled = true`, and even after a full
+    // reboot (loading persisted schedules into a fresh engine) ECU 0x0157 MUST NOT re-enable it!
     eng.activate_maint_edit_row(MaintenanceServiceId::Oil, 0);
-    assert!(!eng.vehicle_telemetry().maint_schedules.oil.enabled);
-    eng.handle_input(
+    let persisted = eng.vehicle_telemetry().maint_schedules;
+    assert!(!persisted.oil.enabled);
+    assert!(persisted.oil_user_disabled);
+    let mut rebooted = wake_engine();
+    rebooted.handle_input(KodoInput::MaintenanceSchedulesLoaded(persisted), 2.0);
+    rebooted.handle_input(
         KodoInput::MaintenanceUpdated(MaintenanceEvent {
             valid_mask: MAINT_VALID_OIL_DTR_ACTIVE | MAINT_VALID_OIL_DTR_PCT,
             oil_deterioration_active: 1,
             oil_deterioration_pct: 70,
             ..MaintenanceEvent::default()
         }),
-        1.5,
+        2.1,
     );
-    assert!(!eng.vehicle_telemetry().maint_schedules.oil.enabled);
+    assert!(!rebooted.vehicle_telemetry().maint_schedules.oil.enabled);
+    assert!(
+        rebooted
+            .vehicle_telemetry()
+            .maint_schedules
+            .oil_user_disabled
+    );
+}
+
+#[test]
+fn economy_dfco_exit_flushes_stale_zero_fuel_packets_and_rejects_nan_dt() {
+    use mzd_protocol::{EEM_VALID_PULSES, EnergyEconomyEvent, PowertrainTelemetry};
+
+    let mut ring = EconomySkylineRing::default();
+    let mut odo = 10_000u32;
+    let mut fuel = 1_000u32;
+    let mut feed = |r: &mut EconomySkylineRing, d_odo: u32, d_fuel: u32| {
+        odo += d_odo;
+        fuel += d_fuel;
+        r.ingest_pulses(&EnergyEconomyEvent {
+            valid_mask: EEM_VALID_PULSES,
+            odo_pulse_total: odo,
+            fuel_pulse_total: fuel,
+            ..EnergyEconomyEvent::default()
+        });
+    };
+    let eco_valid = EnergyEconomyEvent {
+        valid_mask: EEM_VALID_PULSES,
+        ..EnergyEconomyEvent::default()
+    };
+    let pt_cruise = PowertrainTelemetry {
+        engine_rpm: Some(1_800),
+        accel_pedal_raw: Some(15),
+        ..PowertrainTelemetry::default()
+    };
+    let pt_coast = PowertrainTelemetry {
+        engine_rpm: Some(1_600),
+        accel_pedal_raw: Some(0),
+        ..PowertrainTelemetry::default()
+    };
+
+    // Seed baseline + 3 fueled cruise packets (~35.3 MPG -> 150 odo / 10 fuel => 6.67 L/100km)
+    feed(&mut ring, 0, 0);
+    for _ in 0..3 {
+        feed(&mut ring, 150, 10);
+        ring.step(0.05, 800, None, &pt_cruise, &eco_valid);
+    }
+
+    // Scenario A: brief single-packet zero-pedal DFCO coast -> press gas before next 0x0107!
+    feed(&mut ring, 150, 0);
+    for _ in 0..10 {
+        ring.step(0.05, 800, None, &pt_coast, &eco_valid);
+    }
+    assert!(ring.instant_is_dfco);
+    ring.step(0.05, 800, None, &pt_cruise, &eco_valid);
+    assert!(!ring.instant_is_dfco);
+    let mpg_after_throttle = ring.instant_in_unit(FuelEconomyUnit::MpgUs).unwrap();
+    assert!(
+        (33.0..=38.0).contains(&mpg_after_throttle),
+        "trailing zero-fuel packet must be stripped on DFCO exit (no +33% spike), got {mpg_after_throttle:.1}"
+    );
+    // Next fueled heavy-accel packet (~17.6 MPG: 150 odo / 20 fuel) flushes ring cleanly!
+    feed(&mut ring, 150, 20);
+    assert_eq!(ring.inst_packets_len, 1);
+
+    // Scenario B: sustained 4 zero-fuel coast packets -> slow 12 -> 9 km/h -> accelerate!
+    for _ in 0..4 {
+        feed(&mut ring, 40, 0);
+        ring.step(0.05, 120, None, &pt_coast, &eco_valid);
+    }
+    assert!(ring.instant_is_dfco);
+    // Decelerate below 10 km/h (9 km/h: moving_ok=true, moving_fast=false) -> exits DFCO cleanly
+    ring.step(0.05, 90, None, &pt_coast, &eco_valid);
+    assert!(!ring.instant_is_dfco);
+    assert_eq!(ring.inst_packets_len, 0);
+    assert_eq!(ring.instant_in_unit(FuelEconomyUnit::MpgUs), None);
+    // Accelerate from 9 km/h with first fueled packet (~19.6 MPG: 100 odo / 12 fuel)
+    feed(&mut ring, 100, 12);
+    ring.step(0.05, 140, None, &pt_cruise, &eco_valid);
+    assert_eq!(ring.inst_packets_len, 1);
+    let accel_mpg = ring.instant_in_unit(FuelEconomyUnit::MpgUs).unwrap();
+    assert!(
+        (18.0..=22.0).contains(&accel_mpg),
+        "post-DFCO acceleration must not inherit stale zero-fuel coast packets, got {accel_mpg:.1}"
+    );
+
+    // NaN / Inf / negative dt must never poison EconomySkylineRing state
+    for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -2.0] {
+        ring.step(bad_dt, 600, Some(500), &pt_cruise, &eco_valid);
+        assert!(ring.bucket_elapsed_s.is_finite());
+        assert!(ring.since_last_pulse_s.is_finite());
+        assert!(ring.dfco_hold_s.is_finite());
+        assert!(ring.bucket_regen_wh.is_finite());
+        assert!(ring.instant_l_per_100km.is_some_and(f32::is_finite));
+    }
 }

@@ -999,3 +999,169 @@ fn maint_cluster_sync_is_strictly_opt_in_and_edge_only_for_wrench_clears() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn setup_flexible_oil_editor_engine() -> KodoEngine {
+    use greenlight_kodo::state::{HardKey, KodoInput, PowertrainTelemetry, Screen};
+    use mzd_protocol::{
+        IgnitionState, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT, MaintenanceEvent,
+        VehicleGear,
+    };
+
+    let mut engine = KodoEngine::new_live();
+    engine.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.0);
+    engine.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        1.0,
+    );
+    engine.handle_input(
+        KodoInput::PowertrainUpdated(PowertrainTelemetry {
+            odometer_km: Some(98_000),
+            ..PowertrainTelemetry::default()
+        }),
+        1.0,
+    );
+    engine.handle_input(KodoInput::UtcDayUpdated(Some(20_800)), 1.0);
+    engine.handle_input(
+        KodoInput::MaintenanceUpdated(MaintenanceEvent {
+            valid_mask: MAINT_VALID_OIL_DTR_ACTIVE | MAINT_VALID_OIL_DTR_PCT,
+            oil_deterioration_active: 1,
+            oil_deterioration_pct: 70,
+            ..MaintenanceEvent::default()
+        }),
+        1.1,
+    );
+    engine.handle_input(KodoInput::GoScreen(Screen::Vehicle), 1.2);
+    engine.handle_input(KodoInput::CommanderRotate(2), 1.2);
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.2);
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.2);
+    engine.handle_input(KodoInput::CommanderRotate(1), 1.2); // Focus Mode row
+    let _ = engine.drain_actions();
+    engine
+}
+
+#[test]
+fn cycle_oil_mode_holds_cluster_sync_until_ack_and_never_leaks_baselines_on_reject() {
+    use greenlight_kodo::state::{HardKey, KodoAction, KodoInput, MaintenanceServiceId};
+    use mzd_protocol::{IgnitionState, VehicleGear};
+
+    let (dir, _shm_w, _inp_srv, mut mzd, mut srv_conn) = spawn_maint_sync_loopback();
+    let mut storage = GuestStorage::open(dir.clone(), 4 * 1024 * 1024);
+    let mut ack_tracker = PendingHalAckTracker::default();
+    let mut maint_sync = MaintSyncState::default();
+    let motion = VehicleMotionGate {
+        rev_hw: false,
+        ignition: IgnitionState::Run,
+        speed_kph_x10: 0,
+        gear: VehicleGear::Park,
+    };
+
+    let mut engine = setup_flexible_oil_editor_engine();
+    let pre_tap = engine.vehicle_telemetry().maint_schedules;
+    assert!(pre_tap.oil.enabled && pre_tap.oil_flexible);
+    assert_eq!(pre_tap.oil.last_reset_odo_km, None);
+    assert_eq!(pre_tap.oil.last_reset_utc_day, None);
+
+    // 1. Trigger CycleOilMode (Flexible -> Fixed): MUST NOT seed baselines before ECU ACK!
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.2);
+    let act_to_fixed = engine
+        .drain_actions()
+        .find_map(|a| match a {
+            KodoAction::MaintenanceAction(m) => Some(m),
+            _ => None,
+        })
+        .expect("CycleOilMode must emit SetOilMonitorMode(Fixed)");
+    assert_eq!(act_to_fixed, MaintenanceAction::set_oil_monitor_fixed());
+    assert_eq!(
+        engine
+            .vehicle_telemetry()
+            .maint_schedules
+            .oil
+            .last_reset_odo_km,
+        None
+    );
+    assert_eq!(
+        engine
+            .vehicle_telemetry()
+            .maint_schedules
+            .oil
+            .last_reset_utc_day,
+        None
+    );
+
+    // 2. While SetOilMonitorMode is pending, cluster sync MUST emit 0 HAL commands!
+    maint_sync.pending_cmds.insert(7, (act_to_fixed, true));
+    maybe_sync_maint_cluster_plan(&mut mzd, &mut ack_tracker, &engine, motion, &mut maint_sync);
+    assert!(drain_maint_cmds(&mut srv_conn).is_empty());
+
+    // 3. Rejected ACK reverts maint_schedules bit-for-bit identically (zero baseline leak).
+    maint_sync.pending_cmds.remove(&7);
+    let ack_rej = HalAck {
+        status: AckStatus::BlockedByInterlock,
+        detail: String::new(),
+        persisted: false,
+    };
+    assert!(apply_user_maint_action_ack(
+        act_to_fixed,
+        &ack_rej,
+        false,
+        1.3,
+        &mut engine,
+        &mut storage,
+    ));
+    assert_eq!(engine.vehicle_telemetry().maint_schedules, pre_tap);
+    assert_eq!(
+        storage
+            .settings()
+            .maintenance_schedules
+            .oil
+            .last_reset_odo_km,
+        None
+    );
+
+    // 4. Retry & AckStatus::Ok -> seeds baselines, persists, and syncs 0x0145 cleanly!
+    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.4);
+    let _ = engine.drain_actions();
+    let ack_ok = HalAck {
+        status: AckStatus::Ok,
+        detail: String::new(),
+        persisted: true,
+    };
+    assert!(apply_user_maint_action_ack(
+        act_to_fixed,
+        &ack_ok,
+        false,
+        1.5,
+        &mut engine,
+        &mut storage,
+    ));
+    let post_ok = engine.vehicle_telemetry().maint_schedules;
+    assert!(!post_ok.oil_flexible);
+    assert_eq!(
+        post_ok.slot(MaintenanceServiceId::Oil).last_reset_odo_km,
+        Some(98_000)
+    );
+    assert_eq!(
+        post_ok.slot(MaintenanceServiceId::Oil).last_reset_utc_day,
+        Some(20_800)
+    );
+    assert_eq!(
+        storage
+            .settings()
+            .maintenance_schedules
+            .oil
+            .last_reset_odo_km,
+        Some(98_000)
+    );
+    maybe_sync_maint_cluster_plan(&mut mzd, &mut ack_tracker, &engine, motion, &mut maint_sync);
+    let sent = drain_maint_cmds(&mut srv_conn);
+    assert!(
+        sent.iter()
+            .any(|m| m.action == mzd_protocol::MAINT_ACTION_SET_SCHEDULED_DIST)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

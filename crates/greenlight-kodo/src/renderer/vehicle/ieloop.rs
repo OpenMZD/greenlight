@@ -294,8 +294,11 @@ impl KodoRenderer {
                 Some(w) if w >= 1000 => {
                     let _ = write!(col1_val, "+{:.1} kW", f32::from(w) * 0.001);
                 }
-                Some(w) => {
+                Some(w) if w > 0 => {
                     let _ = write!(col1_val, "+{w} W");
+                }
+                Some(_) => {
+                    let _ = write!(col1_val, "0 W");
                 }
                 None => {
                     let _ = write!(col1_val, "--");

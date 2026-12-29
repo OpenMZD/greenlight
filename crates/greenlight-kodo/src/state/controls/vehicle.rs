@@ -64,7 +64,7 @@ impl KodoEngine {
                 slot.enabled = !slot.enabled;
                 let now_enabled = slot.enabled;
                 if svc == MaintenanceServiceId::Oil {
-                    self.vehicle_app.tel.oil_flex_auto_synced = true;
+                    self.vehicle_app.tel.maint_schedules.oil_user_disabled = !now_enabled;
                 }
                 if now_enabled {
                     let odo = self.vehicle_app.tel.powertrain.odometer_km;
@@ -96,21 +96,15 @@ impl KodoEngine {
                 }
                 let next_flex = !self.vehicle_app.tel.maint_schedules.oil_flexible;
                 self.vehicle_app.tel.maint_schedules.oil_flexible = next_flex;
-                let odo = self.vehicle_app.tel.powertrain.odometer_km;
-                let day = self.vehicle_app.tel.utc_day;
-                let _ = self
-                    .vehicle_app
-                    .tel
-                    .maint_schedules
-                    .auto_seed_baselines(odo, day);
                 let (_, next_count) = self.vehicle_app.tel.maint_schedules.edit_rows(svc);
                 self.vehicle_app.maint_edit_row = self
                     .vehicle_app
                     .maint_edit_row
                     .min(next_count.saturating_sub(1));
                 self.vehicle_app.maint_adjusting = false;
-                // Wait for `mzdd` `AckStatus::Ok` before persisting `oil_flexible` into
-                // `settings.json` (and roll back cleanly via `OilMonitorModeReverted` on rejection).
+                // Wait for `mzdd` `AckStatus::Ok` before seeding fixed baselines, syncing the
+                // cluster, or persisting `oil_flexible` into `settings.json` (so rejection leaves
+                // `maint_schedules` bit-for-bit unchanged via `OilMonitorModeReverted`).
                 self.push_action(KodoAction::MaintenanceAction(if next_flex {
                     MaintenanceAction::set_oil_monitor_flexible()
                 } else {

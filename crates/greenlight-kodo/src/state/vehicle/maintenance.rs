@@ -137,6 +137,9 @@ impl MaintenanceScheduleSlot {
 pub struct KodoMaintenanceSchedules {
     /// True when Mazda Skyactiv-G Flexible Oil Monitor is active (`0x0131 [DD 4A 02]`).
     pub oil_flexible: bool,
+    /// True when the driver explicitly disabled Oil Change (`Reminder: Off`) so ECU `0x0157`
+    /// Flexible Oil frames will not auto-re-enable it on subsequent boots.
+    pub oil_user_disabled: bool,
     pub oil: MaintenanceScheduleSlot,
     pub tires: MaintenanceScheduleSlot,
     pub scheduled: MaintenanceScheduleSlot,
@@ -146,6 +149,7 @@ impl Default for KodoMaintenanceSchedules {
     fn default() -> Self {
         Self {
             oil_flexible: true,
+            oil_user_disabled: false,
             oil: MaintenanceScheduleSlot {
                 enabled: false,
                 interval_km: 8_047, // 5,000 mi

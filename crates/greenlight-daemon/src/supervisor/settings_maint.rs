@@ -197,6 +197,15 @@ pub(super) fn maybe_sync_maint_cluster_plan(
     if !parked_ig_on || !mzd.is_connected() {
         return;
     }
+    // Hold cluster schedule sync while an Oil Monitor Mode switch (`Flexible <-> Fixed`) is
+    // awaiting ECU ACK so an optimistic UI flip never races ahead of the ACK with `0x0145` TX.
+    if maint_sync
+        .pending_cmds
+        .values()
+        .any(|(act, _)| act.action == MAINT_ACTION_SET_OIL_MONITOR_MODE)
+    {
+        return;
+    }
     let tel = engine.vehicle_telemetry();
     let has_fixed = tel.maint_schedules.has_any_fixed_schedule_enabled();
     if !has_fixed && maint_sync.last_synced_plan.is_none() {
@@ -271,7 +280,11 @@ pub(super) fn apply_user_maint_action_ack(
 ) -> bool {
     if act.action == MAINT_ACTION_SET_OIL_MONITOR_MODE {
         if ack.status == AckStatus::Ok {
-            let _ = storage.set_maintenance_schedules(engine.vehicle_telemetry().maint_schedules);
+            let tel = engine.vehicle_telemetry_mut();
+            let odo = tel.powertrain.odometer_km;
+            let day = tel.utc_day;
+            let _ = tel.maint_schedules.auto_seed_baselines(odo, day);
+            let _ = storage.set_maintenance_schedules(tel.maint_schedules);
         } else {
             let prev_flexible = act.value_u8 != 2;
             engine.handle_input(KodoInput::OilMonitorModeReverted(prev_flexible), elapsed_s);
