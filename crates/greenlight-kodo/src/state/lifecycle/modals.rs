@@ -255,6 +255,7 @@ impl KodoEngine {
                 Some(self.vehicle_app.tel.eco.fuel_pulse_total);
             self.vehicle_app.tel.regen_wh_accum = 0.0;
             self.vehicle_app.tel.skyline.reset();
+            self.vehicle_app.tel.eco_smooth.reset();
         }
         if let Some(svc) = service {
             let odo = self.vehicle_app.tel.powertrain.odometer_km;

@@ -911,3 +911,24 @@ fn glow_plug_warning_uses_dedicated_icon_and_renders_with_oil_and_washer_zero_vb
     );
     check_vehicle_frames(&mut h, "warnings:detail_glowplug", 8, true);
 }
+
+#[test]
+fn ieloop_regen_power_kw_formatting_covers_coast_ramps_and_fallbacks() {
+    use crate::renderer::geometry::StackStr;
+    use crate::renderer::vehicle::ieloop::format_ieloop_regen_power;
+
+    let mut buf = StackStr::<24>::new();
+    for (watts, expected) in [
+        (Some(1_300), "+1.3 kW"),
+        (Some(800), "+0.8 kW"),
+        (Some(400), "+0.4 kW"),
+        (Some(200), "+0.2 kW"),
+        (Some(100), "+0.1 kW"),
+        (Some(50), "+50 W"),
+        (Some(0), "0.0 kW"),
+        (None, "--"),
+    ] {
+        format_ieloop_regen_power(&mut buf, watts);
+        assert_eq!(buf.as_str(), expected, "regen_w={watts:?}");
+    }
+}

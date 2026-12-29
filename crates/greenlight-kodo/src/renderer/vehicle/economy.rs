@@ -16,29 +16,62 @@ use crate::state::{
 };
 use crate::tokens::{RGB_SLATE_LIGHT, RGB_WHITE, rgba};
 
+#[inline]
+fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
 /// Derived fuel-economy figures shared across the upper 2-column stage and lower chart.
 pub(super) struct EconomyMetrics {
     pub(super) unit: FuelEconomyUnit,
     pub(super) avg_opt: Option<f32>,
     pub(super) this_drive_opt: Option<f32>,
     pub(super) inst_opt: Option<f32>,
+    pub(super) inst_bar_norm: f32,
     pub(super) max_val: f32,
     pub(super) is_fuel_cut: bool,
-    pub(super) above_avg: bool,
+    pub(super) above_avg_blend: f32,
+    pub(super) dfco_blend: f32,
 }
 
 impl EconomyMetrics {
     fn from_frame(f: &KodoFrameState) -> Self {
         let tel = &f.vehicle.tel;
         let unit = f.vehicle.fuel_unit;
-        let avg_opt = tel
+        let max_val = unit.ribbon_max();
+        let raw_avg = tel
             .cluster_avg_in_unit(unit)
             .or_else(|| tel.trip_avg_in_unit(unit));
-        let this_drive_opt = tel.trip_avg_in_unit(unit);
+        let raw_this_drive = tel.trip_avg_in_unit(unit);
         let is_fuel_cut = tel.skyline.instant_is_dfco;
-        let inst_opt = tel.skyline.instant_in_unit(unit);
-        let above_avg = is_fuel_cut
-            || match (inst_opt, avg_opt) {
+        let raw_inst = tel.skyline.instant_in_unit(unit);
+        let smooth = &tel.eco_smooth;
+
+        let avg_opt = smooth.avg_for(unit).or(raw_avg);
+        let this_drive_opt = smooth.this_drive_for(unit).or(raw_this_drive);
+        let inst_opt = if is_fuel_cut {
+            None
+        } else {
+            smooth.inst_num_for(unit).or(raw_inst)
+        };
+        let raw_bar_norm = if is_fuel_cut {
+            if unit.higher_is_better() { 1.0 } else { 0.0 }
+        } else {
+            raw_inst
+                .map(|v| (v / max_val).clamp(0.0, 1.0))
+                .unwrap_or(0.0)
+        };
+        let inst_bar_norm = smooth
+            .inst_bar_norm_for(unit)
+            .unwrap_or(raw_bar_norm)
+            .clamp(0.0, 1.0);
+        let raw_above_avg = is_fuel_cut
+            || match (raw_inst, raw_avg) {
                 (Some(inst), Some(avg)) => {
                     if unit.higher_is_better() {
                         inst >= avg
@@ -48,14 +81,22 @@ impl EconomyMetrics {
                 }
                 _ => true,
             };
+        let above_avg_blend = smooth
+            .above_avg_blend_for(unit)
+            .unwrap_or(if raw_above_avg { 1.0 } else { 0.0 });
+        let dfco_blend = smooth
+            .dfco_blend_for(unit)
+            .unwrap_or(if is_fuel_cut { 1.0 } else { 0.0 });
         Self {
             unit,
             avg_opt,
             this_drive_opt,
             inst_opt,
-            max_val: unit.ribbon_max(),
+            inst_bar_norm,
+            max_val,
             is_fuel_cut,
-            above_avg,
+            above_avg_blend,
+            dfco_blend,
         }
     }
 }
@@ -408,15 +449,8 @@ impl KodoRenderer {
         let text_a = style.text_a;
         let day_boost = style.day_boost;
         let (bx0, bx1, by) = (412.0f32, 744.0f32, 182.0f32);
-        let inst_norm = if m.is_fuel_cut {
-            if m.unit.higher_is_better() { 1.0 } else { 0.0 }
-        } else {
-            m.inst_opt
-                .map(|v| (v / m.max_val).clamp(0.0, 1.0))
-                .unwrap_or(0.0)
-        };
         let avg_norm = m.avg_opt.map(|v| (v / m.max_val).clamp(0.0, 1.0));
-        let fx = bx0 + inst_norm * (bx1 - bx0);
+        let fx = bx0 + m.inst_bar_norm * (bx1 - bx0);
 
         self.text.push_text(
             "Current",
@@ -461,11 +495,12 @@ impl KodoRenderer {
             } else if let Some(v) = m.inst_opt {
                 self.str_buf.clear();
                 let _ = write!(self.str_buf, "{v:.1}");
-                let inst_col = if m.above_avg {
-                    [134.0 / 255.0, 239.0 / 255.0, 172.0 / 255.0, text_a]
-                } else {
-                    rgba(RGB_AMBER_WARM, text_a)
-                };
+                let inst_rgb = lerp_rgb(
+                    RGB_AMBER_WARM,
+                    [134.0 / 255.0, 239.0 / 255.0, 172.0 / 255.0],
+                    m.above_avg_blend,
+                );
+                let inst_col = rgba(inst_rgb, text_a);
                 self.text.push_text(
                     self.str_buf.as_str(),
                     bx1 - uw - 10.0,
@@ -525,13 +560,8 @@ impl KodoRenderer {
         self.ribbons
             .push_segment((bx0, by), (bx1, by), 5.0, [1.0, 1.0, 1.0, 0.16 * vis], true);
         if m.is_fuel_cut || m.inst_opt.is_some() {
-            let rib_rgb = if m.is_fuel_cut {
-                RGB_SKY_CYAN
-            } else if m.above_avg {
-                RGB_EMERALD
-            } else {
-                RGB_AMBER_RIB
-            };
+            let fueled_rgb = lerp_rgb(RGB_AMBER_RIB, RGB_EMERALD, m.above_avg_blend);
+            let rib_rgb = lerp_rgb(fueled_rgb, RGB_SKY_CYAN, m.dfco_blend);
             if fx > bx0 + 1.0 {
                 self.ribbons
                     .push_segment((bx0, by), (fx, by), 5.0, rgba(rib_rgb, vis), true);

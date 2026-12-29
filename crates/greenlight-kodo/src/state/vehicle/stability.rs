@@ -62,10 +62,10 @@ const VOLT_CFG: StabilizerConfig = StabilizerConfig {
 };
 
 const REGEN_W_CFG: StabilizerConfig = StabilizerConfig {
-    ema_tau_s: 0.35,
-    hold_s: 0.50,
+    ema_tau_s: 0.22,
+    hold_s: 0.25,
     step_size: 50.0,
-    large_step: Some((1_000.0, 100.0)),
+    large_step: Some((100.0, 100.0)),
     deadband: 45.0,
     glide_hz: 0.0,
     endpoint_latch: None,
@@ -85,8 +85,11 @@ const BATT_SOC_CFG: StabilizerConfig = StabilizerConfig {
     snap_zero_immediately: false,
 };
 
-/// Minimum dwell time (seconds) before committing transient i-ELOOP electrical mode transitions.
+/// Minimum dwell time (seconds) before committing non-regen / exit electrical mode transitions.
 const ELEC_MODE_HOLD_S: f32 = 0.40;
+/// Responsive entry dwell (seconds) for committing corroborated `Regenerating` mode so Column 1
+/// switches into live Regen Power promptly on real coasts while still rejecting <= 67 ms spikes.
+const ELEC_REGEN_ENTRY_HOLD_S: f32 = 0.10;
 
 #[inline]
 fn quantize(val: f32, cfg: &StabilizerConfig) -> f32 {
@@ -302,8 +305,9 @@ impl ElectricalModeHold {
         self.pending_s = 0.0;
     }
 
-    /// Advance mode hysteresis with `raw` state; `EngineOff` entry/exit commits immediately while
-    /// live running mode transitions require `ELEC_MODE_HOLD_S` (~400 ms) of steady agreement.
+    /// Advance mode hysteresis with `raw` state; `EngineOff` entry/exit commits immediately,
+    /// entering `Regenerating` commits after `ELEC_REGEN_ENTRY_HOLD_S` (~100 ms), and exiting
+    /// `Regenerating` or switching between non-regen modes requires `ELEC_MODE_HOLD_S` (~400 ms).
     pub fn update(&mut self, dt: f32, raw: IeloopElectricalState) -> IeloopElectricalState {
         if !self.initialized
             || raw == IeloopElectricalState::EngineOff
@@ -318,9 +322,14 @@ impl ElectricalModeHold {
             return self.held;
         }
         let dt = sanitize_dt(dt);
+        let required_hold = if raw == IeloopElectricalState::Regenerating {
+            ELEC_REGEN_ENTRY_HOLD_S
+        } else {
+            ELEC_MODE_HOLD_S
+        };
         if self.pending == Some(raw) {
             self.pending_s += dt;
-            if self.pending_s >= ELEC_MODE_HOLD_S {
+            if self.pending_s >= required_hold {
                 self.snap(raw);
             }
         } else {

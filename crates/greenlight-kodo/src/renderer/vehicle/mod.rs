@@ -17,7 +17,7 @@
 mod chassis_art;
 mod economy;
 mod economy_chart;
-mod ieloop;
+pub(in crate::renderer) mod ieloop;
 pub(in crate::renderer) mod ieloop_battery;
 mod ieloop_nodes;
 mod ieloop_streams;

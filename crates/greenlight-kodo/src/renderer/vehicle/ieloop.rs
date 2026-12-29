@@ -365,20 +365,9 @@ impl KodoRenderer {
 
         let mut col1_val = StackStr::<24>::new();
         match v.elec_state {
-            IeloopElectricalState::Regenerating => match regen_w_opt {
-                Some(w) if w >= 1000 => {
-                    let _ = write!(col1_val, "+{:.1} kW", f32::from(w) * 0.001);
-                }
-                Some(w) if w > 0 => {
-                    let _ = write!(col1_val, "+{w} W");
-                }
-                Some(_) => {
-                    let _ = write!(col1_val, "0 W");
-                }
-                None => {
-                    let _ = write!(col1_val, "--");
-                }
-            },
+            IeloopElectricalState::Regenerating => {
+                format_ieloop_regen_power(&mut col1_val, regen_w_opt);
+            }
             IeloopElectricalState::CapacitorSupply => match cap_v_opt {
                 Some(volts) => {
                     let _ = write!(col1_val, "{volts:.1} V");
@@ -460,6 +449,26 @@ impl KodoRenderer {
                 TextAlign::Center,
                 l_col,
             );
+        }
+    }
+}
+
+/// Format live i-ELOOP regenerative braking power cleanly in kW once `>= 100 W`
+/// (`+0.2 kW .. +1.3 kW`), falling back to `+{w} W` below `100 W` and `0.0 kW` during wind-down.
+pub(crate) fn format_ieloop_regen_power(buf: &mut StackStr<24>, regen_w: Option<u16>) {
+    buf.clear();
+    match regen_w {
+        Some(w) if w >= 100 => {
+            let _ = write!(buf, "+{:.1} kW", f32::from(w) * 0.001);
+        }
+        Some(w) if w > 0 => {
+            let _ = write!(buf, "+{w} W");
+        }
+        Some(_) => {
+            let _ = write!(buf, "0.0 kW");
+        }
+        None => {
+            let _ = write!(buf, "--");
         }
     }
 }

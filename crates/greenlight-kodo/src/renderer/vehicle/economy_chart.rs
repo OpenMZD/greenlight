@@ -195,7 +195,12 @@ impl KodoRenderer {
             if b.valid
                 && let Some(val) = m.unit.from_l_per_100km(b.l_per_100km)
             {
-                pts[n_pts] = (0.0, val.clamp(0.0, m.max_val), b.had_ieloop_harvest);
+                let disp = tel
+                    .eco_smooth
+                    .skyline_val_for(m.unit, n_pts)
+                    .unwrap_or(val)
+                    .clamp(0.0, m.max_val);
+                pts[n_pts] = (0.0, disp, b.had_ieloop_harvest);
                 n_pts += 1;
             }
         }
@@ -203,7 +208,12 @@ impl KodoRenderer {
             && let Some(live_b) = tel.skyline.live_bucket()
             && let Some(val) = m.unit.from_l_per_100km(live_b.l_per_100km)
         {
-            pts[n_pts] = (0.0, val.clamp(0.0, m.max_val), live_b.had_ieloop_harvest);
+            let disp = tel
+                .eco_smooth
+                .skyline_live_for(m.unit)
+                .unwrap_or(val)
+                .clamp(0.0, m.max_val);
+            pts[n_pts] = (0.0, disp, live_b.had_ieloop_harvest);
             n_pts += 1;
         }
 
@@ -390,7 +400,12 @@ impl KodoRenderer {
         for i in 0..prior_show {
             let e = prior[prior_start + i];
             if let Some(v) = m.unit.from_l_per_100km(e.l_per_100km) {
-                vals[count] = v;
+                vals[count] = f
+                    .vehicle
+                    .tel
+                    .eco_smooth
+                    .recent_val_for(m.unit, count)
+                    .unwrap_or(v);
                 let lbl_idx = 5 - prior_show + i;
                 labels[count] = default_labels[lbl_idx.min(4)];
                 count += 1;

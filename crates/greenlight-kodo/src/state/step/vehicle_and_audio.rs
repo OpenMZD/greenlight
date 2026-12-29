@@ -127,6 +127,8 @@ impl KodoEngine {
             .tel
             .skyline
             .step(dt, speed_kph_x10_now, raw_regen_w, &pt_now, &eco_now);
+        let eco_unit = self.vehicle_app.tel.fuel_unit(&self.vehicle_state);
+        self.vehicle_app.tel.step_economy_smoothing(dt, eco_unit);
         self.reconcile_economy_focus();
 
         let speed_mps = f32::from(self.vehicle_app.tel.speed_kph_x10) / 36.0;

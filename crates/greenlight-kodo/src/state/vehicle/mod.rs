@@ -2,13 +2,16 @@
 //! zero-rounding Schmitt-deadband stability filter, 15-minute Economy Skyline ring, Recent Drives
 //! history ring, and Mazda3 Maintenance schedules + cluster sync planner.
 
+mod eco_smooth;
 mod economy;
+mod ieloop;
 mod lamps;
 mod maint_cluster_sync;
 mod maintenance;
 mod stability;
 mod telemetry;
 
+pub use eco_smooth::{EconomySmoothInput, EconomyVisualSmoother};
 pub use economy::{EconomySkylineRing, RecentDriveEntry, RecentDrivesRing, SkylineBucket};
 pub use lamps::{BRAKE_PRESSURE_ACTIVE_KPA, ExteriorLampTargets};
 pub use maint_cluster_sync::{MaintenanceClusterSyncPlan, encode_mazda_maint_period_days};

@@ -1349,14 +1349,14 @@ fn ieloop_charging_12v_bypass_blocks_regen_flapping_and_holds_400ms() {
         IeloopElectricalState::CapacitorSupply
     );
 
-    // Brief 200 ms Regenerating glitch followed by CapacitorSupply MUST NOT flap `col1`!
+    // Brief 50 ms Regenerating glitch (< 100 ms entry dwell) followed by CapacitorSupply MUST NOT flap `col1`!
     let regen_ev = EnergyEconomyEvent {
         regen_bar_lvl: 4,
         regen_power_iel_raw: 1_200,
         ..cap_sup
     };
     eng.handle_input(KodoInput::EnergyEconomyUpdated(regen_ev), t);
-    t = step_frames(&mut eng, 12, 1.0 / 60.0, t);
+    t = step_frames(&mut eng, 3, 1.0 / 60.0, t);
     assert_eq!(
         eng.vehicle_telemetry().display_electrical_state(),
         IeloopElectricalState::CapacitorSupply
@@ -1368,12 +1368,23 @@ fn ieloop_charging_12v_bypass_blocks_regen_flapping_and_holds_400ms() {
         IeloopElectricalState::CapacitorSupply
     );
 
-    // Sustained >= 400 ms real decel regen commits cleanly
+    // Sustained >= 100 ms real decel regen commits promptly; exit holds calm 400 ms!
     eng.handle_input(KodoInput::EnergyEconomyUpdated(regen_ev), t);
-    let _ = step_frames(&mut eng, 30, 1.0 / 60.0, t);
+    t = step_frames(&mut eng, 7, 1.0 / 60.0, t);
     assert_eq!(
         eng.vehicle_telemetry().display_electrical_state(),
         IeloopElectricalState::Regenerating
+    );
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(cap_sup), t);
+    t = step_frames(&mut eng, 12, 1.0 / 60.0, t); // 200 ms < 400 ms -> still held!
+    assert_eq!(
+        eng.vehicle_telemetry().display_electrical_state(),
+        IeloopElectricalState::Regenerating
+    );
+    let _ = step_frames(&mut eng, 18, 1.0 / 60.0, t); // 500 ms >= 400 ms -> committed!
+    assert_eq!(
+        eng.vehicle_telemetry().display_electrical_state(),
+        IeloopElectricalState::CapacitorSupply
     );
 }
 
@@ -2046,4 +2057,434 @@ fn economy_live_and_telemetry_transitions_reconcile_focus() {
     assert_eq!(eng.economy_display_mode(), EconomyDisplayMode::SereneEmpty);
     assert_eq!(eng.frame().vehicle.zone, VehicleZone::Tabs);
     assert_eq!(eng.frame().vehicle.action_idx, 0);
+}
+
+#[test]
+fn ieloop_drive2_charging_12v_moving_coast_regen_and_fail_closed_guards() {
+    use mzd_protocol::{
+        DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, DCDC_FLAG_FORCED_TERM, EEM_VALID_DCDC,
+        EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_TOTALS, EEM_VALID_REGEN_EQUIP, EnergyEconomyEvent,
+        IgnitionState, VehicleGear,
+    };
+
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.0);
+    eng.handle_input(
+        KodoInput::PowertrainUpdated(PowertrainTelemetry {
+            engine_rpm: Some(1_750),
+            coolant_temp_c: Some(86),
+            ..PowertrainTelemetry::default()
+        }),
+        1.0,
+    );
+    let drive2_base = EnergyEconomyEvent {
+        valid_mask: EEM_VALID_REGEN_EQUIP
+            | EEM_VALID_DCDC
+            | EEM_VALID_IELOOP_BARS
+            | EEM_VALID_IELOOP_TOTALS,
+        regen_type: 2,
+        dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+        dcdc_soc_chrg_over_u_rq: 17,
+        cap_soc_pct_warn: 36,
+        elec_load_iel_raw: 380,
+        ..EnergyEconomyEvent::default()
+    };
+
+    // 1. Moving forward at 42.3 km/h in Drive with corroborated Drive-2 coast (369 W + bars=6):
+    //    rejects 50 ms blip, enters Regenerating within ~117 ms, accumulates Wh, reports 400 W!
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 423,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        1.0,
+    );
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(drive2_base), 1.0);
+    let mut t = step_frames(&mut eng, 5, 1.0 / 60.0, 1.0);
+    assert_eq!(
+        eng.vehicle_telemetry().display_electrical_state(),
+        IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+    );
+
+    let coast_369 = EnergyEconomyEvent {
+        regen_bar_lvl: 6,
+        regen_power_iel_raw: 369,
+        ..drive2_base
+    };
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(coast_369), t);
+    assert_eq!(
+        eng.vehicle_telemetry().electrical_state(),
+        IeloopElectricalState::Regenerating
+    );
+    t = step_frames(&mut eng, 3, 1.0 / 60.0, t); // 50 ms < 100 ms -> still held
+    assert_eq!(
+        eng.vehicle_telemetry().display_electrical_state(),
+        IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+    );
+    t = step_frames(&mut eng, 4, 1.0 / 60.0, t); // ~117 ms >= 100 ms -> committed!
+    assert_eq!(
+        eng.vehicle_telemetry().display_electrical_state(),
+        IeloopElectricalState::Regenerating
+    );
+    assert_eq!(
+        eng.vehicle_telemetry().stability.display_regen_w(),
+        Some(400)
+    );
+    assert!(eng.vehicle_telemetry().regen_wh_accum > 0.0);
+
+    // Ramp coast to 803 W -> tracks cleanly to 800 W (+0.8 kW)
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            regen_power_iel_raw: 803,
+            ..coast_369
+        }),
+        t,
+    );
+    t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
+    assert_eq!(
+        eng.vehicle_telemetry().stability.display_regen_w(),
+        Some(800)
+    );
+
+    // Coast ends -> regen_w snaps to 0 immediately while display_electrical_state holds calm 400 ms
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(drive2_base), t);
+    t = step_frames(&mut eng, 12, 1.0 / 60.0, t);
+    assert_eq!(eng.vehicle_telemetry().stability.display_regen_w(), Some(0));
+    assert_eq!(
+        eng.vehicle_telemetry().display_electrical_state(),
+        IeloopElectricalState::Regenerating
+    );
+    t = step_frames(&mut eng, 18, 1.0 / 60.0, t);
+    assert_eq!(
+        eng.vehicle_telemetry().display_electrical_state(),
+        IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+    );
+
+    // 2. Fail-closed guards during Charging12V bypass: uncorroborated watts-only, bars-only,
+    //    SNA watts, Reverse gear, stationary speed=0, and forced termination must NEVER trigger!
+    for bad_ev in [
+        EnergyEconomyEvent {
+            regen_bar_lvl: 0,
+            regen_power_iel_raw: 420,
+            ..drive2_base
+        },
+        EnergyEconomyEvent {
+            regen_bar_lvl: 6,
+            regen_power_iel_raw: 0,
+            ..drive2_base
+        },
+        EnergyEconomyEvent {
+            regen_bar_lvl: 6,
+            regen_power_iel_raw: 0xFFFF,
+            ..drive2_base
+        },
+    ] {
+        eng.handle_input(KodoInput::EnergyEconomyUpdated(bad_ev), t);
+        assert_eq!(
+            eng.vehicle_telemetry().electrical_state(),
+            IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+        );
+    }
+
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY | DCDC_FLAG_FORCED_TERM,
+            ..coast_369
+        }),
+        t,
+    );
+    assert_eq!(
+        eng.vehicle_telemetry().electrical_state(),
+        IeloopElectricalState::Direct12V(Direct12vSub::DcDcStandby)
+    );
+
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(coast_369), t);
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 120,
+            gear: VehicleGear::Reverse,
+            parking_brake: false,
+        },
+        t,
+    );
+    assert_eq!(
+        eng.vehicle_telemetry().electrical_state(),
+        IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+    );
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        t,
+    );
+    assert_eq!(
+        eng.vehicle_telemetry().electrical_state(),
+        IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+    );
+}
+
+#[test]
+fn economy_60fps_smoothing_glides_cleanly_without_zero_ramp_and_handles_dfco() {
+    use crate::state::vehicle::{EconomySmoothInput, EconomyVisualSmoother};
+    use mzd_protocol::{EEM_VALID_PULSES, EnergyEconomyEvent, PowertrainTelemetry};
+
+    let mut ring = EconomySkylineRing::default();
+    let recent = RecentDrivesRing::default();
+    let eco = EnergyEconomyEvent {
+        valid_mask: EEM_VALID_PULSES,
+        ..EnergyEconomyEvent::default()
+    };
+    let pt_cruise = PowertrainTelemetry {
+        engine_rpm: Some(1_800),
+        accel_pedal_raw: Some(18),
+        ..PowertrainTelemetry::default()
+    };
+    let pt_coast = PowertrainTelemetry {
+        engine_rpm: Some(1_600),
+        accel_pedal_raw: Some(0),
+        ..PowertrainTelemetry::default()
+    };
+
+    // Seed initial fueled cruise (~15.7 MPG: 100 odo / 15 fuel => 15.0 L/100km)
+    let mut odo = 1_000u32;
+    let mut fuel = 100u32;
+    let mut feed = |r: &mut EconomySkylineRing, d_o: u32, d_f: u32| {
+        odo += d_o;
+        fuel += d_f;
+        r.ingest_pulses(&EnergyEconomyEvent {
+            valid_mask: EEM_VALID_PULSES,
+            odo_pulse_total: odo,
+            fuel_pulse_total: fuel,
+            ..EnergyEconomyEvent::default()
+        });
+    };
+    feed(&mut ring, 0, 0);
+    feed(&mut ring, 100, 15);
+    ring.step(0.016, 600, None, &pt_cruise, &eco);
+    let initial_raw = ring.instant_in_unit(FuelEconomyUnit::MpgUs).unwrap();
+
+    let mut sm = EconomyVisualSmoother::default();
+    let step_sm = |sm: &mut EconomyVisualSmoother,
+                   dt: f32,
+                   unit: FuelEconomyUnit,
+                   avg: Option<f32>,
+                   r: &EconomySkylineRing| {
+        sm.step(
+            dt,
+            &EconomySmoothInput {
+                unit,
+                avg_opt: avg,
+                this_drive_opt: avg,
+                skyline: r,
+                recent_drives: &recent,
+            },
+        );
+    };
+
+    // 1. First sample arrival snaps immediately (NEVER animates up from 0.0!)
+    step_sm(
+        &mut sm,
+        1.0 / 60.0,
+        FuelEconomyUnit::MpgUs,
+        Some(28.0),
+        &ring,
+    );
+    assert!((sm.inst_num_for(FuelEconomyUnit::MpgUs).unwrap() - initial_raw).abs() < 1e-4);
+    assert!((sm.avg_for(FuelEconomyUnit::MpgUs).unwrap() - 28.0).abs() < 1e-4);
+    assert!(sm.above_avg_blend_for(FuelEconomyUnit::MpgUs).unwrap() < 0.01);
+
+    // 2. Large step upward (light throttle -> ~42 MPG): glides monotonically across 60 fps frames
+    for _ in 0..4 {
+        feed(&mut ring, 180, 10);
+        ring.step(0.016, 600, None, &pt_cruise, &eco);
+    }
+    let high_raw = ring.instant_in_unit(FuelEconomyUnit::MpgUs).unwrap();
+    assert!(high_raw > initial_raw + 15.0);
+
+    step_sm(
+        &mut sm,
+        1.0 / 60.0,
+        FuelEconomyUnit::MpgUs,
+        Some(28.0),
+        &ring,
+    );
+    let after_1f = sm.inst_num_for(FuelEconomyUnit::MpgUs).unwrap();
+    assert!(
+        after_1f > initial_raw + 0.3 && after_1f < high_raw - 5.0,
+        "1-frame step must glide smoothly instead of teleporting ({initial_raw:.1} -> {after_1f:.1} -> {high_raw:.1})"
+    );
+    let mut prev = after_1f;
+    for _ in 0..90 {
+        step_sm(
+            &mut sm,
+            1.0 / 60.0,
+            FuelEconomyUnit::MpgUs,
+            Some(28.0),
+            &ring,
+        );
+        let cur = sm.inst_num_for(FuelEconomyUnit::MpgUs).unwrap();
+        assert!(cur >= prev - 1e-4);
+        prev = cur;
+    }
+    assert!((prev - high_raw).abs() < 0.6);
+    assert!(sm.above_avg_blend_for(FuelEconomyUnit::MpgUs).unwrap() > 0.95);
+
+    // 3. DFCO entry glides bar smoothly to 1.0 & dfco_blend -> 1.0 while clearing finite inst_num
+    let bar_pre_dfco = sm.inst_bar_norm_for(FuelEconomyUnit::MpgUs).unwrap();
+    feed(&mut ring, 150, 0);
+    for _ in 0..10 {
+        ring.step(0.05, 700, None, &pt_coast, &eco);
+    }
+    assert!(ring.instant_is_dfco);
+    step_sm(
+        &mut sm,
+        1.0 / 60.0,
+        FuelEconomyUnit::MpgUs,
+        Some(28.0),
+        &ring,
+    );
+    assert_eq!(sm.inst_num_for(FuelEconomyUnit::MpgUs), None);
+    let bar_dfco_1f = sm.inst_bar_norm_for(FuelEconomyUnit::MpgUs).unwrap();
+    assert!(bar_dfco_1f > bar_pre_dfco && bar_dfco_1f < 0.99);
+    for _ in 0..60 {
+        step_sm(
+            &mut sm,
+            1.0 / 60.0,
+            FuelEconomyUnit::MpgUs,
+            Some(28.0),
+            &ring,
+        );
+    }
+    assert!((sm.inst_bar_norm_for(FuelEconomyUnit::MpgUs).unwrap() - 1.0).abs() < 0.02);
+    assert!(sm.dfco_blend_for(FuelEconomyUnit::MpgUs).unwrap() > 0.95);
+
+    // 4. DFCO exit snaps numeric readout to first real fueled reading while gliding bar down from 1.0
+    feed(&mut ring, 120, 12);
+    ring.step(0.05, 700, None, &pt_cruise, &eco);
+    assert!(!ring.instant_is_dfco);
+    let exit_raw = ring.instant_in_unit(FuelEconomyUnit::MpgUs).unwrap();
+    step_sm(
+        &mut sm,
+        1.0 / 60.0,
+        FuelEconomyUnit::MpgUs,
+        Some(28.0),
+        &ring,
+    );
+    assert!((sm.inst_num_for(FuelEconomyUnit::MpgUs).unwrap() - exit_raw).abs() < 1e-4);
+    assert!(sm.inst_bar_norm_for(FuelEconomyUnit::MpgUs).unwrap() > (exit_raw / 60.0) + 0.25);
+}
+
+#[test]
+fn economy_smoother_snaps_on_unit_change_reset_parked_skyline_rollover_and_nan_dt() {
+    use crate::state::vehicle::{EconomySmoothInput, EconomyVisualSmoother, SkylineBucket};
+    use mzd_protocol::{EEM_VALID_PULSES, EnergyEconomyEvent, PowertrainTelemetry};
+
+    let mut ring = EconomySkylineRing::default();
+    ring.seed_mpg_samples(&[22.0, 26.0, 30.0, 34.0], &[false, true, false, true]);
+    ring.bucket_dist_km = 0.20;
+    ring.bucket_fuel_l = 0.015; // 7.5 L/100km (~31.4 MPG)
+    let recent = RecentDrivesRing::default();
+    let mut sm = EconomyVisualSmoother::default();
+
+    // Initial Skyline & live bucket snap immediately (zero animate from 0.0)
+    sm.step(
+        1.0 / 60.0,
+        &EconomySmoothInput {
+            unit: FuelEconomyUnit::MpgUs,
+            avg_opt: Some(29.0),
+            this_drive_opt: Some(30.5),
+            skyline: &ring,
+            recent_drives: &recent,
+        },
+    );
+    assert!((sm.skyline_val_for(FuelEconomyUnit::MpgUs, 0).unwrap() - 22.0).abs() < 0.05);
+    assert!((sm.skyline_val_for(FuelEconomyUnit::MpgUs, 3).unwrap() - 34.0).abs() < 0.05);
+    assert!(sm.skyline_live_for(FuelEconomyUnit::MpgUs).unwrap() > 30.0);
+
+    // Live bucket updates glide smoothly instead of jumping
+    let live_before = sm.skyline_live_for(FuelEconomyUnit::MpgUs).unwrap();
+    ring.bucket_fuel_l = 0.030; // ~15.7 MPG
+    sm.step(
+        1.0 / 60.0,
+        &EconomySmoothInput {
+            unit: FuelEconomyUnit::MpgUs,
+            avg_opt: Some(29.0),
+            this_drive_opt: Some(30.5),
+            skyline: &ring,
+            recent_drives: &recent,
+        },
+    );
+    let live_after = sm.skyline_live_for(FuelEconomyUnit::MpgUs).unwrap();
+    assert!(live_after < live_before && live_after > 18.0);
+
+    // Newly completed bucket seeds from previous live height and glides smoothly
+    ring.push_bucket(SkylineBucket {
+        valid: true,
+        l_per_100km: 15.0, // ~15.7 MPG
+        had_ieloop_harvest: false,
+    });
+    sm.step(
+        1.0 / 60.0,
+        &EconomySmoothInput {
+            unit: FuelEconomyUnit::MpgUs,
+            avg_opt: Some(29.0),
+            this_drive_opt: Some(30.5),
+            skyline: &ring,
+            recent_drives: &recent,
+        },
+    );
+    let new_slot = sm.skyline_val_for(FuelEconomyUnit::MpgUs, 4).unwrap();
+    assert!(new_slot < live_after && new_slot > 17.0);
+
+    // Unit switch snaps immediately to L/100km and rejects stale MpgUs queries
+    sm.step(
+        1.0 / 60.0,
+        &EconomySmoothInput {
+            unit: FuelEconomyUnit::LPer100Km,
+            avg_opt: Some(8.1),
+            this_drive_opt: Some(7.7),
+            skyline: &ring,
+            recent_drives: &recent,
+        },
+    );
+    assert_eq!(sm.avg_for(FuelEconomyUnit::MpgUs), None);
+    assert!((sm.avg_for(FuelEconomyUnit::LPer100Km).unwrap() - 8.1).abs() < 1e-4);
+    assert!(
+        (sm.skyline_val_for(FuelEconomyUnit::LPer100Km, 0).unwrap() - (235.214_58 / 22.0)).abs()
+            < 0.05
+    );
+
+    // NaN / Inf / negative dt never poison any smoothed channel
+    let eco = EnergyEconomyEvent {
+        valid_mask: EEM_VALID_PULSES,
+        ..EnergyEconomyEvent::default()
+    };
+    let pt = PowertrainTelemetry::default();
+    for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -3.0, 99.0] {
+        ring.step(bad_dt, 0, None, &pt, &eco);
+        sm.step(
+            bad_dt,
+            &EconomySmoothInput {
+                unit: FuelEconomyUnit::LPer100Km,
+                avg_opt: Some(8.1),
+                this_drive_opt: Some(7.7),
+                skyline: &ring,
+                recent_drives: &recent,
+            },
+        );
+        assert!(sm.avg_for(FuelEconomyUnit::LPer100Km).unwrap().is_finite());
+        assert!(
+            sm.skyline_val_for(FuelEconomyUnit::LPer100Km, 0)
+                .unwrap()
+                .is_finite()
+        );
+    }
+
+    // Explicit Reset clears all smoothed channels cleanly
+    sm.reset();
+    assert_eq!(sm.avg_for(FuelEconomyUnit::LPer100Km), None);
+    assert_eq!(sm.skyline_val_for(FuelEconomyUnit::LPer100Km, 0), None);
 }
