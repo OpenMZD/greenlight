@@ -4,7 +4,9 @@
 //! Hardware conformance guarantees:
 //! - Strictly GLSL ES 1.00 (`#version 100` omitted; `precision` guarded by `#ifdef GL_ES`)
 //! - Zero `pow()` calls (uses direct multiplies / `sqrt` for GC2000 NaN safety)
-//! - Zero texture lookups, zero `discard`, zero dynamic loops, zero derivatives
+//! - Zero `discard`, zero dynamic loops, zero derivatives; zero texture lookups in 3D car
+//!   geometry passes (`CAR_DEPTH` / `CAR_GHOST` / `CAR_FRAG`), and single-tap `GL_LINEAR`
+//!   premultiplied downsample in `CAR_SSAA_BLIT_FRAG`
 //! - Zero hardcoded car geometry or coordinates (all window borders and body character lines come
 //!   from baked `mat_id == 12` `feature_line` triangles, engine thermal glow comes from
 //!   `u_engineAnchor`, and GPU wheel spin comes from `u_wheelCenters[4]`).
@@ -292,5 +294,39 @@ void main() {
 
     float outAlpha = u_carAlpha * (1.0 - u_ghost * 0.94);
     gl_FragColor = vec4(col * u_carAlpha, outAlpha);
+}
+"#;
+
+/// Tight sub-rect vertex shader for 4x SSAA `2x2` hardware `GL_LINEAR` downsample blit onto
+/// `target_fbo`. Maps the static `[-1..1]` strip quad onto `u_ndcRect` (`x0, y0, x1, y1`) and
+/// scales UV onto `[0..u_uvMax]` so each destination pixel center sits midway between its `2x2`
+/// supersampled texels (`0.0 px` subpixel shift).
+pub const CAR_SSAA_BLIT_VERT: &str = r#"
+attribute vec2 a_pos;
+
+uniform vec4 u_ndcRect;
+uniform vec2 u_uvMax;
+
+varying vec2 v_uv;
+
+void main() {
+    vec2 t = a_pos * 0.5 + 0.5;
+    v_uv = t * u_uvMax;
+    gl_Position = vec4(mix(u_ndcRect.xy, u_ndcRect.zw, t), 0.0, 1.0);
+}
+"#;
+
+/// Single-tap premultiplied-alpha `GL_LINEAR` `2x2` downsample fragment shader for 4x SSAA.
+pub const CAR_SSAA_BLIT_FRAG: &str = r#"
+#ifdef GL_ES
+precision mediump float;
+#endif
+
+varying vec2 v_uv;
+
+uniform sampler2D u_tex;
+
+void main() {
+    gl_FragColor = texture2D(u_tex, v_uv);
 }
 "#;

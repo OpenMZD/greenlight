@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Right-handed OpenGL 3D camera, asymmetric perspective projection, and 800x480 screen-anchor math.
+//! Right-handed OpenGL 3D camera, asymmetric perspective projection, conservative 4x SSAA
+//! sub-rect bounding math, and 800x480 screen-anchor projection.
 
+use crate::glcar::GlCarMesh;
 use crate::{SCREEN_H, SCREEN_W};
 
 /// Target vertical anchor in canonical vehicle meters (mid-flank height above ground `y = 0`).
@@ -9,6 +11,29 @@ const TARGET_Y_M: f32 = 0.62;
 const NEAR_M: f32 = 0.25;
 /// Perspective far clip plane in meters.
 const FAR_M: f32 = 40.0;
+/// Logical-pixel safety margin added around the conservative projected silhouette on all 4 sides
+/// (`8` SSAA subpixels per side) so triangle silhouettes never clip or touch FBO rect borders.
+const SSAA_RECT_PAD_PX: f32 = 4.0;
+/// Conservative spatial grid divisions for precomputing tight mesh sub-AABBs (`Z x X`).
+const SSAA_GRID_NZ: usize = 8;
+const SSAA_GRID_NX: usize = 4;
+
+/// Axis-aligned 3D bounding box in canonical model space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Aabb3 {
+    pub(crate) min: [f32; 3],
+    pub(crate) max: [f32; 3],
+}
+
+/// Integer-aligned logical `800x480` screen rect (top-left origin) mapped 1:2 onto the offscreen
+/// 4x SSAA FBO viewport `(0, 0, 2 * w, 2 * h)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SsaaLogicalRect {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
+}
 
 /// Shared 3D camera transform for both GLES2 `u_mvp` and 0.0-px locked 2D HUD anchor projection.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,6 +76,32 @@ pub(crate) fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
 /// Build the exact column-major right-handed asymmetric perspective MVP matrix centering the
 /// canonical vehicle target `(0, 0.62, 0)` at logical screen coordinates `(cx, cy)`.
 pub(crate) fn build_camera_mvp(p: Vehicle3dCameraParams) -> Vehicle3dCamera {
+    build_camera_mvp_in_rect(p, 0.0, 0.0, SCREEN_W as f32, SCREEN_H as f32)
+}
+
+/// Build an exact sub-rect MVP mapping the logical region `[rect.x..rect.x+rect.w]` x
+/// `[rect.y..rect.y+rect.h]` onto NDC `[-1..1] x [-1..1]` with zero subpixel offset relative to
+/// [`build_camera_mvp`].
+pub(crate) fn build_camera_mvp_for_subrect(
+    p: Vehicle3dCameraParams,
+    rect: SsaaLogicalRect,
+) -> Vehicle3dCamera {
+    build_camera_mvp_in_rect(
+        p,
+        rect.x as f32,
+        rect.y as f32,
+        rect.w as f32,
+        rect.h as f32,
+    )
+}
+
+fn build_camera_mvp_in_rect(
+    p: Vehicle3dCameraParams,
+    rect_x: f32,
+    rect_y: f32,
+    rect_w: f32,
+    rect_h: f32,
+) -> Vehicle3dCamera {
     let yaw = if p.yaw.is_finite() { p.yaw } else { 0.0 };
     let pitch = if p.pitch.is_finite() {
         p.pitch.clamp(0.01, 1.54)
@@ -123,12 +174,12 @@ pub(crate) fn build_camera_mvp(p: Vehicle3dCameraParams) -> Vehicle3dCamera {
         1.0,
     ];
 
-    let half_w = (SCREEN_W as f32) * 0.5;
-    let half_h = (SCREEN_H as f32) * 0.5;
+    let half_w = (rect_w * 0.5).max(0.5);
+    let half_h = (rect_h * 0.5).max(0.5);
     let sx = fov_px / half_w;
     let sy = fov_px / half_h;
-    let ox = (cx - half_w) / half_w;
-    let oy = (half_h - cy) / half_h;
+    let ox = ((cx - rect_x) - half_w) / half_w;
+    let oy = (half_h - (cy - rect_y)) / half_h;
     let a = -(FAR_M + NEAR_M) / (FAR_M - NEAR_M);
     let b = -(2.0 * FAR_M * NEAR_M) / (FAR_M - NEAR_M);
 
@@ -180,4 +231,134 @@ pub(crate) fn project_world_to_screen(pt: [f32; 3], mvp: &[f32; 16]) -> Option<[
         return None;
     }
     Some([sx, sy, cw])
+}
+
+/// Precompute a compact, 100% mathematically conservative set of model-space bounding boxes for
+/// `mesh`: an `8 x 4` (`Z x X`) spatial partition of static chassis vertices plus 4 exact
+/// rotation-invariant wheel boxes around `header.wheel_centers` so spinning wheels at any angle
+/// remain strictly enclosed.
+pub(crate) fn build_conservative_mesh_aabbs(mesh: &GlCarMesh) -> Vec<Aabb3> {
+    let bmin = mesh.header.bbox_min;
+    let bmax = mesh.header.bbox_max;
+    let span_x = (bmax[0] - bmin[0]).max(0.0);
+    let span_z = (bmax[2] - bmin[2]).max(0.0);
+    let mut cells: [Option<Aabb3>; SSAA_GRID_NX * SSAA_GRID_NZ] =
+        [None; SSAA_GRID_NX * SSAA_GRID_NZ];
+    let mut wheel_x: [Option<(f32, f32, f32)>; 4] = [None; 4];
+
+    for v in &mesh.vertices {
+        let p = v.pos;
+        if (1..=4).contains(&v.wheel_id) {
+            let wi = usize::from(v.wheel_id - 1);
+            let wc = mesh.header.wheel_centers[wi];
+            let dy = p[1] - wc[1];
+            let dz = p[2] - wc[2];
+            let r2 = dy * dy + dz * dz;
+            wheel_x[wi] = Some(match wheel_x[wi] {
+                Some((mn_x, mx_x, max_r2)) => (mn_x.min(p[0]), mx_x.max(p[0]), max_r2.max(r2)),
+                None => (p[0], p[0], r2),
+            });
+        } else {
+            let ix = grid_cell_index(p[0], bmin[0], span_x, SSAA_GRID_NX);
+            let iz = grid_cell_index(p[2], bmin[2], span_z, SSAA_GRID_NZ);
+            let slot = &mut cells[ix * SSAA_GRID_NZ + iz];
+            *slot = Some(match *slot {
+                Some(b) => Aabb3 {
+                    min: [b.min[0].min(p[0]), b.min[1].min(p[1]), b.min[2].min(p[2])],
+                    max: [b.max[0].max(p[0]), b.max[1].max(p[1]), b.max[2].max(p[2])],
+                },
+                None => Aabb3 { min: p, max: p },
+            });
+        }
+    }
+
+    let mut out = Vec::with_capacity(SSAA_GRID_NX * SSAA_GRID_NZ + 4);
+    for cell in cells.into_iter().flatten() {
+        out.push(cell);
+    }
+    for (wi, wheel) in wheel_x.into_iter().enumerate() {
+        if let Some((mn_x, mx_x, max_r2)) = wheel {
+            let wc = mesh.header.wheel_centers[wi];
+            let r = max_r2.sqrt();
+            out.push(Aabb3 {
+                min: [mn_x, wc[1] - r, wc[2] - r],
+                max: [mx_x, wc[1] + r, wc[2] + r],
+            });
+        }
+    }
+    if out.is_empty() {
+        out.push(Aabb3 {
+            min: bmin,
+            max: bmax,
+        });
+    }
+    out
+}
+
+#[inline]
+fn grid_cell_index(val: f32, lo: f32, span: f32, bins: usize) -> usize {
+    if span <= 1e-6 || bins <= 1 {
+        return 0;
+    }
+    let u = ((val - lo) / span).clamp(0.0, 1.0);
+    let idx = (u * (bins as f32)) as usize;
+    idx.min(bins - 1)
+}
+
+/// Project all conservative mesh `aabbs` through the full-screen `full_mvp` and return a padded,
+/// integer-aligned logical `800x480` sub-rect that fits strictly within `(max_logical_w,
+/// max_logical_h)`.
+///
+/// Fails closed to `None` (triggering direct `target_fbo` rendering) if any bounding corner lies
+/// behind the near clip plane, produces non-finite coordinates, or exceeds the SSAA FBO capacity.
+pub(crate) fn compute_ssaa_logical_rect(
+    aabbs: &[Aabb3],
+    full_mvp: &[f32; 16],
+    max_logical_w: i32,
+    max_logical_h: i32,
+) -> Option<SsaaLogicalRect> {
+    if aabbs.is_empty() || max_logical_w <= 0 || max_logical_h <= 0 {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    for b in aabbs {
+        for x in [b.min[0], b.max[0]] {
+            for y in [b.min[1], b.max[1]] {
+                for z in [b.min[2], b.max[2]] {
+                    let [sx, sy, _] = project_world_to_screen([x, y, z], full_mvp)?;
+                    min_x = min_x.min(sx);
+                    min_y = min_y.min(sy);
+                    max_x = max_x.max(sx);
+                    max_y = max_y.max(sy);
+                }
+            }
+        }
+    }
+
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return None;
+    }
+
+    let x0 = (min_x - SSAA_RECT_PAD_PX)
+        .floor()
+        .clamp(0.0, SCREEN_W as f32) as i32;
+    let y0 = (min_y - SSAA_RECT_PAD_PX)
+        .floor()
+        .clamp(0.0, SCREEN_H as f32) as i32;
+    let x1 = (max_x + SSAA_RECT_PAD_PX)
+        .ceil()
+        .clamp(0.0, SCREEN_W as f32) as i32;
+    let y1 = (max_y + SSAA_RECT_PAD_PX)
+        .ceil()
+        .clamp(0.0, SCREEN_H as f32) as i32;
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w <= 0 || h <= 0 || w > max_logical_w || h > max_logical_h {
+        return None;
+    }
+    Some(SsaaLogicalRect { x: x0, y: y0, w, h })
 }

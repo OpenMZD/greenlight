@@ -24,6 +24,7 @@ pub static ELEMENT_BUFFER_DATA_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static DEPTH_TEST_ENABLED: AtomicUsize = AtomicUsize::new(0);
 pub static CULL_FACE_ENABLED: AtomicUsize = AtomicUsize::new(0);
 pub static BLEND_ENABLED: AtomicUsize = AtomicUsize::new(0);
+pub static SCISSOR_TEST_ENABLED: AtomicUsize = AtomicUsize::new(0);
 pub static FLUSH_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static BOUND_ELEMENT_VBO: AtomicU32 = AtomicU32::new(0);
 pub static LAST_RBO_INTERNAL_FMT: AtomicUsize = AtomicUsize::new(0);
@@ -35,6 +36,14 @@ pub static LAST_VIEWPORT_H: AtomicUsize = AtomicUsize::new(0);
 /// Fault injection for `glCheckFramebufferStatus`: 0 = complete, 1 = fail BGRA-attached FBO,
 /// 2 = fail all depth-attached FBOs.
 pub static FORCE_INCOMPLETE_DEPTH_FBO: AtomicUsize = AtomicUsize::new(0);
+/// Fault injection for `GL_MAX_TEXTURE_SIZE` / `GL_MAX_RENDERBUFFER_SIZE` (`0` = default 8192).
+pub static FORCE_MAX_SURFACE_DIM: AtomicUsize = AtomicUsize::new(0);
+/// Fault injection for `glGetError` (`0` = `GL_NO_ERROR`, non-zero returned once after drain).
+pub static FORCE_GL_ERROR_ONCE: AtomicU32 = AtomicU32::new(0);
+pub static LAST_TEX_MIN_FILTER: AtomicUsize = AtomicUsize::new(0);
+pub static LAST_TEX_MAG_FILTER: AtomicUsize = AtomicUsize::new(0);
+pub static LAST_TEX_WRAP_S: AtomicUsize = AtomicUsize::new(0);
+pub static LAST_TEX_WRAP_T: AtomicUsize = AtomicUsize::new(0);
 pub static TEX_IMAGE_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static TEX_SUB_IMAGE_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static LAST_TEX_INTERNAL_FMT: AtomicUsize = AtomicUsize::new(0);
@@ -67,6 +76,40 @@ pub static SUB_DATA_LOG: Mutex<Vec<(GLuint, GLintptr)>> = Mutex::new(Vec::new())
 pub const CAP_DEPTH_TEST: u8 = 1 << 0;
 pub const CAP_CULL_FACE: u8 = 1 << 1;
 pub const CAP_BLEND: u8 = 1 << 2;
+pub const CAP_SCISSOR_TEST: u8 = 1 << 3;
+
+/// Captured `glDrawArrays` call state for SSAA downsample blit verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawArraysCall {
+    pub fbo: GLuint,
+    pub prog: GLuint,
+    pub tex0: GLuint,
+    pub vaa_mask: u32,
+    pub cap_mask: u8,
+    pub blend_src: GLenum,
+    pub blend_dst: GLenum,
+    pub vp_w: usize,
+    pub vp_h: usize,
+    pub count: GLsizei,
+}
+
+impl DrawArraysCall {
+    pub const fn depth_test(self) -> bool {
+        (self.cap_mask & CAP_DEPTH_TEST) != 0
+    }
+
+    pub const fn cull_face(self) -> bool {
+        (self.cap_mask & CAP_CULL_FACE) != 0
+    }
+
+    pub const fn blend(self) -> bool {
+        (self.cap_mask & CAP_BLEND) != 0
+    }
+
+    pub const fn scissor_test(self) -> bool {
+        (self.cap_mask & CAP_SCISSOR_TEST) != 0
+    }
+}
 
 /// Captured `glDrawElements` call state for pass-A / pass-B / predraw verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +140,24 @@ impl DrawElementsCall {
     }
 }
 
+/// Captured `glClear` call state for SSAA transparent clear verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClearCall {
+    pub fbo: GLuint,
+    pub mask: GLbitfield,
+    pub rgba_bits: [u32; 4],
+    pub scissor_test: bool,
+}
+
+pub static DRAW_ARRAYS_LOG: Mutex<Vec<DrawArraysCall>> = Mutex::new(Vec::new());
 pub static DRAW_ELEMENTS_LOG: Mutex<Vec<DrawElementsCall>> = Mutex::new(Vec::new());
+pub static CLEAR_LOG: Mutex<Vec<ClearCall>> = Mutex::new(Vec::new());
+static LAST_CLEAR_RGBA_BITS: [AtomicU32; 4] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
 pub static DELETED_PROGRAMS: Mutex<Vec<GLuint>> = Mutex::new(Vec::new());
 pub static DELETED_FRAMEBUFFERS: Mutex<Vec<GLuint>> = Mutex::new(Vec::new());
 pub static DELETED_RENDERBUFFERS: Mutex<Vec<GLuint>> = Mutex::new(Vec::new());
@@ -105,6 +165,28 @@ pub static DELETED_TEXTURES: Mutex<Vec<GLuint>> = Mutex::new(Vec::new());
 
 pub fn current_bound_fbo() -> GLuint {
     BOUND_FBO.load(Ordering::SeqCst)
+}
+
+pub fn current_prog() -> GLuint {
+    CURRENT_PROG.load(Ordering::SeqCst)
+}
+
+pub fn current_array_vbo() -> GLuint {
+    BOUND_ARRAY_VBO.load(Ordering::SeqCst)
+}
+
+pub fn current_active_tex_unit() -> u32 {
+    ACTIVE_TEX_UNIT.load(Ordering::SeqCst)
+}
+
+pub fn take_draw_arrays_log() -> Vec<DrawArraysCall> {
+    let mut log = DRAW_ARRAYS_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    core::mem::take(&mut *log)
+}
+
+pub fn take_clear_log() -> Vec<ClearCall> {
+    let mut log = CLEAR_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    core::mem::take(&mut *log)
 }
 
 pub fn current_vaa_mask() -> u32 {
@@ -187,6 +269,7 @@ pub fn reset_counters() {
     DEPTH_TEST_ENABLED.store(0, Ordering::SeqCst);
     CULL_FACE_ENABLED.store(0, Ordering::SeqCst);
     BLEND_ENABLED.store(0, Ordering::SeqCst);
+    SCISSOR_TEST_ENABLED.store(0, Ordering::SeqCst);
     FLUSH_CALLS.store(0, Ordering::SeqCst);
     BOUND_ELEMENT_VBO.store(0, Ordering::SeqCst);
     LAST_RBO_INTERNAL_FMT.store(0, Ordering::SeqCst);
@@ -196,6 +279,12 @@ pub fn reset_counters() {
     LAST_VIEWPORT_W.store(0, Ordering::SeqCst);
     LAST_VIEWPORT_H.store(0, Ordering::SeqCst);
     FORCE_INCOMPLETE_DEPTH_FBO.store(0, Ordering::SeqCst);
+    FORCE_MAX_SURFACE_DIM.store(0, Ordering::SeqCst);
+    FORCE_GL_ERROR_ONCE.store(0, Ordering::SeqCst);
+    LAST_TEX_MIN_FILTER.store(0, Ordering::SeqCst);
+    LAST_TEX_MAG_FILTER.store(0, Ordering::SeqCst);
+    LAST_TEX_WRAP_S.store(0, Ordering::SeqCst);
+    LAST_TEX_WRAP_T.store(0, Ordering::SeqCst);
     TEX_IMAGE_CALLS.store(0, Ordering::SeqCst);
     TEX_SUB_IMAGE_CALLS.store(0, Ordering::SeqCst);
     LAST_TEX_INTERNAL_FMT.store(0, Ordering::SeqCst);
@@ -209,10 +298,18 @@ pub fn reset_counters() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    DRAW_ARRAYS_LOG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     DRAW_ELEMENTS_LOG
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    CLEAR_LOG.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    for c in &LAST_CLEAR_RGBA_BITS {
+        c.store(0, Ordering::SeqCst);
+    }
     DELETED_PROGRAMS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -323,14 +420,35 @@ unsafe extern "C" fn mock_check_framebuffer_status(_: GLenum) -> GLenum {
     GL_FRAMEBUFFER_COMPLETE
 }
 unsafe extern "C" fn mock_clear(mask: GLbitfield) {
+    let fbo = BOUND_FBO.load(Ordering::SeqCst);
+    let rgba = [
+        LAST_CLEAR_RGBA_BITS[0].load(Ordering::SeqCst),
+        LAST_CLEAR_RGBA_BITS[1].load(Ordering::SeqCst),
+        LAST_CLEAR_RGBA_BITS[2].load(Ordering::SeqCst),
+        LAST_CLEAR_RGBA_BITS[3].load(Ordering::SeqCst),
+    ];
+    CLEAR_LOG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(ClearCall {
+            fbo,
+            mask,
+            rgba_bits: rgba,
+            scissor_test: SCISSOR_TEST_ENABLED.load(Ordering::SeqCst) != 0,
+        });
     if (mask & GL_DEPTH_BUFFER_BIT) != 0 {
         DEPTH_CLEAR_CALLS.fetch_add(1, Ordering::SeqCst);
-        if BOUND_FBO.load(Ordering::SeqCst) == 0 {
+        if fbo == 0 {
             DEPTH_CLEAR_FBO0_CALLS.fetch_add(1, Ordering::SeqCst);
         }
     }
 }
-unsafe extern "C" fn mock_clear_color(_: GLfloat, _: GLfloat, _: GLfloat, _: GLfloat) {}
+unsafe extern "C" fn mock_clear_color(r: GLfloat, g: GLfloat, b: GLfloat, a: GLfloat) {
+    LAST_CLEAR_RGBA_BITS[0].store(r.to_bits(), Ordering::SeqCst);
+    LAST_CLEAR_RGBA_BITS[1].store(g.to_bits(), Ordering::SeqCst);
+    LAST_CLEAR_RGBA_BITS[2].store(b.to_bits(), Ordering::SeqCst);
+    LAST_CLEAR_RGBA_BITS[3].store(a.to_bits(), Ordering::SeqCst);
+}
 unsafe extern "C" fn mock_clear_depthf(_: GLfloat) {
     CLEAR_DEPTHF_CALLS.fetch_add(1, Ordering::SeqCst);
 }
@@ -391,6 +509,8 @@ unsafe extern "C" fn mock_disable(cap: GLenum) {
         CULL_FACE_ENABLED.store(0, Ordering::SeqCst);
     } else if cap == GL_BLEND {
         BLEND_ENABLED.store(0, Ordering::SeqCst);
+    } else if cap == GL_SCISSOR_TEST {
+        SCISSOR_TEST_ENABLED.store(0, Ordering::SeqCst);
     }
 }
 unsafe extern "C" fn mock_disable_vaa(idx: GLuint) {
@@ -398,8 +518,36 @@ unsafe extern "C" fn mock_disable_vaa(idx: GLuint) {
         ENABLED_VAA_MASK.fetch_and(!(1u32 << idx), Ordering::SeqCst);
     }
 }
-unsafe extern "C" fn mock_draw_arrays(_: GLenum, _: GLint, _: GLsizei) {
+unsafe extern "C" fn mock_draw_arrays(_: GLenum, _: GLint, count: GLsizei) {
     DRAW_ARRAYS_CALLS.fetch_add(1, Ordering::SeqCst);
+    let mut cap_mask = 0u8;
+    if DEPTH_TEST_ENABLED.load(Ordering::SeqCst) != 0 {
+        cap_mask |= CAP_DEPTH_TEST;
+    }
+    if CULL_FACE_ENABLED.load(Ordering::SeqCst) != 0 {
+        cap_mask |= CAP_CULL_FACE;
+    }
+    if BLEND_ENABLED.load(Ordering::SeqCst) != 0 {
+        cap_mask |= CAP_BLEND;
+    }
+    if SCISSOR_TEST_ENABLED.load(Ordering::SeqCst) != 0 {
+        cap_mask |= CAP_SCISSOR_TEST;
+    }
+    DRAW_ARRAYS_LOG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(DrawArraysCall {
+            fbo: BOUND_FBO.load(Ordering::SeqCst),
+            prog: CURRENT_PROG.load(Ordering::SeqCst),
+            tex0: BOUND_TEX_2D[0].load(Ordering::SeqCst),
+            vaa_mask: ENABLED_VAA_MASK.load(Ordering::SeqCst),
+            cap_mask,
+            blend_src: BLEND_SRC_CUR.load(Ordering::SeqCst),
+            blend_dst: BLEND_DST_CUR.load(Ordering::SeqCst),
+            vp_w: LAST_VIEWPORT_W.load(Ordering::SeqCst),
+            vp_h: LAST_VIEWPORT_H.load(Ordering::SeqCst),
+            count,
+        });
 }
 unsafe extern "C" fn mock_draw_elements(_: GLenum, count: GLsizei, _: GLenum, _: *const c_void) {
     DRAW_ELEMENTS_CALLS.fetch_add(1, Ordering::SeqCst);
@@ -436,6 +584,8 @@ unsafe extern "C" fn mock_enable(cap: GLenum) {
         CULL_FACE_ENABLED.store(1, Ordering::SeqCst);
     } else if cap == GL_BLEND {
         BLEND_ENABLED.store(1, Ordering::SeqCst);
+    } else if cap == GL_SCISSOR_TEST {
+        SCISSOR_TEST_ENABLED.store(1, Ordering::SeqCst);
     }
 }
 unsafe extern "C" fn mock_enable_vaa(idx: GLuint) {
@@ -466,11 +616,23 @@ unsafe extern "C" fn mock_get_attrib_location(_: GLuint, _: *const GLchar) -> GL
     0
 }
 unsafe extern "C" fn mock_get_error() -> GLenum {
+    let err = FORCE_GL_ERROR_ONCE.load(Ordering::SeqCst);
+    if err != 0 && FBO_HAS_DEPTH_ATTACH.load(Ordering::SeqCst) != 0 {
+        return FORCE_GL_ERROR_ONCE.swap(0, Ordering::SeqCst);
+    }
     0
 }
-unsafe extern "C" fn mock_get_integer_v(_: GLenum, out: *mut GLint) {
+unsafe extern "C" fn mock_get_integer_v(pname: GLenum, out: *mut GLint) {
+    const GL_MAX_TEXTURE_SIZE: GLenum = 0x0D33;
+    const GL_MAX_RENDERBUFFER_SIZE: GLenum = 0x84E8;
+    let val = if pname == GL_MAX_TEXTURE_SIZE || pname == GL_MAX_RENDERBUFFER_SIZE {
+        let forced = FORCE_MAX_SURFACE_DIM.load(Ordering::SeqCst);
+        if forced > 0 { forced as GLint } else { 8192 }
+    } else {
+        0
+    };
     unsafe {
-        *out = 0;
+        *out = val;
     }
 }
 unsafe extern "C" fn mock_get_info_log(_: GLuint, _: GLsizei, len: *mut GLsizei, _: *mut GLchar) {
@@ -575,7 +737,17 @@ unsafe extern "C" fn mock_tex_image_2d(
         LAST_UPLOAD_TEX_ID.store(BOUND_TEX_2D[unit].load(Ordering::SeqCst), Ordering::SeqCst);
     }
 }
-unsafe extern "C" fn mock_tex_parameter_i(_: GLenum, _: GLenum, _: GLint) {}
+unsafe extern "C" fn mock_tex_parameter_i(_: GLenum, pname: GLenum, param: GLint) {
+    if pname == GL_TEXTURE_MIN_FILTER {
+        LAST_TEX_MIN_FILTER.store(param as usize, Ordering::SeqCst);
+    } else if pname == GL_TEXTURE_MAG_FILTER {
+        LAST_TEX_MAG_FILTER.store(param as usize, Ordering::SeqCst);
+    } else if pname == GL_TEXTURE_WRAP_S {
+        LAST_TEX_WRAP_S.store(param as usize, Ordering::SeqCst);
+    } else if pname == GL_TEXTURE_WRAP_T {
+        LAST_TEX_WRAP_T.store(param as usize, Ordering::SeqCst);
+    }
+}
 unsafe extern "C" fn mock_tex_sub_image_2d(
     _: GLenum,
     _: GLint,

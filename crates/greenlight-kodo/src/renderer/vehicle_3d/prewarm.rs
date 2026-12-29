@@ -11,6 +11,7 @@ use super::draw::{
     upload_car_uniforms, upload_ghost_car_uniforms,
 };
 use super::math::{Vehicle3dCamera, Vehicle3dCameraParams, build_camera_mvp};
+use super::ssaa::restore_post_ssaa_blit_gl_state;
 use super::{LazyMeshSlot, Vehicle3dPrewarmFbo};
 use crate::renderer::KodoRenderer;
 use crate::renderer::gl::*;
@@ -18,10 +19,11 @@ use crate::renderer::lazy_gl::LazySlot;
 use crate::state::KodoFrameState;
 use crate::{SCREEN_H, SCREEN_W};
 
-const PREDRAW_DEPTH_PREPASS_BIT: u8 = 0b0001;
-const PREDRAW_GHOST_BLENDED_BIT: u8 = 0b0010;
-const PREDRAW_MAIN_BLENDED_BIT: u8 = 0b0100;
-const PREDRAW_MAIN_OPAQUE_BIT: u8 = 0b1000;
+const PREDRAW_DEPTH_PREPASS_BIT: u8 = 0b0_0001;
+const PREDRAW_GHOST_BLENDED_BIT: u8 = 0b0_0010;
+const PREDRAW_MAIN_BLENDED_BIT: u8 = 0b0_0100;
+const PREDRAW_MAIN_OPAQUE_BIT: u8 = 0b0_1000;
+const PREDRAW_SSAA_BLIT_BIT: u8 = 0b1_0000;
 
 fn try_create_depth_prewarm_fbo(
     gl: &Gl,
@@ -144,8 +146,8 @@ impl KodoRenderer {
     }
 
     /// Incrementally pre-warm at most ONE 3D vehicle GPU resource (`program`, `depth_program`,
-    /// `ghost_program`, static `mesh` VBO/IBO, or one of the 4 depth-attached 1x1 offscreen
-    /// Vivante GC2000 pipeline ISA predraws) on settled post-reveal idle frames.
+    /// `ghost_program`, `ssaa_blit_program`, static `mesh` VBO/IBO, offscreen `ssaa_fbo`, or one
+    /// of the 5 offscreen Vivante GC2000 pipeline ISA predraws) on settled post-reveal idle frames.
     ///
     /// Strictly gated by [`super::super::state_caches::WarmupState::vehicle_3d_warm_allowed`] so
     /// Boot Veil, cold-boot First Breath, FMVSS 111 Reverse, active scrolling, and
@@ -166,8 +168,16 @@ impl KodoRenderer {
             let _ = self.ensure_vehicle_3d_ghost_program();
             return true;
         }
+        if self.vehicle_3d.ssaa_blit_program.is_uninit() {
+            let _ = self.ensure_vehicle_3d_ssaa_blit_program();
+            return true;
+        }
         if matches!(self.vehicle_3d.mesh, LazyMeshSlot::Uninit) {
             let _ = self.ensure_vehicle_3d_mesh();
+            return true;
+        }
+        if self.vehicle_3d.ssaa_fbo.is_uninit() {
+            let _ = self.ensure_vehicle_3d_ssaa_fbo(0);
             return true;
         }
         if (self.vehicle_3d.predraw_warmed_mask & PREDRAW_DEPTH_PREPASS_BIT) == 0 {
@@ -190,6 +200,11 @@ impl KodoRenderer {
             self.predraw_vehicle_3d_main_opaque_isa();
             return true;
         }
+        if (self.vehicle_3d.predraw_warmed_mask & PREDRAW_SSAA_BLIT_BIT) == 0 {
+            self.vehicle_3d.predraw_warmed_mask |= PREDRAW_SSAA_BLIT_BIT;
+            self.predraw_vehicle_3d_ssaa_blit_isa();
+            return true;
+        }
         false
     }
 
@@ -197,10 +212,16 @@ impl KodoRenderer {
         &mut self,
         draw_fn: impl FnOnce(&Gl, &super::Vehicle3dMeshGpu, GLsizei),
     ) {
-        let target = if let Some(pf) = self.ensure_vehicle_3d_prewarm_fbo() {
-            (pf.fbo, true)
+        // When the 4x SSAA FBO (`GL_RGBA` + `DEPTH16`) is ready, predraw all 4 3D mesh pipeline
+        // variants directly into it so `etnaviv` compiles the exact `GL_RGBA` + `DEPTH16` ISA
+        // variants used during live SSAA draws; fall back to the 1x1 BGRA+depth16 scratch FBO
+        // (matching direct FBO 0 fallback) or `fbo_c` if SSAA is unavailable.
+        let target = if let Some(sf) = self.vehicle_3d.ssaa_fbo.get() {
+            (sf.fbo, true, true)
+        } else if let Some(pf) = self.ensure_vehicle_3d_prewarm_fbo() {
+            (pf.fbo, true, false)
         } else if let Some((_, _, fbo_c)) = self.fbos.blur_abc.get() {
-            (fbo_c.fbo, false)
+            (fbo_c.fbo, false, false)
         } else {
             return;
         };
@@ -212,10 +233,14 @@ impl KodoRenderer {
         }
         let stride = (8 * size_of::<f32>()) as GLsizei;
         let gl = &self.gl;
-        let (fbo, has_depth) = target;
+        let (fbo, has_depth, use_1x1_scissor) = target;
         unsafe {
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
             (gl.viewport)(0, 0, 1, 1);
+            if use_1x1_scissor {
+                (gl.enable)(GL_SCISSOR_TEST);
+                (gl.scissor)(0, 0, 1, 1);
+            }
             if has_depth {
                 gl.clear_depth(1.0);
                 (gl.depth_mask)(GL_TRUE);
@@ -231,6 +256,58 @@ impl KodoRenderer {
             (gl.bind_buffer)(GL_ELEMENT_ARRAY_BUFFER, mesh.ibo);
             draw_fn(gl, mesh, stride);
             restore_post_car_gl_state(gl);
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+            (gl.flush)();
+        }
+    }
+
+    fn predraw_vehicle_3d_ssaa_blit_isa(&mut self) {
+        let Some(sf) = self.vehicle_3d.ssaa_fbo.get() else {
+            return;
+        };
+        let Some(blit) = self.vehicle_3d.ssaa_blit_program.get() else {
+            return;
+        };
+        // Predraw the SSAA downsample blit into the 1x1 `GL_BGRA_EXT` scratch FBO so `etnaviv`
+        // compiles the exact `frag_rb_swap = 0` ISA variant matching live FBO 0 (`XRGB8888`).
+        let dst_fbo = if let Some(pf) = self.ensure_vehicle_3d_prewarm_fbo() {
+            pf.fbo
+        } else if let Some((_, _, fbo_c)) = self.fbos.blur_abc.get() {
+            fbo_c.fbo
+        } else {
+            return;
+        };
+        let gl = &self.gl;
+        let u_max = 1.0 / (sf.width as f32);
+        let v_max = 1.0 / (sf.height as f32);
+        unsafe {
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, dst_fbo);
+            (gl.viewport)(0, 0, 1, 1);
+            (gl.disable)(GL_SCISSOR_TEST);
+            (gl.disable)(GL_DEPTH_TEST);
+            (gl.disable)(GL_CULL_FACE);
+            (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            (gl.depth_mask)(GL_TRUE);
+            (gl.enable)(GL_BLEND);
+            (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+            (gl.use_program)(blit.prog);
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, sf.color_tex);
+            (gl.uniform_1i)(blit.u_tex, 0);
+            (gl.uniform_4f)(blit.u_ndc_rect, -1.0, -1.0, 1.0, 1.0);
+            (gl.uniform_2f)(blit.u_uv_max, u_max, v_max);
+
+            (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_fs_quad);
+            (gl.enable_vertex_attrib_array)(0);
+            (gl.disable_vertex_attrib_array)(1);
+            (gl.disable_vertex_attrib_array)(2);
+            (gl.disable_vertex_attrib_array)(3);
+            (gl.vertex_attrib_pointer)(0, 2, GL_FLOAT, GL_FALSE, 0, core::ptr::null());
+            (gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+
+            restore_post_ssaa_blit_gl_state(gl);
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
             (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
             (gl.flush)();

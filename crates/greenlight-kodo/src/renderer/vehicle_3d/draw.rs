@@ -5,8 +5,12 @@
 use core::ffi::c_void;
 use core::mem::size_of;
 
-use super::math::{Vehicle3dCameraParams, build_camera_mvp};
+use super::math::{
+    Vehicle3dCameraParams, build_camera_mvp, build_camera_mvp_for_subrect,
+    compute_ssaa_logical_rect,
+};
 use super::overlays::push_3d_tire_floor_rails;
+use super::ssaa::{SSAA_MAX_LOGICAL_H, SSAA_MAX_LOGICAL_W, SSAA_SCALE, blit_ssaa_to_target};
 use super::{
     Vehicle3dActiveFrame, Vehicle3dDepthProgram, Vehicle3dGhostProgram, Vehicle3dMeshGpu,
     Vehicle3dProgram,
@@ -24,6 +28,19 @@ use crate::{SCREEN_H, SCREEN_W};
 pub(super) const ACCENT_CYAN: [f32; 3] = [0.22, 0.74, 0.97];
 /// Kodo crimson accent RGB (`#F87171`) used on `Maintenance -> Warnings`.
 const ACCENT_CRIMSON: [f32; 3] = [0.97, 0.44, 0.44];
+
+/// Render target destination for the 3D vehicle mesh draw pass.
+enum CarRenderTarget {
+    /// Direct `800x480` fallback into `target_fbo` (depth-only clear, preserves backdrop).
+    Direct { fbo: GLuint },
+    /// Offscreen `2x2` supersampled `GL_RGBA` + `GL_DEPTH_COMPONENT16` FBO with full-FBO fast
+    /// clear to `(0, 0, 0, 0)` + depth `1.0` and tight `2*w x 2*h` viewport.
+    Ssaa {
+        fbo: GLuint,
+        vp_w: GLsizei,
+        vp_h: GLsizei,
+    },
+}
 
 /// Selected 3D vehicle GLES2 shader pass schedule for the current frame.
 enum CarPassMode {
@@ -145,7 +162,7 @@ impl KodoRenderer {
         } else {
             0.0
         };
-        let cam = build_camera_mvp(Vehicle3dCameraParams {
+        let cam_params = Vehicle3dCameraParams {
             yaw: f.vehicle_3d.yaw + idle_breath,
             pitch: f.vehicle_3d.pitch,
             dist: f.vehicle_3d.dist,
@@ -153,7 +170,14 @@ impl KodoRenderer {
             cy: f.vehicle_3d.cy + fit[1],
             fov_px: f.vehicle_3d.fov,
             scale_fit: mesh.header.scale_fit,
-        });
+        };
+        let cam = build_camera_mvp(cam_params);
+        let ssaa_rect = compute_ssaa_logical_rect(
+            &mesh.ssaa_bounds,
+            &cam.mvp,
+            SSAA_MAX_LOGICAL_W,
+            SSAA_MAX_LOGICAL_H,
+        );
 
         let active = Vehicle3dActiveFrame {
             cam,
@@ -174,25 +198,63 @@ impl KodoRenderer {
             self.flush_ribbons(&ORTHO_800X480, false);
         }
 
+        let ssaa_pair = ssaa_rect.and_then(|rect| {
+            let ssaa = self.ensure_vehicle_3d_ssaa_fbo(target_fbo)?;
+            let blit = self.ensure_vehicle_3d_ssaa_blit_program()?;
+            Some((rect, ssaa, blit))
+        });
+
         let Some(mesh) = self.vehicle_3d.mesh.get() else {
             return;
         };
-        let uniforms = CarDrawUniforms {
-            mvp: cam.mvp,
-            cam_pos: cam.cam_pos,
-            accent: select_car_accent(f),
-            car_alpha,
-            ghost,
-            oil_glow: f.vehicle_3d.oil_glow * (0.80 + 0.20 * (f.time_s * 2.8).sin()),
-        };
-        let draws = draw_car_mesh_gles2(&self.gl, target_fbo, pass_mode, mesh, f, &uniforms);
-        self.last_stats.draw_calls += draws;
+        let oil_glow = f.vehicle_3d.oil_glow * (0.80 + 0.20 * (f.time_s * 2.8).sin());
+        let accent = select_car_accent(f);
+
+        if let Some((rect, ssaa, blit)) = ssaa_pair {
+            let sub_cam = build_camera_mvp_for_subrect(cam_params, rect);
+            let uniforms = CarDrawUniforms {
+                mvp: sub_cam.mvp,
+                cam_pos: cam.cam_pos,
+                accent,
+                car_alpha,
+                ghost,
+                oil_glow,
+            };
+            let target = CarRenderTarget::Ssaa {
+                fbo: ssaa.fbo,
+                vp_w: rect.w * SSAA_SCALE,
+                vp_h: rect.h * SSAA_SCALE,
+            };
+            let draws = draw_car_mesh_gles2(&self.gl, target, pass_mode, mesh, f, &uniforms);
+            unsafe {
+                blit_ssaa_to_target(&self.gl, target_fbo, ssaa, blit, self.vbo_fs_quad, rect);
+            }
+            self.last_stats.draw_calls += draws + 1;
+        } else {
+            let uniforms = CarDrawUniforms {
+                mvp: cam.mvp,
+                cam_pos: cam.cam_pos,
+                accent,
+                car_alpha,
+                ghost,
+                oil_glow,
+            };
+            let draws = draw_car_mesh_gles2(
+                &self.gl,
+                CarRenderTarget::Direct { fbo: target_fbo },
+                pass_mode,
+                mesh,
+                f,
+                &uniforms,
+            );
+            self.last_stats.draw_calls += draws;
+        }
     }
 }
 
 fn draw_car_mesh_gles2(
     gl: &Gl,
-    target_fbo: GLuint,
+    target: CarRenderTarget,
     pass_mode: CarPassMode,
     mesh: &Vehicle3dMeshGpu,
     f: &KodoFrameState,
@@ -201,13 +263,29 @@ fn draw_car_mesh_gles2(
     let stride = (8 * size_of::<f32>()) as GLsizei;
 
     unsafe {
-        (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
-        (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
-
-        // Clear depth buffer ONLY when 3D vehicle actually draws on this frame.
-        gl.clear_depth(1.0);
-        (gl.depth_mask)(GL_TRUE);
-        (gl.clear)(GL_DEPTH_BUFFER_BIT);
+        match target {
+            CarRenderTarget::Direct { fbo } => {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+                (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                (gl.disable)(GL_SCISSOR_TEST);
+                // Clear depth buffer ONLY when 3D vehicle actually draws on this frame.
+                gl.clear_depth(1.0);
+                (gl.depth_mask)(GL_TRUE);
+                (gl.clear)(GL_DEPTH_BUFFER_BIT);
+            }
+            CarRenderTarget::Ssaa { fbo, vp_w, vp_h } => {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+                // Unscissored full-FBO clear uses Vivante GC2000 hardware TS fast-clear and
+                // guarantees transparent (0, 0, 0, 0) outside the active 2x viewport.
+                (gl.disable)(GL_SCISSOR_TEST);
+                (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                (gl.depth_mask)(GL_TRUE);
+                (gl.clear_color)(0.0, 0.0, 0.0, 0.0);
+                gl.clear_depth(1.0);
+                (gl.clear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                (gl.viewport)(0, 0, vp_w, vp_h);
+            }
+        }
 
         (gl.enable)(GL_DEPTH_TEST);
         (gl.enable)(GL_CULL_FACE);
@@ -358,6 +436,8 @@ pub(super) unsafe fn restore_post_car_gl_state(gl: &Gl) {
         (gl.disable_vertex_attrib_array)(0);
         (gl.bind_buffer)(GL_ELEMENT_ARRAY_BUFFER, 0);
         (gl.bind_buffer)(GL_ARRAY_BUFFER, 0);
+        (gl.use_program)(0);
+        (gl.disable)(GL_SCISSOR_TEST);
         (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         (gl.depth_mask)(GL_TRUE);
         (gl.depth_func)(GL_LESS);

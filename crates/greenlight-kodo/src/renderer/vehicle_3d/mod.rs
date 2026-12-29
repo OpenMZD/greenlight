@@ -11,6 +11,7 @@ mod math;
 mod overlays;
 mod prewarm;
 pub mod shaders;
+mod ssaa;
 
 use core::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -28,13 +29,19 @@ use crate::glcar::{
 };
 use crate::state::KodoFrameState;
 use shaders::{CAR_DEPTH_FRAG, CAR_DEPTH_VERT, CAR_FRAG, CAR_GHOST_FRAG, CAR_VERT};
+use ssaa::{Vehicle3dSsaaBlitProgram, Vehicle3dSsaaFbo};
 
-pub(crate) use math::{Vehicle3dCamera, project_world_to_screen};
 #[cfg(test)]
-pub(crate) use math::{Vehicle3dCameraParams, build_camera_mvp};
+pub(crate) use math::{
+    Aabb3, Vehicle3dCameraParams, build_camera_mvp, build_camera_mvp_for_subrect,
+    build_conservative_mesh_aabbs, compute_ssaa_logical_rect,
+};
+pub(crate) use math::{Vehicle3dCamera, project_world_to_screen};
 pub(in crate::renderer) use overlays::{
     push_3d_lamp_blooms, push_3d_oil_engine_bars, push_maint_3d_seam_scrim,
 };
+#[cfg(test)]
+pub(crate) use ssaa::{SSAA_FBO_H, SSAA_FBO_W, SSAA_MAX_LOGICAL_H, SSAA_MAX_LOGICAL_W};
 
 /// Compiled GLSL ES 1.00 3D vehicle shader program and cached uniform locations.
 #[derive(Clone, Copy)]
@@ -89,6 +96,7 @@ pub(super) struct Vehicle3dMeshGpu {
     pub(super) index_count: GLsizei,
     pub(super) header: GlCarHeader,
     pub(super) wheel_centers_flat: [f32; 12],
+    pub(super) ssaa_bounds: Vec<math::Aabb3>,
 }
 
 /// Per-frame snapshot cached by `render_vehicle_3d_layer` so 2D Vehicle planes (`i-ELOOP` and
@@ -135,16 +143,18 @@ pub(super) struct Vehicle3dPrewarmFbo {
     pub(super) depth_rbo: GLuint,
 }
 
-/// Bitmask covering all 4 offscreen 3D pipeline predraw variants (depth prepass, blended ghost,
-/// blended main cross-morph, and steady opaque main).
-pub(super) const VEHICLE_3D_PREDRAW_ALL_MASK: u8 = 0b1111;
+/// Bitmask covering all 5 offscreen 3D pipeline predraw variants (depth prepass, blended ghost,
+/// blended main cross-morph, steady opaque main, and 4x SSAA linear downsample blit).
+pub(super) const VEHICLE_3D_PREDRAW_ALL_MASK: u8 = 0b1_1111;
 
 /// Private-field owner of all lazy 3D vehicle GPU resources inside [`KodoRenderer`].
 pub(super) struct Vehicle3dResources {
     pub(super) program: LazySlot<Vehicle3dProgram>,
     pub(super) depth_program: LazySlot<Vehicle3dDepthProgram>,
     pub(super) ghost_program: LazySlot<Vehicle3dGhostProgram>,
+    ssaa_blit_program: LazySlot<Vehicle3dSsaaBlitProgram>,
     pub(super) mesh: LazyMeshSlot,
+    ssaa_fbo: LazySlot<Vehicle3dSsaaFbo>,
     pub(super) prewarm_fbo: LazySlot<Vehicle3dPrewarmFbo>,
     pub(super) predraw_warmed_mask: u8,
     pub(super) custom_pack_path: Option<PathBuf>,
@@ -158,7 +168,9 @@ impl Vehicle3dResources {
             program: LazySlot::Uninit,
             depth_program: LazySlot::Uninit,
             ghost_program: LazySlot::Uninit,
+            ssaa_blit_program: LazySlot::Uninit,
             mesh: LazyMeshSlot::Uninit,
+            ssaa_fbo: LazySlot::Uninit,
             prewarm_fbo: LazySlot::Uninit,
             predraw_warmed_mask: 0,
             custom_pack_path: None,
@@ -190,6 +202,14 @@ impl Vehicle3dResources {
             if let Some(gp) = self.ghost_program.get() {
                 (gl.delete_program)(gp.prog);
             }
+            if let Some(bp) = self.ssaa_blit_program.get() {
+                (gl.delete_program)(bp.prog);
+            }
+            if let Some(sf) = self.ssaa_fbo.get() {
+                (gl.delete_framebuffers)(1, &sf.fbo);
+                (gl.delete_textures)(1, &sf.color_tex);
+                (gl.delete_renderbuffers)(1, &sf.depth_rbo);
+            }
             if let Some(pf) = self.prewarm_fbo.get() {
                 (gl.delete_framebuffers)(1, &pf.fbo);
                 (gl.delete_textures)(1, &pf.color_tex);
@@ -199,6 +219,8 @@ impl Vehicle3dResources {
         self.program = LazySlot::Uninit;
         self.depth_program = LazySlot::Uninit;
         self.ghost_program = LazySlot::Uninit;
+        self.ssaa_blit_program = LazySlot::Uninit;
+        self.ssaa_fbo = LazySlot::Uninit;
         self.prewarm_fbo = LazySlot::Uninit;
         self.predraw_warmed_mask = 0;
     }
@@ -243,6 +265,7 @@ fn upload_static_car_mesh(gl: &Gl, mesh: GlCarMesh) -> Option<Vehicle3dMeshGpu> 
     }
     let interleaved = mesh.unpack_interleaved_vbo();
     let wheel_centers_flat = flatten_wheel_centers(mesh.header.wheel_centers);
+    let ssaa_bounds = math::build_conservative_mesh_aabbs(&mesh);
     let index_count = GLsizei::try_from(mesh.indices.len()).ok()?;
 
     let mut bufs = [0u32; 2];
@@ -281,6 +304,7 @@ fn upload_static_car_mesh(gl: &Gl, mesh: GlCarMesh) -> Option<Vehicle3dMeshGpu> 
             index_count,
             header: mesh.header,
             wheel_centers_flat,
+            ssaa_bounds,
         })
     }
 }
@@ -491,7 +515,8 @@ impl KodoRenderer {
     }
 
     /// True once all 3D vehicle GPU resources (`program`, `depth_program`, `ghost_program`,
-    /// static `mesh`, and 1x1 offscreen ISA predraws) are initialized (or permanently failed).
+    /// `ssaa_blit_program`, static `mesh`, `ssaa_fbo`, and offscreen ISA predraws) are initialized
+    /// (or permanently failed).
     #[inline]
     pub fn is_vehicle_3d_warmed(&self) -> bool {
         if matches!(self.vehicle_3d.program, LazySlot::Failed)
@@ -504,7 +529,9 @@ impl KodoRenderer {
         self.vehicle_3d.program.is_ready()
             && self.vehicle_3d.depth_program.is_ready()
             && self.vehicle_3d.ghost_program.is_ready()
+            && !self.vehicle_3d.ssaa_blit_program.is_uninit()
             && self.vehicle_3d.mesh.is_ready()
+            && !self.vehicle_3d.ssaa_fbo.is_uninit()
             && self.vehicle_3d.predraw_warmed_mask == VEHICLE_3D_PREDRAW_ALL_MASK
     }
 
