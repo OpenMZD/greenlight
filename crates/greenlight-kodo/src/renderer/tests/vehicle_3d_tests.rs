@@ -151,7 +151,7 @@ fn vehicle_3d_lazy_upload_never_runs_on_boot_veil_reverse_or_economy_and_restore
     assert_eq!(mock_gl::DRAW_ELEMENTS_CALLS.load(Ordering::SeqCst), 0);
     assert_eq!(mock_gl::DEPTH_CLEAR_CALLS.load(Ordering::SeqCst), 0);
 
-    // 4. Home Stop 3 Mode B Horizon Ghost compiles shader + uploads VBO/IBO ONCE and runs 2-pass Z-prepass!
+    // 4. Home Stop 3 Mode B Horizon Ghost compiles depth+ghost shaders + uploads VBO/IBO ONCE and runs 2-pass Z-prepass!
     h.engine
         .handle_input(KodoInput::GoScreen(Screen::Home), h.now);
     while h.engine.frame().home_idx < HOME_STOP_VEHICLE {
@@ -160,7 +160,9 @@ fn vehicle_3d_lazy_upload_never_runs_on_boot_veil_reverse_or_economy_and_restore
     h.step_only(90);
     mock_gl::reset_counters();
     h.renderer.render_frame(&h.engine, 0);
-    assert!(h.renderer.is_vehicle_3d_program_ready());
+    assert!(h.renderer.is_vehicle_3d_depth_program_ready());
+    assert!(h.renderer.is_vehicle_3d_ghost_program_ready());
+    assert!(!h.renderer.is_vehicle_3d_program_ready());
     assert!(h.renderer.is_vehicle_3d_mesh_uploaded());
     assert_eq!(
         mock_gl::ELEMENT_BUFFER_DATA_CALLS.load(Ordering::SeqCst),
@@ -178,13 +180,14 @@ fn vehicle_3d_lazy_upload_never_runs_on_boot_veil_reverse_or_economy_and_restore
     assert_eq!(mock_gl::BOUND_ELEMENT_VBO.load(Ordering::SeqCst), 0);
     assert_gc2000_frame_budget("home:mode_b_horizon_ghost", h.renderer.last_stats());
 
-    // 5. Steady i-ELOOP runs strictly 1 single opaque draw_elements call (0 re-uploads).
+    // 5. Steady i-ELOOP compiles main CAR_FRAG program and runs strictly 1 single opaque draw_elements call (0 re-uploads).
     h.engine
         .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
     h.engine.select_vehicle_tab(VehicleTab::IEloop);
     h.step_only(90);
     mock_gl::reset_counters();
     h.renderer.render_frame(&h.engine, 0);
+    assert!(h.renderer.is_vehicle_3d_program_ready());
     assert_eq!(mock_gl::ELEMENT_BUFFER_DATA_CALLS.load(Ordering::SeqCst), 0);
     assert_eq!(
         mock_gl::DRAW_ELEMENTS_CALLS.load(Ordering::SeqCst),
@@ -561,11 +564,39 @@ fn gl_clear_depth_dispatch_prefers_core_symbol_for_desktop_vs_gles2_contexts() {
     assert_eq!(mock_gl::CLEAR_DEPTH_D_CALLS.load(Ordering::SeqCst), 0);
 }
 
+fn assert_two_pass_car_draw(
+    log: &[mock_gl::DrawElementsCall],
+    depth_prog_id: u32,
+    pass_b_prog_id: u32,
+    label: &str,
+) {
+    assert_eq!(log.len(), 2, "{label}: must execute exactly 2 passes");
+    assert_eq!(log[0].fbo, 0);
+    assert_eq!(log[0].prog, depth_prog_id);
+    assert_eq!(
+        log[0].vaa_mask, 0b0011,
+        "{label}: Pass A must enable ONLY a_pos + a_wheel (zero a_norm/a_mat fetch)"
+    );
+    assert!(!log[0].color_mask_r, "{label}: Pass A must mask color");
+    assert!(log[0].depth_mask, "{label}: Pass A must write depth");
+    assert!(log[0].count > 1000);
+
+    assert_eq!(log[1].fbo, 0);
+    assert_eq!(log[1].prog, pass_b_prog_id);
+    assert_eq!(log[1].vaa_mask, 0b1111);
+    assert!(log[1].color_mask_r, "{label}: Pass B must enable color");
+    assert!(
+        !log[1].depth_mask,
+        "{label}: Pass B must lock depth writes (GL_LEQUAL)"
+    );
+    assert_eq!(log[1].count, log[0].count);
+}
+
 #[test]
-fn vehicle_3d_depth_prepass_uses_minimal_depth_program_and_drop_frees_both_programs() {
+fn vehicle_3d_depth_prepass_uses_minimal_depth_and_ghost_programs_and_drop_frees_all_three() {
     let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     mock_gl::reset_counters();
-    let (main_prog_id, depth_prog_id);
+    let (main_prog_id, depth_prog_id, ghost_prog_id);
     {
         let mut h = Gc2000TestHarness::new();
         seed_ieloop_3d_engine(&mut h, Some(780));
@@ -576,46 +607,48 @@ fn vehicle_3d_depth_prepass_uses_minimal_depth_program_and_drop_frees_both_progr
         }
         h.step_only(90);
 
+        // 1. Steady Mode B Ghost (ghost >= 0.995): Pass A depth-only + Pass B CAR_GHOST_FRAG.
         mock_gl::reset_counters();
         h.renderer.render_frame(&h.engine, 0);
-        assert!(h.renderer.is_vehicle_3d_program_ready());
         assert!(h.renderer.is_vehicle_3d_depth_program_ready());
-        let (mp, dp) = h.renderer.vehicle_3d_program_ids();
-        main_prog_id = mp.expect("main 3D program ready");
+        assert!(h.renderer.is_vehicle_3d_ghost_program_ready());
+        assert!(!h.renderer.is_vehicle_3d_program_ready());
+        let (mp, dp, gp) = h.renderer.vehicle_3d_program_ids();
+        assert!(mp.is_none());
         depth_prog_id = dp.expect("depth-only 3D program ready");
-        assert_ne!(
-            main_prog_id, depth_prog_id,
-            "Pass A depth prepass must bind a dedicated minimal shader program"
+        ghost_prog_id = gp.expect("dedicated ghost 3D program ready");
+        assert_ne!(depth_prog_id, ghost_prog_id);
+        assert_two_pass_car_draw(
+            &mock_gl::take_draw_elements_log(),
+            depth_prog_id,
+            ghost_prog_id,
+            "mode_b_ghost",
         );
 
-        let log = mock_gl::take_draw_elements_log();
-        assert_eq!(log.len(), 2, "Mode B Ghost must execute exactly 2 passes");
-        // Pass A: depth-only program, ONLY a_pos (0) + a_wheel (1) enabled, colorMask=FALSE, depthMask=TRUE
-        assert_eq!(log[0].fbo, 0);
-        assert_eq!(log[0].prog, depth_prog_id);
-        assert_eq!(
-            log[0].vaa_mask, 0b0011,
-            "Pass A must enable ONLY a_pos + a_wheel (zero a_norm/a_mat fetch)"
-        );
-        assert!(!log[0].color_mask_r, "Pass A must mask color writes");
-        assert!(log[0].depth_mask, "Pass A must write depth");
-        assert!(log[0].count > 1000);
-
-        // Pass B: main CAR_FRAG program, all 4 attribs enabled, colorMask=TRUE, depthMask=FALSE
-        assert_eq!(log[1].fbo, 0);
-        assert_eq!(log[1].prog, main_prog_id);
-        assert_eq!(log[1].vaa_mask, 0b1111);
-        assert!(log[1].color_mask_r, "Pass B must enable color writes");
-        assert!(
-            !log[1].depth_mask,
-            "Pass B must lock depth writes (GL_LEQUAL)"
-        );
-        assert_eq!(log[1].count, log[0].count);
-
-        // Steady 1-pass opaque i-ELOOP binds ONLY main program with colorMask=TRUE, depthMask=TRUE.
+        // 2. Mid-glide Home -> Vehicle (0.01 < ghost < 0.995): Pass A depth-only + Pass B CAR_FRAG.
         h.engine
             .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
         h.engine.select_vehicle_tab(VehicleTab::IEloop);
+        h.step_only(8);
+        let mid_ghost = h.engine.frame().vehicle_3d.ghost;
+        assert!(
+            mid_ghost > 0.01 && mid_ghost < 0.995,
+            "expected mid-glide ghost in (0.01, 0.995), got {mid_ghost}"
+        );
+        mock_gl::reset_counters();
+        h.renderer.render_frame(&h.engine, 0);
+        let (mp, _, _) = h.renderer.vehicle_3d_program_ids();
+        main_prog_id = mp.expect("main 3D program ready on cross-morph glide");
+        assert_ne!(main_prog_id, depth_prog_id);
+        assert_ne!(main_prog_id, ghost_prog_id);
+        assert_two_pass_car_draw(
+            &mock_gl::take_draw_elements_log(),
+            depth_prog_id,
+            main_prog_id,
+            "home_to_vehicle_glide",
+        );
+
+        // 3. Steady 1-pass opaque i-ELOOP binds ONLY main program with colorMask=TRUE, depthMask=TRUE.
         h.step_only(90);
         mock_gl::reset_counters();
         h.renderer.render_frame(&h.engine, 0);
@@ -628,16 +661,14 @@ fn vehicle_3d_depth_prepass_uses_minimal_depth_program_and_drop_frees_both_progr
         mock_gl::reset_counters();
     }
 
-    // Dropping KodoRenderer must delete BOTH main and depth-only 3D shader programs.
+    // 4. Dropping KodoRenderer must delete ALL THREE 3D shader programs (main, depth, ghost).
     let deleted = mock_gl::take_deleted_programs();
-    assert!(
-        deleted.contains(&main_prog_id),
-        "KodoRenderer::drop must delete main 3D program {main_prog_id}"
-    );
-    assert!(
-        deleted.contains(&depth_prog_id),
-        "KodoRenderer::drop must delete depth-only 3D program {depth_prog_id}"
-    );
+    for id in [main_prog_id, depth_prog_id, ghost_prog_id] {
+        assert!(
+            deleted.contains(&id),
+            "KodoRenderer::drop must delete 3D program {id}"
+        );
+    }
 }
 
 #[test]
@@ -691,7 +722,7 @@ fn vehicle_3d_post_reveal_prewarm_respects_boot_veil_reverse_and_depth_buffer_ga
     assert!(!h.renderer.warm_next_vehicle_3d_deferred());
     assert!(!h.renderer.is_vehicle_3d_program_ready());
 
-    // 4. Enable depth16 on settled Home Stop 0 -> incremental 5-step post-reveal 3D warmup runs!
+    // 4. Enable depth16 on settled Home Stop 0 -> incremental 7-step post-reveal 3D warmup runs!
     h.engine.set_has_depth_buffer(true);
     h.step_render(15);
     assert!(h.renderer.is_vehicle_3d_warm_allowed());
@@ -699,19 +730,20 @@ fn vehicle_3d_post_reveal_prewarm_respects_boot_veil_reverse_and_depth_buffer_ga
     let mut steps = 0usize;
     while h.renderer.warm_next_vehicle_3d_deferred() {
         steps += 1;
-        assert!(steps <= 8, "3D deferred prewarm must terminate cleanly");
+        assert!(steps <= 10, "3D deferred prewarm must terminate cleanly");
     }
     assert_eq!(
-        steps, 5,
-        "expected 5 incremental steps (main prog, depth prog, mesh, main ISA, depth ISA)"
+        steps, 7,
+        "expected 7 incremental steps (main prog, depth prog, ghost prog, mesh, main/depth/ghost ISA)"
     );
     assert!(h.renderer.is_vehicle_3d_warmed());
     assert!(h.renderer.is_vehicle_3d_program_ready());
     assert!(h.renderer.is_vehicle_3d_depth_program_ready());
+    assert!(h.renderer.is_vehicle_3d_ghost_program_ready());
     assert!(h.renderer.is_vehicle_3d_mesh_uploaded());
     assert_eq!(mock_gl::DEPTH_CLEAR_CALLS.load(Ordering::SeqCst), 0);
     let predraw_log = mock_gl::take_draw_elements_log();
-    assert_eq!(predraw_log.len(), 2);
+    assert_eq!(predraw_log.len(), 3);
     assert!(
         predraw_log.iter().all(|e| e.fbo != 0 && e.count == 3),
         "ISA predraws must target offscreen fbo_c with 3 indices (1 triangle), got {predraw_log:?}"

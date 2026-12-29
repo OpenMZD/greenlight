@@ -89,6 +89,54 @@ void main() {
 }
 "#;
 
+/// Dedicated ultra-lean GLSL ES 1.00 fragment shader for Home Stop 3 Mode B Horizon Ghost
+/// (`u_ghost >= 0.995`). Keeps `CAR_FRAG` strictly within Vivante GC2000 rev 5108's ISA limit
+/// while cutting Pass B fragment ALU by ~80% on steady Home Stop 3 frames.
+pub const CAR_GHOST_FRAG: &str = r#"
+#ifdef GL_ES
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+#endif
+
+varying vec3 v_worldPos;
+varying vec3 v_worldNorm;
+varying float v_mat;
+varying float v_wheel;
+
+uniform vec3 u_camPos;
+uniform float u_carAlpha;
+uniform float u_ghost;
+
+void main() {
+    vec3 N = normalize(v_worldNorm);
+    vec3 V = normalize(u_camPos - v_worldPos);
+    if (dot(N, V) < 0.0) {
+        N = -N;
+    }
+    float ndotv = clamp(dot(N, V), 0.0, 1.0);
+    float invNdv = 1.0 - ndotv;
+    float m = floor(v_mat + 0.5);
+    float yGhostFade = smoothstep(0.22, 0.68, v_worldPos.y);
+    float ghostRim = smoothstep(0.56, 0.92, invNdv) * yGhostFade;
+    vec3 ghostTint = vec3(0.42, 0.78, 0.90);
+    vec3 gCol = vec3(0.0);
+    if (m < 0.5) {
+        gCol = ghostTint * ghostRim * 0.30;
+    } else if (m > 11.5) {
+        gCol = ghostTint * yGhostFade * 0.10;
+    } else if (m > 1.5 && m < 3.5) {
+        gCol = ghostTint * ghostRim * 0.04;
+    } else if ((m > 3.5 && m < 4.5) || (m > 9.5 && m < 10.5)) {
+        gCol = vec3(0.52, 0.80, 0.94) * ghostRim * 0.12;
+    }
+    float outAlpha = u_carAlpha * (1.0 - u_ghost * 0.94);
+    gl_FragColor = vec4(gCol * u_carAlpha, outAlpha);
+}
+"#;
+
 /// Generic minimalist stealth-line 3D vehicle fragment shader (`mat_id` 0..=12, Mode B Horizon
 /// Ghost, live exterior lamps, oil thermal hood glow, wheel rim highlights, and per-pixel scan).
 pub const CAR_FRAG: &str = r#"
@@ -129,34 +177,24 @@ void main() {
     }
     float ndotv = clamp(dot(N, V), 0.0, 1.0);
     float invNdv = 1.0 - ndotv;
+    float fresnel = invNdv * invNdv * invNdv;
+    float yRim = smoothstep(0.12, 0.62, v_worldPos.y);
+
+    vec3 L1 = normalize(vec3(0.28, 0.88, 0.38));
+    float diff1 = max(dot(N, L1), 0.0);
+    vec3 H1 = normalize(L1 + V);
+    float ndh = max(dot(N, H1), 0.0);
+    float s2 = ndh * ndh;
+    float s4 = s2 * s2;
+    float s8 = s4 * s4;
+    float s16 = s8 * s8;
+    float mSpec = (s16 * s16) * 0.58;
+
     float m = floor(v_mat + 0.5);
-
-    // Pure Mode B Horizon Ghost fast path: uniform early-return skips all directional lighting,
-    // specular powers, oil/scan exp(), and full 13-material shading on Vivante GC2000.
-    if (u_ghost >= 0.995) {
-        float yGhostFade = smoothstep(0.22, 0.68, v_worldPos.y);
-        float ghostRim = smoothstep(0.56, 0.92, invNdv) * yGhostFade;
-        vec3 ghostTint = vec3(0.42, 0.78, 0.90);
-        vec3 gCol = vec3(0.0);
-        if (m < 0.5) {
-            gCol = ghostTint * ghostRim * 0.30;
-        } else if (m > 11.5) {
-            gCol = ghostTint * yGhostFade * 0.10;
-        } else if (m > 1.5 && m < 3.5) {
-            gCol = ghostTint * ghostRim * 0.04;
-        } else if ((m > 3.5 && m < 4.5) || (m > 9.5 && m < 10.5)) {
-            gCol = vec3(0.52, 0.80, 0.94) * ghostRim * 0.12;
-        }
-        float outAlpha = u_carAlpha * (1.0 - u_ghost * 0.94);
-        gl_FragColor = vec4(gCol * u_carAlpha, outAlpha);
-        return;
-    }
-
     vec3 col = vec3(0.004, 0.007, 0.012);
 
     if (m < 0.5) {
         // 0: body (pure stealth obsidian Z-occluder + razor-fine Fresnel silhouette)
-        float yRim = smoothstep(0.12, 0.62, v_worldPos.y);
         float silEdge = smoothstep(0.60, 0.91, invNdv) * (0.22 + 0.78 * yRim);
         col = vec3(0.004, 0.007, 0.012)
             + mix(vec3(0.68, 0.79, 0.92), u_accent, 0.22 + 0.55 * u_warnPulse) * silEdge * 0.78;
@@ -181,16 +219,6 @@ void main() {
         }
     } else if (m < 3.5) {
         // 3: metal_accent (understated dark-gunmetal 18" alloys, signature wing, emblems)
-        vec3 L1 = normalize(vec3(0.28, 0.88, 0.38));
-        float diff1 = max(dot(N, L1), 0.0);
-        vec3 H1 = normalize(L1 + V);
-        float ndh = max(dot(N, H1), 0.0);
-        float s2 = ndh * ndh;
-        float s4 = s2 * s2;
-        float s8 = s4 * s4;
-        float s16 = s8 * s8;
-        float mSpec = (s16 * s16) * 0.58;
-        float fresnel = invNdv * invNdv * invNdv;
         col = vec3(0.16, 0.21, 0.28) * (0.55 + diff1 * 0.85)
             + vec3(0.66, 0.78, 0.92) * (0.20 + 0.42 * fresnel + mSpec * 0.45);
         float wLit = (v_wheel > 0.5) ? max(u_tireGlow, (v_wheel < 2.5) ? u_frontGlow : 0.0) : 0.0;

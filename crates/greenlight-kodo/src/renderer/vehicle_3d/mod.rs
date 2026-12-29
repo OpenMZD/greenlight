@@ -12,16 +12,22 @@ mod overlays;
 mod prewarm;
 pub mod shaders;
 
+use core::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use super::KodoRenderer;
-use super::gl::{GLint, GLsizei, GLuint, Gl};
+use super::gl::{
+    GL_ARRAY_BUFFER, GL_ELEMENT_ARRAY_BUFFER, GL_STATIC_DRAW, GLint, GLsizei, GLsizeiptr, GLuint,
+    Gl,
+};
 use super::lazy_gl::LazySlot;
 use crate::glcar::{
     DEFAULT_USER_MODELS_DIR, GlCarError, GlCarHeader, GlCarMesh, bundled_default_glcar,
     discover_user_glcar_packs, load_glcar_from_file,
 };
 use crate::state::KodoFrameState;
+use shaders::{CAR_DEPTH_FRAG, CAR_DEPTH_VERT, CAR_FRAG, CAR_GHOST_FRAG, CAR_VERT};
 
 pub(crate) use math::{Vehicle3dCamera, project_world_to_screen};
 #[cfg(test)]
@@ -61,6 +67,18 @@ pub(super) struct Vehicle3dDepthProgram {
     pub(super) u_mvp: GLint,
     pub(super) u_wheel_angle: GLint,
     pub(super) u_wheel_centers: GLint,
+}
+
+/// Ultra-lean compiled GLSL ES 1.00 Mode B Horizon Ghost shader program (`CAR_VERT` + `CAR_GHOST_FRAG`).
+#[derive(Clone, Copy)]
+pub(super) struct Vehicle3dGhostProgram {
+    pub(super) prog: GLuint,
+    pub(super) u_mvp: GLint,
+    pub(super) u_wheel_angle: GLint,
+    pub(super) u_wheel_centers: GLint,
+    pub(super) u_cam_pos: GLint,
+    pub(super) u_car_alpha: GLint,
+    pub(super) u_ghost: GLint,
 }
 
 /// Static GPU buffers (`GL_ARRAY_BUFFER` + `GL_ELEMENT_ARRAY_BUFFER`) and parsed header for one
@@ -112,6 +130,7 @@ impl LazyMeshSlot {
 pub(super) struct Vehicle3dResources {
     pub(super) program: LazySlot<Vehicle3dProgram>,
     pub(super) depth_program: LazySlot<Vehicle3dDepthProgram>,
+    pub(super) ghost_program: LazySlot<Vehicle3dGhostProgram>,
     pub(super) mesh: LazyMeshSlot,
     pub(super) predraw_warmed_mask: u8,
     pub(super) custom_pack_path: Option<PathBuf>,
@@ -124,6 +143,7 @@ impl Vehicle3dResources {
         Self {
             program: LazySlot::Uninit,
             depth_program: LazySlot::Uninit,
+            ghost_program: LazySlot::Uninit,
             mesh: LazyMeshSlot::Uninit,
             predraw_warmed_mask: 0,
             custom_pack_path: None,
@@ -152,9 +172,13 @@ impl Vehicle3dResources {
             if let Some(dp) = self.depth_program.get() {
                 (gl.delete_program)(dp.prog);
             }
+            if let Some(gp) = self.ghost_program.get() {
+                (gl.delete_program)(gp.prog);
+            }
         }
         self.program = LazySlot::Uninit;
         self.depth_program = LazySlot::Uninit;
+        self.ghost_program = LazySlot::Uninit;
         self.predraw_warmed_mask = 0;
     }
 }
@@ -185,7 +209,209 @@ pub(super) fn load_resolved_glcar_mesh(
     bundled_default_glcar()
 }
 
+fn flatten_wheel_centers(wc: [[f32; 3]; 4]) -> [f32; 12] {
+    [
+        wc[0][0], wc[0][1], wc[0][2], wc[1][0], wc[1][1], wc[1][2], wc[2][0], wc[2][1], wc[2][2],
+        wc[3][0], wc[3][1], wc[3][2],
+    ]
+}
+
+fn upload_static_car_mesh(gl: &Gl, mesh: GlCarMesh) -> Option<Vehicle3dMeshGpu> {
+    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+        return None;
+    }
+    let interleaved = mesh.unpack_interleaved_vbo();
+    let wheel_centers_flat = flatten_wheel_centers(mesh.header.wheel_centers);
+    let index_count = GLsizei::try_from(mesh.indices.len()).ok()?;
+
+    let mut bufs = [0u32; 2];
+    unsafe {
+        (gl.gen_buffers)(2, bufs.as_mut_ptr());
+        let (vbo, ibo) = (bufs[0], bufs[1]);
+        if vbo == 0 || ibo == 0 {
+            if vbo != 0 {
+                (gl.delete_buffers)(1, &vbo);
+            }
+            if ibo != 0 {
+                (gl.delete_buffers)(1, &ibo);
+            }
+            return None;
+        }
+        (gl.bind_buffer)(GL_ARRAY_BUFFER, vbo);
+        (gl.buffer_data)(
+            GL_ARRAY_BUFFER,
+            core::mem::size_of_val(interleaved.as_slice()) as GLsizeiptr,
+            interleaved.as_ptr() as *const c_void,
+            GL_STATIC_DRAW,
+        );
+        (gl.bind_buffer)(GL_ELEMENT_ARRAY_BUFFER, ibo);
+        (gl.buffer_data)(
+            GL_ELEMENT_ARRAY_BUFFER,
+            core::mem::size_of_val(mesh.indices.as_slice()) as GLsizeiptr,
+            mesh.indices.as_ptr() as *const c_void,
+            GL_STATIC_DRAW,
+        );
+        (gl.bind_buffer)(GL_ELEMENT_ARRAY_BUFFER, 0);
+        (gl.bind_buffer)(GL_ARRAY_BUFFER, 0);
+
+        Some(Vehicle3dMeshGpu {
+            vbo,
+            ibo,
+            index_count,
+            header: mesh.header,
+            wheel_centers_flat,
+        })
+    }
+}
+
 impl KodoRenderer {
+    pub(super) fn ensure_vehicle_3d_program(&mut self) -> Option<Vehicle3dProgram> {
+        match self.vehicle_3d.program {
+            LazySlot::Ready(p) => Some(p),
+            LazySlot::Failed => None,
+            LazySlot::Uninit => {
+                let t0 = Instant::now();
+                match self.gl.compile_program(
+                    "vehicle_3d",
+                    CAR_VERT,
+                    CAR_FRAG,
+                    &[(0, "a_pos"), (1, "a_norm"), (2, "a_mat"), (3, "a_wheel")],
+                ) {
+                    Ok(prog) => {
+                        let p = Vehicle3dProgram {
+                            u_mvp: self.gl.uniform_loc(prog, "u_mvp"),
+                            u_wheel_angle: self.gl.uniform_loc(prog, "u_wheelAngle"),
+                            u_wheel_centers: self.gl.uniform_loc(prog, "u_wheelCenters"),
+                            u_cam_pos: self.gl.uniform_loc(prog, "u_camPos"),
+                            u_engine_anchor: self.gl.uniform_loc(prog, "u_engineAnchor"),
+                            u_accent: self.gl.uniform_loc(prog, "u_accent"),
+                            u_headlight: self.gl.uniform_loc(prog, "u_headlight"),
+                            u_fog: self.gl.uniform_loc(prog, "u_fog"),
+                            u_taillight: self.gl.uniform_loc(prog, "u_taillight"),
+                            u_brake: self.gl.uniform_loc(prog, "u_brake"),
+                            u_scan_z: self.gl.uniform_loc(prog, "u_scanZ"),
+                            u_scan_col: self.gl.uniform_loc(prog, "u_scanCol"),
+                            u_oil_glow: self.gl.uniform_loc(prog, "u_oilGlow"),
+                            u_tire_glow: self.gl.uniform_loc(prog, "u_tireGlow"),
+                            u_front_glow: self.gl.uniform_loc(prog, "u_frontGlow"),
+                            u_warn_pulse: self.gl.uniform_loc(prog, "u_warnPulse"),
+                            u_car_alpha: self.gl.uniform_loc(prog, "u_carAlpha"),
+                            u_ghost: self.gl.uniform_loc(prog, "u_ghost"),
+                            prog,
+                        };
+                        self.log_lazy_ms("vehicle_3d_prog", t0);
+                        self.vehicle_3d.program = LazySlot::Ready(p);
+                        Some(p)
+                    }
+                    Err(e) => {
+                        eprintln!("KODO_SHADER_ERR(vehicle_3d): {e}");
+                        self.vehicle_3d.program = LazySlot::Failed;
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn ensure_vehicle_3d_depth_program(&mut self) -> Option<Vehicle3dDepthProgram> {
+        match self.vehicle_3d.depth_program {
+            LazySlot::Ready(p) => Some(p),
+            LazySlot::Failed => None,
+            LazySlot::Uninit => {
+                let t0 = Instant::now();
+                match self.gl.compile_program(
+                    "vehicle_3d_depth",
+                    CAR_DEPTH_VERT,
+                    CAR_DEPTH_FRAG,
+                    &[(0, "a_pos"), (1, "a_wheel")],
+                ) {
+                    Ok(prog) => {
+                        let p = Vehicle3dDepthProgram {
+                            u_mvp: self.gl.uniform_loc(prog, "u_mvp"),
+                            u_wheel_angle: self.gl.uniform_loc(prog, "u_wheelAngle"),
+                            u_wheel_centers: self.gl.uniform_loc(prog, "u_wheelCenters"),
+                            prog,
+                        };
+                        self.log_lazy_ms("vehicle_3d_depth_prog", t0);
+                        self.vehicle_3d.depth_program = LazySlot::Ready(p);
+                        Some(p)
+                    }
+                    Err(e) => {
+                        eprintln!("KODO_SHADER_ERR(vehicle_3d_depth): {e}");
+                        self.vehicle_3d.depth_program = LazySlot::Failed;
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn ensure_vehicle_3d_ghost_program(&mut self) -> Option<Vehicle3dGhostProgram> {
+        match self.vehicle_3d.ghost_program {
+            LazySlot::Ready(p) => Some(p),
+            LazySlot::Failed => None,
+            LazySlot::Uninit => {
+                let t0 = Instant::now();
+                match self.gl.compile_program(
+                    "vehicle_3d_ghost",
+                    CAR_VERT,
+                    CAR_GHOST_FRAG,
+                    &[(0, "a_pos"), (1, "a_norm"), (2, "a_mat"), (3, "a_wheel")],
+                ) {
+                    Ok(prog) => {
+                        let p = Vehicle3dGhostProgram {
+                            u_mvp: self.gl.uniform_loc(prog, "u_mvp"),
+                            u_wheel_angle: self.gl.uniform_loc(prog, "u_wheelAngle"),
+                            u_wheel_centers: self.gl.uniform_loc(prog, "u_wheelCenters"),
+                            u_cam_pos: self.gl.uniform_loc(prog, "u_camPos"),
+                            u_car_alpha: self.gl.uniform_loc(prog, "u_carAlpha"),
+                            u_ghost: self.gl.uniform_loc(prog, "u_ghost"),
+                            prog,
+                        };
+                        self.log_lazy_ms("vehicle_3d_ghost_prog", t0);
+                        self.vehicle_3d.ghost_program = LazySlot::Ready(p);
+                        Some(p)
+                    }
+                    Err(e) => {
+                        eprintln!("KODO_SHADER_ERR(vehicle_3d_ghost): {e}");
+                        self.vehicle_3d.ghost_program = LazySlot::Failed;
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn ensure_vehicle_3d_mesh(&mut self) -> bool {
+        match self.vehicle_3d.mesh {
+            LazyMeshSlot::Ready(_) => true,
+            LazyMeshSlot::Failed => false,
+            LazyMeshSlot::Uninit => {
+                let t0 = Instant::now();
+                let mesh_res = if let Some(pre) = self.vehicle_3d.preloaded_mesh.take() {
+                    Ok(pre)
+                } else {
+                    load_resolved_glcar_mesh(self.vehicle_3d.custom_pack_path.as_deref())
+                };
+                match mesh_res
+                    .ok()
+                    .and_then(|m| upload_static_car_mesh(&self.gl, m))
+                {
+                    Some(gpu) => {
+                        self.log_lazy_ms("vehicle_3d_mesh", t0);
+                        self.vehicle_3d.mesh = LazyMeshSlot::Ready(Box::new(gpu));
+                        true
+                    }
+                    None => {
+                        eprintln!("KODO_GLCAR_ERR: failed to load or upload 3D vehicle mesh");
+                        self.vehicle_3d.mesh = LazyMeshSlot::Failed;
+                        false
+                    }
+                }
+            }
+        }
+    }
+
     /// Configure an optional runtime custom `.glcar` pack override path.
     ///
     /// Releases any previously uploaded static car VBO/IBO so the new pack uploads lazily on the
@@ -230,6 +456,12 @@ impl KodoRenderer {
         self.vehicle_3d.depth_program.is_ready()
     }
 
+    /// True once the dedicated Mode B Horizon Ghost shader program has been lazily compiled.
+    #[inline]
+    pub fn is_vehicle_3d_ghost_program_ready(&self) -> bool {
+        self.vehicle_3d.ghost_program.is_ready()
+    }
+
     /// True when the most recent frame is settled post-reveal and permits incremental 3D vehicle
     /// shader/mesh prewarming (strictly `false` during Boot Veil, Reverse, scroll, or `!depth16`).
     #[inline]
@@ -237,28 +469,33 @@ impl KodoRenderer {
         self.warmup.vehicle_3d_warm_allowed
     }
 
-    /// True once all 3D vehicle GPU resources (`program`, `depth_program`, static `mesh`, and
-    /// 1x1 offscreen ISA predraws) are initialized (or permanently failed).
+    /// True once all 3D vehicle GPU resources (`program`, `depth_program`, `ghost_program`,
+    /// static `mesh`, and 1x1 offscreen ISA predraws) are initialized (or permanently failed).
     #[inline]
     pub fn is_vehicle_3d_warmed(&self) -> bool {
         if matches!(self.vehicle_3d.program, LazySlot::Failed)
             || matches!(self.vehicle_3d.depth_program, LazySlot::Failed)
+            || matches!(self.vehicle_3d.ghost_program, LazySlot::Failed)
             || matches!(self.vehicle_3d.mesh, LazyMeshSlot::Failed)
         {
             return true;
         }
         self.vehicle_3d.program.is_ready()
             && self.vehicle_3d.depth_program.is_ready()
+            && self.vehicle_3d.ghost_program.is_ready()
             && self.vehicle_3d.mesh.is_ready()
-            && self.vehicle_3d.predraw_warmed_mask == 0b11
+            && self.vehicle_3d.predraw_warmed_mask == 0b111
     }
 
     #[cfg(test)]
     #[inline]
-    pub(crate) fn vehicle_3d_program_ids(&self) -> (Option<GLuint>, Option<GLuint>) {
+    pub(crate) fn vehicle_3d_program_ids(
+        &self,
+    ) -> (Option<GLuint>, Option<GLuint>, Option<GLuint>) {
         (
             self.vehicle_3d.program.get().map(|p| p.prog),
             self.vehicle_3d.depth_program.get().map(|p| p.prog),
+            self.vehicle_3d.ghost_program.get().map(|p| p.prog),
         )
     }
 
@@ -279,6 +516,7 @@ impl KodoRenderer {
         f.vehicle_3d.has_depth_buffer
             && !matches!(self.vehicle_3d.program, LazySlot::Failed)
             && !matches!(self.vehicle_3d.depth_program, LazySlot::Failed)
+            && !matches!(self.vehicle_3d.ghost_program, LazySlot::Failed)
             && !matches!(self.vehicle_3d.mesh, LazyMeshSlot::Failed)
     }
 }

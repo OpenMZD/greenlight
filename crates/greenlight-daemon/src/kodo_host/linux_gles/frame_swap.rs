@@ -288,8 +288,10 @@ impl KodoGlesHost {
                         .warm_next_registered_nv12_slot0(settled_stealth_dark, &mut self.renderer);
                 }
             }
-            if !warmed_step
-                && !rev_hw
+            // Wait until `post_warm_frames >= 2` so `host.is_post_warm_ready()` (`>= 1`) returns
+            // to the supervisor, emits `BOOT_STAGE stage=kodo_warmed`, and stamps
+            // `/run/mzd/guest-warmed` with strictly 0 ms delay from 3D shader/mesh prewarm.
+            if post_warm_frames_allow_vehicle_3d_prewarm(self.post_warm_frames, warmed_step, rev_hw)
                 && self.renderer.is_all_warmed()
                 && !self.renderer.is_vehicle_3d_warmed()
                 && self.renderer.is_vehicle_3d_warm_allowed()
@@ -298,5 +300,31 @@ impl KodoGlesHost {
                 self.renderer.warm_next_vehicle_3d_deferred();
             }
         }
+    }
+}
+
+/// Strictly require `post_warm_frames >= 2` so `KodoGlesHost::is_post_warm_ready()` (`>= 1`)
+/// always emits `BOOT_STAGE stage=kodo_warmed` and stamps `/run/mzd/guest-warmed` before any
+/// deferred 3D vehicle shader/mesh prewarm runs.
+#[inline]
+const fn post_warm_frames_allow_vehicle_3d_prewarm(
+    post_warm_frames: u8,
+    warmed_step: bool,
+    rev_hw: bool,
+) -> bool {
+    post_warm_frames >= 2 && !warmed_step && !rev_hw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::post_warm_frames_allow_vehicle_3d_prewarm;
+
+    #[test]
+    fn vehicle_3d_prewarm_waits_until_after_guest_warmed_frame() {
+        assert!(!post_warm_frames_allow_vehicle_3d_prewarm(0, false, false));
+        assert!(!post_warm_frames_allow_vehicle_3d_prewarm(1, false, false));
+        assert!(post_warm_frames_allow_vehicle_3d_prewarm(2, false, false));
+        assert!(!post_warm_frames_allow_vehicle_3d_prewarm(2, true, false));
+        assert!(!post_warm_frames_allow_vehicle_3d_prewarm(2, false, true));
     }
 }
