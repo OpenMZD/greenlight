@@ -836,6 +836,67 @@ fn home_to_economy_and_hidden_exhales_in_place_as_pure_ghost_without_camera_swin
     assert!(eng.frame().vehicle_3d.car_alpha <= 0.01);
 }
 
+#[test]
+fn home_device_horizon_open_mid_scroll_exhales_smoothly_and_relatches_on_close() {
+    let mut eng = wake_engine();
+    let mut t = 2.0;
+    eng.set_paired_devices(&[
+        crate::state::PairedDeviceUi::new("Driver iPhone", false, true),
+        crate::state::PairedDeviceUi::new("Passenger iPhone", false, false),
+    ]);
+    for _ in 0..HOME_STOP_VEHICLE {
+        eng.handle_input(KodoInput::CommanderRotate(1), t);
+    }
+    t = step_frames(&mut eng, 90, 1.0 / 60.0, t);
+    assert_approx(eng.frame().vehicle_3d.car_alpha, 1.0, 0.01, "stop3 settled");
+
+    // Rapidly rotate Stop 3 -> Stop 0 so bg_w3 is still > 0.50, then open Device Horizon mid-scroll.
+    for _ in 0..HOME_STOP_VEHICLE {
+        eng.handle_input(KodoInput::CommanderRotate(-1), t);
+    }
+    t += 1.0 / 60.0;
+    eng.step(1.0 / 60.0, t);
+    assert!(
+        eng.frame().bg_weights[HOME_STOP_VEHICLE] > 0.50,
+        "expected bg_w3 > 0.50 mid-scroll"
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t);
+    assert!(eng.frame().pairing.horizon.is_device_horizon_open());
+
+    // Frame 1 MUST smoothly exhale in place (never 1-frame snap to 0.0) as pure Mode B Ghost.
+    t += 1.0 / 60.0;
+    eng.step(1.0 / 60.0, t);
+    let f1 = eng.frame().vehicle_3d;
+    assert!(
+        f1.car_alpha > 0.25,
+        "Device Horizon mid-scroll open must exhale smoothly, not 1-frame snap (got {})",
+        f1.car_alpha
+    );
+    assert_approx(f1.ghost, 1.0, 0.001, "horizon open stays pure ghost");
+    assert_approx(f1.yaw, 0.72, 0.005, "horizon open stays POSE_HOME");
+
+    // Settle on Stop 0 with Horizon open -> close Horizon -> scrolling back to Stop 3 re-latches 1:1.
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert!(eng.frame().vehicle_3d.car_alpha <= 0.01);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t);
+    t += 1.0 / 60.0;
+    eng.step(1.0 / 60.0, t);
+    for _ in 0..HOME_STOP_VEHICLE {
+        eng.handle_input(KodoInput::CommanderRotate(1), t);
+    }
+    for _ in 0..45 {
+        t += 1.0 / 60.0;
+        eng.step(1.0 / 60.0, t);
+        let f = eng.frame();
+        assert_approx(
+            f.vehicle_3d.car_alpha,
+            f.bg_weights[HOME_STOP_VEHICLE],
+            1e-5,
+            "post-horizon-close scroll re-latches 1:1 bg_w3",
+        );
+    }
+}
+
 fn drag_touch(eng: &mut KodoEngine, x0: f32, y0: f32, x1: f32, y1: f32, t: f64) -> f64 {
     eng.handle_input(
         KodoInput::Touch {

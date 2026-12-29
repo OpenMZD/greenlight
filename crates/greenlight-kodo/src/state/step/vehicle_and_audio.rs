@@ -185,12 +185,12 @@ impl KodoEngine {
                 Screen::Home => {
                     let horizon_open =
                         self.horizon.is_device_horizon_open() || self.horizon.is_pairing_open();
-                    Vehicle3dTargetScene::Home {
-                        vehicle_bg_w: if horizon_open {
-                            0.0
-                        } else {
-                            self.springs.bg_w3.v
-                        },
+                    if horizon_open {
+                        Vehicle3dTargetScene::Hidden
+                    } else {
+                        Vehicle3dTargetScene::Home {
+                            vehicle_bg_w: self.springs.bg_w3.v,
+                        }
                     }
                 }
                 Screen::Vehicle => {
