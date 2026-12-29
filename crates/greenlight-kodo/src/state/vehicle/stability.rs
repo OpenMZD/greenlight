@@ -72,6 +72,19 @@ const REGEN_W_CFG: StabilizerConfig = StabilizerConfig {
     snap_zero_immediately: true,
 };
 
+/// Calm integer-step stabilizer for 1 Hz 12 V battery SOC (`0.1%` sensor resolution -> calm `1%`
+/// text with smooth graphical liquid-fill glide).
+const BATT_SOC_CFG: StabilizerConfig = StabilizerConfig {
+    ema_tau_s: 1.0,
+    hold_s: 1.50,
+    step_size: 1.0,
+    large_step: None,
+    deadband: 0.85,
+    glide_hz: 3.0,
+    endpoint_latch: Some((0.0, 100.0, 1.5)),
+    snap_zero_immediately: false,
+};
+
 /// Minimum dwell time (seconds) before committing transient i-ELOOP electrical mode transitions.
 const ELEC_MODE_HOLD_S: f32 = 0.40;
 
@@ -326,6 +339,7 @@ pub struct DisplayStabilityFilter {
     pub bus_v: StabilizedChannel,
     pub cap_v: StabilizedChannel,
     pub regen_w: StabilizedChannel,
+    pub batt_soc_pct: StabilizedChannel,
     pub elec_mode: ElectricalModeHold,
 }
 
@@ -438,6 +452,47 @@ impl DisplayStabilityFilter {
         self.cap_v.committed()
     }
 
+    /// Step the 12 V battery SOC stability channel (`0.0..=100.0%` or `None` when unobserved).
+    #[inline]
+    pub fn step_batt_soc(&mut self, dt: f32, batt_soc_pct: Option<f32>) {
+        let dt = sanitize_dt(dt);
+        match batt_soc_pct {
+            Some(p) if p.is_finite() => {
+                self.batt_soc_pct
+                    .update(p.clamp(0.0, 100.0), dt, &BATT_SOC_CFG);
+            }
+            _ => self.batt_soc_pct.clear(),
+        }
+    }
+
+    /// Snap the 12 V battery SOC stability channel immediately (for deterministic previews/tests).
+    #[inline]
+    pub fn snap_batt_soc(&mut self, batt_soc_pct: Option<f32>) {
+        match batt_soc_pct {
+            Some(p) if p.is_finite() => {
+                self.batt_soc_pct
+                    .snap_quantized(p.clamp(0.0, 100.0), &BATT_SOC_CFG);
+            }
+            _ => self.batt_soc_pct.clear(),
+        }
+    }
+
+    /// Calm integer 12 V battery SOC percentage for Concept B battery node typography.
+    #[inline]
+    pub fn display_batt_soc_pct(&self) -> Option<u8> {
+        self.batt_soc_pct
+            .committed()
+            .map(|v| v.round().clamp(0.0, 100.0) as u8)
+    }
+
+    /// Smooth gliding 12 V battery SOC fraction (`0.0..=1.0`) for Concept B bottom-up liquid fill.
+    #[inline]
+    pub fn display_batt_soc_frac(&self) -> Option<f32> {
+        self.batt_soc_pct
+            .display()
+            .map(|v| (v / 100.0).clamp(0.0, 1.0))
+    }
+
     /// Calm `50 W` / `0.1 kW`-stepped regen power readout for printed text (instant `0` snap).
     #[inline]
     pub fn display_regen_w(&self) -> Option<u16> {
@@ -544,5 +599,33 @@ mod tests {
         ch.update(14.2, -10.0, &VOLT_CFG);
         assert!(ch.committed().is_some_and(f32::is_finite));
         assert!(ch.display().is_some_and(f32::is_finite));
+    }
+
+    #[test]
+    fn batt_soc_stability_absorbs_tenth_percent_jitter_and_clears_on_none() {
+        let mut filt = DisplayStabilityFilter::default();
+        assert_eq!(filt.display_batt_soc_pct(), None);
+        assert_eq!(filt.display_batt_soc_frac(), None);
+
+        filt.step_batt_soc(0.016, Some(62.0));
+        assert_eq!(filt.display_batt_soc_pct(), Some(62));
+        for i in 0..180 {
+            let jitter = if i % 2 == 0 { 61.9 } else { 62.1 };
+            filt.step_batt_soc(0.016, Some(jitter));
+            assert_eq!(filt.display_batt_soc_pct(), Some(62));
+        }
+
+        for _ in 0..240 {
+            filt.step_batt_soc(0.016, Some(65.0));
+        }
+        assert_eq!(filt.display_batt_soc_pct(), Some(65));
+        assert!(
+            filt.display_batt_soc_frac()
+                .is_some_and(|f| (f - 0.65).abs() < 0.02)
+        );
+
+        filt.step_batt_soc(0.016, None);
+        assert_eq!(filt.display_batt_soc_pct(), None);
+        assert_eq!(filt.display_batt_soc_frac(), None);
     }
 }

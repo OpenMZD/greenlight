@@ -98,6 +98,11 @@ impl KodoEngine {
         let raw_cap_pct = self.vehicle_app.tel.usable_cap_frac().map(|f| f * 100.0);
         let raw_bus_v = self.vehicle_app.tel.bus_volts();
         let raw_cap_v = self.vehicle_app.tel.cap_volts();
+        let raw_batt_soc_pct = self
+            .vehicle_app
+            .tel
+            .batt_soc_pct_x10()
+            .map(|v| f32::from(v) * 0.1);
         self.vehicle_app.tel.stability.step(
             dt,
             raw_load_w,
@@ -106,6 +111,10 @@ impl KodoEngine {
             raw_cap_v,
             raw_regen_w,
         );
+        self.vehicle_app
+            .tel
+            .stability
+            .step_batt_soc(dt, raw_batt_soc_pct);
         let elec_state = self
             .vehicle_app
             .tel
@@ -140,7 +149,10 @@ impl KodoEngine {
             self.vehicle_app.tel.regen_flow_px =
                 (self.vehicle_app.tel.regen_flow_px + regen_rate * dt).rem_euclid(1000.0);
         }
-        if supply_active || matches!(elec_state, IeloopElectricalState::Direct12V(_)) {
+        if supply_active
+            || regen_active
+            || matches!(elec_state, IeloopElectricalState::Direct12V(_))
+        {
             self.vehicle_app.tel.supply_flow_px =
                 (self.vehicle_app.tel.supply_flow_px + 24.0 * dt).rem_euclid(1000.0);
         }

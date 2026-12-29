@@ -31,6 +31,7 @@ mod telltales;
 mod textures;
 mod vbo_ring;
 mod vehicle;
+pub(crate) mod vehicle_3d;
 
 #[cfg(test)]
 mod tests;
@@ -182,6 +183,7 @@ pub struct KodoRenderer {
     vbo_vol_strip: GLuint,
     vbo_ribbon_ring: StreamingVboRing,
     vbo_text_ring: StreamingVboRing,
+    vehicle_3d: vehicle_3d::Vehicle3dResources,
 
     cp_blur: CarPlayBlurState,
     rev_blur: ReverseBlurState,
@@ -254,6 +256,7 @@ impl KodoRenderer {
             vbo_vol_strip,
             vbo_ribbon_ring,
             vbo_text_ring,
+            vehicle_3d: vehicle_3d::Vehicle3dResources::new(),
             cp_blur: CarPlayBlurState::new(),
             rev_blur: ReverseBlurState::new(),
             mist_state: MistCacheState::new(),
@@ -378,6 +381,7 @@ impl Drop for KodoRenderer {
             (gl.delete_buffers)(vbos.len() as GLsizei, vbos.as_ptr());
             self.vbo_ribbon_ring.delete(gl);
             self.vbo_text_ring.delete(gl);
+            self.vehicle_3d.delete_all(gl);
             self.programs.delete(gl);
         }
     }

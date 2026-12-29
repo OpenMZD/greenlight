@@ -20,6 +20,8 @@ mod scenes_grouped_settings;
 #[cfg(target_os = "macos")]
 mod scenes_maps_and_oem;
 #[cfg(target_os = "macos")]
+mod scenes_vehicle3d;
+#[cfg(target_os = "macos")]
 mod scenes_vehicle_and_settings;
 #[cfg(target_os = "macos")]
 mod scenes_vehicle_v3;
@@ -50,6 +52,7 @@ mod macos_entry {
     };
     use super::scenes_vehicle_and_settings::run_vehicle_parity_suite;
     use super::scenes_vehicle_v3::run_vehicle_v3_suite;
+    use super::scenes_vehicle3d::run_vehicle3d_suite;
     use super::scenes_volume::{run_cruising_volume_scenes, run_volume_hud_scenes};
     use super::scenes_warnings::run_warnings_suite;
 
@@ -58,39 +61,94 @@ mod macos_entry {
         Default,
         VehicleParity,
         VehicleV3,
+        Vehicle3d,
         MaintSingleBack,
         GroupedSettings,
         Warnings,
     }
 
-    fn parse_cli() -> (PreviewMode, PathBuf) {
+    fn parse_cli() -> Result<(PreviewMode, Option<PathBuf>, PathBuf), String> {
         let args: Vec<String> = std::env::args().collect();
-        let (mode, default_dir) = match args.get(1).map(String::as_str) {
-            Some("--wave29") => (PreviewMode::VehicleParity, "/tmp/kodo-preview-wave29"),
-            Some("--wave30") => (PreviewMode::VehicleV3, "/tmp/kodo-preview-wave30"),
-            Some("--wave32") => (PreviewMode::MaintSingleBack, "/tmp/kodo-preview-wave32"),
-            Some("--wave32b") => (PreviewMode::GroupedSettings, "/tmp/kodo-preview-wave32b"),
-            Some("--warnings") => (PreviewMode::Warnings, "/tmp/warnings-ui-gpu-snaps"),
-            _ => (PreviewMode::Default, "/tmp/kodo-preview"),
-        };
-        let dir_arg = if mode == PreviewMode::Default {
-            args.get(1)
-        } else {
-            args.get(2)
-        };
-        let out_dir = dir_arg
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(default_dir));
-        (mode, out_dir)
+        let mut mode = PreviewMode::Default;
+        let mut default_dir = "/tmp/kodo-preview";
+        let mut car_path: Option<PathBuf> = None;
+        let mut out_dir: Option<PathBuf> = None;
+
+        let mut i = 1usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--car" => {
+                    let Some(p) = args.get(i + 1) else {
+                        return Err("--car requires a path to a .glcar vehicle pack".into());
+                    };
+                    car_path = Some(PathBuf::from(p));
+                    i += 2;
+                }
+                "--wave29" => {
+                    mode = PreviewMode::VehicleParity;
+                    default_dir = "/tmp/kodo-preview-wave29";
+                    i += 1;
+                }
+                "--wave30" => {
+                    mode = PreviewMode::VehicleV3;
+                    default_dir = "/tmp/kodo-preview-wave30";
+                    i += 1;
+                }
+                "--vehicle3d" => {
+                    mode = PreviewMode::Vehicle3d;
+                    default_dir = "/tmp/kodo-preview-vehicle3d";
+                    i += 1;
+                }
+                "--wave32" => {
+                    mode = PreviewMode::MaintSingleBack;
+                    default_dir = "/tmp/kodo-preview-wave32";
+                    i += 1;
+                }
+                "--wave32b" => {
+                    mode = PreviewMode::GroupedSettings;
+                    default_dir = "/tmp/kodo-preview-wave32b";
+                    i += 1;
+                }
+                "--warnings" => {
+                    mode = PreviewMode::Warnings;
+                    default_dir = "/tmp/warnings-ui-gpu-snaps";
+                    i += 1;
+                }
+                other => {
+                    out_dir = Some(PathBuf::from(other));
+                    i += 1;
+                }
+            }
+        }
+        Ok((
+            mode,
+            car_path,
+            out_dir.unwrap_or_else(|| PathBuf::from(default_dir)),
+        ))
     }
 
     pub fn run() -> Result<(), String> {
-        let (mode, out_dir) = parse_cli();
+        let (mode, car_path, out_dir) = parse_cli()?;
         let mut h = PreviewHarness::new(out_dir)?;
+        if let Some(path) = car_path {
+            let hdr = h
+                .renderer
+                .load_car_pack_from_file(&path)
+                .map_err(|e| format!("failed to load --car {}: {e}", path.display()))?;
+            println!(
+                "Custom .glcar pack: id={} name=\"{}\" verts={} tris={} scale_fit={:.3}",
+                hdr.id,
+                hdr.display_name,
+                hdr.vertex_count,
+                hdr.tri_count(),
+                hdr.scale_fit
+            );
+        }
 
         match mode {
             PreviewMode::VehicleParity => return run_vehicle_parity_suite(&mut h, false),
             PreviewMode::VehicleV3 => return run_vehicle_v3_suite(&mut h),
+            PreviewMode::Vehicle3d => return run_vehicle3d_suite(&mut h),
             PreviewMode::MaintSingleBack => return run_maint_single_back_suite(&mut h),
             PreviewMode::GroupedSettings => return run_grouped_settings_suite(&mut h),
             PreviewMode::Warnings => return run_warnings_suite(&mut h),

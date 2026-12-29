@@ -1,21 +1,24 @@
 //! Native Kodo Obsidian Vehicle App (`Screen::Vehicle`, Z=2).
 //!
 //! Zero-allocation GLES2 renderer across three tabs and the warnings drill-down:
-//! - **Tab 1 (`i-ELOOP`):** 2014–2016 BM Mazda3 5-door hatchback wireframe, curved horizon road,
-//!   spinning 18" 10-spoke wheels, 3-node interior power topology (`ALT` / 6-segment `EDLC Cap` /
-//!   `Cabin`), Direct-Connect Bypass Relay arc, and 3 bottom telemetry columns.
-//! - **Tab 2 (`Economy`):** Calm 2-column top stage (`Average` + `This Drive` / `Range` left,
+//! - **Tab 1 (`i-ELOOP`):** Locked 3D side-profile vehicle (automatic 2D BM Mazda3 hatchback
+//!   wireframe fallback when depth16 is unavailable), curved horizon road, Concept B linear 4-node
+//!   power topology (`ALT` / 6-segment `EDLC Cap` / vertical `12V Battery` with live SOC / L0 IEEE
+//!   zig-zag resistor `Load`), overhead Direct-Connect Bypass Relay arch, and 3 telemetry columns.
+//! - **Tab 2 (`Maintenance`):** Generic 3D vehicle left stage with soft obsidian seam scrim
+//!   (automatic 2D top-down BM Mazda3 chassis fallback when depth16 is unavailable), 4 interactive
+//!   service rows (`Oil Change`, `Tire Rotation`, `Scheduled`, `Warnings`), and inline drill-down
+//!   schedule editor on the right.
+//! - **Tab 3 (`Economy`):** Calm 2-column top stage (`Average` + `This Drive` / `Range` left,
 //!   `Current` + horizontal silk bar right), equipment-gated `i-stop` indicators, and full-width
 //!   `15-Min History` / `Recent Drives` chart.
-//! - **Tab 3 (`Maintenance`):** Top-down BM Mazda3 chassis Bézier sculpture on the left,
-//!   4 interactive service rows (`Oil Change`, `Tire Rotation`, `Scheduled`, `Warnings`), and
-//!   inline drill-down schedule editor on the right.
 //! - **Warnings sub-pages:** Full-width `Warnings List` and `Warning Detail` views.
 
 mod chassis_art;
 mod economy;
 mod economy_chart;
 mod ieloop;
+pub(in crate::renderer) mod ieloop_battery;
 mod ieloop_nodes;
 mod ieloop_streams;
 mod life_bar;

@@ -6,6 +6,7 @@ mod geometry_and_vbo_tests;
 mod home_and_settings_tests;
 mod mock_gl;
 mod reverse_and_boot_tests;
+mod vehicle_3d_tests;
 mod vehicle_and_warnings_tests;
 
 use super::geometry::RibbonVertex;

@@ -24,9 +24,15 @@ pub type GLchar = c_char;
 pub const GL_FALSE: GLboolean = 0;
 pub const GL_TRUE: GLboolean = 1;
 
+pub const GL_DEPTH_BUFFER_BIT: GLbitfield = 0x0000_0100;
 pub const GL_COLOR_BUFFER_BIT: GLbitfield = 0x0000_4000;
 pub const GL_TRIANGLES: GLenum = 0x0004;
 pub const GL_TRIANGLE_STRIP: GLenum = 0x0005;
+
+pub const GL_LESS: GLenum = 0x0201;
+pub const GL_LEQUAL: GLenum = 0x0203;
+pub const GL_BACK: GLenum = 0x0405;
+pub const GL_CCW: GLenum = 0x0901;
 
 pub const GL_BLEND: GLenum = 0x0BE2;
 pub const GL_DEPTH_TEST: GLenum = 0x0B71;
@@ -39,6 +45,7 @@ pub const GL_SRC_ALPHA: GLenum = 0x0302;
 pub const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
 
 pub const GL_UNSIGNED_BYTE: GLenum = 0x1401;
+pub const GL_UNSIGNED_SHORT: GLenum = 0x1403;
 pub const GL_UNSIGNED_SHORT_5_6_5: GLenum = 0x8363;
 pub const GL_FLOAT: GLenum = 0x1406;
 
@@ -59,6 +66,7 @@ pub const GL_CLAMP_TO_EDGE: GLint = 0x812F;
 pub const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
 
 pub const GL_ARRAY_BUFFER: GLenum = 0x8892;
+pub const GL_ELEMENT_ARRAY_BUFFER: GLenum = 0x8893;
 pub const GL_STATIC_DRAW: GLenum = 0x88E4;
 pub const GL_STREAM_DRAW: GLenum = 0x88E0;
 
@@ -94,21 +102,29 @@ pub struct Gl {
     pub check_framebuffer_status: unsafe extern "C" fn(GLenum) -> GLenum,
     pub clear: unsafe extern "C" fn(GLbitfield),
     pub clear_color: unsafe extern "C" fn(GLfloat, GLfloat, GLfloat, GLfloat),
+    clear_depthf: Option<unsafe extern "C" fn(GLfloat)>,
+    clear_depth_d: Option<unsafe extern "C" fn(f64)>,
+    pub color_mask: unsafe extern "C" fn(GLboolean, GLboolean, GLboolean, GLboolean),
     pub compile_shader: unsafe extern "C" fn(GLuint),
     pub create_program: unsafe extern "C" fn() -> GLuint,
     pub create_shader: unsafe extern "C" fn(GLenum) -> GLuint,
+    pub cull_face: unsafe extern "C" fn(GLenum),
     pub delete_buffers: unsafe extern "C" fn(GLsizei, *const GLuint),
     pub delete_framebuffers: unsafe extern "C" fn(GLsizei, *const GLuint),
     pub delete_program: unsafe extern "C" fn(GLuint),
     pub delete_shader: unsafe extern "C" fn(GLuint),
     pub delete_textures: unsafe extern "C" fn(GLsizei, *const GLuint),
+    pub depth_func: unsafe extern "C" fn(GLenum),
+    pub depth_mask: unsafe extern "C" fn(GLboolean),
     pub disable: unsafe extern "C" fn(GLenum),
     pub disable_vertex_attrib_array: unsafe extern "C" fn(GLuint),
     pub draw_arrays: unsafe extern "C" fn(GLenum, GLint, GLsizei),
+    pub draw_elements: unsafe extern "C" fn(GLenum, GLsizei, GLenum, *const c_void),
     pub enable: unsafe extern "C" fn(GLenum),
     pub enable_vertex_attrib_array: unsafe extern "C" fn(GLuint),
     pub finish: unsafe extern "C" fn(),
     pub framebuffer_texture_2d: unsafe extern "C" fn(GLenum, GLenum, GLenum, GLuint, GLint),
+    pub front_face: unsafe extern "C" fn(GLenum),
     pub gen_buffers: unsafe extern "C" fn(GLsizei, *mut GLuint),
     pub gen_framebuffers: unsafe extern "C" fn(GLsizei, *mut GLuint),
     pub gen_textures: unsafe extern "C" fn(GLsizei, *mut GLuint),
@@ -154,6 +170,7 @@ pub struct Gl {
     pub uniform_1i: unsafe extern "C" fn(GLint, GLint),
     pub uniform_2f: unsafe extern "C" fn(GLint, GLfloat, GLfloat),
     pub uniform_3f: unsafe extern "C" fn(GLint, GLfloat, GLfloat, GLfloat),
+    pub uniform_3fv: unsafe extern "C" fn(GLint, GLsizei, *const GLfloat),
     pub uniform_4f: unsafe extern "C" fn(GLint, GLfloat, GLfloat, GLfloat, GLfloat),
     pub uniform_matrix_4fv: unsafe extern "C" fn(GLint, GLsizei, GLboolean, *const GLfloat),
     pub use_program: unsafe extern "C" fn(GLuint),
@@ -204,6 +221,26 @@ impl Gl {
         let has_program_binary = extensions.contains("GL_OES_get_program_binary");
         let has_bgra_ext = !is_gles || extensions.contains("GL_EXT_texture_format_BGRA8888");
 
+        let clear_depthf_ptr = loader("glClearDepthf");
+        let clear_depthf: Option<unsafe extern "C" fn(GLfloat)> = if clear_depthf_ptr.is_null() {
+            None
+        } else {
+            #[allow(clippy::missing_transmute_annotations)]
+            Some(unsafe { core::mem::transmute(clear_depthf_ptr) })
+        };
+        let clear_depth_d: Option<unsafe extern "C" fn(f64)> = if clear_depthf.is_some() {
+            None
+        } else {
+            let p = loader("glClearDepth");
+            if p.is_null() {
+                return Err(
+                    "Missing required depth-clear symbol: glClearDepthf / glClearDepth".into(),
+                );
+            }
+            #[allow(clippy::missing_transmute_annotations)]
+            Some(unsafe { core::mem::transmute(p) })
+        };
+
         Ok(Self {
             is_gles,
             has_external_oes,
@@ -224,21 +261,29 @@ impl Gl {
             ),
             clear: load!("glClear"),
             clear_color: load!("glClearColor"),
+            clear_depthf,
+            clear_depth_d,
+            color_mask: load!("glColorMask"),
             compile_shader: load!("glCompileShader"),
             create_program: load!("glCreateProgram"),
             create_shader: load!("glCreateShader"),
+            cull_face: load!("glCullFace"),
             delete_buffers: load!("glDeleteBuffers"),
             delete_framebuffers: load_fb!("glDeleteFramebuffers", "glDeleteFramebuffersEXT"),
             delete_program: load!("glDeleteProgram"),
             delete_shader: load!("glDeleteShader"),
             delete_textures: load!("glDeleteTextures"),
+            depth_func: load!("glDepthFunc"),
+            depth_mask: load!("glDepthMask"),
             disable: load!("glDisable"),
             disable_vertex_attrib_array: load!("glDisableVertexAttribArray"),
             draw_arrays: load!("glDrawArrays"),
+            draw_elements: load!("glDrawElements"),
             enable: load!("glEnable"),
             enable_vertex_attrib_array: load!("glEnableVertexAttribArray"),
             finish: load!("glFinish"),
             framebuffer_texture_2d: load_fb!("glFramebufferTexture2D", "glFramebufferTexture2DEXT"),
+            front_face: load!("glFrontFace"),
             gen_buffers: load!("glGenBuffers"),
             gen_framebuffers: load_fb!("glGenFramebuffers", "glGenFramebuffersEXT"),
             gen_textures: load!("glGenTextures"),
@@ -263,6 +308,7 @@ impl Gl {
             uniform_1i: load!("glUniform1i"),
             uniform_2f: load!("glUniform2f"),
             uniform_3f: load!("glUniform3f"),
+            uniform_3fv: load!("glUniform3fv"),
             uniform_4f: load!("glUniform4f"),
             uniform_matrix_4fv: load!("glUniformMatrix4fv"),
             use_program: load!("glUseProgram"),
@@ -277,6 +323,18 @@ impl Gl {
 
     pub fn renderer_string(&self) -> String {
         unsafe { cstr_to_string((self.get_string)(GL_RENDERER)) }
+    }
+
+    /// Portable depth-clear value setter (`glClearDepthf` on GLES 2.0, `glClearDepth` on desktop GL 2.1).
+    ///
+    /// # Safety
+    /// Caller must have an active OpenGL / GLES2 context current on this thread.
+    pub unsafe fn clear_depth(&self, depth: f32) {
+        if let Some(f) = self.clear_depthf {
+            unsafe { f(depth) };
+        } else if let Some(d) = self.clear_depth_d {
+            unsafe { d(f64::from(depth)) };
+        }
     }
 
     /// Compile a standalone vertex shader handle for reuse across multiple programs

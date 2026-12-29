@@ -16,6 +16,9 @@ use crate::renderer::geometry::{BeamSpec, StackStr};
 use crate::renderer::telltales::{
     push_horizontal_wash, push_telltale_icon, warning_severity_palette,
 };
+use crate::renderer::vehicle_3d::{
+    push_3d_lamp_blooms, push_3d_oil_engine_bars, push_maint_3d_seam_scrim,
+};
 use crate::state::{
     KM_PER_MILE, KodoEngine, KodoFrameState, MaintenanceHealth, MaintenanceServiceEval,
     MaintenanceServiceId, VehicleZone, WarningIconKind,
@@ -129,20 +132,27 @@ impl KodoRenderer {
                 (warn_rgb, !f.warnings.is_empty())
             });
 
-        // 1. Left Half: Architectural Top-Down BM Mazda3 Line Sculpture (`x=180, y=274, sc=0.88`)
-        push_top_down_mazda_chassis(
-            &mut self.ribbons,
-            &ChassisArtSpec {
-                center: (180.0, 274.0),
-                scale: 0.88,
-                eval: focus_eval,
-                warnings_focus,
-                time_s: f.time_s,
-                reset_wave: f.vehicle.maint_reset_wave,
-            },
-            style.vis,
-            style.day_boost,
-        );
+        // 1. Left Half: Generic GLES2 3D vehicle stage + tracked overlays when depth16 is active,
+        //    automatically falling back to 2D top-down BM Mazda3 chassis vector art otherwise.
+        if let Some(v3d) = self.vehicle_3d_active_frame() {
+            push_3d_lamp_blooms(&mut self.ribbons, &v3d, f, style.day_boost);
+            push_3d_oil_engine_bars(&mut self.ribbons, &v3d, f, style.day_boost);
+            push_maint_3d_seam_scrim(&mut self.ribbons, style.vis);
+        } else {
+            push_top_down_mazda_chassis(
+                &mut self.ribbons,
+                &ChassisArtSpec {
+                    center: (180.0, 274.0),
+                    scale: 0.88,
+                    eval: focus_eval,
+                    warnings_focus,
+                    time_s: f.time_s,
+                    reset_wave: f.vehicle.maint_reset_wave,
+                },
+                style.vis,
+                style.day_boost,
+            );
+        }
 
         // Equipment-honest Electronic Oil Level Sensor readout ONLY when `ols_variant > 0`
         if tel.oil_level_sensor_equipped() {

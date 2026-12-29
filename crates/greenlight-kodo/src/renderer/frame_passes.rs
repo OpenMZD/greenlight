@@ -213,6 +213,7 @@ impl KodoRenderer {
         &mut self,
         engine: &KodoEngine,
         f: &KodoFrameState,
+        target_fbo: GLuint,
         map_frame: Option<&ViewportFrame>,
         plan: &SceneFramePlan,
     ) {
@@ -260,6 +261,12 @@ impl KodoRenderer {
                 * plan.veil_home_reveal
         };
         let day_boost = 1.0 + 0.25 * f.day_w;
+
+        // PASS 4.5: Generic GLES2 3D vehicle (Mode B Horizon Ghost on Home Stop 3, smooth
+        // cross-morph into i-ELOOP locked side profile and Maintenance left stage).
+        if !plan.in_reverse_screen {
+            self.render_vehicle_3d_layer(f, target_fbo, plane_gate * native_reveal, day_boost);
+        }
 
         // PASS 5–7c: Active 3D UI planes (strict non-overlapping crossfade guarantees <= 1 plane)
         let home_vis = smoothstep(0.50, 0.90, f.screen_w[0]) * plane_gate;

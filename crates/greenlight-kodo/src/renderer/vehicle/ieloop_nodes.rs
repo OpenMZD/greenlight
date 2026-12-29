@@ -1,9 +1,11 @@
-//! Vehicle Tab 1 interior 3-node power topology (`ALT`, 6-segment `EDLC Cap`, `Cabin`).
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Vehicle Tab 1 Concept B linear 4-node power spine (`ALT`, `EDLC Cap`, `12V Battery`, `Load`).
 
 use core::fmt::Write;
 use std::f32::consts::{PI, TAU};
 
 use super::ieloop::IeloopVisual;
+use super::ieloop_battery::{BATT_CX, BATT_X0, BATT_X1, IELOOP_RESISTOR_PTS};
 use super::ieloop_streams::{
     BypassArcSpec, EnergyStreamSpec, push_bypass_arc_stream, push_energy_stream,
     push_kodo_snowflake,
@@ -30,9 +32,9 @@ impl KodoRenderer {
         let tel = &f.vehicle.tel;
         let vis = style.vis;
         let day_boost = style.day_boost;
-        let (alt_x, alt_y, alt_r) = (278.0f32, 234.0f32, 28.0f32);
-        let (cap_x, cap_y, cap_r, ring_thick) = (418.0f32, 234.0f32, 66.0f32, 7.0f32);
-        let (cab_x, cab_y, cab_r) = (568.0f32, 234.0f32, 26.0f32);
+        let (alt_x, alt_y, alt_r) = (234.0f32, 234.0f32, 24.0f32);
+        let (cap_x, cap_y, cap_r, ring_thick) = (354.0f32, 234.0f32, 52.0f32, 6.0f32);
+        let (load_x, load_y, load_r) = (586.0f32, 234.0f32, 25.0f32);
 
         let rest_a = if v.is_direct() {
             0.13
@@ -48,6 +50,8 @@ impl KodoRenderer {
         let wa_y0 = wheel_y_front + (wa_dy / wa_len) * 10.0;
         let wa_x1 = alt_x - (wa_dx / wa_len) * (alt_r - 1.0);
         let wa_y1 = alt_y - (wa_dy / wa_len) * (alt_r - 1.0);
+
+        // 1. Wheel -> ALT conduit
         push_energy_stream(
             &mut self.ribbons,
             &EnergyStreamSpec {
@@ -61,6 +65,7 @@ impl KodoRenderer {
             vis,
             day_boost,
         );
+        // 2. ALT -> CAP conduit (258.0 -> 301.0)
         push_energy_stream(
             &mut self.ribbons,
             &EnergyStreamSpec {
@@ -74,11 +79,12 @@ impl KodoRenderer {
             vis,
             day_boost,
         );
+        // 3. CAP -> 12V Battery conduit (407.0 -> 449.0)
         push_energy_stream(
             &mut self.ribbons,
             &EnergyStreamSpec {
                 start: (cap_x + cap_r + 1.0, cap_y),
-                end: (cab_x - cab_r, cab_y),
+                end: (BATT_X0, cap_y),
                 rgb: RGB_EMERALD,
                 intensity: v.supply_i,
                 flow_px: tel.supply_flow_px,
@@ -87,12 +93,39 @@ impl KodoRenderer {
             vis,
             day_boost,
         );
+        // 4. 12V Battery -> Load conduit (517.0 -> 561.0)
+        let batt_load_rgb = if v.is_direct() {
+            v.bypass_rgb
+        } else {
+            RGB_EMERALD
+        };
+        let batt_load_i = if v.is_direct() {
+            v.bypass_i
+        } else if !v.is_engine_off() {
+            v.supply_i.max(0.55)
+        } else {
+            0.0
+        };
+        push_energy_stream(
+            &mut self.ribbons,
+            &EnergyStreamSpec {
+                start: (BATT_X1, load_y),
+                end: (load_x - load_r, load_y),
+                rgb: batt_load_rgb,
+                intensity: batt_load_i,
+                flow_px: tel.supply_flow_px,
+                rest_alpha: rest_a,
+            },
+            vis,
+            day_boost,
+        );
+        // 5. Overhead Direct-Connect Bypass Relay arch (ALT -> 12V top deck, vaulting over CAP)
         push_bypass_arc_stream(
             &mut self.ribbons,
             &BypassArcSpec {
-                start: (alt_x + alt_r * 0.65, alt_y - alt_r * 0.76),
-                ctrl: (422.0, 100.0),
-                end: (cab_x - cab_r * 0.65, cab_y - cab_r * 0.76),
+                start: (alt_x + alt_r * 0.62, alt_y - alt_r * 0.78),
+                ctrl: (364.0, 102.0),
+                end: (473.0, 207.0),
                 rgb: v.bypass_rgb,
                 intensity: v.bypass_i,
                 flow_px: tel.supply_flow_px,
@@ -101,9 +134,23 @@ impl KodoRenderer {
             day_boost,
         );
 
+        // Soft dark obsidian cushion halos when hovering over the 3D side-profile vehicle.
+        if self.vehicle_3d_active_frame().is_some() {
+            let scrim_a = 0.78 * vis;
+            self.ribbons
+                .push_radial_glow(alt_x, alt_y, 38.0, 0.06, [0.0, 0.0, 0.0, scrim_a]);
+            self.ribbons
+                .push_radial_glow(cap_x, cap_y, 68.0, 0.045, [0.0, 0.0, 0.0, 0.84 * vis]);
+            self.ribbons
+                .push_radial_glow(BATT_CX, alt_y, 50.0, 0.05, [0.0, 0.0, 0.0, 0.82 * vis]);
+            self.ribbons
+                .push_radial_glow(load_x, load_y, 38.0, 0.06, [0.0, 0.0, 0.0, scrim_a]);
+        }
+
         self.draw_ieloop_alt_node((alt_x, alt_y), alt_r, v, style);
         self.draw_ieloop_cap_node(f, (cap_x, cap_y), cap_r, ring_thick, v, style);
-        self.draw_ieloop_cabin_node((cab_x, cab_y), cab_r, v, style);
+        self.draw_ieloop_batt_node(f, v, style);
+        self.draw_ieloop_load_node((load_x, load_y), load_r, v, style);
     }
 
     fn draw_ieloop_alt_node(
@@ -153,7 +200,7 @@ impl KodoRenderer {
                 start_ang: 0.0,
                 end_ang: TAU,
             },
-            if is_regen || is_direct { 2.6 } else { 1.6 },
+            if is_regen || is_direct { 2.4 } else { 1.5 },
             alt_stroke,
             36,
             false,
@@ -161,9 +208,9 @@ impl KodoRenderer {
         self.text.push_text(
             "ALT",
             alt_x,
-            alt_y + 1.0,
+            alt_y + 0.5,
             FontWeight::Semibold,
-            23.0,
+            19.5,
             TextAlign::Center,
             if is_regen {
                 [224.0 / 255.0, 242.0 / 255.0, 254.0 / 255.0, text_a]
@@ -252,7 +299,7 @@ impl KodoRenderer {
         );
 
         if is_cold {
-            push_kodo_snowflake(&mut self.ribbons, (cap_x, cap_y), 27.0, vis, day_boost);
+            push_kodo_snowflake(&mut self.ribbons, (cap_x, cap_y), 21.5, vis, day_boost);
         } else {
             self.str_buf.clear();
             if let Some(pct) = cap_pct_opt {
@@ -270,7 +317,7 @@ impl KodoRenderer {
                 cap_x,
                 cap_y + 1.0,
                 FontWeight::Semibold,
-                35.0,
+                30.0,
                 TextAlign::Center,
                 pct_col,
             );
@@ -355,24 +402,28 @@ impl KodoRenderer {
             let tx = cap_x + tc * ring_r;
             let ty = cap_y + ts * ring_r;
             self.ribbons
-                .push_disc(tx, ty, 3.6, rgba(cap_bright, 0.94 * vis));
+                .push_disc(tx, ty, 3.2, rgba(cap_bright, 0.94 * vis));
         }
     }
 
-    fn draw_ieloop_cabin_node(
+    fn draw_ieloop_load_node(
         &mut self,
         center: (f32, f32),
-        cab_r: f32,
+        load_r: f32,
         v: &IeloopVisual,
         style: VehicleStyle,
     ) {
         let (cab_x, cab_y) = center;
         let vis = style.vis;
         let is_chg12v = v.is_chg12v();
-        let cab_active = v.supply_i > 0.15 || v.bypass_i > 0.15;
-        let cab_fill = if v.supply_i > 0.15 {
+        let is_direct = v.is_direct();
+        let is_engine_off = v.is_engine_off();
+        let load_supply_active = !is_direct && !is_engine_off;
+        let load_active = v.supply_i > 0.15 || v.bypass_i > 0.15 || !is_engine_off;
+
+        let load_fill = if load_supply_active {
             [10.0 / 255.0, 44.0 / 255.0, 36.0 / 255.0, 0.96 * vis]
-        } else if v.bypass_i > 0.15 {
+        } else if is_direct {
             if is_chg12v {
                 [46.0 / 255.0, 34.0 / 255.0, 14.0 / 255.0, 0.96 * vis]
             } else {
@@ -381,9 +432,9 @@ impl KodoRenderer {
         } else {
             [10.0 / 255.0, 15.0 / 255.0, 24.0 / 255.0, 0.92 * vis]
         };
-        let cab_stroke = if v.supply_i > 0.15 {
+        let load_stroke = if load_supply_active {
             rgba(RGB_EMERALD_BRIGHT, vis)
-        } else if v.bypass_i > 0.15 {
+        } else if is_direct {
             rgba(
                 if is_chg12v {
                     RGB_AMBER_WARM
@@ -395,49 +446,39 @@ impl KodoRenderer {
         } else {
             [186.0 / 255.0, 206.0 / 255.0, 230.0 / 255.0, 0.44 * vis]
         };
-        self.ribbons.push_disc(cab_x, cab_y, cab_r, cab_fill);
+        self.ribbons.push_disc(cab_x, cab_y, load_r, load_fill);
         self.ribbons.push_arc_stroke(
             ArcGeom {
                 center: (cab_x, cab_y),
-                radius: cab_r,
+                radius: load_r,
                 start_ang: 0.0,
                 end_ang: TAU,
             },
-            if cab_active { 2.6 } else { 1.6 },
-            cab_stroke,
+            if load_active { 2.4 } else { 1.5 },
+            load_stroke,
             36,
             false,
         );
-        // Lightning bolt rendered as two crisp convex triangles
-        let bolt_col = if v.supply_i > 0.15 {
+
+        // L0 IEEE/ANSI zig-zag electric load resistor (single zero-alloc 9-segment polyline).
+        let res_col = if load_supply_active {
             rgba(RGB_MINT_SOFT, vis)
-        } else if v.bypass_i > 0.15 {
+        } else if is_direct {
             if is_chg12v {
-                rgba([254.0 / 255.0, 240.0 / 255.0, 138.0 / 255.0], vis)
+                rgba(RGB_AMBER_WARM, vis)
             } else {
                 rgba(RGB_WHITE, vis)
             }
         } else {
-            [186.0 / 255.0, 206.0 / 255.0, 230.0 / 255.0, 0.55 * vis]
+            [186.0 / 255.0, 206.0 / 255.0, 230.0 / 255.0, 0.50 * vis]
         };
-        let bs = 1.10f32;
-        self.ribbons.push_convex_poly(
-            &[
-                (cab_x + 3.5 * bs, cab_y - 12.0 * bs),
-                (cab_x - 7.5 * bs, cab_y + 1.5 * bs),
-                (cab_x + 0.5 * bs, cab_y + 1.5 * bs),
-                (cab_x - 0.5 * bs, cab_y - 1.5 * bs),
-            ],
-            bolt_col,
-        );
-        self.ribbons.push_convex_poly(
-            &[
-                (cab_x - 3.5 * bs, cab_y + 12.0 * bs),
-                (cab_x + 7.5 * bs, cab_y - 1.5 * bs),
-                (cab_x - 0.5 * bs, cab_y - 1.5 * bs),
-                (cab_x + 0.5 * bs, cab_y + 1.5 * bs),
-            ],
-            bolt_col,
-        );
+        for (i, &(dx, dy)) in IELOOP_RESISTOR_PTS.iter().enumerate() {
+            if i == 0 {
+                self.ribbons.begin_path(cab_x + dx, cab_y + dy, res_col);
+            } else {
+                self.ribbons.path_line_to(cab_x + dx, cab_y + dy, res_col);
+            }
+        }
+        self.ribbons.stroke_path(2.3, false, true);
     }
 }

@@ -314,8 +314,8 @@ impl KodoRenderer {
                 alpha: 0.75 * f.bg_weights[HOME_STOP_FM] * sculpture_vis * day_boost,
             });
         }
-        if f.bg_weights[HOME_STOP_VEHICLE] > 0.03 {
-            // Subtle kinetic energy pulse along the curved Kodo horizon for Stop 3 (Vehicle)
+        if f.bg_weights[HOME_STOP_VEHICLE] > 0.03 && self.vehicle_3d_active_frame().is_none() {
+            // 2D fallback kinetic energy pulse along the curved Kodo horizon when depth16/3D is off
             let vw = f.bg_weights[HOME_STOP_VEHICLE] * sculpture_vis * day_boost;
             let flow_u = (f.time_s * 0.24).rem_euclid(1.0);
             let px = 140.0 + 520.0 * flow_u;

@@ -65,6 +65,7 @@ impl KodoRenderer {
         let f = engine.frame();
         self.last_stats = FrameDrawStats::default();
         self.skip_bg_cp_bind = false;
+        self.vehicle_3d.active_frame = None;
         self.begin_frame_vbos();
 
         let motion = self.warmup.sample_motion_and_update_gate(f);
@@ -102,7 +103,7 @@ impl KodoRenderer {
             return;
         }
 
-        self.render_foreground_and_overlays(engine, f, map_frame, &plan);
+        self.render_foreground_and_overlays(engine, f, target_fbo, map_frame, &plan);
     }
 
     fn ensure_fast_boot_shaders(&mut self, f: &KodoFrameState) {

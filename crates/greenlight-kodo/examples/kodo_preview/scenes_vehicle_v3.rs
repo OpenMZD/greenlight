@@ -16,7 +16,7 @@ use mzd_protocol::{
 
 use super::host::{PreviewHarness, step_settled};
 
-fn v3_base_eco() -> EnergyEconomyEvent {
+pub(super) fn v3_base_eco() -> EnergyEconomyEvent {
     EnergyEconomyEvent {
         valid_mask: EEM_VALID_CLUSTER_AVG
             | EEM_VALID_PULSES
@@ -71,7 +71,7 @@ fn v3_base_maint() -> MaintenanceEvent {
     }
 }
 
-fn v3_base_pt() -> PowertrainTelemetry {
+pub(super) fn v3_base_pt() -> PowertrainTelemetry {
     PowertrainTelemetry {
         coolant_temp_c: Some(88),
         engine_rpm: Some(1_850),
@@ -83,7 +83,7 @@ fn v3_base_pt() -> PowertrainTelemetry {
     }
 }
 
-fn make_v3_engine(wt_ref: &mut f64) -> KodoEngine {
+pub(super) fn make_v3_engine(wt_ref: &mut f64) -> KodoEngine {
     let mut e = KodoEngine::new_live();
     e.handle_input(
         KodoInput::ClockSync {
@@ -364,8 +364,8 @@ fn run_economy_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(), Str
     h.shot("06-economy-recent-drives", &e6)
 }
 
-fn run_maintenance_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(), String> {
-    let scheds = KodoMaintenanceSchedules {
+pub(super) fn v3_maint_schedules() -> KodoMaintenanceSchedules {
+    KodoMaintenanceSchedules {
         oil_flexible: true,
         oil_user_disabled: false,
         oil: MaintenanceScheduleSlot {
@@ -389,7 +389,11 @@ fn run_maintenance_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(),
             last_reset_odo_km: None,
             last_reset_utc_day: None,
         },
-    };
+    }
+}
+
+fn run_maintenance_v3_scenes(h: &mut PreviewHarness, wt: &mut f64) -> Result<(), String> {
+    let scheds = v3_maint_schedules();
 
     // 07. Maintenance — Calm Full-Width List (Flexible 70%, Tires 3,400 mi, Scheduled Not Set, Warnings Clear)
     let mut e7 = make_v3_engine(wt);

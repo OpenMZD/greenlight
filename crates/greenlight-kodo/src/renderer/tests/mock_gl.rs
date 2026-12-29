@@ -15,6 +15,12 @@ pub static BUFFER_DATA_BYTES: AtomicUsize = AtomicUsize::new(0);
 pub static BUFFER_SUB_DATA_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static BUFFER_SUB_DATA_BYTES: AtomicUsize = AtomicUsize::new(0);
 pub static DRAW_ARRAYS_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static DRAW_ELEMENTS_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static DEPTH_CLEAR_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static ELEMENT_BUFFER_DATA_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static DEPTH_TEST_ENABLED: AtomicUsize = AtomicUsize::new(0);
+pub static CULL_FACE_ENABLED: AtomicUsize = AtomicUsize::new(0);
+pub static BOUND_ELEMENT_VBO: AtomicU32 = AtomicU32::new(0);
 pub static TEX_IMAGE_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static TEX_SUB_IMAGE_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static LAST_TEX_INTERNAL_FMT: AtomicUsize = AtomicUsize::new(0);
@@ -54,6 +60,12 @@ pub fn reset_counters() {
     BUFFER_SUB_DATA_CALLS.store(0, Ordering::SeqCst);
     BUFFER_SUB_DATA_BYTES.store(0, Ordering::SeqCst);
     DRAW_ARRAYS_CALLS.store(0, Ordering::SeqCst);
+    DRAW_ELEMENTS_CALLS.store(0, Ordering::SeqCst);
+    DEPTH_CLEAR_CALLS.store(0, Ordering::SeqCst);
+    ELEMENT_BUFFER_DATA_CALLS.store(0, Ordering::SeqCst);
+    DEPTH_TEST_ENABLED.store(0, Ordering::SeqCst);
+    CULL_FACE_ENABLED.store(0, Ordering::SeqCst);
+    BOUND_ELEMENT_VBO.store(0, Ordering::SeqCst);
     TEX_IMAGE_CALLS.store(0, Ordering::SeqCst);
     TEX_SUB_IMAGE_CALLS.store(0, Ordering::SeqCst);
     LAST_TEX_INTERNAL_FMT.store(0, Ordering::SeqCst);
@@ -82,6 +94,8 @@ unsafe extern "C" fn mock_bind_attrib_location(_: GLuint, _: GLuint, _: *const G
 unsafe extern "C" fn mock_bind_buffer(target: GLenum, vbo: GLuint) {
     if target == GL_ARRAY_BUFFER {
         BOUND_ARRAY_VBO.store(vbo, Ordering::SeqCst);
+    } else if target == GL_ELEMENT_ARRAY_BUFFER {
+        BOUND_ELEMENT_VBO.store(vbo, Ordering::SeqCst);
     }
 }
 unsafe extern "C" fn mock_bind_framebuffer(_: GLenum, _: GLuint) {}
@@ -94,8 +108,16 @@ unsafe extern "C" fn mock_bind_texture(target: GLenum, tex: GLuint) {
     }
 }
 unsafe extern "C" fn mock_blend_func(_: GLenum, _: GLenum) {}
-unsafe extern "C" fn mock_buffer_data(_: GLenum, size: GLsizeiptr, _: *const c_void, _: GLenum) {
+unsafe extern "C" fn mock_buffer_data(
+    target: GLenum,
+    size: GLsizeiptr,
+    _: *const c_void,
+    _: GLenum,
+) {
     BUFFER_DATA_CALLS.fetch_add(1, Ordering::SeqCst);
+    if target == GL_ELEMENT_ARRAY_BUFFER {
+        ELEMENT_BUFFER_DATA_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
     if size > 0 {
         BUFFER_DATA_BYTES.fetch_add(size as usize, Ordering::SeqCst);
     }
@@ -119,8 +141,15 @@ unsafe extern "C" fn mock_buffer_sub_data(
 unsafe extern "C" fn mock_check_framebuffer_status(_: GLenum) -> GLenum {
     GL_FRAMEBUFFER_COMPLETE
 }
-unsafe extern "C" fn mock_clear(_: GLbitfield) {}
+unsafe extern "C" fn mock_clear(mask: GLbitfield) {
+    if (mask & GL_DEPTH_BUFFER_BIT) != 0 {
+        DEPTH_CLEAR_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+}
 unsafe extern "C" fn mock_clear_color(_: GLfloat, _: GLfloat, _: GLfloat, _: GLfloat) {}
+unsafe extern "C" fn mock_clear_depthf(_: GLfloat) {}
+unsafe extern "C" fn mock_clear_depth_d(_: f64) {}
+unsafe extern "C" fn mock_color_mask(_: GLboolean, _: GLboolean, _: GLboolean, _: GLboolean) {}
 unsafe extern "C" fn mock_compile_shader(_: GLuint) {}
 unsafe extern "C" fn mock_create_program() -> GLuint {
     alloc_id()
@@ -128,17 +157,36 @@ unsafe extern "C" fn mock_create_program() -> GLuint {
 unsafe extern "C" fn mock_create_shader(_: GLenum) -> GLuint {
     alloc_id()
 }
+unsafe extern "C" fn mock_cull_face(_: GLenum) {}
 unsafe extern "C" fn mock_delete_handles(_: GLsizei, _: *const GLuint) {}
 unsafe extern "C" fn mock_delete_handle(_: GLuint) {}
-unsafe extern "C" fn mock_disable(_: GLenum) {}
+unsafe extern "C" fn mock_depth_func(_: GLenum) {}
+unsafe extern "C" fn mock_depth_mask(_: GLboolean) {}
+unsafe extern "C" fn mock_disable(cap: GLenum) {
+    if cap == GL_DEPTH_TEST {
+        DEPTH_TEST_ENABLED.store(0, Ordering::SeqCst);
+    } else if cap == GL_CULL_FACE {
+        CULL_FACE_ENABLED.store(0, Ordering::SeqCst);
+    }
+}
 unsafe extern "C" fn mock_disable_vaa(_: GLuint) {}
 unsafe extern "C" fn mock_draw_arrays(_: GLenum, _: GLint, _: GLsizei) {
     DRAW_ARRAYS_CALLS.fetch_add(1, Ordering::SeqCst);
 }
-unsafe extern "C" fn mock_enable(_: GLenum) {}
+unsafe extern "C" fn mock_draw_elements(_: GLenum, _: GLsizei, _: GLenum, _: *const c_void) {
+    DRAW_ELEMENTS_CALLS.fetch_add(1, Ordering::SeqCst);
+}
+unsafe extern "C" fn mock_enable(cap: GLenum) {
+    if cap == GL_DEPTH_TEST {
+        DEPTH_TEST_ENABLED.store(1, Ordering::SeqCst);
+    } else if cap == GL_CULL_FACE {
+        CULL_FACE_ENABLED.store(1, Ordering::SeqCst);
+    }
+}
 unsafe extern "C" fn mock_enable_vaa(_: GLuint) {}
 unsafe extern "C" fn mock_finish() {}
 unsafe extern "C" fn mock_fb_tex_2d(_: GLenum, _: GLenum, _: GLenum, _: GLuint, _: GLint) {}
+unsafe extern "C" fn mock_front_face(_: GLenum) {}
 unsafe extern "C" fn mock_gen_handles(n: GLsizei, out: *mut GLuint) {
     for i in 0..(n.max(0) as usize) {
         unsafe {
@@ -289,6 +337,7 @@ unsafe extern "C" fn mock_uniform_1f(loc: GLint, _: GLfloat) {
 unsafe extern "C" fn mock_uniform_1i(_: GLint, _: GLint) {}
 unsafe extern "C" fn mock_uniform_2f(_: GLint, _: GLfloat, _: GLfloat) {}
 unsafe extern "C" fn mock_uniform_3f(_: GLint, _: GLfloat, _: GLfloat, _: GLfloat) {}
+unsafe extern "C" fn mock_uniform_3fv(_: GLint, _: GLsizei, _: *const GLfloat) {}
 unsafe extern "C" fn mock_uniform_4f(loc: GLint, _: GLfloat, _: GLfloat, _: GLfloat, _: GLfloat) {
     if loc == LOC_URIPPLE {
         URIPPLE_4F_CALLS.fetch_add(1, Ordering::SeqCst);
@@ -328,20 +377,34 @@ pub fn make_gl(mode: usize) -> Gl {
         "glCheckFramebufferStatus" => mock_check_framebuffer_status as *const c_void,
         "glClear" => mock_clear as *const c_void,
         "glClearColor" => mock_clear_color as *const c_void,
+        "glClearDepthf" => {
+            if mode == MODE_DESKTOP_GL21 {
+                core::ptr::null()
+            } else {
+                mock_clear_depthf as *const c_void
+            }
+        }
+        "glClearDepth" => mock_clear_depth_d as *const c_void,
+        "glColorMask" => mock_color_mask as *const c_void,
         "glCompileShader" => mock_compile_shader as *const c_void,
         "glCreateProgram" => mock_create_program as *const c_void,
         "glCreateShader" => mock_create_shader as *const c_void,
+        "glCullFace" => mock_cull_face as *const c_void,
         "glDeleteBuffers" | "glDeleteFramebuffers" | "glDeleteTextures" => {
             mock_delete_handles as *const c_void
         }
         "glDeleteProgram" | "glDeleteShader" => mock_delete_handle as *const c_void,
+        "glDepthFunc" => mock_depth_func as *const c_void,
+        "glDepthMask" => mock_depth_mask as *const c_void,
         "glDisable" => mock_disable as *const c_void,
         "glDisableVertexAttribArray" => mock_disable_vaa as *const c_void,
         "glDrawArrays" => mock_draw_arrays as *const c_void,
+        "glDrawElements" => mock_draw_elements as *const c_void,
         "glEnable" => mock_enable as *const c_void,
         "glEnableVertexAttribArray" => mock_enable_vaa as *const c_void,
         "glFinish" => mock_finish as *const c_void,
         "glFramebufferTexture2D" => mock_fb_tex_2d as *const c_void,
+        "glFrontFace" => mock_front_face as *const c_void,
         "glGenBuffers" | "glGenFramebuffers" | "glGenTextures" => mock_gen_handles as *const c_void,
         "glGetAttribLocation" => mock_get_attrib_location as *const c_void,
         "glGetError" => mock_get_error as *const c_void,
@@ -362,6 +425,7 @@ pub fn make_gl(mode: usize) -> Gl {
         "glUniform1i" => mock_uniform_1i as *const c_void,
         "glUniform2f" => mock_uniform_2f as *const c_void,
         "glUniform3f" => mock_uniform_3f as *const c_void,
+        "glUniform3fv" => mock_uniform_3fv as *const c_void,
         "glUniform4f" => mock_uniform_4f as *const c_void,
         "glUniformMatrix4fv" => mock_uniform_matrix_4fv as *const c_void,
         "glUseProgram" => mock_use_program as *const c_void,

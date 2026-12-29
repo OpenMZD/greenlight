@@ -82,7 +82,9 @@ check_elf_abi_and_gates() {
   fi
 
   mzd-check elf "$bin_path" --max-glibc 2.34
-  mzd-check glsl "${src_dir}/crates/greenlight-kodo/src/renderer/shaders.rs"
+  mzd-check glsl \
+    "${src_dir}/crates/greenlight-kodo/src/renderer/shaders.rs" \
+    "${src_dir}/crates/greenlight-kodo/src/renderer/vehicle_3d/shaders.rs"
   mzd-check manifest "$guest_toml"
 
   local pkg_out

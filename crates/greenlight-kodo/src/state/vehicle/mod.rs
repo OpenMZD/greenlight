@@ -37,6 +37,9 @@ pub const SKYLINE_BUCKET_COUNT: usize = 15;
 pub const RECENT_DRIVES_MAX: usize = 6;
 /// Number of Mazda3 Maintenance services tracked (`Oil`, `Tires`, `Scheduled`).
 pub const MAINT_SERVICE_COUNT: usize = 3;
+/// 12 V battery SOC threshold (`65.0%` = `650` tenths of a percent) below which i-ELOOP
+/// `Charging12V` bypass displays the subtle 65% unlock threshold side ticks.
+pub const BATT_SOC_CHARGING_12V_MAX_X10: u16 = 650;
 
 /// Sub-state when the Mazda i-ELOOP Direct-Connect Bypass Relay (`0x0153`) routes alternator
 /// power directly to the 12 V cabin bus around the EDLC capacitor.

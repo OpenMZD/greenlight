@@ -29,6 +29,12 @@ pub struct KodoVehicleTelemetry {
     pub dynamics: VehicleDynamicsEvent,
     /// Calibrated ATOD ADC 12 V rail in millivolts (`StateSnapshot::battery_mv_opt` / `HalEvent::Power`).
     pub battery_mv: Option<u16>,
+    /// Optional 12 V battery state-of-charge in tenths of a percent (`0..=1000` -> `0.0..=100.0%`).
+    ///
+    /// Settable directly by preview harnesses and unit tests today while compiling `--locked`
+    /// against `mzd-protocol 0.4.4`, and ready to read live `0x015E`/`0x0123` `EEM_VALID_BATT_SOC`
+    /// once `mzd-protocol 0.4.5` merges.
+    pub batt_soc_preview_pct_x10: Option<u16>,
     /// Live UTC epoch day (`unix_s / 86400`) when wall clock is valid (`>= 2020-01-01`).
     pub utc_day: Option<u32>,
     pub speed_kph_x10: u16,
@@ -64,6 +70,7 @@ impl Default for KodoVehicleTelemetry {
             body_lighting: BodyLightingWipersEvent::default(),
             dynamics: VehicleDynamicsEvent::default(),
             battery_mv: None,
+            batt_soc_preview_pct_x10: None,
             utc_day: None,
             speed_kph_x10: 0,
             gear: VehicleGear::Unknown,
@@ -284,6 +291,15 @@ impl KodoVehicleTelemetry {
         // Mazda BM tank level byte: 0..=200 (0.25 L/step up to ~50 L; clamp to 50 L max).
         let liters = (fuel_units * 0.25).clamp(0.0, 50.0);
         Some(((liters / l100) * 100.0).clamp(0.0, 1_500.0))
+    }
+
+    /// Validated 12 V battery state-of-charge in tenths of a percent (`0..=1000` -> `0.0..=100.0%`).
+    #[inline]
+    pub const fn batt_soc_pct_x10(&self) -> Option<u16> {
+        match self.batt_soc_preview_pct_x10 {
+            Some(v) if v <= 1_000 => Some(v),
+            _ => None,
+        }
     }
 
     /// Raw validated `0x0112` `cap_soc_pct_warn` (`0..=100`, where Mazda3 real-car span is `[36..=94]`).

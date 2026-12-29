@@ -3,6 +3,7 @@
 use core::fmt::Write;
 use std::f32::consts::PI;
 
+use super::ieloop_battery::ieloop_bypass_arch_active;
 use super::side_profile::{
     CAR_CX, CAR_FX, CAR_R_RIM, CAR_R_TIRE, CAR_RX, CAR_SCALE, WheelStyle, push_mazda3_wheel,
     push_mazda3_wireframe,
@@ -10,11 +11,14 @@ use super::side_profile::{
 use super::{
     RGB_AMBER_RIB, RGB_AMBER_WARM, RGB_EMERALD, RGB_EMERALD_BRIGHT, RGB_ICE_LIGHT, RGB_MINT_SOFT,
     RGB_SILVER_BRIGHT, RGB_SILVER_COOL, RGB_SKY_BRIGHT, RGB_SKY_CYAN, RGB_SLATE_DIM,
-    RGB_SLATE_TEXT, ROAD_Y_APEX, VehicleStyle, road_arc_y,
+    RGB_SLATE_TEXT, ROAD_BOW, ROAD_Y_APEX, VehicleStyle, road_arc_y,
 };
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::KodoRenderer;
 use crate::renderer::geometry::{BeamSpec, StackStr};
+use crate::renderer::vehicle_3d::{
+    Vehicle3dActiveFrame, project_world_to_screen, push_3d_lamp_blooms,
+};
 use crate::state::{Direct12vSub, IeloopElectricalState, KM_PER_MILE, KodoFrameState};
 use crate::tokens::{RGB_SLATE_LIGHT, RGB_WHITE, rgba};
 
@@ -104,7 +108,15 @@ impl IeloopVisual {
 
     #[inline]
     pub(super) fn is_direct(&self) -> bool {
-        matches!(self.elec_state, IeloopElectricalState::Direct12V(_))
+        ieloop_bypass_arch_active(self.elec_state)
+    }
+
+    #[inline]
+    pub(super) fn is_charging_12v_only(&self) -> bool {
+        matches!(
+            self.elec_state,
+            IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+        )
     }
 
     #[inline]
@@ -126,12 +138,48 @@ impl IeloopVisual {
 impl KodoRenderer {
     pub(super) fn draw_vehicle_ieloop_tab(&mut self, f: &KodoFrameState, style: VehicleStyle) {
         let v = IeloopVisual::from_frame(f);
-        let (front_x, wheel_y_front) = self.draw_ieloop_road_and_car(f, &v, style);
+        let (front_x, wheel_y_front) = if let Some(v3d) = self.vehicle_3d_active_frame() {
+            self.draw_ieloop_road_over_3d(f, &v, &v3d, style)
+        } else {
+            self.draw_ieloop_road_and_car_2d(f, &v, style)
+        };
         self.draw_ieloop_power_topology(f, &v, front_x, wheel_y_front, style);
         self.draw_ieloop_telemetry_columns(f, &v, style.text_a);
     }
 
-    fn draw_ieloop_road_and_car(
+    fn draw_ieloop_road_over_3d(
+        &mut self,
+        f: &KodoFrameState,
+        v: &IeloopVisual,
+        v3d: &Vehicle3dActiveFrame,
+        style: VehicleStyle,
+    ) -> (f32, f32) {
+        // 3D-tracked subtle exterior lamp blooms (active headlamps/fogs/brake on side profile).
+        push_3d_lamp_blooms(&mut self.ribbons, v3d, f, style.day_boost);
+
+        // Pick camera-facing (+X under yaw = PI/2) front and rear wheels directly from .glcar header.
+        let wc_front = if v3d.wheel_centers[1][0] >= v3d.wheel_centers[0][0] {
+            v3d.wheel_centers[1]
+        } else {
+            v3d.wheel_centers[0]
+        };
+        let wc_rear = if v3d.wheel_centers[3][0] >= v3d.wheel_centers[2][0] {
+            v3d.wheel_centers[3]
+        } else {
+            v3d.wheel_centers[2]
+        };
+
+        let (front_x, wheel_y_front) = project_world_to_screen(wc_front, &v3d.cam.mvp)
+            .map_or((210.0, 288.0), |[sx, sy, _]| (sx, sy));
+        let rear_x = project_world_to_screen(wc_rear, &v3d.cam.mvp).map_or(604.0, |[sx, _, _]| sx);
+        let tire_bot_y = project_world_to_screen([wc_front[0], 0.0, wc_front[2]], &v3d.cam.mvp)
+            .map_or(ROAD_Y_APEX, |[_, sy, _]| sy.clamp(324.0, 348.0));
+
+        self.draw_ieloop_horizon_road(f, v, (front_x, rear_x), tire_bot_y, style);
+        (front_x, wheel_y_front)
+    }
+
+    fn draw_ieloop_road_and_car_2d(
         &mut self,
         f: &KodoFrameState,
         v: &IeloopVisual,
@@ -159,7 +207,7 @@ impl KodoRenderer {
             rgba(v.mood_rgb, (sky_a * vis * day_boost).min(1.0)),
         );
 
-        // Layer 2: Intact 1.13× BM Mazda3 wireframe + curved Kodo horizon road + spinning wheels
+        // Layer 2: 2D fallback 1.13x BM Mazda3 wireframe + curved Kodo horizon road + spinning wheels
         let front_x = CAR_CX + CAR_FX * CAR_SCALE;
         let rear_x = CAR_CX + CAR_RX * CAR_SCALE;
         let tire_r = CAR_R_TIRE * CAR_SCALE;
@@ -176,13 +224,64 @@ impl KodoRenderer {
             (if v.is_engine_off() { 0.44 } else { 0.64 }) * vis,
         );
 
-        // Curved Kodo Horizon Road Line (`x = 16..784`, `ROAD_Y_APEX = 342`, `ROAD_BOW = 10`)
+        self.draw_ieloop_horizon_road(f, v, (front_x, rear_x), ROAD_Y_APEX, style);
+
+        let speed_mph = (f32::from(tel.speed_kph_x10) * 0.1) / KM_PER_MILE;
+        let motion_blur = ((speed_mph - 24.0) / 38.0).clamp(0.0, 1.0);
+        push_mazda3_wheel(
+            &mut self.ribbons,
+            &WheelStyle {
+                center: (front_x, wheel_y_front),
+                tire_r,
+                rim_r,
+                angle: tel.wheel_angle_rad,
+                motion_blur,
+                glow: v.regen_i,
+            },
+            vis,
+            day_boost,
+        );
+        push_mazda3_wheel(
+            &mut self.ribbons,
+            &WheelStyle {
+                center: (rear_x, wheel_y_rear),
+                tire_r,
+                rim_r,
+                angle: tel.wheel_angle_rad,
+                motion_blur,
+                glow: 0.0,
+            },
+            vis,
+            day_boost,
+        );
+
+        (front_x, wheel_y_front)
+    }
+
+    fn draw_ieloop_horizon_road(
+        &mut self,
+        f: &KodoFrameState,
+        v: &IeloopVisual,
+        wheel_xs: (f32, f32),
+        road_apex_y: f32,
+        style: VehicleStyle,
+    ) {
+        let tel = &f.vehicle.tel;
+        let vis = style.vis;
+        let day_boost = style.day_boost;
+        let (front_x, rear_x) = wheel_xs;
+        let road_y = |x: f32| {
+            let u = (x - 400.0) / 372.0;
+            road_apex_y + ROAD_BOW * u * u
+        };
+
+        // Curved Kodo Horizon Road Line (`x = 16..784`)
         let peak_a = if v.is_engine_off() { 0.45 } else { 0.88 };
         const ROAD_SEGS: usize = 18;
         for i in 0..=ROAD_SEGS {
             let u = i as f32 / ROAD_SEGS as f32;
             let rx = 16.0 + u * 768.0;
-            let ry = road_arc_y(rx);
+            let ry = road_y(rx);
             let edge_a = (u * PI).sin().max(0.0).powf(0.85);
             let col = rgba(v.mood_rgb, (edge_a * peak_a * vis * day_boost).min(1.0));
             if i == 0 {
@@ -202,8 +301,8 @@ impl KodoRenderer {
             while rx <= 766.0 {
                 let edge_fade = (((rx - 24.0) / 752.0).clamp(0.0, 1.0) * PI).sin();
                 self.ribbons.push_segment(
-                    (rx, road_arc_y(rx)),
-                    (rx + 11.0, road_arc_y(rx + 11.0)),
+                    (rx, road_y(rx)),
+                    (rx + 11.0, road_y(rx + 11.0)),
                     2.0,
                     [
                         226.0 / 255.0,
@@ -234,7 +333,7 @@ impl KodoRenderer {
             } * vis
                 * day_boost;
             self.ribbons.push_tapered_h_beam(BeamSpec {
-                center: (wx, road_arc_y(wx)),
+                center: (wx, road_y(wx)),
                 span_radius: 28.0,
                 taper_power: 1.4,
                 half_w: 3.2,
@@ -243,36 +342,6 @@ impl KodoRenderer {
                 steps: 10,
             });
         }
-
-        let motion_blur = ((speed_mph - 24.0) / 38.0).clamp(0.0, 1.0);
-        push_mazda3_wheel(
-            &mut self.ribbons,
-            &WheelStyle {
-                center: (front_x, wheel_y_front),
-                tire_r,
-                rim_r,
-                angle: tel.wheel_angle_rad,
-                motion_blur,
-                glow: v.regen_i,
-            },
-            vis,
-            day_boost,
-        );
-        push_mazda3_wheel(
-            &mut self.ribbons,
-            &WheelStyle {
-                center: (rear_x, wheel_y_rear),
-                tire_r,
-                rim_r,
-                angle: tel.wheel_angle_rad,
-                motion_blur,
-                glow: 0.0,
-            },
-            vis,
-            day_boost,
-        );
-
-        (front_x, wheel_y_front)
     }
 
     fn draw_ieloop_telemetry_columns(&mut self, f: &KodoFrameState, v: &IeloopVisual, text_a: f32) {
