@@ -450,7 +450,7 @@ impl GuestSubsystems {
 
     pub fn return_from_carplay(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
         if engine.frame().screen == Screen::CarPlay {
-            engine.handle_input(KodoInput::GoScreen(Screen::Home), now_s);
+            engine.handle_input(KodoInput::ToggleReturnFromCarPlay, now_s);
         }
         let target = engine.frame().screen;
         self.sync_local_screen_owner(target, now_ms, engine, now_s);

@@ -1403,3 +1403,151 @@ fn wave12_pending_carplay_foreground_race_triggers_and_cold_idr_abort() {
     assert!(subsys8.is_carplay_backgrounded());
     assert_eq!(subsys8.modes.screen_owner(), Entity::Accessory);
 }
+
+#[test]
+fn carplay_oem_return_icon_restores_stateful_target_and_preserves_critical_modal() {
+    use greenlight_kodo::state::{HOME_STOP_VEHICLE, VehicleTab};
+    use mzd_protocol::{VehicleWarningsEvent, WARN_OIL_PRESSURE, WARN_SRC_0157};
+
+    // 1. Starting on Vehicle -> Maintenance (Row 2 Scheduled), entering CarPlay, and tapping the
+    //    CarPlay OEM return icon (Entity::Accessory yield) restores exact Vehicle -> Maintenance
+    //    Row 2 + home_idx=3 (matching Long-Press Home 1:1 instead of jumping to Home Stop 0).
+    let mut eng = KodoEngine::new_live();
+    eng.step(0.5, 0.5);
+    eng.step(0.5, 1.0);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    subsys.return_from_carplay(1_500, &mut eng, 1.5);
+    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 1.6);
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Maintenance);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.62);
+    eng.handle_input(KodoInput::CommanderRotate(2), 1.64);
+    assert_eq!(eng.frame().screen, Screen::Vehicle);
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Maintenance);
+    assert_eq!(eng.frame().vehicle.maint_focus_row, 2);
+    subsys.sync_local_screen_owner(Screen::Vehicle, 1_650, &mut eng, 1.65);
+
+    subsys.focus_carplay(false, 2_000, &mut eng, 2.0);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+    let after_grace_ms = 2_000 + CARPLAY_FOCUS_GRACE_MS + 100;
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Accessory, Entity::Accessory, false),
+        },
+        after_grace_ms,
+        &mut eng,
+        after_grace_ms as f64 / 1000.0,
+    );
+    assert_eq!(eng.frame().screen, Screen::Vehicle);
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Maintenance);
+    assert_eq!(eng.frame().vehicle.maint_focus_row, 2);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_VEHICLE);
+    assert!(subsys.is_carplay_backgrounded());
+    assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
+
+    // 2. Starting on Home Stop 3 (Vehicle), entering CarPlay, and exiting via OEM return icon,
+    //    return_from_carplay(), or session disconnect (ModeEffect::ReturnToNativeHome) all keep
+    //    Home Stop 3 without scrolling back to Stop 0.
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), 7.0);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_VEHICLE);
+    subsys.sync_local_screen_owner(Screen::Home, 7_050, &mut eng, 7.05);
+
+    subsys.focus_carplay(false, 7_200, &mut eng, 7.2);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    let oem_ms = 7_200 + CARPLAY_FOCUS_GRACE_MS + 100;
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Accessory, Entity::Accessory, false),
+        },
+        oem_ms,
+        &mut eng,
+        oem_ms as f64 / 1000.0,
+    );
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_VEHICLE);
+
+    subsys.focus_carplay(
+        false,
+        oem_ms + 500,
+        &mut eng,
+        (oem_ms + 500) as f64 / 1000.0,
+    );
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    subsys.return_from_carplay(oem_ms + 700, &mut eng, (oem_ms + 700) as f64 / 1000.0);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_VEHICLE);
+
+    // 3. CriticalWarning modal open on top of Screen::CarPlay: both OEM yield and session
+    //    disconnect must exit Screen::CarPlay to saved Home Stop 3 AND keep the modal intact!
+    subsys.focus_carplay(
+        false,
+        oem_ms + 1_000,
+        &mut eng,
+        (oem_ms + 1_000) as f64 / 1000.0,
+    );
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157,
+            warning_bits_lo: WARN_OIL_PRESSURE,
+            ..Default::default()
+        }),
+        (oem_ms + 1_100) as f64 / 1000.0,
+    );
+    assert!(eng.frame().confirm.active.is_some());
+    let modal_oem_ms = oem_ms + 1_000 + CARPLAY_FOCUS_GRACE_MS + 100;
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Accessory, Entity::Accessory, false),
+        },
+        modal_oem_ms,
+        &mut eng,
+        modal_oem_ms as f64 / 1000.0,
+    );
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_VEHICLE);
+    assert!(
+        eng.frame().confirm.active.is_some(),
+        "CarPlay OEM yield must not cancel an active CriticalWarning modal"
+    );
+
+    subsys.focus_carplay(
+        false,
+        modal_oem_ms + 500,
+        &mut eng,
+        (modal_oem_ms + 500) as f64 / 1000.0,
+    );
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(eng.frame().confirm.active.is_some());
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+        },
+        modal_oem_ms + 700,
+        &mut eng,
+        (modal_oem_ms + 700) as f64 / 1000.0,
+    );
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_VEHICLE);
+    assert!(
+        eng.frame().confirm.active.is_some(),
+        "CarPlay disconnect must not cancel an active CriticalWarning modal"
+    );
+}

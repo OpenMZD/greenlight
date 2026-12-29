@@ -127,9 +127,9 @@ impl KodoEngine {
         self.sync_frame_immediate();
     }
 
-    /// Stateful OS-switcher return from CarPlay (Long-Press Home / Favorites toggle):
-    /// restores the exact saved `carplay_return_target` (screen + `home_idx` + Settings subpage/row)
-    /// without clobbering `home_idx` back to Stop 0.
+    /// Stateful OS-switcher return from CarPlay (Long-Press Home / Favorites toggle / CarPlay OEM
+    /// return icon / Accessory screen yield): restores the exact saved `carplay_return_target`
+    /// (screen + `home_idx` + Settings/Vehicle subpage) without clobbering `home_idx` back to Stop 0.
     pub(crate) fn return_from_carplay_stateful(&mut self) {
         if !self.sleep.is_awake() {
             self.set_awake(true);
@@ -141,12 +141,14 @@ impl KodoEngine {
             }
             return;
         }
-        if self.is_lifecycle_op_blocking_input() {
-            return;
-        }
-        if self.modals.is_open() {
-            self.cancel_confirm();
-            return;
+        if self.screen != Screen::CarPlay {
+            if self.is_lifecycle_op_blocking_input() {
+                return;
+            }
+            if self.modals.is_open() {
+                self.cancel_confirm();
+                return;
+            }
         }
         self.disarm_boot_auto_launch();
         let saved = self.cp_launch.return_target;

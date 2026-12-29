@@ -386,6 +386,16 @@ impl KodoEngine {
             drag.mode = DragMode::FmWave;
         }
 
+        // Mid-spin Maintenance 3D turntable catch: grabbing a spinning car freezes it cleanly
+        // under the finger without jumping and consumes a zero-motion tap so it never triggers a
+        // service-zone tap underneath.
+        if self.can_maint_car_orbit()
+            && Self::in_maint_3d_stage(x, y)
+            && self.vehicle_3d.stop_maint_orbit_fling()
+        {
+            drag.mode = DragMode::MaintCarOrbit;
+        }
+
         self.drag = Some(drag);
     }
 }

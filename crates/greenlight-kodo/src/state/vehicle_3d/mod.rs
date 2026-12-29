@@ -2,6 +2,7 @@
 //! ramps, Maintenance touch-orbit offsets, and diagnostic / reset scan-wave choreography.
 
 mod math;
+mod orbit;
 
 use core::f32::consts::TAU;
 
@@ -11,10 +12,11 @@ use super::vehicle::{ExteriorLampTargets, ieloop_visual_wheel_omega};
 use math::{
     ALPHA_SPRING_D, ALPHA_SPRING_K, BRAKE_OPTICAL_TAU_S, CAM_SPRING_D, CAM_SPRING_K,
     GHOST_RAMP_TAU_S, GLOW_RAMP_TAU_S, LAMP_OPTICAL_TAU_S, ORBIT_PITCH_MAX, ORBIT_PITCH_MIN,
-    ORBIT_PITCH_RAD_PER_PX, ORBIT_YAW_RAD_PER_PX, POSE_ECONOMY, POSE_HOME, POSE_IELOOP,
-    POSE_MAINT_OIL, POSE_MAINT_SCHEDULED, POSE_MAINT_TIRES, POSE_MAINT_WARNINGS,
-    VEHICLE_3D_SCAN_SPEED_MPS, Vehicle3dPose, step_angle_spring, step_linear_spring,
+    POSE_ECONOMY, POSE_HOME, POSE_IELOOP, POSE_MAINT_OIL, POSE_MAINT_SCHEDULED, POSE_MAINT_TIRES,
+    POSE_MAINT_WARNINGS, VEHICLE_3D_SCAN_SPEED_MPS, Vehicle3dPose, step_angle_spring,
+    step_linear_spring,
 };
+use orbit::MaintOrbitState;
 
 pub use math::{
     VEHICLE_3D_SCAN_CYAN_RGB, VEHICLE_3D_SCAN_EMERALD_RGB, VEHICLE_3D_SCAN_INACTIVE_Z,
@@ -114,83 +116,6 @@ pub(crate) struct Vehicle3dStepInput {
     pub(crate) maint_orbit_ctx: Option<(u8, bool)>,
     pub(crate) speed_mps: f32,
     pub(crate) lamps: ExteriorLampTargets,
-}
-
-/// Interactive touch-orbit offsets applied strictly on `Vehicle -> Maintenance` left 3D stage.
-#[derive(Debug, Clone, Copy)]
-struct MaintOrbitState {
-    yaw: Spring,
-    pitch: Spring,
-    context: Option<(u8, bool)>,
-}
-
-impl MaintOrbitState {
-    const fn new() -> Self {
-        Self {
-            yaw: Spring::new(0.0, CAM_SPRING_K, CAM_SPRING_D),
-            pitch: Spring::new(0.0, CAM_SPRING_K, CAM_SPRING_D),
-            context: None,
-        }
-    }
-
-    #[inline]
-    fn snap_zero(&mut self) {
-        self.yaw.snap(0.0);
-        self.pitch.snap(0.0);
-        self.context = None;
-    }
-
-    fn apply_delta(&mut self, dx_px: f32, dy_px: f32, base_pitch: f32, row_idx: u8, editing: bool) {
-        let safe_dx = if dx_px.is_finite() { dx_px } else { 0.0 };
-        let safe_dy = if dy_px.is_finite() { dy_px } else { 0.0 };
-        let cur_yaw = if self.yaw.v.is_finite() {
-            self.yaw.v
-        } else {
-            0.0
-        };
-        let cur_pitch = if self.pitch.v.is_finite() {
-            self.pitch.v
-        } else {
-            0.0
-        };
-        let safe_base_pitch = if base_pitch.is_finite() {
-            base_pitch.clamp(0.01, 1.54)
-        } else {
-            POSE_MAINT_OIL.pitch
-        };
-        let next_yaw = cur_yaw + safe_dx * ORBIT_YAW_RAD_PER_PX;
-        let cur_eff_pitch = (safe_base_pitch + cur_pitch).clamp(ORBIT_PITCH_MIN, ORBIT_PITCH_MAX);
-        let eff_pitch = (cur_eff_pitch + safe_dy * ORBIT_PITCH_RAD_PER_PX)
-            .clamp(ORBIT_PITCH_MIN, ORBIT_PITCH_MAX);
-        let next_pitch = eff_pitch - safe_base_pitch;
-        self.context = Some((row_idx, editing));
-        self.yaw.snap(next_yaw);
-        self.pitch.snap(next_pitch);
-    }
-
-    fn step(&mut self, dt: f32, ctx: Option<(u8, bool)>, is_rev: bool) {
-        if is_rev {
-            self.snap_zero();
-            return;
-        }
-        if ctx != self.context {
-            // Preserve the exact visual angle modulo 2*PI while unwinding via the shortest arc.
-            self.yaw.v = wrap_angle_delta(self.yaw.v);
-            self.yaw.target = 0.0;
-            self.pitch.target = 0.0;
-            self.context = ctx;
-        }
-        let yaw_t = self.yaw.target;
-        let pitch_t = self.pitch.target;
-        step_linear_spring(&mut self.yaw, yaw_t, dt, 0.0);
-        step_linear_spring(&mut self.pitch, pitch_t, dt, 0.0);
-        if self.yaw.target == 0.0 && self.yaw.v.abs() < 1e-4 && self.yaw.vel.abs() < 1e-4 {
-            self.yaw.snap(0.0);
-        }
-        if self.pitch.target == 0.0 && self.pitch.v.abs() < 1e-4 && self.pitch.vel.abs() < 1e-4 {
-            self.pitch.snap(0.0);
-        }
-    }
 }
 
 /// Cohesive, zero-allocation `Copy` 3D vehicle camera, ghost, orbit, lamp, and scan-wave controller
@@ -308,6 +233,22 @@ impl Vehicle3dRigState {
             .apply_delta(dx_px, dy_px, self.pitch.v, row_idx, editing);
     }
 
+    #[inline]
+    pub(crate) fn apply_maint_orbit_fling(
+        &mut self,
+        vx_px_s: f32,
+        vy_px_s: f32,
+        row_idx: u8,
+        editing: bool,
+    ) {
+        self.orbit.apply_fling(vx_px_s, vy_px_s, row_idx, editing);
+    }
+
+    #[inline]
+    pub(crate) fn stop_maint_orbit_fling(&mut self) -> bool {
+        self.orbit.stop_fling()
+    }
+
     pub(crate) fn step(&mut self, inp: Vehicle3dStepInput) {
         let dt = if inp.dt.is_finite() {
             inp.dt.clamp(0.0, 0.05)
@@ -404,7 +345,8 @@ impl Vehicle3dRigState {
         }
 
         self.step_camera_springs(dt, pose_opt);
-        self.orbit.step(dt, inp.maint_orbit_ctx, is_rev);
+        self.orbit
+            .step(dt, inp.maint_orbit_ctx, self.pitch.v, is_rev);
 
         if !is_rev {
             if snap_home_alpha {

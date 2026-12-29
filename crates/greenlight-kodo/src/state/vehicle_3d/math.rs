@@ -6,10 +6,12 @@ use super::super::springs::Spring;
 
 /// Inactive sentinel for `Vehicle3dFrame::scan_z` (GLSL checks `u_scanZ > -50.0`).
 pub const VEHICLE_3D_SCAN_INACTIVE_Z: f32 = -99.0;
-/// Nose-to-tail diagnostic scan Z start coordinate in canonical meters (`+Z` = nose).
-pub const VEHICLE_3D_SCAN_Z_START: f32 = 2.4;
-/// Nose-to-tail diagnostic scan Z end coordinate in canonical meters (`-Z` = tail).
-pub const VEHICLE_3D_SCAN_Z_END: f32 = -2.4;
+/// Nose-to-tail diagnostic scan Z start coordinate in canonical meters (`+Z` = nose, well beyond
+/// the `+2.23 m` front bumper so the Gaussian pulse rolls in invisibly).
+pub const VEHICLE_3D_SCAN_Z_START: f32 = 3.8;
+/// Nose-to-tail diagnostic scan Z end coordinate in canonical meters (`-Z` = tail, well past
+/// the `-2.23 m` rear bumper so the pulse fades completely off before wrapping).
+pub const VEHICLE_3D_SCAN_Z_END: f32 = -3.8;
 /// Kodo ice-cyan RGB for continuous `Maintenance -> Scheduled` diagnostic scan.
 pub const VEHICLE_3D_SCAN_CYAN_RGB: [f32; 3] = [0.34, 0.80, 1.0];
 /// Emerald RGB for one-shot Maintenance reset confirmation light pulse.
@@ -17,8 +19,9 @@ pub const VEHICLE_3D_SCAN_EMERALD_RGB: [f32; 3] = [0.43, 0.91, 0.72];
 
 /// Gentle showcase wheel spin rate (`rad/s`) on `Maintenance -> Tires`.
 pub const VEHICLE_3D_TIRES_SPIN_RAD_S: f32 = 0.85;
-/// Diagnostic scan sweep rate (`m/s`) across the `4.8 m` chassis length on `Maintenance -> Scheduled`.
-pub(super) const VEHICLE_3D_SCAN_SPEED_MPS: f32 = 1.40;
+/// Diagnostic scan sweep rate (`m/s`) across the `7.6 m` scan span (~3.6 s cycle) on
+/// `Maintenance -> Scheduled`.
+pub(super) const VEHICLE_3D_SCAN_SPEED_MPS: f32 = 2.10;
 
 /// Maintenance 3D touch-orbit horizontal yaw sensitivity (`rad/px`, unrestricted 360 deg).
 pub(super) const ORBIT_YAW_RAD_PER_PX: f32 = 0.011;
@@ -28,6 +31,18 @@ pub(super) const ORBIT_PITCH_RAD_PER_PX: f32 = 0.008;
 pub(super) const ORBIT_PITCH_MIN: f32 = 0.08;
 /// Effective Maintenance 3D pitch ceiling during touch orbit (`rad`).
 pub(super) const ORBIT_PITCH_MAX: f32 = 1.48;
+/// Maximum horizontal turntable fling velocity (`rad/s`).
+pub(super) const ORBIT_FLING_MAX_YAW_RAD_S: f32 = 14.0;
+/// Maximum vertical pitch fling velocity (`rad/s`).
+pub(super) const ORBIT_FLING_MAX_PITCH_RAD_S: f32 = 5.0;
+/// Minimum release velocity (`rad/s`) required to launch a turntable fling.
+pub(super) const ORBIT_FLING_LAUNCH_DEADBAND_RAD_S: f32 = 0.08;
+/// Velocity floor (`rad/s`) below which exponential fling coast snaps to rest.
+pub(super) const ORBIT_FLING_STOP_RAD_S: f32 = 0.02;
+/// Exponential horizontal turntable fling friction (`s^-1`).
+pub(super) const ORBIT_FLING_YAW_DECAY: f32 = 3.2;
+/// Exponential vertical pitch fling friction (`s^-1`).
+pub(super) const ORBIT_FLING_PITCH_DECAY: f32 = 5.5;
 
 /// Exponential ramp time constant for headlights / fogs / taillights (`3 * tau ~ 180 ms` to 95%).
 pub(super) const LAMP_OPTICAL_TAU_S: f32 = 0.060;

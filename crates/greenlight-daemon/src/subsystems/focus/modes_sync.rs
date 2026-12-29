@@ -281,7 +281,7 @@ impl CarPlayFocusController {
             Self::set_local_mode_screen_owner(modes, Entity::Accessory);
         }
         if engine.frame().screen == Screen::CarPlay {
-            engine.handle_input(KodoInput::GoScreen(Screen::Home), now_s);
+            engine.handle_input(KodoInput::ToggleReturnFromCarPlay, now_s);
         }
     }
 }

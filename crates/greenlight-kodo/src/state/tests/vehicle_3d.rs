@@ -288,7 +288,8 @@ fn maintenance_oil_tires_scheduled_presets_drilldown_lock_and_emerald_reset_scan
     assert_approx(eng.frame().vehicle_3d.yaw, 2.74, 0.02, "oil drilldown yaw");
     assert!(eng.frame().vehicle_3d.oil_glow > 0.95);
 
-    // Maintenance Reset Confirmation triggers single emerald nose-to-tail scan (+2.4 -> -2.4)
+    // Maintenance Reset Confirmation triggers single emerald nose-to-tail scan (+3.8 -> -3.8)
+    // rolling in invisibly from beyond the +2.23 m front bumper and fading off past -2.23 m tail.
     eng.handle_input(KodoInput::MaintenanceResetConfirmed, t);
     assert_eq!(eng.frame().vehicle_3d.scan_rgb, VEHICLE_3D_SCAN_EMERALD_RGB);
     assert_approx(
@@ -296,6 +297,11 @@ fn maintenance_oil_tires_scheduled_presets_drilldown_lock_and_emerald_reset_scan
         VEHICLE_3D_SCAN_Z_START,
         0.05,
         "reset scan start",
+    );
+    let reset_nose_h0 = (-((2.23f32 - eng.frame().vehicle_3d.scan_z).powi(2)) * 2.4).exp();
+    assert!(
+        reset_nose_h0 < 0.01,
+        "emerald reset scan must roll in invisibly past front bumper (h={reset_nose_h0})"
     );
     let mut prev_scan = eng.frame().vehicle_3d.scan_z;
     let mut saw_mid = false;
@@ -312,6 +318,11 @@ fn maintenance_oil_tires_scheduled_presets_drilldown_lock_and_emerald_reset_scan
             prev_scan = z;
         }
     }
+    let reset_tail_h_end = (-((-2.23f32 - prev_scan).powi(2)) * 2.4).exp();
+    assert!(
+        reset_tail_h_end < 0.01,
+        "emerald reset scan must fade invisibly past rear bumper before ending (z={prev_scan}, h={reset_tail_h_end})"
+    );
     assert!(
         saw_mid,
         "emerald reset pulse must sweep through chassis midpoint"
@@ -340,10 +351,62 @@ fn maintenance_oil_tires_scheduled_presets_drilldown_lock_and_emerald_reset_scan
         "tires parked wheel spin",
     );
 
-    // Row 2 (Scheduled): top-down pose + continuous ice-cyan diagnostic scan (+2.4 -> -2.4)
+    // Row 2 (Scheduled): top-down pose + continuous ice-cyan diagnostic scan (+3.8 -> -3.8)
+    // Frame 1 MUST start virtually dark at the +2.23 m front bumper (no instant brightness pop),
+    // sweep through peak brightness at z = 0.0, and fade below 0.01 past the -2.23 m tail before wrap.
     eng.handle_input(KodoInput::CommanderRotate(1), t);
     assert_eq!(eng.frame().vehicle.maint_focus_row, 2);
-    t = step_frames(&mut eng, 90, 1.0 / 60.0, t);
+    t += 1.0 / 60.0;
+    eng.step(1.0 / 60.0, t);
+    let z_frame1 = eng.frame().vehicle_3d.scan_z;
+    assert_approx(
+        z_frame1,
+        VEHICLE_3D_SCAN_Z_START,
+        0.01,
+        "scheduled frame 1 scan start",
+    );
+    let nose_h1 = (-((2.23f32 - z_frame1).powi(2)) * 2.4).exp();
+    assert!(
+        nose_h1 < 0.01,
+        "scheduled frame 1 must start virtually dark at car nose z=+2.23 (z={z_frame1}, h={nose_h1})"
+    );
+
+    let mut max_mid_h = 0.0f32;
+    let mut min_tail_h_before_wrap = 1.0f32;
+    let mut prev_z = z_frame1;
+    let mut saw_wrap = false;
+    for _ in 0..240 {
+        t += 1.0 / 60.0;
+        eng.step(1.0 / 60.0, t);
+        let z = eng.frame().vehicle_3d.scan_z;
+        if z > prev_z + 1.0 {
+            let tail_h_pre_wrap = (-((-2.23f32 - prev_z).powi(2)) * 2.4).exp();
+            min_tail_h_before_wrap = min_tail_h_before_wrap.min(tail_h_pre_wrap);
+            let nose_h_post_wrap = (-((2.23f32 - z).powi(2)) * 2.4).exp();
+            assert!(
+                nose_h_post_wrap < 0.01,
+                "scheduled wrap must restart dark at car nose (z={z}, h={nose_h_post_wrap})"
+            );
+            saw_wrap = true;
+            break;
+        }
+        let mid_h = (-(z.powi(2)) * 2.4).exp();
+        max_mid_h = max_mid_h.max(mid_h);
+        prev_z = z;
+    }
+    assert!(
+        saw_wrap,
+        "scheduled scan must complete a full cycle within 4.0 s"
+    );
+    assert!(
+        max_mid_h > 0.95,
+        "scheduled scan must sweep smoothly through peak at z=0.0 (max_mid_h={max_mid_h})"
+    );
+    assert!(
+        min_tail_h_before_wrap < 0.01,
+        "scheduled scan must fade below 0.01 past tail z=-2.23 before wrapping (h={min_tail_h_before_wrap})"
+    );
+
     let f_sched = eng.frame().vehicle_3d;
     assert_approx(f_sched.yaw, PI, 0.02, "scheduled yaw");
     assert_approx(f_sched.pitch, 1.48, 0.02, "scheduled pitch");
@@ -920,18 +983,57 @@ fn drag_touch(eng: &mut KodoEngine, x0: f32, y0: f32, x1: f32, y1: f32, t: f64) 
             x: x1,
             y: y1,
         },
-        t + 0.04,
+        t + 0.12,
     );
-    t + 0.04
+    t + 0.12
+}
+
+fn flick_touch(eng: &mut KodoEngine, x0: f32, y0: f32, x1: f32, y1: f32, t: f64) -> f64 {
+    let mid_x = (x0 + x1) * 0.5;
+    let mid_y = (y0 + y1) * 0.5;
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: x0,
+            y: y0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: mid_x,
+            y: mid_y,
+        },
+        t + 0.016,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: x1,
+            y: y1,
+        },
+        t + 0.032,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: x1,
+            y: y1,
+        },
+        t + 0.044,
+    );
+    t + 0.044
 }
 
 #[test]
 fn maintenance_left_stage_touch_orbit_clamps_pitch_and_isolates_right_column() {
     let (mut eng, mut t) = setup_parked_maint_engine();
-    t = step_frames(&mut eng, 90, 1.0 / 60.0, t);
+    t = step_frames(&mut eng, 150, 1.0 / 60.0, t);
     let base = eng.frame().vehicle_3d;
 
-    // 1. Touch drag inside left 3D stage (`x < 344, y >= 64`): immediate yaw/pitch response,
+    // 1. Touch drag inside left 3D stage (`x < 344, y >= 64`): natural direct-manipulation sign
+    //    (rightward +dx decreases yaw so the near car side tracks right with the finger),
     //    unrestricted 360 deg rotation, clamped pitch `[0.08, 1.48]`, and zero right-column leak.
     eng.handle_input(
         KodoInput::Touch {
@@ -952,9 +1054,9 @@ fn maintenance_left_stage_touch_orbit_clamps_pitch_and_isolates_right_column() {
     let after_move = eng.frame().vehicle_3d;
     assert_approx(
         wrap_angle_delta(after_move.yaw - base.yaw),
-        100.0 * 0.011,
+        -100.0 * 0.011,
         0.02,
-        "left-stage dx=+100px rotates yaw +1.10 rad immediately",
+        "left-stage dx=+100px rotates yaw -1.10 rad immediately (near surface tracks right)",
     );
     assert_approx(
         after_move.pitch,
@@ -989,17 +1091,17 @@ fn maintenance_left_stage_touch_orbit_clamps_pitch_and_isolates_right_column() {
             x: 520.0,
             y: 136.0,
         },
-        t + 0.08,
+        t + 0.16,
     );
     assert!(!eng.frame().vehicle.maint_editing);
     assert_eq!(eng.frame().vehicle.maint_focus_row, 0);
 
-    // 2. Full >360 deg multi-step orbit succeeds cleanly and holds angle on release.
+    // 2. Full >360 deg multi-step orbit succeeds cleanly and holds angle on paused release.
     let before_spin = eng.frame().vehicle_3d.yaw;
-    t = drag_touch(&mut eng, 50.0, 260.0, 750.0, 260.0, t + 0.10);
+    t = drag_touch(&mut eng, 50.0, 260.0, 750.0, 260.0, t + 0.20);
     assert_approx(
         wrap_angle_delta(eng.frame().vehicle_3d.yaw - before_spin),
-        wrap_angle_delta(700.0 * 0.011),
+        wrap_angle_delta(-700.0 * 0.011),
         0.03,
         "unrestricted >360 deg orbit",
     );
@@ -1008,8 +1110,275 @@ fn maintenance_left_stage_touch_orbit_clamps_pitch_and_isolates_right_column() {
     assert_approx(
         eng.frame().vehicle_3d.yaw,
         held_yaw,
-        0.01,
-        "orbit holds on release",
+        0.001,
+        "orbit holds steady after >65ms pre-lift pause",
+    );
+}
+
+#[test]
+fn maintenance_orbit_drag_direction_moves_near_car_surface_with_finger() {
+    use crate::renderer::vehicle_3d::{
+        Vehicle3dCameraParams, build_camera_mvp, project_world_to_screen,
+    };
+
+    let (mut eng, mut t) = setup_parked_maint_engine();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+
+    for (row_idx, label, check_down_pitch) in [
+        (0usize, "Oil", true),
+        (1, "Tires", true),
+        (2, "Scheduled", false), // Scheduled sits at pitch ceiling 1.48 rad
+        (3, "Warnings", true),
+    ] {
+        if row_idx > 0 {
+            eng.handle_input(KodoInput::CommanderRotate(1), t);
+        }
+        t = step_frames(&mut eng, 120, 1.0 / 60.0, t);
+        let base = eng.frame().vehicle_3d;
+        let cam0 = build_camera_mvp(Vehicle3dCameraParams {
+            yaw: base.yaw,
+            pitch: base.pitch,
+            dist: base.dist,
+            cx: base.cx,
+            cy: base.cy,
+            fov_px: base.fov,
+            scale_fit: 1.0,
+        });
+        // Pick a representative point on the camera-facing near surface of the car body.
+        let near_pt = [
+            cam0.cam_dir[0] * 0.9,
+            0.62 + cam0.cam_dir[1] * 0.5,
+            cam0.cam_dir[2] * 0.9,
+        ];
+        let [sx0, sy0, _] = project_world_to_screen(near_pt, &cam0.mvp).expect("near pt projects");
+
+        // Drag RIGHT (+25 px): near surface MUST move RIGHT (+screen_x).
+        t = drag_touch(&mut eng, 140.0, 260.0, 165.0, 260.0, t);
+        let right = eng.frame().vehicle_3d;
+        let cam_r = build_camera_mvp(Vehicle3dCameraParams {
+            yaw: right.yaw,
+            pitch: right.pitch,
+            dist: right.dist,
+            cx: right.cx,
+            cy: right.cy,
+            fov_px: right.fov,
+            scale_fit: 1.0,
+        });
+        let [sx_r, _, _] = project_world_to_screen(near_pt, &cam_r.mvp).expect("right projects");
+        assert!(
+            sx_r > sx0 + 1.0,
+            "{label}: rightward drag (+dx) must move near car surface RIGHT (sx0={sx0:.2} -> sx_r={sx_r:.2})"
+        );
+
+        // Drag LEFT (-50 px from right): near surface MUST move LEFT (-screen_x).
+        t = drag_touch(&mut eng, 165.0, 260.0, 115.0, 260.0, t);
+        let left = eng.frame().vehicle_3d;
+        let cam_l = build_camera_mvp(Vehicle3dCameraParams {
+            yaw: left.yaw,
+            pitch: left.pitch,
+            dist: left.dist,
+            cx: left.cx,
+            cy: left.cy,
+            fov_px: left.fov,
+            scale_fit: 1.0,
+        });
+        let [sx_l, _, _] = project_world_to_screen(near_pt, &cam_l.mvp).expect("left projects");
+        assert!(
+            sx_l < sx0 - 1.0,
+            "{label}: leftward drag (-dx) must move near car surface LEFT (sx0={sx0:.2} -> sx_l={sx_l:.2})"
+        );
+
+        // Return horizontally and test downward (+dy) pitch direction.
+        t = drag_touch(&mut eng, 115.0, 260.0, 140.0, 260.0, t);
+        if check_down_pitch {
+            t = drag_touch(&mut eng, 140.0, 240.0, 140.0, 270.0, t);
+            let down = eng.frame().vehicle_3d;
+            let cam_d = build_camera_mvp(Vehicle3dCameraParams {
+                yaw: down.yaw,
+                pitch: down.pitch,
+                dist: down.dist,
+                cx: down.cx,
+                cy: down.cy,
+                fov_px: down.fov,
+                scale_fit: 1.0,
+            });
+            let [_, sy_d, _] = project_world_to_screen(near_pt, &cam_d.mvp).expect("down projects");
+            assert!(
+                sy_d > sy0 + 0.5,
+                "{label}: downward drag (+dy) must move near car surface DOWN (sy0={sy0:.2} -> sy_d={sy_d:.2})"
+            );
+        }
+    }
+}
+
+#[test]
+fn maintenance_orbit_turntable_fling_decays_pauses_catches_and_clamps_rails() {
+    let (mut eng, mut t) = setup_parked_maint_engine();
+    t = step_frames(&mut eng, 150, 1.0 / 60.0, t);
+
+    // 1. Fast rightward flick launches negative-yaw coast (same direction as drag) with
+    //    exponential decay and comes cleanly to rest.
+    t = flick_touch(&mut eng, 80.0, 260.0, 200.0, 260.0, t);
+    let y0 = eng.frame().vehicle_3d.yaw;
+    t += 1.0 / 60.0;
+    eng.step(1.0 / 60.0, t);
+    let y1 = eng.frame().vehicle_3d.yaw;
+    let d1 = wrap_angle_delta(y1 - y0);
+    assert!(
+        d1 < -0.05,
+        "fast rightward flick must keep coasting in negative-yaw direction (d1={d1})"
+    );
+    t += 1.0 / 60.0;
+    eng.step(1.0 / 60.0, t);
+    let y2 = eng.frame().vehicle_3d.yaw;
+    let d2 = wrap_angle_delta(y2 - y1);
+    assert!(
+        d2 < 0.0 && d2.abs() < d1.abs(),
+        "turntable fling must decay monotonically (d1={d1}, d2={d2})"
+    );
+    t = step_frames(&mut eng, 180, 1.0 / 60.0, t);
+    let settled = eng.frame().vehicle_3d.yaw;
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
+    assert_approx(
+        eng.frame().vehicle_3d.yaw,
+        settled,
+        1e-4,
+        "fling settles to complete rest",
+    );
+
+    // 2. TouchDown mid-spin catches the car dead under the finger with zero angle jump, and
+    //    lifting without dragging does not switch the Maintenance focus row!
+    t = flick_touch(&mut eng, 80.0, 260.0, 220.0, 260.0, t);
+    t += 1.0 / 60.0;
+    eng.step(1.0 / 60.0, t);
+    let caught_yaw = eng.frame().vehicle_3d.yaw;
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 180.0,
+            y: 340.0,
+        },
+        t + 0.01,
+    );
+    assert_approx(
+        eng.frame().vehicle_3d.yaw,
+        caught_yaw,
+        1e-4,
+        "TouchDown mid-spin freezes without angle jump",
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 180.0,
+            y: 340.0,
+        },
+        t + 0.03,
+    );
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t + 0.03);
+    assert_approx(
+        eng.frame().vehicle_3d.yaw,
+        caught_yaw,
+        1e-4,
+        "car remains stopped after tap-catch release",
+    );
+    assert_eq!(
+        eng.frame().vehicle.maint_focus_row,
+        0,
+        "tap-to-catch must not switch Maintenance focus row underneath finger"
+    );
+
+    // 3. Fast vertical fling clamps cleanly to [0.08, 1.48] and zeroes pitch velocity on rail hit.
+    t = flick_touch(&mut eng, 160.0, 140.0, 160.0, 380.0, t);
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert_approx(eng.frame().vehicle_3d.pitch, 1.48, 0.002, "pitch top rail");
+    t = flick_touch(&mut eng, 160.0, 420.0, 160.0, 80.0, t);
+    let _ = step_frames(&mut eng, 90, 1.0 / 60.0, t);
+    assert!(
+        eng.frame().vehicle_3d.pitch >= 0.08 - 1e-4 && eng.frame().vehicle_3d.pitch <= 1.48 + 1e-4,
+        "vertical fling must stay strictly inside [0.08, 1.48] (got {})",
+        eng.frame().vehicle_3d.pitch
+    );
+}
+
+#[test]
+fn maintenance_orbit_fling_stops_on_cancel_row_change_and_reverse_0ms() {
+    let (mut eng, mut t) = setup_parked_maint_engine();
+    t = step_frames(&mut eng, 150, 1.0 / 60.0, t);
+
+    // 1. TouchEventKind::Cancel stops with strictly zero fling.
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 80.0,
+            y: 260.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 220.0,
+            y: 260.0,
+        },
+        t + 0.02,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Cancel,
+            x: 220.0,
+            y: 260.0,
+        },
+        t + 0.03,
+    );
+    let cancel_yaw = eng.frame().vehicle_3d.yaw;
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t + 0.03);
+    assert_approx(
+        eng.frame().vehicle_3d.yaw,
+        cancel_yaw,
+        1e-4,
+        "Cancel must not launch fling",
+    );
+
+    // 2. Row change mid-fling kills fling and smoothly unwinds to Row 1 preset.
+    t = flick_touch(&mut eng, 80.0, 260.0, 220.0, 260.0, t);
+    t += 1.0 / 60.0;
+    eng.step(1.0 / 60.0, t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.01);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.02);
+    assert_eq!(eng.frame().vehicle.maint_focus_row, 1);
+    t = step_frames(&mut eng, 90, 1.0 / 60.0, t + 0.02);
+    assert_approx(
+        eng.frame().vehicle_3d.yaw,
+        2.40,
+        0.02,
+        "row change mid-fling unwinds cleanly to Tires yaw",
+    );
+    assert_approx(
+        eng.frame().vehicle_3d.pitch,
+        0.42,
+        0.02,
+        "row change mid-fling unwinds cleanly to Tires pitch",
+    );
+
+    // 3. Reverse mid-fling snaps fling + orbit + car_alpha to 0 at 0 ms and stays stopped on exit.
+    t = flick_touch(&mut eng, 80.0, 260.0, 220.0, 260.0, t);
+    t += 1.0 / 60.0;
+    eng.step(1.0 / 60.0, t);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.01);
+    assert_eq!(eng.frame().vehicle_3d.car_alpha, 0.0);
+    assert_approx(
+        eng.frame().vehicle_3d.yaw,
+        2.40,
+        0.02,
+        "reverse 0ms clears fling + orbit",
+    );
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.02);
+    let _ = step_frames(&mut eng, 40, 1.0 / 60.0, t + 0.02);
+    assert_approx(
+        eng.frame().vehicle_3d.yaw,
+        2.40,
+        0.02,
+        "post-reverse exit does not resume prior fling",
     );
 }
 

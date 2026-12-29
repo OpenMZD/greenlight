@@ -153,6 +153,7 @@ impl KodoEngine {
                 | KodoInput::KeyPress(_)
                 | KodoInput::Touch { .. }
                 | KodoInput::GoScreen(_)
+                | KodoInput::ToggleReturnFromCarPlay
                 | KodoInput::SspConfirmRequest { .. }
                 | KodoInput::UsbOsBundleChanged(Some(_))
                 | KodoInput::CarPlayConnected(true)

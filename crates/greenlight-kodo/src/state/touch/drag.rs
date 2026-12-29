@@ -138,6 +138,9 @@ impl KodoEngine {
                 true
             }
             DragMode::MaintCarOrbit => {
+                if dx.abs() > 4.0 || (y - drag.y0).abs() > 4.0 {
+                    drag.moved = true;
+                }
                 self.apply_maint_car_orbit_delta(step_dx, step_dy);
                 true
             }
@@ -232,19 +235,7 @@ impl KodoEngine {
             drag.moved = true;
             return false;
         }
-        if self.screen == Screen::Vehicle
-            && self.vehicle_app.tab == VehicleTab::Maintenance
-            && !matches!(
-                self.nav_stack.top(),
-                NavRoute::VehicleWarningsList | NavRoute::VehicleWarningDetail(_)
-            )
-            && !self.modals.is_open()
-            && !self.is_lifecycle_op_blocking_input()
-            && drag.x0 >= HIT_VEHICLE_MAINT_3D_STAGE.x0
-            && drag.x0 < HIT_VEHICLE_MAINT_3D_STAGE.x1
-            && drag.y0 >= HIT_VEHICLE_MAINT_3D_STAGE.y0
-            && drag.y0 <= HIT_VEHICLE_MAINT_3D_STAGE.y1
-        {
+        if self.can_maint_car_orbit() && Self::in_maint_3d_stage(drag.x0, drag.y0) {
             drag.mode = DragMode::MaintCarOrbit;
             drag.moved = true;
             self.apply_maint_car_orbit_delta(dx, dy);
@@ -365,23 +356,47 @@ impl KodoEngine {
         }
     }
 
-    fn apply_maint_car_orbit_delta(&mut self, dx_px: f32, dy_px: f32) {
-        if self.screen != Screen::Vehicle
-            || self.vehicle_app.tab != VehicleTab::Maintenance
-            || matches!(
+    #[inline]
+    pub(super) fn can_maint_car_orbit(&self) -> bool {
+        self.screen == Screen::Vehicle
+            && self.vehicle_app.tab == VehicleTab::Maintenance
+            && !matches!(
                 self.nav_stack.top(),
                 NavRoute::VehicleWarningsList | NavRoute::VehicleWarningDetail(_)
             )
-            || self.reverse.hw_engaged
-            || self.modals.is_open()
-            || self.is_lifecycle_op_blocking_input()
-        {
+            && !self.reverse.hw_engaged
+            && !self.modals.is_open()
+            && !self.is_lifecycle_op_blocking_input()
+    }
+
+    #[inline]
+    pub(super) fn in_maint_3d_stage(x: f32, y: f32) -> bool {
+        (HIT_VEHICLE_MAINT_3D_STAGE.x0..HIT_VEHICLE_MAINT_3D_STAGE.x1).contains(&x)
+            && (HIT_VEHICLE_MAINT_3D_STAGE.y0..=HIT_VEHICLE_MAINT_3D_STAGE.y1).contains(&y)
+    }
+
+    fn apply_maint_car_orbit_delta(&mut self, dx_px: f32, dy_px: f32) {
+        if !self.can_maint_car_orbit() {
             return;
         }
         let row_idx = self.vehicle_app.maint_focus_row.min(3) as u8;
         self.vehicle_3d.apply_maint_orbit_delta(
             dx_px,
             dy_px,
+            row_idx,
+            self.vehicle_app.maint_editing,
+        );
+    }
+
+    pub(super) fn apply_maint_car_orbit_fling(&mut self, vx_px_s: f32, vy_px_s: f32) {
+        if !self.can_maint_car_orbit() {
+            self.vehicle_3d.stop_maint_orbit_fling();
+            return;
+        }
+        let row_idx = self.vehicle_app.maint_focus_row.min(3) as u8;
+        self.vehicle_3d.apply_maint_orbit_fling(
+            vx_px_s,
+            vy_px_s,
             row_idx,
             self.vehicle_app.maint_editing,
         );
