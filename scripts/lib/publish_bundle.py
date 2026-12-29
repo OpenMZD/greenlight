@@ -4,12 +4,40 @@
 
 from __future__ import annotations
 
+import datetime
 import html
 import json
 import os
 import pathlib
+import re
 import sys
 import zipfile
+
+ZIP_MIN_EPOCH = 315_532_800  # 1980-01-01 00:00:00 UTC (DOS ZIP lower bound)
+ZIP_MAX_EPOCH = 4_354_819_198  # 2107-12-31 23:59:58 UTC (DOS ZIP upper bound)
+ZIP_DEFLATE_LEVEL = 6
+PRECOMPRESSED_SUFFIXES = frozenset({".zst", ".gz", ".lz4", ".xz", ".zip"})
+_EPOCH_RE = re.compile(r"-?[0-9]+")
+
+
+def resolve_zip_date_time(raw_epoch: str | None = None) -> tuple[int, int, int, int, int, int]:
+    """Return deterministic UTC DOS-ZIP date_time tuple from SOURCE_DATE_EPOCH."""
+    value = os.environ.get("SOURCE_DATE_EPOCH") if raw_epoch is None else raw_epoch
+    epoch = ZIP_MIN_EPOCH
+    if value is not None:
+        stripped = value.strip()
+        if _EPOCH_RE.fullmatch(stripped):
+            epoch = max(ZIP_MIN_EPOCH, min(ZIP_MAX_EPOCH, int(stripped)))
+    dt = datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc)
+    # DOS ZIP stores timestamps at 2-second granularity (floor odd seconds to even).
+    return (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second & ~1)
+
+
+def select_zip_compress_type(rel_path: str) -> int:
+    """Keep already-compressed archives STORED and deflate uncompressed payloads."""
+    if pathlib.PurePosixPath(rel_path).suffix.lower() in PRECOMPRESSED_SUFFIXES:
+        return zipfile.ZIP_STORED
+    return zipfile.ZIP_DEFLATED
 
 
 def cmd_make_zip(argv: list[str]) -> int:
@@ -17,16 +45,23 @@ def cmd_make_zip(argv: list[str]) -> int:
         raise SystemExit("Usage: publish_bundle.py make-zip <live_usb_dir> <out_zip>")
     usb_dir = pathlib.Path(argv[0])
     zip_path = pathlib.Path(argv[1])
+    date_time = resolve_zip_date_time()
     entries = sorted(
         (p for p in usb_dir.rglob("*") if p.is_file()),
         key=lambda p: p.relative_to(usb_dir).as_posix(),
     )
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    with zipfile.ZipFile(
+        zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=ZIP_DEFLATE_LEVEL
+    ) as zf:
         for path in entries:
             rel = path.relative_to(usb_dir).as_posix()
-            zi = zipfile.ZipInfo(filename=rel, date_time=(1980, 1, 1, 0, 0, 0))
+            compress_type = select_zip_compress_type(rel)
+            zi = zipfile.ZipInfo(filename=rel, date_time=date_time)
+            zi.compress_type = compress_type
+            zi.create_system = 3
             zi.external_attr = 0o644 << 16
-            zf.writestr(zi, path.read_bytes())
+            level = ZIP_DEFLATE_LEVEL if compress_type == zipfile.ZIP_DEFLATED else None
+            zf.writestr(zi, path.read_bytes(), compress_type=compress_type, compresslevel=level)
     os.chmod(zip_path, 0o644)
     return 0
 

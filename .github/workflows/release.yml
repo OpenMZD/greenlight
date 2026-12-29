@@ -42,10 +42,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run 10/10 Strict Guest Safety & Structure Gate + 6/6 HIL Harness Gate
+      - name: Run 10/10 Strict Guest Safety & Structure Gate + Bundle & HIL Tests
         run: |
           ./scripts/check-safety-invariants.sh --strict
           ./scripts/check-structure.sh
+          python3 -B -m unittest discover -s scripts/lib -p 'test_*.py' -v
           ./scripts/test-hil-harness.sh
 
       - name: Install Pinned Rust Toolchain (rustfmt, clippy)
@@ -219,7 +220,7 @@ jobs:
           - \`greenlight-SHA256SUMS.txt\`
 
           ### Reproducibility & Conformance Attestation
-          - Built twice from independent clean directory paths via \`scripts/build-live-usb.sh --ci --repro\` inside pinned \`scripts/Dockerfile.armhf\` (\`mirror.gcr.io/library/rust:${RUST_TOOLCHAIN_VERSION}-slim-bookworm\`, \`--locked --offline\`, \`SOURCE_DATE_EPOCH=0\`, \`--remap-path-prefix\`, deterministic USTAR + \`zstd -19 -T1\`) and verified byte-for-byte identical via \`cmp\`.
+          - Built twice from independent clean directory paths via \`scripts/build-live-usb.sh --ci --repro\` inside pinned \`scripts/Dockerfile.armhf\` (\`mirror.gcr.io/library/rust:${RUST_TOOLCHAIN_VERSION}-slim-bookworm\`, \`--locked --offline\`, commit \`SOURCE_DATE_EPOCH\`, \`--remap-path-prefix\`, deterministic USTAR + \`zstd -19 -T1\`) and verified byte-for-byte identical via \`cmp\`.
           - Passed \`mzd-check ${MZD_TOOLS_VERSION}\` \`elf --max-glibc 2.34\`, \`glsl\`, \`manifest\`, and \`package\` gates (zero \`MZD_COMPAT_WARN\`), \`mzd-pack ${MZD_TOOLS_VERSION} verify\`, and 6/6 component SHA-256 verification across both \`guest-initramfs-hw11-fastboot.cpio.zst\` and Two-Stage \`rootfs.tar\` (\`[sha256].rootfs_tar\` in \`cmu-boot.toml\`, DRI hardlink preserved, zero duplicate entries).
 
           \`\`\`text

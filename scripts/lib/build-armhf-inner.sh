@@ -7,7 +7,29 @@ set -euo pipefail
 
 export TZ=UTC
 export LC_ALL=C
-export SOURCE_DATE_EPOCH=0
+
+normalize_source_date_epoch() {
+  local raw="${1:-}"
+  if [[ ! "$raw" =~ ^[0-9]+$ ]]; then
+    printf '315532800\n'
+    return 0
+  fi
+  raw="${raw#"${raw%%[!0]*}"}"
+  raw="${raw:-0}"
+  if (( ${#raw} > 10 )); then
+    printf '4354819198\n'
+    return 0
+  fi
+  if (( raw < 315532800 )); then
+    raw=315532800
+  elif (( raw > 4354819198 )); then
+    raw=4354819198
+  fi
+  printf '%s\n' "$raw"
+}
+
+SOURCE_DATE_EPOCH="$(normalize_source_date_epoch "${SOURCE_DATE_EPOCH:-}")"
+export SOURCE_DATE_EPOCH
 export CARGO_INCREMENTAL=0
 export PYTHONDONTWRITEBYTECODE=1
 export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
@@ -251,7 +273,7 @@ run_pack_pass() {
   local run_checks="$6"
 
   echo "================================================================="
-  echo "=== Build Pass: ${label} (src=${src_dir}) ==="
+  echo "=== Build Pass: ${label} (src=${src_dir}, SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}) ==="
   echo "================================================================="
   rm -rf "$dist_dir"
   mkdir -p "$dist_dir" "$tgt_dir"
@@ -370,7 +392,7 @@ run_pack_pass() {
     (
       cd "${dist_dir}/live-usb"
       LC_ALL=C ls -A1 | LC_ALL=C sort \
-        | tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -T - -cf - \
+        | tar --format=ustar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -T - -cf - \
         | zstd -19 -T1 --no-progress -o "${dist_dir}/greenlight-${RELEASE_VERSION}-live-usb.tar.zst"
     )
     chmod 0644 "${dist_dir}/greenlight-${RELEASE_VERSION}-live-usb.tar.zst"
@@ -396,28 +418,30 @@ run_pack_pass() {
       echo "[PASS] Round-trip greenlight-${RELEASE_VERSION}-live-usb.tar.zst SHA256SUMS verified"
     fi
 
-    if [ "$run_checks" = "1" ] && [ "$MAKE_ZIP" = "1" ]; then
+    if [ "$MAKE_ZIP" = "1" ]; then
       python3 -B /src/scripts/lib/publish_bundle.py make-zip \
         "${dist_dir}/live-usb" \
         "${dist_dir}/greenlight-${RELEASE_VERSION}-live-usb.zip"
-      rm -rf /tmp/rt-zip
-      mkdir -p /tmp/rt-zip
-      python3 -B -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
-        "${dist_dir}/greenlight-${RELEASE_VERSION}-live-usb.zip" /tmp/rt-zip
-      (cd /tmp/rt-zip && sha256sum -c SHA256SUMS >/dev/null)
-      if [ "${DIAG_MODE:-0}" = "1" ]; then
-        if [ ! -f /tmp/rt-zip/MZD_DRIVE_DIAG ] || [ -L /tmp/rt-zip/MZD_DRIVE_DIAG ] || [ -s /tmp/rt-zip/MZD_DRIVE_DIAG ]; then
-          echo "ERROR: round-trip .zip missing empty regular file MZD_DRIVE_DIAG" >&2
-          exit 1
+      if [ "$run_checks" = "1" ]; then
+        rm -rf /tmp/rt-zip
+        mkdir -p /tmp/rt-zip
+        python3 -B -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+          "${dist_dir}/greenlight-${RELEASE_VERSION}-live-usb.zip" /tmp/rt-zip
+        (cd /tmp/rt-zip && sha256sum -c SHA256SUMS >/dev/null)
+        if [ "${DIAG_MODE:-0}" = "1" ]; then
+          if [ ! -f /tmp/rt-zip/MZD_DRIVE_DIAG ] || [ -L /tmp/rt-zip/MZD_DRIVE_DIAG ] || [ -s /tmp/rt-zip/MZD_DRIVE_DIAG ]; then
+            echo "ERROR: round-trip .zip missing empty regular file MZD_DRIVE_DIAG" >&2
+            exit 1
+          fi
+        else
+          if [ -e /tmp/rt-zip/MZD_DRIVE_DIAG ] || [ -L /tmp/rt-zip/MZD_DRIVE_DIAG ]; then
+            echo "ERROR: unexpected MZD_DRIVE_DIAG in non-diag .zip" >&2
+            exit 1
+          fi
         fi
-      else
-        if [ -e /tmp/rt-zip/MZD_DRIVE_DIAG ] || [ -L /tmp/rt-zip/MZD_DRIVE_DIAG ]; then
-          echo "ERROR: unexpected MZD_DRIVE_DIAG in non-diag .zip" >&2
-          exit 1
-        fi
+        rm -rf /tmp/rt-zip
+        echo "[PASS] Round-trip greenlight-${RELEASE_VERSION}-live-usb.zip SHA256SUMS verified"
       fi
-      rm -rf /tmp/rt-zip
-      echo "[PASS] Round-trip greenlight-${RELEASE_VERSION}-live-usb.zip SHA256SUMS verified"
     fi
 
     rm -rf "${dist_dir}/live-usb"
@@ -439,7 +463,11 @@ if [ "$REPRO_MODE" = "1" ]; then
   run_pack_pass "repro-2" /tmp/repro-beta/greenlight /tmp/repro-tgt-beta /tmp/repro-dist-2 "1" "0"
 
   echo "=== Reproducibility Verification (Pass 1 vs Pass 2) ==="
-  for artifact in "greenlightd-armhf" "greenlight-${RELEASE_VERSION}-live-usb.tar.zst"; do
+  REPRO_ARTIFACTS=("greenlightd-armhf" "greenlight-${RELEASE_VERSION}-live-usb.tar.zst")
+  if [ "$MAKE_ZIP" = "1" ]; then
+    REPRO_ARTIFACTS+=("greenlight-${RELEASE_VERSION}-live-usb.zip")
+  fi
+  for artifact in "${REPRO_ARTIFACTS[@]}"; do
     sha256sum "/tmp/repro-dist-1/${artifact}" "/tmp/repro-dist-2/${artifact}"
     cmp "/tmp/repro-dist-1/${artifact}" "/tmp/repro-dist-2/${artifact}"
   done

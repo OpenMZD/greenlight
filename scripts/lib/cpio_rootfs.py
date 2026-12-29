@@ -9,6 +9,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import stat
 import subprocess
 import sys
@@ -17,6 +18,19 @@ from typing import Iterator
 
 CPIO_MAGICS = (b"070701", b"070702")
 SPECIAL_FTYPES = (stat.S_IFCHR, stat.S_IFBLK, stat.S_IFIFO, stat.S_IFSOCK)
+USTAR_MAX_MTIME = 0o77777777777  # Max 11-octal-digit POSIX USTAR mtime
+_EPOCH_RE = re.compile(r"-?[0-9]+")
+
+
+def resolve_source_date_epoch(raw_epoch: str | None = None) -> int:
+    """Return deterministic non-negative USTAR-safe mtime from SOURCE_DATE_EPOCH."""
+    value = os.environ.get("SOURCE_DATE_EPOCH") if raw_epoch is None else raw_epoch
+    if value is None:
+        return 0
+    stripped = value.strip()
+    if not _EPOCH_RE.fullmatch(stripped):
+        return 0
+    return max(0, min(USTAR_MAX_MTIME, int(stripped)))
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -250,6 +264,7 @@ def cmd_patch_base(argv: list[str]) -> int:
         ).encode("utf-8"),
     )
 
+    tar_mtime = resolve_source_date_epoch()
     tar_buf = io.BytesIO()
     with tarfile.open(fileobj=tar_buf, mode="w:", format=tarfile.USTAR_FORMAT) as tf:
         dirs = {prefix}
@@ -264,7 +279,7 @@ def cmd_patch_base(argv: list[str]) -> int:
             ti.mode = 0o755
             ti.uid = ti.gid = 0
             ti.uname = ti.gname = "root"
-            ti.mtime = 0
+            ti.mtime = tar_mtime
             tf.addfile(ti)
         for rel in sorted(files):
             mode, data = files[rel]
@@ -274,7 +289,7 @@ def cmd_patch_base(argv: list[str]) -> int:
             ti.size = len(data)
             ti.uid = ti.gid = 0
             ti.uname = ti.gname = "root"
-            ti.mtime = 0
+            ti.mtime = tar_mtime
             tf.addfile(ti, io.BytesIO(data))
 
     subprocess.run(
@@ -419,6 +434,7 @@ def cmd_build_rootfs_tar(argv: list[str]) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
 
+    tar_mtime = resolve_source_date_epoch()
     emitted_primary: dict[int, str] = {}
     n_dirs = n_regs = n_links = n_syms = 0
     with tarfile.open(tmp_path, mode="w:", format=tar_fmt) as tf:
@@ -430,7 +446,7 @@ def cmd_build_rootfs_tar(argv: list[str]) -> int:
             ti.gid = 0
             ti.uname = "root"
             ti.gname = "root"
-            ti.mtime = 0
+            ti.mtime = tar_mtime
             if kind == "dir":
                 ti.type = tarfile.DIRTYPE
                 ti.mode = int(ent["mode"]) & 0o7777  # type: ignore[arg-type]

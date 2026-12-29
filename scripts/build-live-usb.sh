@@ -155,6 +155,34 @@ if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)
   exit 2
 fi
 
+normalize_source_date_epoch() {
+  local raw="${1:-}"
+  if [[ ! "$raw" =~ ^[0-9]+$ ]]; then
+    printf '315532800\n'
+    return 0
+  fi
+  raw="${raw#"${raw%%[!0]*}"}"
+  raw="${raw:-0}"
+  if (( ${#raw} > 10 )); then
+    printf '4354819198\n'
+    return 0
+  fi
+  if (( raw < 315532800 )); then
+    raw=315532800
+  elif (( raw > 4354819198 )); then
+    raw=4354819198
+  fi
+  printf '%s\n' "$raw"
+}
+
+if [[ -z "${SOURCE_DATE_EPOCH:-}" ]]; then
+  RAW_SOURCE_DATE_EPOCH="$(git -C "${ROOT_DIR}" log -1 --format=%ct 2>/dev/null || true)"
+else
+  RAW_SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}"
+fi
+SOURCE_DATE_EPOCH="$(normalize_source_date_epoch "${RAW_SOURCE_DATE_EPOCH}")"
+export SOURCE_DATE_EPOCH
+
 hash_file() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | awk '{print $1}'
@@ -347,6 +375,7 @@ DOCKER_ARGS=(
   -e "MAKE_ZIP=${MAKE_ZIP}"
   -e "DIAG_MODE=${DIAG_MODE}"
   -e "RELEASE_VERSION=${VERSION}"
+  -e "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
   -e "MAX_BINARY_BYTES=${MAX_BINARY_BYTES}"
   -e "KIT_VERSION=${KIT_VERSION}"
   -e "LOCK_PROFILE=${LOCK_PROFILE}"
