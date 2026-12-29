@@ -1041,3 +1041,309 @@ fn os_version_label_formats_release_tag_and_initializes_system_row() {
         Some(SettingKind::Info { val }) if val.as_str() == "v2.0.0-rc7 · i.MX6Q"
     ));
 }
+
+fn auto_screen_off_idx(eng: &KodoEngine) -> usize {
+    match eng
+        .find_setting_row(SettingRowId::DisplayAutoScreenOff)
+        .map(|r| r.kind)
+    {
+        Some(SettingKind::Cycle { idx, .. }) => idx,
+        other => panic!("expected Cycle for DisplayAutoScreenOff, got {other:?}"),
+    }
+}
+
+fn wake_for_nav_on(eng: &KodoEngine) -> bool {
+    match eng
+        .find_setting_row(SettingRowId::DisplayWakeForNav)
+        .map(|r| r.kind)
+    {
+        Some(SettingKind::Toggle { on }) => on,
+        other => panic!("expected Toggle for DisplayWakeForNav, got {other:?}"),
+    }
+}
+
+fn open_display_settings_pane(eng: &mut KodoEngine, start_t: f64) -> f64 {
+    let mut t = start_t;
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Display),
+        t + 0.02,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
+    t = step_frames(eng, 30, 1.0 / 60.0, t + 0.04);
+    let _ = eng.drain_actions().count();
+    t
+}
+
+#[test]
+fn auto_screen_off_commander_confirm_and_wake_for_nav_pairing() {
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 60, 1.0 / 60.0, 0.0);
+    t = open_display_settings_pane(&mut eng, t);
+
+    // 1. Default state: Auto Screen-Off is Off (idx=0) -> Wake for Nav disabled with "Auto Off".
+    assert_eq!(auto_screen_off_idx(&eng), 0);
+    assert!(wake_for_nav_on(&eng));
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::DisplayWakeForNav),
+        Some("Auto Off")
+    );
+
+    // Commander Push and Touch Tap on disabled Wake for Nav emit 0 actions & show calm notice.
+    eng.handle_input(KodoInput::CommanderRotate(3), t + 0.02);
+    t = step_frames(&mut eng, 10, 1.0 / 60.0, t + 0.02);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02);
+    assert!(wake_for_nav_on(&eng));
+    assert!(eng.drain_actions().next().is_none());
+    assert_eq!(
+        eng.frame().status_notice.as_str(),
+        "Enable Auto Screen-Off first"
+    );
+    let wake_y = settings_row_screen_y(
+        eng.active_settings_rows(),
+        DISPLAY_ROW_WAKE_FOR_NAV,
+        None,
+        0.0,
+        eng.frame().set_scroll_y,
+    );
+    tap_at(&mut eng, 400.0, wake_y, t + 0.04, t + 0.08);
+    assert!(wake_for_nav_on(&eng));
+    assert!(eng.drain_actions().next().is_none());
+    assert_eq!(
+        eng.frame().status_notice.as_str(),
+        "Enable Auto Screen-Off first"
+    );
+
+    // 2. Commander Adjust Off -> 15 sec opens AutoScreenOffInfo without mutating or emitting,
+    //    and exits SettingsZone::Adjust -> Pane; Back dismisses without leaving Settings.
+    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.10);
+    assert_eq!(eng.frame().set_row_idx, DISPLAY_ROW_AUTO_SCREEN_OFF);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Adjust);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.14);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+    assert_eq!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::AutoScreenOffInfo { pending_idx: 1 })
+    );
+    assert_eq!(eng.frame().confirm.focus_idx, 0);
+    assert_eq!(auto_screen_off_idx(&eng), 0);
+    assert!(eng.drain_actions().next().is_none());
+
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.16);
+    assert_eq!(eng.frame().confirm.active, None);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+    assert_eq!(auto_screen_off_idx(&eng), 0);
+
+    // 3. Reverse-wrap Off -> 2 min (pending_idx=4) -> Enable commits & unlocks Wake for Nav.
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.18);
+    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.20);
+    assert_eq!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::AutoScreenOffInfo { pending_idx: 4 })
+    );
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.22);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.24);
+    assert_eq!(eng.frame().confirm.active, None);
+    assert_eq!(auto_screen_off_idx(&eng), 4);
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::SettingChanged {
+            cat_idx: CAT_DISPLAY,
+            row_idx: DISPLAY_ROW_AUTO_SCREEN_OFF,
+            value: 4,
+        }]
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::DisplayWakeForNav),
+        None
+    );
+
+    // Toggle Wake for Nav OFF while enabled -> emits SettingChanged cleanly.
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.26);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.28);
+    assert!(!wake_for_nav_on(&eng));
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::SettingChanged {
+            cat_idx: CAT_DISPLAY,
+            row_idx: DISPLAY_ROW_WAKE_FOR_NAV,
+            value: 0,
+        }]
+    );
+}
+
+#[test]
+fn auto_screen_off_touch_confirm_cancel_enable_and_direct_cycling() {
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 60, 1.0 / 60.0, 0.0);
+    t = open_display_settings_pane(&mut eng, t);
+    let auto_y = settings_row_screen_y(
+        eng.active_settings_rows(),
+        DISPLAY_ROW_AUTO_SCREEN_OFF,
+        None,
+        0.0,
+        eng.frame().set_scroll_y,
+    );
+    let cancel_y = crate::layout::confirm_action_y(2, 0);
+    let enable_y = crate::layout::confirm_action_y(2, 1);
+
+    // 1. Touch tap Off -> 15 sec opens modal; tap Cancel keeps Off & emits 0 actions.
+    tap_at(&mut eng, 400.0, auto_y, t + 0.02, t + 0.06);
+    assert_eq!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::AutoScreenOffInfo { pending_idx: 1 })
+    );
+    tap_at(&mut eng, 560.0, cancel_y, t + 0.10, t + 0.14);
+    assert_eq!(eng.frame().confirm.active, None);
+    assert_eq!(auto_screen_off_idx(&eng), 0);
+    assert!(eng.drain_actions().next().is_none());
+
+    // 2. Re-open & tap Enable commits 15 sec and unlocks Wake for Nav.
+    tap_at(&mut eng, 400.0, auto_y, t + 0.18, t + 0.22);
+    tap_at(&mut eng, 560.0, enable_y, t + 0.26, t + 0.30);
+    assert_eq!(eng.frame().confirm.active, None);
+    assert_eq!(auto_screen_off_idx(&eng), 1);
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::DisplayWakeForNav),
+        None
+    );
+
+    // Toggle Wake for Nav off via touch, then cycle 15s -> 30s -> 60s -> 2m -> Off with 0 modal.
+    let wake_y = settings_row_screen_y(
+        eng.active_settings_rows(),
+        DISPLAY_ROW_WAKE_FOR_NAV,
+        None,
+        0.0,
+        eng.frame().set_scroll_y,
+    );
+    tap_at(&mut eng, 400.0, wake_y, t + 0.34, t + 0.38);
+    assert!(!wake_for_nav_on(&eng));
+    let _ = eng.drain_actions().count();
+
+    for expected in [2usize, 3, 4, 0] {
+        t += 0.10;
+        tap_at(&mut eng, 400.0, auto_y, t + 0.34, t + 0.38);
+        assert_eq!(eng.frame().confirm.active, None);
+        assert_eq!(auto_screen_off_idx(&eng), expected);
+    }
+
+    // Returning to Off re-disables Wake for Nav while preserving stored `false` state across On.
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::DisplayWakeForNav),
+        Some("Auto Off")
+    );
+    assert!(!wake_for_nav_on(&eng));
+    tap_at(&mut eng, 400.0, auto_y, t + 0.50, t + 0.54);
+    tap_at(&mut eng, 560.0, enable_y, t + 0.58, t + 0.62);
+    assert_eq!(auto_screen_off_idx(&eng), 1);
+    assert!(!wake_for_nav_on(&eng));
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::DisplayWakeForNav),
+        None
+    );
+}
+
+#[test]
+fn auto_screen_off_modal_udp_silent_reverse_critical_warning_and_screen_departure() {
+    use mzd_protocol::{
+        VehicleWarningsEvent, WARN_COOLANT_TEMP_HIGH, WARN_OIL_PRESSURE, WARN_SRC_0143,
+        WARN_SRC_0157,
+    };
+
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 60, 1.0 / 60.0, 0.0);
+    t = open_display_settings_pane(&mut eng, t);
+
+    let auto_y = settings_row_screen_y(
+        eng.active_settings_rows(),
+        DISPLAY_ROW_AUTO_SCREEN_OFF,
+        None,
+        0.0,
+        eng.frame().set_scroll_y,
+    );
+
+    // 1. Reverse preempts AutoScreenOffInfo at 0 ms and leaves Auto Screen-Off at Off.
+    tap_at(&mut eng, 400.0, auto_y, t + 0.02, t + 0.06);
+    assert_eq!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::AutoScreenOffInfo { pending_idx: 1 })
+    );
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.08);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().confirm.active, None);
+    assert_eq!(eng.frame().confirm.visual, None);
+    assert_eq!(auto_screen_off_idx(&eng), 0);
+    assert!(eng.drain_actions().next().is_none());
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.12);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+
+    // 2. Silent UDP update applies directly without popping a modal AND dismisses any stale modal.
+    tap_at(&mut eng, 400.0, auto_y, t + 0.16, t + 0.20);
+    assert_eq!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::AutoScreenOffInfo { pending_idx: 1 })
+    );
+    eng.set_setting_cycle_silent(CAT_DISPLAY, DISPLAY_ROW_AUTO_SCREEN_OFF, 2);
+    assert_eq!(eng.frame().confirm.active, None);
+    assert_eq!(auto_screen_off_idx(&eng), 2);
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::DisplayWakeForNav),
+        None
+    );
+    assert!(eng.drain_actions().next().is_none());
+
+    // 3. CriticalWarning pauses & restores AutoScreenOffInfo on OK; Details navigates to Vehicle
+    //    without leaking AutoScreenOffInfo onto Vehicle.
+    eng.set_setting_cycle_silent(CAT_DISPLAY, DISPLAY_ROW_AUTO_SCREEN_OFF, 0);
+    tap_at(&mut eng, 400.0, auto_y, t + 0.24, t + 0.28);
+    let crit_oil = VehicleWarningsEvent {
+        valid_mask: WARN_SRC_0157,
+        warning_bits_lo: WARN_OIL_PRESSURE,
+        ..Default::default()
+    };
+    eng.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), t + 0.30);
+    assert!(matches!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::CriticalWarning { .. })
+    ));
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.32); // OK
+    assert_eq!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::AutoScreenOffInfo { pending_idx: 1 })
+    );
+
+    // Top-left `<` touch dismisses modal cleanly while staying on Settings.
+    tap_at(&mut eng, 28.0, 28.0, t + 0.36, t + 0.40);
+    assert_eq!(eng.frame().confirm.active, None);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+
+    // CriticalWarning -> Details clears paused AutoScreenOffInfo and navigates to Vehicle cleanly.
+    tap_at(&mut eng, 400.0, auto_y, t + 0.44, t + 0.48);
+    let crit_coolant = VehicleWarningsEvent {
+        valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+        warning_bits_lo: WARN_OIL_PRESSURE | WARN_COOLANT_TEMP_HIGH,
+        ..Default::default()
+    };
+    eng.handle_input(KodoInput::VehicleWarningsUpdated(crit_coolant), t + 0.50);
+    assert!(matches!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::CriticalWarning { .. })
+    ));
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.52); // Details
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.54);
+    assert_eq!(eng.frame().screen, Screen::Vehicle);
+    assert_eq!(eng.frame().confirm.active, None);
+
+    // 4. Leaving Settings programmatically dismisses AutoScreenOffInfo so it never floats over Home.
+    t = open_display_settings_pane(&mut eng, t + 0.58);
+    tap_at(&mut eng, 400.0, auto_y, t + 0.02, t + 0.06);
+    assert!(matches!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::AutoScreenOffInfo { .. })
+    ));
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.08);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().confirm.active, None);
+}

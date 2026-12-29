@@ -368,6 +368,9 @@ pub enum ConfirmKind {
     /// Rising-edge Critical vehicle warning takeover (Pass-3 Z-depth optical-zoom modal).
     /// Actions: `OK` (focused default, idx 0) · `Details` (idx 1).
     CriticalWarning { id: WarningId },
+    /// Pre-enable explanation modal when turning `Settings -> Display -> Auto Screen-Off`
+    /// from `Off` to an active timeout. Actions: `Cancel` (default, idx 0), `Enable` (idx 1).
+    AutoScreenOffInfo { pending_idx: usize },
 }
 
 impl ConfirmKind {

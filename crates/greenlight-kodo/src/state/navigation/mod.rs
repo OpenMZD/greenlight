@@ -228,6 +228,10 @@ impl KodoEngine {
     fn prepare_screen_departure(&mut self, prev_screen: Screen, scr: Screen) {
         self.set_scroll_inertia_vy = 0.0;
         self.collapse_expanded_phone(true);
+        if prev_screen == Screen::Settings {
+            self.modals
+                .dismiss_matching(|k| matches!(k, super::ConfirmKind::AutoScreenOffInfo { .. }));
+        }
         if prev_screen == Screen::Settings
             && scr != Screen::Reverse
             && let Some(group) = self.active_settings_group()

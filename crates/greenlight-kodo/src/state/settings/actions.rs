@@ -70,6 +70,40 @@ impl KodoEngine {
         }
     }
 
+    pub(crate) fn is_auto_screen_off_disabled(&self) -> bool {
+        matches!(
+            self.find_setting_row(SettingRowId::DisplayAutoScreenOff),
+            Some(SettingRow {
+                kind: SettingKind::Cycle { idx: 0, .. },
+                ..
+            })
+        )
+    }
+
+    pub(crate) fn commit_auto_screen_off_cycle(&mut self, pending_idx: usize) {
+        let mut committed = false;
+        if let Some(SettingRow {
+            kind: SettingKind::Cycle { options, idx },
+            ..
+        }) = self.find_setting_row_mut(SettingRowId::DisplayAutoScreenOff)
+            && pending_idx > 0
+            && pending_idx < options.len()
+            && *idx != pending_idx
+        {
+            *idx = pending_idx;
+            committed = true;
+        }
+        if committed
+            && let Some((canon_cat, canon_row)) = SettingRowId::DisplayAutoScreenOff.to_canonical()
+        {
+            self.push_action(KodoAction::SettingChanged {
+                cat_idx: canon_cat,
+                row_idx: canon_row,
+                value: pending_idx as i32,
+            });
+        }
+    }
+
     pub fn set_setting_cycle_silent(&mut self, cat_idx: usize, row_idx: usize, new_idx: usize) {
         let target_row = if let Some(id) = SettingRowId::from_canonical(cat_idx, row_idx) {
             self.find_setting_row_mut(id)
@@ -78,13 +112,22 @@ impl KodoEngine {
                 .get_mut(cat_idx)
                 .and_then(|c| c.rows.get_mut(row_idx))
         };
+        let mut updated_id: Option<SettingRowId> = None;
         if let Some(SettingRow {
+            id,
             kind: SettingKind::Cycle { options, idx },
             ..
         }) = target_row
             && new_idx < options.len()
         {
             *idx = new_idx;
+            updated_id = Some(*id);
+        }
+        if let Some(id) = updated_id {
+            if id == SettingRowId::DisplayAutoScreenOff && new_idx > 0 {
+                self.modals
+                    .dismiss_matching(|k| matches!(k, ConfirmKind::AutoScreenOffInfo { .. }));
+            }
             self.sync_frame_immediate();
         }
     }
@@ -133,6 +176,7 @@ impl KodoEngine {
             "Park Required" => "Shift to Park to change vehicle settings",
             "Auto" => "Turn off HUD Auto Brightness to adjust manually",
             "Manual" => "Turn on HUD Auto Brightness to adjust calibration",
+            "Auto Off" => "Enable Auto Screen-Off first",
             other => other,
         }
     }
@@ -280,6 +324,23 @@ impl KodoEngine {
             && let Some(badge) = self.setting_row_disabled_badge(row.id)
         {
             self.set_status_notice_for(Self::vehicle_setting_block_notice(badge), 3.0);
+            return;
+        }
+        if let Some(SettingRow {
+            id: SettingRowId::DisplayAutoScreenOff,
+            kind: SettingKind::Cycle { options, idx },
+            ..
+        }) = self.rows_for_target(target).get(row_idx)
+            && *idx == 0
+            && new_idx > 0
+            && new_idx < options.len()
+        {
+            if self.set_zone == SettingsZone::Adjust {
+                self.set_zone = SettingsZone::Pane;
+            }
+            self.open_confirm(ConfirmKind::AutoScreenOffInfo {
+                pending_idx: new_idx,
+            });
             return;
         }
         let prev_day = self.effective_day_mode();

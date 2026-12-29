@@ -373,7 +373,7 @@ fn push_wrapped_handles_zero_single_and_multi_line() {
     let line_h = 28.0;
 
     // max_lines == 0 emits nothing
-    batcher.push_wrapped(
+    let lines_0 = batcher.push_wrapped(
         prose,
         TextWrap {
             max_w: 220.0,
@@ -386,10 +386,11 @@ fn push_wrapped_handles_zero_single_and_multi_line() {
         TextAlign::Left,
         [1.0; 4],
     );
+    assert_eq!(lines_0, 0);
     assert!(batcher.vertices().is_empty());
 
     // max_lines == 1 strictly stays on 1 line and truncates with ellipsis
-    batcher.push_wrapped(
+    let lines_1 = batcher.push_wrapped(
         prose,
         TextWrap {
             max_w: 220.0,
@@ -402,6 +403,7 @@ fn push_wrapped_handles_zero_single_and_multi_line() {
         TextAlign::Left,
         [1.0; 4],
     );
+    assert_eq!(lines_1, 1);
     assert!(!batcher.vertices().is_empty());
     let max_y_1 = batcher
         .vertices()
@@ -418,7 +420,7 @@ fn push_wrapped_handles_zero_single_and_multi_line() {
 
     // max_lines == 2 emits 2 distinct rows and truncates overflow on line 2
     batcher.clear();
-    batcher.push_wrapped(
+    let lines_2 = batcher.push_wrapped(
         prose,
         TextWrap {
             max_w: 220.0,
@@ -431,6 +433,7 @@ fn push_wrapped_handles_zero_single_and_multi_line() {
         TextAlign::Left,
         [1.0; 4],
     );
+    assert_eq!(lines_2, 2);
     let verts = batcher.vertices();
     assert!(!verts.is_empty());
     let min_y_2 = verts.iter().map(|v| v.y).fold(f32::INFINITY, f32::min);

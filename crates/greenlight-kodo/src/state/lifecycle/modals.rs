@@ -78,7 +78,8 @@ impl KodoEngine {
                 ConfirmKind::RebootToStock
                 | ConfirmKind::ClearPairings
                 | ConfirmKind::UsbUpdateConfirm { .. }
-                | ConfirmKind::MaintenanceReset { .. } => {}
+                | ConfirmKind::MaintenanceReset { .. }
+                | ConfirmKind::AutoScreenOffInfo { .. } => {}
             }
             self.sync_critical_warning_modal();
         }
@@ -129,6 +130,11 @@ impl KodoEngine {
             ConfirmKind::CriticalWarning { id } => {
                 self.acknowledge_critical_warning(id, accepted);
                 return;
+            }
+            ConfirmKind::AutoScreenOffInfo { pending_idx } => {
+                if accepted {
+                    self.commit_auto_screen_off_cycle(pending_idx);
+                }
             }
         }
         self.sync_critical_warning_modal();
@@ -289,6 +295,9 @@ impl KodoEngine {
             }
             ConfirmKind::MaintenanceReset { .. } => {
                 self.maintenance_action_disabled_badge().is_none()
+            }
+            ConfirmKind::AutoScreenOffInfo { .. } => {
+                self.screen == Screen::Settings && self.is_auto_screen_off_disabled()
             }
             ConfirmKind::CriticalWarning { .. } => false,
         };

@@ -332,6 +332,7 @@ impl TextBatcher {
         );
     }
 
+    /// Render word-wrapped text up to `wrap.max_lines`, returning the exact number of lines drawn.
     pub fn push_wrapped(
         &mut self,
         text: &str,
@@ -341,7 +342,7 @@ impl TextBatcher {
         size_px: f32,
         align: TextAlign,
         color: [f32; 4],
-    ) {
+    ) -> usize {
         let [x, y_first_middle] = pos;
         let TextWrap {
             max_w,
@@ -349,11 +350,15 @@ impl TextBatcher {
             line_height,
         } = wrap;
         if max_lines == 0 || max_w <= 0.0 || size_px <= 0.0 {
-            return;
+            return 0;
         }
         if max_lines == 1 {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return 0;
+            }
             self.push_truncated(
-                text.trim(),
+                trimmed,
                 max_w,
                 [x, y_first_middle],
                 weight,
@@ -361,7 +366,7 @@ impl TextBatcher {
                 align,
                 color,
             );
-            return;
+            return 1;
         }
         let space_w = self.measure_width(" ", weight, size_px);
         let mut line_idx = 0usize;
@@ -414,7 +419,7 @@ impl TextBatcher {
                         align,
                         color,
                     );
-                    return;
+                    return line_idx + 1;
                 }
                 line_start = w_start;
                 line_end = i;
@@ -432,6 +437,8 @@ impl TextBatcher {
                 align,
                 color,
             );
+            return line_idx + 1;
         }
+        line_idx
     }
 }

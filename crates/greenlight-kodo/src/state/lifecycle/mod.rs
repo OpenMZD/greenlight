@@ -180,10 +180,13 @@ impl KodoEngine {
     }
 
     /// Returns the right-aligned disabled badge (`"Park Required"`, `"Low Battery"`, `"Backup Missing"`,
-    /// `"Ignition Required"`, `"Busy"`) for safety-gated `Settings -> System` & `Settings -> Vehicle`
-    /// rows when blocked (#55).
+    /// `"Ignition Required"`, `"Busy"`, `"Auto Off"`) for gated `Settings -> System`, `Settings -> Vehicle`,
+    /// and `Settings -> Display` rows when blocked (#55).
     pub fn setting_row_disabled_badge(&self, id: SettingRowId) -> Option<&'static str> {
         match id {
+            SettingRowId::DisplayWakeForNav if self.is_auto_screen_off_disabled() => {
+                Some("Auto Off")
+            }
             SettingRowId::SystemBootOptions => self
                 .effective_interlock_block(LifecycleOpKind::BootOptions)
                 .map(InterlockBlockReason::row_badge),

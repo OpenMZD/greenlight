@@ -1084,3 +1084,139 @@ fn wave14_device_horizon_long_name_zero_overlap_and_settings_offscreen_focus_cul
     );
     assert_eq!(renderer.mist_state.last_screen, Some(Screen::Settings));
 }
+
+#[test]
+fn auto_screen_off_confirm_modal_typography_bounds_gc2000_and_wake_for_nav_badge() {
+    use super::assert_gc2000_frame_budget;
+    use crate::msdf::{TextAlign, TextBatcher, TextWrap};
+    use crate::renderer::overlays::{AUTO_SCREEN_OFF_INFO_LINES, AUTO_SCREEN_OFF_INFO_TITLE};
+    use crate::state::{
+        CAT_DISPLAY, ConfirmKind, DISPLAY_ROW_AUTO_SCREEN_OFF, HardKey, KodoInput, Screen,
+        SettingCategoryId,
+    };
+    use crate::tokens::{
+        CONFIRM_B3_DIVIDER_X, CONFIRM_B3_LEFT_MAX_W, CONFIRM_B3_LEFT_X, FONT_ACTION, FONT_HEADING,
+        FONT_MICRO,
+    };
+
+    // 1. Exact MSDF measurement on real builtin atlas: zero truncation, zero em-dashes,
+    //    zero divider collision, and balanced vertical bounds on 800x480.
+    let atlas = MsdfAtlas::builtin();
+    let mut batcher = TextBatcher::new(atlas, 1024);
+    let left_max_w = CONFIRM_B3_LEFT_MAX_W + 16.0;
+    assert!(!AUTO_SCREEN_OFF_INFO_TITLE.contains('\u{2014}'));
+    let title_w =
+        batcher.measure_width(AUTO_SCREEN_OFF_INFO_TITLE, FontWeight::Medium, FONT_HEADING);
+    let title_px = if title_w <= left_max_w {
+        FONT_HEADING
+    } else {
+        (FONT_HEADING * (left_max_w / title_w))
+            .floor()
+            .clamp(FONT_ACTION, FONT_HEADING)
+    };
+    assert!(
+        batcher.measure_width(AUTO_SCREEN_OFF_INFO_TITLE, FontWeight::Medium, title_px)
+            <= left_max_w,
+        "AutoScreenOffInfo title must fit left_max_w={left_max_w} without ellipsis at {title_px}px"
+    );
+
+    let ell = atlas.lookup_exact(FontWeight::Regular, '…').unwrap();
+    let line_h = 27.0;
+    let para_gap = 12.0;
+    let mut cur_y = 172.0;
+    for para in AUTO_SCREEN_OFF_INFO_LINES {
+        assert!(
+            !para.contains('\u{2014}'),
+            "copy must contain zero em-dashes"
+        );
+        batcher.clear();
+        let drawn = batcher.push_wrapped(
+            para,
+            TextWrap {
+                max_w: left_max_w,
+                max_lines: 3,
+                line_height: line_h,
+            },
+            [CONFIRM_B3_LEFT_X, cur_y],
+            FontWeight::Regular,
+            FONT_MICRO,
+            TextAlign::Left,
+            [1.0; 4],
+        );
+        assert!((1..=3).contains(&drawn));
+        let verts = batcher.vertices();
+        assert!(!verts.is_empty());
+        let last_tl = verts[verts.len() - 6];
+        assert!(
+            (last_tl.u - ell.uv_left).abs() > 1e-6 || (last_tl.v - ell.uv_top).abs() > 1e-6,
+            "AutoScreenOffInfo paragraph truncated with ellipsis: {para:?} (drawn={drawn})"
+        );
+        let max_x = verts.iter().map(|v| v.x).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_x < CONFIRM_B3_DIVIDER_X - 10.0,
+            "AutoScreenOffInfo paragraph crossed divider clearance (max_x={max_x})"
+        );
+        cur_y += (drawn as f32) * line_h + para_gap;
+    }
+    let last_line_bottom = cur_y - para_gap - line_h + FONT_MICRO * 0.5;
+    assert!(
+        last_line_bottom <= 410.0,
+        "AutoScreenOffInfo body ran too close to bottom edge: bottom={last_line_bottom}"
+    );
+
+    // 2. Render Settings -> Display with Auto Screen-Off Off ("Auto Off" badge on Wake for Nav)
+    //    vs enabled (toggle track + knob restored), plus full modal open/dismiss under GC2000 budget.
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = Gc2000TestHarness::new();
+    h.warm_all();
+    h.step_render(5);
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Settings), h.now);
+    h.engine.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Display),
+        h.now,
+    );
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    h.engine.handle_input(KodoInput::CommanderRotate(2), h.now);
+    h.step_assert_zero_vbo_grow("DisplaySettingsAutoOff", 60);
+
+    // Open AutoScreenOffInfo modal via Commander Adjust +1 and animate open + dismiss to Enable.
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+    assert_eq!(
+        h.engine.frame().confirm.active,
+        Some(ConfirmKind::AutoScreenOffInfo { pending_idx: 1 })
+    );
+    for _ in 0..35 {
+        h.step_render(1);
+        assert_gc2000_frame_budget("AutoScreenOffInfo:open", h.renderer.last_stats());
+    }
+    assert!(h.renderer.last_stats().text_verts > 0);
+
+    // Rotate to Enable and push -> dissolves smoothly and unlocks Wake for Nav toggle track + knob.
+    h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    assert_eq!(h.engine.frame().confirm.active, None);
+    for _ in 0..60 {
+        h.step_render(1);
+        assert_gc2000_frame_budget("AutoScreenOffInfo:dismiss", h.renderer.last_stats());
+    }
+    let enabled_ribbon_verts = h.renderer.last_stats().ribbon_verts;
+    // Compare identical settled Pane state with Auto Screen-Off Off vs 15 sec:
+    // disabling removes Wake for Nav's toggle track + knob ribbons ("Auto Off" badge only).
+    h.engine
+        .set_setting_cycle_silent(CAT_DISPLAY, DISPLAY_ROW_AUTO_SCREEN_OFF, 0);
+    h.step_assert_zero_vbo_grow("DisplaySettingsBackToOff", 4);
+    let disabled_ribbon_verts = h.renderer.last_stats().ribbon_verts;
+    assert!(
+        enabled_ribbon_verts > disabled_ribbon_verts,
+        "enabling Auto Screen-Off must unlock Wake for Nav toggle track+knob (disabled={disabled_ribbon_verts}, enabled={enabled_ribbon_verts})"
+    );
+    h.engine
+        .set_setting_cycle_silent(CAT_DISPLAY, DISPLAY_ROW_AUTO_SCREEN_OFF, 1);
+    h.step_assert_zero_vbo_grow("DisplaySettingsBackToOn", 4);
+    assert_eq!(h.renderer.last_stats().ribbon_verts, enabled_ribbon_verts);
+}

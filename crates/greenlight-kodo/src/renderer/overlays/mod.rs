@@ -6,7 +6,9 @@ mod top_bar;
 mod volume;
 
 #[cfg(test)]
-pub(crate) use confirm::usb_bundle_install_action_label;
+pub(crate) use confirm::{
+    AUTO_SCREEN_OFF_INFO_LINES, AUTO_SCREEN_OFF_INFO_TITLE, usb_bundle_install_action_label,
+};
 
 /// Pure Z-depth orthographic 800x480 projection scaled cleanly around screen center `(400, 240)`
 /// (zero horizontal `translateX` drift, bit-exact match with `ORTHO_800X480` at `scale == 1.0`).

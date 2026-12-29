@@ -14,9 +14,16 @@ use crate::state::{
 use crate::tokens::{
     CONFIRM_B3_ACTION_MAX_W, CONFIRM_B3_ACTION_TEXT_X, CONFIRM_B3_AURA_CX, CONFIRM_B3_BEAM_CX,
     CONFIRM_B3_BEAM_OFFSET_Y, CONFIRM_B3_DIVIDER_SPAN, CONFIRM_B3_DIVIDER_X, CONFIRM_B3_LEFT_MAX_W,
-    CONFIRM_B3_LEFT_X, CONFIRM_B3_META_Y, CONFIRM_B3_TITLE_Y, FONT_BODY_LG, FONT_CAPTION,
-    FONT_CONFIRM_TITLE, FONT_CTA, FONT_HEADING, FONT_MICRO, RGB_WHITE, rgba,
+    CONFIRM_B3_LEFT_X, CONFIRM_B3_META_Y, CONFIRM_B3_TITLE_Y, FONT_ACTION, FONT_BODY_LG,
+    FONT_CAPTION, FONT_CONFIRM_TITLE, FONT_CTA, FONT_HEADING, FONT_MICRO, RGB_WHITE, rgba,
 };
+
+pub(crate) const AUTO_SCREEN_OFF_INFO_TITLE: &str = "Night Auto Screen-Off";
+pub(crate) const AUTO_SCREEN_OFF_INFO_LINES: [&str; 3] = [
+    "Turns the screen off after idle time in Night mode.",
+    "Touch, Commander, or Reverse wakes it instantly (first input wakes only).",
+    "Wake for Nav wakes only within 0.3 mi of a turn.",
+];
 
 /// Action button label for the third (`can_install == true`) row on [`ConfirmKind::UsbOsBundlePrompt`].
 ///
@@ -85,6 +92,7 @@ fn confirm_action_labels(kind: ConfirmKind, live_usb_try: bool) -> [&'static str
         } => ["Cancel", "Reinstall", ""],
         ConfirmKind::MaintenanceReset { .. } => ["Cancel", "Reset", ""],
         ConfirmKind::CriticalWarning { .. } => ["OK", "Details", ""],
+        ConfirmKind::AutoScreenOffInfo { .. } => ["Cancel", "Enable", ""],
     }
 }
 
@@ -209,10 +217,10 @@ impl KodoRenderer {
 
         // 2. Tapered vertical spatial divider unsheathing from center (`scaleY 0 -> 1`)
         let is_critical_warning = matches!(kind, ConfirmKind::CriticalWarning { .. });
-        let div_span = if is_critical_warning {
-            112.0 * div_t
-        } else {
-            CONFIRM_B3_DIVIDER_SPAN * div_t
+        let div_span = match kind {
+            ConfirmKind::CriticalWarning { .. } => 112.0 * div_t,
+            ConfirmKind::AutoScreenOffInfo { .. } => 124.0 * div_t,
+            _ => CONFIRM_B3_DIVIDER_SPAN * div_t,
         };
         if div_t > 0.02 && div_span > 1.0 {
             let div_col = if is_critical_warning {
@@ -375,6 +383,9 @@ impl KodoRenderer {
             ConfirmKind::CriticalWarning { id } => {
                 self.draw_confirm_critical_warning(id, a, day_boost);
             }
+            ConfirmKind::AutoScreenOffInfo { .. } => {
+                self.draw_confirm_auto_screen_off_info(a);
+            }
         }
     }
 
@@ -479,6 +490,54 @@ impl KodoRenderer {
             TextAlign::Left,
             [148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0, 0.76 * a],
         );
+    }
+
+    fn draw_confirm_auto_screen_off_info(&mut self, a: f32) {
+        // x=56..392 leaves 20 px clear of the x=412 vertical spatial divider.
+        let left_max_w = CONFIRM_B3_LEFT_MAX_W + 16.0;
+        let title_w =
+            self.text
+                .measure_width(AUTO_SCREEN_OFF_INFO_TITLE, FontWeight::Medium, FONT_HEADING);
+        let title_px = if title_w <= left_max_w {
+            FONT_HEADING
+        } else {
+            (FONT_HEADING * (left_max_w / title_w))
+                .floor()
+                .clamp(FONT_ACTION, FONT_HEADING)
+        };
+        self.text.push_truncated(
+            AUTO_SCREEN_OFF_INFO_TITLE,
+            left_max_w,
+            [CONFIRM_B3_LEFT_X, 126.0],
+            FontWeight::Medium,
+            title_px,
+            TextAlign::Left,
+            rgba(RGB_WHITE, a),
+        );
+        let line_h = 27.0;
+        let para_gap = 12.0;
+        let mut cur_y = 172.0;
+        for (i, para) in AUTO_SCREEN_OFF_INFO_LINES.iter().enumerate() {
+            let col = if i == 0 {
+                [0.87, 0.91, 0.96, 0.88 * a]
+            } else {
+                [0.808, 0.855, 0.918, 0.78 * a]
+            };
+            let drawn = self.text.push_wrapped(
+                para,
+                crate::msdf::TextWrap {
+                    max_w: left_max_w,
+                    max_lines: 3,
+                    line_height: line_h,
+                },
+                [CONFIRM_B3_LEFT_X, cur_y],
+                FontWeight::Regular,
+                FONT_MICRO,
+                TextAlign::Left,
+                col,
+            );
+            cur_y += (drawn.max(1) as f32) * line_h + para_gap;
+        }
     }
 
     fn draw_confirm_actions(&mut self, f: &KodoFrameState, kind: ConfirmKind, a: f32) {

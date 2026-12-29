@@ -17,8 +17,8 @@ pub enum ModalScope {
     BluetoothHandshake,
     /// Vehicle-global stationary USB prompt (`UsbKeyPrompt`, `UsbOsBundlePrompt`).
     GlobalPrompt,
-    /// Screen-scoped destructive or maintenance confirmation (`RebootToStock`, `ClearPairings`,
-    /// `UsbUpdateConfirm`, `MaintenanceReset`).
+    /// Screen-scoped destructive, maintenance, or settings confirmation (`RebootToStock`,
+    /// `ClearPairings`, `UsbUpdateConfirm`, `MaintenanceReset`, `AutoScreenOffInfo`).
     ScreenScoped,
 }
 
@@ -34,7 +34,8 @@ pub const fn modal_scope(kind: ConfirmKind) -> ModalScope {
         ConfirmKind::RebootToStock
         | ConfirmKind::ClearPairings
         | ConfirmKind::UsbUpdateConfirm { .. }
-        | ConfirmKind::MaintenanceReset { .. } => ModalScope::ScreenScoped,
+        | ConfirmKind::MaintenanceReset { .. }
+        | ConfirmKind::AutoScreenOffInfo { .. } => ModalScope::ScreenScoped,
     }
 }
 
