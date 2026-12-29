@@ -837,3 +837,73 @@ fn read_state_retains_last_valid_snapshot_across_contended_seqlock_and_corrupt_h
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn read_state_reports_invalid_header_before_first_committed_shm_publish() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = tmp_run_dir("shm-precommit");
+    let shm_path = dir.join(STATE_SHM_FILE);
+
+    // 1. Disconnected fresh client MUST report `!is_valid_header()` so `shm_sync.rs` does not
+    //    clobber live `hal.sock` state with synthetic `StateSnapshot::default()` zeros.
+    let mut client = MzdGuestClient::new(&dir);
+    assert!(
+        !client.read_state().is_valid_header(),
+        "disconnected MzdGuestClient must report invalid header before first SHM commit"
+    );
+
+    // 2. Zeroed 64-byte `state.shm` (before writer publishes) still reports `!is_valid_header()`.
+    fs::write(&shm_path, [0u8; 64]).unwrap();
+    let _ = client.connect_with_wait(Duration::from_millis(50));
+    assert!(client.shm.is_some());
+    assert!(
+        !client.read_state().is_valid_header(),
+        "zeroed state.shm must report invalid header"
+    );
+
+    // 3. Initially contended seqlock (valid `MZDS` magic + version/size, odd `seq == 1`) before any
+    //    commit MUST still report `!is_valid_header()`.
+    let mut raw = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&shm_path)
+        .unwrap();
+    let mut uncomm = [0u8; 64];
+    uncomm[0..4].copy_from_slice(b"MZDS");
+    uncomm[4..6].copy_from_slice(&1u16.to_le_bytes());
+    uncomm[6..8].copy_from_slice(&64u16.to_le_bytes());
+    uncomm[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    raw.seek(SeekFrom::Start(0)).unwrap();
+    raw.write_all(&uncomm).unwrap();
+    raw.sync_data().unwrap();
+    assert!(
+        !client.read_state().is_valid_header(),
+        "initially contended odd-seq state.shm must remain invalid until first committed publish"
+    );
+
+    // 4. First valid committed publish flips `is_valid_header()` to `true` and stays retained across
+    //    subsequent contention or header corruption.
+    let committed = StateSnapshot {
+        flags: MzdFlags::ACC_ON | MzdFlags::SCREEN_OFF | MzdFlags::NIGHT_MODE,
+        backlight_pct: 42,
+        ..Default::default()
+    };
+    let _writer = StateShmWriter::create(&shm_path, &committed).unwrap();
+    let snap = client.read_state();
+    assert!(snap.is_valid_header());
+    assert!((snap.flags & MzdFlags::SCREEN_OFF) != 0);
+    assert!(snap.is_night_mode());
+    assert_eq!(snap.backlight_pct, 42);
+
+    raw.seek(SeekFrom::Start(8)).unwrap();
+    raw.write_all(&3u32.to_ne_bytes()).unwrap();
+    raw.sync_data().unwrap();
+    let retained = client.read_state();
+    assert!(retained.is_valid_header());
+    assert!((retained.flags & MzdFlags::SCREEN_OFF) != 0);
+    assert!(retained.is_night_mode());
+    assert_eq!(retained.backlight_pct, 42);
+
+    let _ = fs::remove_dir_all(&dir);
+}

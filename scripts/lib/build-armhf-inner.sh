@@ -35,8 +35,11 @@ prepare_staged_guest_manifest() {
   python3 -B - "${src_dir}/mzd-guest.toml" "${stage_dir}/mzd-guest.toml" "$stamped_ver" <<'PY' || return 1
 import re, sys
 src_path, dst_path, ver = sys.argv[1], sys.argv[2], sys.argv[3]
-if not (1 <= len(ver) <= 24) or any(c.isspace() or ord(c) < 0x20 or ord(c) > 0x7e for c in ver):
-    sys.exit(f"ERROR: invalid stamped guest version '{ver}' (must be 1..=24 printable ASCII chars)")
+if not (1 <= len(ver) <= 24) or not re.fullmatch(r"[0-9A-Za-z._+-]+", ver):
+    sys.exit(
+        f"ERROR: invalid stamped guest version '{ver}' "
+        "(must be 1..=24 chars matching [0-9A-Za-z._+-])"
+    )
 with open(src_path, "r", encoding="utf-8") as fh:
     lines = fh.readlines()
 in_guest = False

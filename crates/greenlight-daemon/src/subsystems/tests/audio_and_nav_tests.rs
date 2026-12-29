@@ -870,7 +870,9 @@ fn hud_nav_suppresses_tx_during_reverse_defers_latest_and_flushes_on_exit() {
     );
     assert!(subsys.outbox_hal.is_empty());
 
-    // 4. Route cancellation during Reverse clears deferred update and still emits ClearHud.
+    // 4. Route cancellation during Reverse drops deferred guidance cleanly with 0 redundant
+    //    `ClearHud` (since `mzdd` already cleared the ADD HUD on Reverse entry) and emits 0
+    //    commands when exiting Reverse.
     subsys.sync_reverse_state(true, 500, &mut eng, 0.50);
     let mut g4 = base_route_guidance(CarPlayRouteState::Active, CarPlayManeuverType::Straight);
     g4.distance_to_maneuver_m = Some(600);
@@ -892,11 +894,9 @@ fn hud_nav_suppresses_tx_during_reverse_defers_latest_and_flushes_on_exit() {
         &mut eng,
         0.55,
     );
-    assert_eq!(
-        subsys.outbox_hal.pop_front(),
-        Some(HalCommand::ClearHud {
-            source: HudGuidanceSource::Carplay,
-        })
+    assert!(
+        subsys.outbox_hal.is_empty(),
+        "mzdd already cleared ADD HUD on Reverse entry; cancel during Reverse must not emit redundant ClearHud"
     );
     subsys.sync_reverse_state(false, 600, &mut eng, 0.60);
     assert!(
@@ -924,4 +924,84 @@ fn hud_nav_suppresses_tx_during_reverse_defers_latest_and_flushes_on_exit() {
             speed_limit_kph: Some(50),
         })
     );
+}
+
+#[test]
+fn hud_nav_restores_active_guidance_after_reverse_with_zero_or_identical_updates() {
+    let mut eng = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // 1. Active guidance before Reverse transmits immediately.
+    let mut g_hold = base_route_guidance(CarPlayRouteState::Active, CarPlayManeuverType::Right);
+    g_hold.distance_to_maneuver_m = Some(320);
+    g_hold.road_name = Some("Cedar Ln".into());
+    g_hold.speed_limit_kph = Some(40);
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance {
+            guidance: g_hold.clone(),
+        },
+        100,
+        &mut eng,
+        0.10,
+    );
+    let expected = HalCommand::SetHudNav {
+        source: HudGuidanceSource::Carplay,
+        maneuver: "Right".into(),
+        distance_m: 320,
+        road: Some("Cedar Ln".into()),
+        speed_limit_kph: Some(40),
+    };
+    assert_eq!(subsys.outbox_hal.pop_front(), Some(expected.clone()));
+
+    // 2. Shift into Reverse -> 0 guidance updates -> shift back into Drive:
+    //    `mzdd` cleared the ADD HUD on Reverse entry, so exiting Reverse MUST re-emit `SetHudNav`.
+    subsys.sync_reverse_state(true, 200, &mut eng, 0.20);
+    assert!(subsys.outbox_hal.is_empty());
+    subsys.sync_reverse_state(false, 300, &mut eng, 0.30);
+    assert_eq!(
+        subsys.outbox_hal.pop_front(),
+        Some(expected.clone()),
+        "exiting Reverse after 0 updates must immediately restore active ADD HUD guidance"
+    );
+
+    // 3. Shift into Reverse -> identical guidance re-sent -> shift back into Drive:
+    //    exiting Reverse MUST still restore `SetHudNav`.
+    subsys.sync_reverse_state(true, 400, &mut eng, 0.40);
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance { guidance: g_hold },
+        450,
+        &mut eng,
+        0.45,
+    );
+    assert!(subsys.outbox_hal.is_empty());
+    subsys.sync_reverse_state(false, 500, &mut eng, 0.50);
+    assert_eq!(
+        subsys.outbox_hal.pop_front(),
+        Some(expected),
+        "exiting Reverse after identical guidance re-emission must still restore ADD HUD"
+    );
+
+    // 4. Same-tick outbox recapture clears `last_sent` so cancellation before Reverse exit emits
+    //    0 redundant `ClearHud` and 0 commands on Reverse exit.
+    subsys.defer_hud_nav_while_reverse(HalCommand::SetHudNav {
+        source: HudGuidanceSource::Carplay,
+        maneuver: "Left".into(),
+        distance_m: 120,
+        road: Some("Main St".into()),
+        speed_limit_kph: Some(50),
+    });
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance {
+            guidance: base_route_guidance(
+                CarPlayRouteState::Cancelled,
+                CarPlayManeuverType::NoTurn,
+            ),
+        },
+        550,
+        &mut eng,
+        0.55,
+    );
+    assert!(subsys.outbox_hal.is_empty());
+    subsys.sync_reverse_state(false, 600, &mut eng, 0.60);
+    assert!(subsys.outbox_hal.is_empty());
 }

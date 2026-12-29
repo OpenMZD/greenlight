@@ -91,6 +91,14 @@ impl CarPlayHudNavController {
     pub(super) fn on_reverse_changed(&mut self, engaged: bool) -> Option<HalCommand> {
         self.reverse_engaged = engaged;
         if engaged {
+            // `mzdd` unconditionally clears the ADD HUD (`clear_for_safety("reverse")`) on Reverse
+            // entry. Migrate any active guidance out of `last_sent` into `deferred_while_reverse`
+            // so `last_sent` mirrors `mzdd`'s cleared HUD state and shifting out of Reverse
+            // immediately restores active guidance even if 0 (or identical) updates arrive while
+            // reversing.
+            if let Some(active) = self.last_sent.take() {
+                self.deferred_while_reverse.get_or_insert(active);
+            }
             return None;
         }
         let payload = self.deferred_while_reverse.take()?;
@@ -121,6 +129,7 @@ impl CarPlayHudNavController {
         } = cmd
         {
             self.reverse_engaged = true;
+            self.last_sent = None;
             self.deferred_while_reverse = Some((maneuver, distance_m, road, speed_limit_kph));
         }
     }
@@ -186,12 +195,8 @@ impl CarPlayHudNavController {
 
         let payload = (maneuver, distance_m, road, g.speed_limit_kph);
         if self.reverse_engaged {
-            if self.deferred_while_reverse.as_ref() != Some(&payload)
-                && (self.deferred_while_reverse.is_some()
-                    || self.last_sent.as_ref() != Some(&payload))
-            {
-                self.deferred_while_reverse = Some(payload);
-            }
+            self.last_sent = None;
+            self.deferred_while_reverse = Some(payload);
             return None;
         }
         if self.last_sent.as_ref() == Some(&payload) {

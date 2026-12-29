@@ -1497,3 +1497,97 @@ fn screen_off_and_on_optical_curtain_carplay_and_native_gc2000_budget_and_no_scr
     }
     assert_eq!(h.engine.frame().screen_curtain, 0.0);
 }
+
+#[test]
+fn modal_open_plus_screen_off_and_cold_capture2pass_respect_gc2000_budget_and_avoid_snap() {
+    use super::assert_gc2000_frame_budget;
+    use crate::renderer::BackdropDrawKind;
+    use crate::state::{KodoInput, Screen, UsbOsBundleUi};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = Gc2000TestHarness::new();
+
+    // Prime `fbo_mist` once on Home before settling on live OES CarPlay.
+    h.step_render(4);
+    h.engine
+        .handle_input(KodoInput::CarPlayConnected(true), h.now);
+    h.engine
+        .handle_input(KodoInput::CarPlayVideoReady(true), h.now);
+    h.renderer.set_external_carplay_texture(Some((77, true)));
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::CarPlay), h.now);
+    h.step_render(40);
+
+    // 1. Settle a Confirm modal (`modal_w == 1.0`) over live OES CarPlay, then trigger Screen Off.
+    //    MUST NOT preempt `modal_unblur_cp` into `UNBLUR_EXT_FRAG` with `fade_from_dark = 1.0` and
+    //    `optical_cp_w = 0.0` (which would snap the dimmed modal backdrop to black on Frame 1);
+    //    instead it attenuates smoothly via cached `COMPOSITE_FRAG` (`Blit2d`) until pure black.
+    h.engine.handle_input(
+        KodoInput::UsbOsBundleChanged(Some(UsbOsBundleUi::new(
+            "Greenlight",
+            "2.0.0-rc7",
+            "sha256-modal-curtain",
+            true,
+        ))),
+        h.now,
+    );
+    h.step_render(40);
+    assert!(h.engine.frame().confirm.w >= 0.99);
+
+    h.engine
+        .handle_input(KodoInput::ScreenOffChanged { off: true }, h.now);
+    let mut saw_smooth_modal_curtain = 0u32;
+    for _ in 0..24 {
+        h.step_render(1);
+        let f = h.engine.frame();
+        let st = h.renderer.last_stats();
+        assert_gc2000_frame_budget("modal_plus_curtain_off:ExtCarPlay", st);
+        assert_eq!(st.fullscreen_blended_passes, 0);
+        if f.screen_curtain > 0.001 && !is_pure_black_frame(f) {
+            assert_ne!(
+                st.backdrop_kind,
+                BackdropDrawKind::ExtCarPlayComposite,
+                "modal + Screen Off must attenuate via COMPOSITE_FRAG/Blit2d (no UNBLUR_EXT black snap)"
+            );
+            assert!(st.used_blit_2d());
+            saw_smooth_modal_curtain += 1;
+        }
+    }
+    assert!(saw_smooth_modal_curtain >= 10);
+    assert!(is_pure_black_frame(h.engine.frame()));
+
+    // 2. Cold `Capture2Pass` (Screen On after `cp_blur` was cleared, with `eff_wake <= 0.50`):
+    //    Frame 0 captures K1+K2 with ZERO `MIST_FRAG` waste and strictly honors GC2000 Hard Gate #4
+    //    (`!(kawase_ran && sampled_ext_carplay_composite())`), then Frame 1+ runs `UNBLUR_EXT_FRAG`.
+    h.engine
+        .handle_input(KodoInput::UsbOsBundleChanged(None), h.now);
+    h.step_only(40);
+    h.renderer.cp_blur.clear_cached_blur();
+    h.engine
+        .handle_input(KodoInput::ScreenOffChanged { off: false }, h.now);
+
+    let mut saw_capture2pass = false;
+    let mut saw_unblur_ext_after = false;
+    for _ in 0..24 {
+        h.step_render(1);
+        let st = h.renderer.last_stats();
+        assert_gc2000_frame_budget("cold_capture2pass_screen_on:ExtCarPlay", st);
+        if st.kawase_ran {
+            saw_capture2pass = true;
+            assert_eq!(st.kawase_passes, 2);
+            assert!(
+                !st.mist_ran,
+                "Capture2Pass frame with valid fbo_mist must skip MIST_FRAG"
+            );
+            assert!(!st.sampled_ext_carplay_composite());
+        } else if st.backdrop_kind == BackdropDrawKind::ExtCarPlayComposite {
+            saw_unblur_ext_after = true;
+            assert!(!st.mist_ran);
+        }
+    }
+    assert!(saw_capture2pass, "expected Frame-0 Capture2Pass");
+    assert!(
+        saw_unblur_ext_after,
+        "expected subsequent UNBLUR_EXT_FRAG reveal frames"
+    );
+}

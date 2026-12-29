@@ -292,6 +292,7 @@ impl KodoRenderer {
             && f.screen == Screen::CarPlay
             && f.reverse.exit_phase == ReverseExitPhase::Idle
             && !direct_cp_unblur
+            && !modal_active
             && has_sharp_cp
             && !self.rev_blur.holds_reverse
             && (f.screen_curtain > 0.001 || wake_needs_cp_curtain);
@@ -339,6 +340,8 @@ impl KodoRenderer {
             && !blur_runs_k1_or_2pass;
         let modal_unblur_cp = !curtain_unblur_cp
             && modal_blur_cp
+            && f.screen_curtain <= 0.001
+            && !wake_needs_cp_curtain
             && matches!(self.textures.external_carplay, Some((_, true)))
             && (self.cp_blur.valid || pending_k2_stage)
             && !blur_runs_k1_or_2pass;
@@ -367,7 +370,8 @@ impl KodoRenderer {
                 && !pipeline_k1_frame0
                 && !reverse_unblur_cp
                 && !curtain_unblur_cp
-                && !modal_unblur_cp,
+                && !modal_unblur_cp
+                && !(blur_runs_k1_or_2pass && self.mist_state.valid),
             cp_bokeh_covers_home: self.is_cp_bokeh_covering_home(f, has_live_cp, eff_cp_bg_vis),
             animating_cp_transition,
         };

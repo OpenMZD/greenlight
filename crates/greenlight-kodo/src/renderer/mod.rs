@@ -72,7 +72,9 @@ pub(super) fn is_pure_black_frame(f: &KodoFrameState) -> bool {
         && fully_dark
         && f.volume.phase == crate::state::VolHudPhase::Hidden
         && f.volume.alpha <= 0.015
-        && (f.confirm.w <= 0.005 || (f.confirm.active.is_none() && f.confirm.visual.is_none()))
+        && (f.screen_curtain >= 0.999
+            || f.confirm.w <= 0.005
+            || (f.confirm.active.is_none() && f.confirm.visual.is_none()))
         && matches!(f.lifecycle_op_visible, LifecycleOpState::Idle)
 }
 

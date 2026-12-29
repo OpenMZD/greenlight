@@ -83,7 +83,12 @@ impl MzdGuestClient {
             last_heartbeat: None,
             heartbeat_seq: 0,
             hello: None,
-            last_snapshot: StateSnapshot::default(),
+            // Sentinel invalid header (`magic = [0; 4]`) so `read_state().is_valid_header()`
+            // stays strictly `false` until the first valid committed `state.shm` snapshot arrives.
+            last_snapshot: StateSnapshot {
+                magic: [0; 4],
+                ..Default::default()
+            },
             buffered_frames: VecDeque::new(),
             guest_ready_sent: false,
             seen_unknown_opcodes: [0; 16],
