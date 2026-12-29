@@ -273,16 +273,16 @@ impl KodoRenderer {
             self.ribbons.push_radial_glow(
                 cap_x,
                 cap_y,
-                cap_r,
-                0.032,
+                cap_r - ring_thick - 2.0,
+                0.036,
                 rgba(RGB_ICE_FROST, (0.16 * vis * day_boost).min(1.0)),
             );
         } else if cap_frac > 0.02 && !is_direct && !is_engine_off {
             self.ribbons.push_radial_glow(
                 cap_x,
                 cap_y,
-                cap_r,
-                0.030,
+                cap_r - ring_thick - 2.0,
+                0.034,
                 rgba(
                     cap_rgb,
                     ((0.10 + 0.16 * cap_frac) * vis * day_boost).min(1.0),

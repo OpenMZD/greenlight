@@ -33,8 +33,8 @@ const ACCENT_CRIMSON: [f32; 3] = [0.97, 0.44, 0.44];
 enum CarRenderTarget {
     /// Direct `800x480` fallback into `target_fbo` (depth-only clear, preserves backdrop).
     Direct { fbo: GLuint },
-    /// Offscreen `2x2` supersampled `GL_RGBA` + `GL_DEPTH_COMPONENT16` FBO with full-FBO fast
-    /// clear to `(0, 0, 0, 0)` + depth `1.0` and tight `2*w x 2*h` viewport.
+    /// Offscreen shape-matched supersampled `GL_RGBA` + `GL_DEPTH_COMPONENT16` FBO with full-FBO
+    /// fast clear to `(0, 0, 0, 0)` + depth `1.0` and tight `vp_w x vp_h` viewport.
     Ssaa {
         fbo: GLuint,
         vp_w: GLsizei,
@@ -314,7 +314,7 @@ fn draw_car_mesh_gles2(
             CarRenderTarget::Ssaa { fbo, vp_w, vp_h } => {
                 (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
                 // Unscissored full-FBO clear uses Vivante GC2000 hardware TS fast-clear and
-                // guarantees transparent (0, 0, 0, 0) outside the active 2x viewport.
+                // guarantees transparent (0, 0, 0, 0) outside the active supersampled viewport.
                 (gl.disable)(GL_SCISSOR_TEST);
                 (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
                 (gl.depth_mask)(GL_TRUE);

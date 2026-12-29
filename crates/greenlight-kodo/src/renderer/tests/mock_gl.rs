@@ -34,7 +34,8 @@ pub static LAST_DEPTH_ATTACH_RBO: AtomicU32 = AtomicU32::new(0);
 pub static LAST_VIEWPORT_W: AtomicUsize = AtomicUsize::new(0);
 pub static LAST_VIEWPORT_H: AtomicUsize = AtomicUsize::new(0);
 /// Fault injection for `glCheckFramebufferStatus`: 0 = complete, 1 = fail BGRA-attached FBO,
-/// 2 = fail all depth-attached FBOs.
+/// 2 = fail all depth-attached FBOs, 3 = fail depth-attached FBO when RBO height == 512
+/// (models partial SSAA pool allocation where `wide` 768x256 succeeds and `compact` 512x512 fails).
 pub static FORCE_INCOMPLETE_DEPTH_FBO: AtomicUsize = AtomicUsize::new(0);
 /// Fault injection for `glCheckFramebufferStatus` on default/fallback targets:
 /// `0` = normal, `1` = FBO 0 returns `GL_FRAMEBUFFER_UNDEFINED` (0x8219),
@@ -436,6 +437,9 @@ unsafe extern "C" fn mock_check_framebuffer_status(_: GLenum) -> GLenum {
     if has_depth {
         if mode == 2 {
             return 0x8CD6; // GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+        }
+        if mode == 3 && LAST_RBO_H.load(Ordering::SeqCst) == 512 {
+            return 0x8CD6; // GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT (compact bucket only)
         }
         if mode == 1 && LAST_TEX_FMT.load(Ordering::SeqCst) == GL_BGRA_EXT as usize {
             return 0x8CD6;

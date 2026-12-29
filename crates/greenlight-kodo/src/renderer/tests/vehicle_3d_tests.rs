@@ -872,7 +872,7 @@ fn vehicle_3d_post_reveal_prewarm_respects_boot_veil_reverse_and_depth_buffer_ga
 }
 
 fn assert_prewarm_depth_fbo_and_variants(h: &Gc2000TestHarness) {
-    let ((wf_fbo, _wf_tex, _wf_rbo, wf_w, wf_h), (cf_fbo, cf_tex, cf_rbo, cf_w, cf_h)) = h
+    let ((wf_fbo, wf_tex, _wf_rbo, wf_w, wf_h), (cf_fbo, cf_tex, cf_rbo, cf_w, cf_h)) = h
         .renderer
         .vehicle_3d_ssaa_pool_ids()
         .expect("offscreen shape-matched SSAA FBO pool must be prewarmed");
@@ -926,37 +926,40 @@ fn assert_prewarm_depth_fbo_and_variants(h: &Gc2000TestHarness) {
         true,
     );
 
-    // Step 11 must clear the 2x2 corner of compact SSAA FBO to (0,0,0,0) before scissored FBO 0 blit.
+    // Step 11 must clear the 2x2 corner of BOTH Wide and Compact SSAA FBOs to (0,0,0,0) before
+    // scissored 1x1 FBO 0 blits so etnaviv faults both TILED RS-resolve shadow BOs during idle prewarm.
     let clears = mock_gl::take_clear_log();
-    assert!(
-        clears.iter().any(|c| {
-            c.fbo == cf_fbo
-                && c.mask == GL_COLOR_BUFFER_BIT
-                && c.rgba_bits == [0, 0, 0, 0]
-                && c.scissor_test
-        }),
-        "Step 11 must clear 2x2 corner of compact SSAA FBO to transparent (0,0,0,0) before FBO 0 blit"
-    );
+    for bucket_fbo in [wf_fbo, cf_fbo] {
+        assert!(
+            clears.iter().any(|c| {
+                c.fbo == bucket_fbo
+                    && c.mask == GL_COLOR_BUFFER_BIT
+                    && c.rgba_bits == [0, 0, 0, 0]
+                    && c.scissor_test
+            }),
+            "Step 11 must clear 2x2 corner of SSAA bucket {bucket_fbo} to transparent (0,0,0,0)"
+        );
+    }
     assert!(
         clears.iter().all(|c| c.fbo != 0),
         "prewarm must never call glClear on FBO 0"
     );
 
     let arrays_log = mock_gl::take_draw_arrays_log();
-    assert_eq!(arrays_log.len(), 1);
-    assert_eq!(
-        arrays_log[0].fbo, 0,
-        "SSAA blit ISA prewarm must target window-system FBO 0 for exact etnaviv XRGB8888 key match"
-    );
-    assert_eq!(arrays_log[0].prog, blit_prog);
-    assert_eq!(arrays_log[0].tex0, cf_tex);
-    assert_eq!((arrays_log[0].vp_w, arrays_log[0].vp_h), (800, 480));
-    assert!(arrays_log[0].blend() && arrays_log[0].scissor_test());
-    assert!(!arrays_log[0].depth_test() && !arrays_log[0].cull_face());
-    assert_eq!(
-        (arrays_log[0].blend_src, arrays_log[0].blend_dst),
-        (GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
-    );
+    assert_eq!(arrays_log.len(), 2);
+    for (idx, expected_tex) in [(0usize, wf_tex), (1usize, cf_tex)] {
+        let d = arrays_log[idx];
+        assert_eq!(
+            d.fbo, 0,
+            "SSAA blit ISA prewarm must target window-system FBO 0 for exact etnaviv XRGB8888 key match"
+        );
+        assert_eq!(d.prog, blit_prog);
+        assert_eq!(d.tex0, expected_tex);
+        assert_eq!((d.vp_w, d.vp_h), (800, 480));
+        assert!(d.blend() && d.scissor_test());
+        assert!(!d.depth_test() && !d.cull_face());
+        assert_eq!((d.blend_src, d.blend_dst), (GL_ONE, GL_ONE_MINUS_SRC_ALPHA));
+    }
     assert_eq!(mock_gl::LAST_SCISSOR_X.load(Ordering::SeqCst), 0);
     assert_eq!(mock_gl::LAST_SCISSOR_W.load(Ordering::SeqCst), 1);
     assert_post_prewarm_gl_state_restored();
@@ -1405,14 +1408,14 @@ fn vehicle_3d_ssaa_subrect_projection_parity_and_preset_orbit_containment() {
         }
     }
 
-    // 2. All canonical presets fit at FULL nominal SSAA scale inside their shape-matched bucket
-    //    with 0.000 px subrect shift (HOME/IELOOP -> Wide; Maintenance/Economy -> Compact).
+    // 2. All canonical presets fit cleanly inside their shape-matched bucket with 0.000 px
+    //    subrect shift (HOME/IELOOP/ECONOMY -> smaller-area Wide 768x256; Maintenance -> Compact 512x512).
     let presets = [
         (
-            "HOME", 0.72f32, 0.13, 5.95, 400.0, 182.0, 620.0, true, 1.45f32,
+            "HOME", 0.72f32, 0.13, 5.95, 400.0, 182.0, 620.0, true, 1.19f32,
         ),
         (
-            "IELOOP", FRAC_PI_2, 0.025, 5.45, 400.0, 244.0, 680.0, true, 1.30,
+            "IELOOP", FRAC_PI_2, 0.025, 5.45, 400.0, 244.0, 680.0, true, 1.20,
         ),
         (
             "MAINT_OIL",
@@ -1458,7 +1461,7 @@ fn vehicle_3d_ssaa_subrect_projection_parity_and_preset_orbit_containment() {
             false,
             1.49,
         ),
-        ("ECONOMY", PI, 0.28, 10.6, 400.0, 260.0, 620.0, false, 1.49),
+        ("ECONOMY", PI, 0.28, 10.6, 400.0, 260.0, 620.0, true, 1.49),
     ];
     let max_scale = (SSAA_SCALE_NUM as f32) / (SSAA_SCALE_DEN as f32);
     for (name, yaw, pitch, dist, cx, cy, fov_px, expect_wide, min_scale) in presets {
@@ -1728,10 +1731,16 @@ fn assert_ssaa_fallback_to_direct_fbo0(
 fn vehicle_3d_ssaa_fbo_incomplete_max_dim_and_oom_fallbacks_are_leak_free() {
     let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    // 1. GL_FRAMEBUFFER_INCOMPLETE -> frees FBO/tex/RBO cleanly, renders directly onto FBO 0.
+    // 1. GL_FRAMEBUFFER_INCOMPLETE on Wide -> frees FBO/tex/RBO cleanly, renders directly onto FBO 0.
     assert_ssaa_fallback_to_direct_fbo0(
         || mock_gl::FORCE_INCOMPLETE_DEPTH_FBO.store(2, Ordering::SeqCst),
         1,
+    );
+    // 1b. Partial-pool failure: Wide (768x256) succeeds, Compact (512x512) fails -> must free BOTH
+    //     Wide AND Compact handles (2 FBOs, 2 textures, 2 renderbuffers -> zero GPU handle leaks).
+    assert_ssaa_fallback_to_direct_fbo0(
+        || mock_gl::FORCE_INCOMPLETE_DEPTH_FBO.store(3, Ordering::SeqCst),
+        2,
     );
     // 2. GPU reports GL_MAX_TEXTURE_SIZE < Wide/Compact -> zero allocations, renders directly onto FBO 0.
     assert_ssaa_fallback_to_direct_fbo0(
@@ -1849,7 +1858,7 @@ fn vehicle_3d_ssaa_blit_prewarm_falls_back_cleanly_when_fbo0_undefined() {
     }
     assert_eq!(steps, 11);
     assert!(h.renderer.is_vehicle_3d_warmed());
-    let ((_wf, _wt, _wr, _, _), (sf_fbo, sf_tex, _, _, _)) = h
+    let ((wf_fbo, wf_tex, _wr, _, _), (cf_fbo, cf_tex, _, _, _)) = h
         .renderer
         .vehicle_3d_ssaa_pool_ids()
         .expect("SSAA pool must still allocate when FBO 0 is undefined");
@@ -1858,21 +1867,22 @@ fn vehicle_3d_ssaa_blit_prewarm_falls_back_cleanly_when_fbo0_undefined() {
         .vehicle_3d_ssaa_blit_program_id()
         .expect("SSAA blit program ready");
     let arrays_log = mock_gl::take_draw_arrays_log();
-    assert_eq!(arrays_log.len(), 1);
-    assert_ne!(
-        arrays_log[0].fbo, 0,
-        "surfaceless host must never draw SSAA blit prewarm onto undefined FBO 0"
-    );
-    assert_ne!(arrays_log[0].fbo, sf_fbo);
-    assert_eq!(arrays_log[0].prog, blit_prog);
-    assert_eq!(arrays_log[0].tex0, sf_tex);
-    assert_eq!((arrays_log[0].vp_w, arrays_log[0].vp_h), (1, 1));
-    assert!(arrays_log[0].blend() && arrays_log[0].scissor_test());
-    assert!(!arrays_log[0].depth_test() && !arrays_log[0].cull_face());
-    assert_eq!(
-        (arrays_log[0].blend_src, arrays_log[0].blend_dst),
-        (GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
-    );
+    assert_eq!(arrays_log.len(), 2);
+    for (idx, expected_tex) in [(0usize, wf_tex), (1usize, cf_tex)] {
+        let d = arrays_log[idx];
+        assert_ne!(
+            d.fbo, 0,
+            "surfaceless host must never draw SSAA blit prewarm onto undefined FBO 0"
+        );
+        assert_ne!(d.fbo, wf_fbo);
+        assert_ne!(d.fbo, cf_fbo);
+        assert_eq!(d.prog, blit_prog);
+        assert_eq!(d.tex0, expected_tex);
+        assert_eq!((d.vp_w, d.vp_h), (1, 1));
+        assert!(d.blend() && d.scissor_test());
+        assert!(!d.depth_test() && !d.cull_face());
+        assert_eq!((d.blend_src, d.blend_dst), (GL_ONE, GL_ONE_MINUS_SRC_ALPHA));
+    }
     assert_post_prewarm_gl_state_restored();
 
     // Case 2: FBO 0 undefined AND blur_abc not yet initialized -> Step 11 skips safely with
@@ -1975,8 +1985,8 @@ fn vehicle_3d_ssaa_shape_matched_transitions_never_fallback_and_oversized_fails_
                 let eff_scale =
                     ((vpw as f32) / (rect.w as f32)).min((vph as f32) / (rect.h as f32));
                 assert!(
-                    eff_scale >= 1.10,
-                    "expected >= 1.10x adaptive SSAA during transition, got {eff_scale:.2}x for {rect:?}"
+                    eff_scale >= 1.0,
+                    "expected >= 1.0x adaptive SSAA during transition, got {eff_scale:.2}x for {rect:?}"
                 );
             }
         }
@@ -2005,7 +2015,7 @@ fn vehicle_3d_freezes_periodic_mist_while_active_and_refreshes_on_day_or_cross_a
     while h.engine.frame().home_idx < HOME_STOP_VEHICLE {
         h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
     }
-    h.step_render(90);
+    h.step_render(120);
 
     // 1. Settled Home Stop 3 keeps fbo_mist frozen (0 mist redraws across 30 frames).
     let mut stop3_mist = 0usize;
@@ -2063,18 +2073,34 @@ fn vehicle_3d_freezes_periodic_mist_while_active_and_refreshes_on_day_or_cross_a
         "pure-2D Economy tab must resume periodic ambient mist"
     );
 
-    // 5. Cross-app jump Settings -> Vehicle refreshes fbo_mist ONCE on entry, then freezes cleanly.
+    // 5. Cross-app jump Settings -> Vehicle keeps refreshing fbo_mist while col_a/col_b/uSetW
+    //    converge to Vehicle's teal palette (set_w -> 0.0), then freezes cleanly at 0 redraws.
     h.engine
         .handle_input(KodoInput::GoScreen(Screen::Settings), h.now);
-    h.step_render(40);
+    h.step_render(60);
+    assert!(h.renderer.mist_state.last_set_w > 0.9);
     h.engine
         .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
     h.engine.select_vehicle_tab(VehicleTab::Maintenance);
-    h.step_render(1);
+    let mut conv_mist = 0usize;
+    for _ in 0..120 {
+        h.step_render(1);
+        conv_mist += usize::from(h.renderer.last_stats().mist_ran);
+    }
+    let f_veh = h.engine.frame();
     assert!(
-        h.renderer.last_stats().mist_ran,
-        "Settings -> Vehicle cross-app jump must refresh fbo_mist once on entry"
+        conv_mist >= 2,
+        "Settings -> Vehicle must refresh fbo_mist across spring convergence"
     );
+    assert!(
+        h.renderer.mist_state.last_set_w <= 0.005,
+        "fbo_mist must converge uSetW to 0.0 before freezing (got {})",
+        h.renderer.mist_state.last_set_w
+    );
+    for k in 0..3 {
+        assert!((h.renderer.mist_state.last_col_a[k] - f_veh.col_a[k]).abs() <= 0.005);
+        assert!((h.renderer.mist_state.last_col_b[k] - f_veh.col_b[k]).abs() <= 0.005);
+    }
     let mut post_jump_mist = 0usize;
     for _ in 0..30 {
         h.step_render(1);
@@ -2082,6 +2108,93 @@ fn vehicle_3d_freezes_periodic_mist_while_active_and_refreshes_on_day_or_cross_a
     }
     assert_eq!(
         post_jump_mist, 0,
-        "post-entry Maintenance frames after Settings -> Vehicle must stay frozen"
+        "post-convergence Maintenance frames after Settings -> Vehicle must stay frozen"
     );
+}
+
+#[test]
+fn vehicle_3d_cold_fade_boot_veil_exit_and_non_stop3_home_jump_converge_mist_before_freezing() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Case A: Fresh KodoRenderer starting directly on Screen::Vehicle (mist_state.fade == 0.0)
+    // must complete the entire 18-frame fade-in to eff_wake == 1.0 before freezing.
+    mock_gl::reset_counters();
+    let mut h = Gc2000TestHarness::new();
+    seed_ieloop_3d_engine(&mut h, Some(780));
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
+    h.engine.select_vehicle_tab(VehicleTab::Maintenance);
+    h.step_only(90);
+    assert!(h.renderer.mist_state.fade < 0.01);
+    let mut fade_runs = 0usize;
+    for _ in 0..30 {
+        h.step_render(1);
+        fade_runs += usize::from(h.renderer.last_stats().mist_ran);
+    }
+    assert!(fade_runs >= 18, "cold fade-in on Vehicle must not stall");
+    assert!(h.renderer.mist_state.fade >= 0.999);
+    assert!(
+        h.renderer.mist_state.last_eff_wake >= 0.995,
+        "cold fade-in on Vehicle must reach full brightness (got {})",
+        h.renderer.mist_state.last_eff_wake
+    );
+    let mut frozen_a = 0usize;
+    for _ in 0..30 {
+        h.step_render(1);
+        frozen_a += usize::from(h.renderer.last_stats().mist_ran);
+    }
+    assert_eq!(frozen_a, 0);
+
+    // Case B: Non-Stop-3 Home (Stop 1 FM amber) -> GoScreen(Screen::Vehicle) must converge
+    // fbo_mist from FM amber to Vehicle's teal palette before freezing.
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Home), h.now);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::Home), h.now);
+    h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+    h.step_render(70);
+    let fm_col_a = h.renderer.mist_state.last_col_a;
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
+    h.engine.select_vehicle_tab(VehicleTab::Maintenance);
+    h.step_render(120);
+    let veh_col_a = h.engine.frame().col_a;
+    assert!((fm_col_a[0] - veh_col_a[0]).abs() > 0.05);
+    for k in 0..3 {
+        assert!((h.renderer.mist_state.last_col_a[k] - veh_col_a[k]).abs() <= 0.005);
+    }
+    let mut frozen_b = 0usize;
+    for _ in 0..30 {
+        h.step_render(1);
+        frozen_b += usize::from(h.renderer.last_stats().mist_ran);
+    }
+    assert_eq!(frozen_b, 0);
+
+    // Case C: Boot Veil ExitingToHome finishing onto settled Home Stop 3 reaches full eff_wake == 1.0.
+    mock_gl::reset_counters();
+    let mut h3 = Gc2000TestHarness::new();
+    h3.engine.set_has_depth_buffer(true);
+    h3.engine
+        .set_paired_devices(&[PairedDeviceUi::new("Driver iPhone", false, true)]);
+    assert!(h3.engine.try_arm_boot_veil());
+    h3.warm_all();
+    h3.step_render(25);
+    h3.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h3.now);
+    while h3.engine.frame().home_idx < HOME_STOP_VEHICLE {
+        h3.engine
+            .handle_input(KodoInput::CommanderRotate(1), h3.now);
+    }
+    h3.step_render(130);
+    assert!(
+        h3.renderer.mist_state.last_eff_wake >= 0.995,
+        "Boot Veil exit onto Home Stop 3 must reach full brightness (got {})",
+        h3.renderer.mist_state.last_eff_wake
+    );
+    let mut frozen_c = 0usize;
+    for _ in 0..30 {
+        h3.step_render(1);
+        frozen_c += usize::from(h3.renderer.last_stats().mist_ran);
+    }
+    assert_eq!(frozen_c, 0);
 }

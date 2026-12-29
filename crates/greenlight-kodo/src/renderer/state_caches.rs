@@ -262,6 +262,10 @@ pub(super) struct MistCacheState {
     pub(super) fade: f32,
     pub(super) frame_skip: u8,
     pub(super) last_day_w: f32,
+    pub(super) last_col_a: [f32; 3],
+    pub(super) last_col_b: [f32; 3],
+    pub(super) last_set_w: f32,
+    pub(super) last_eff_wake: f32,
     pub(super) last_screen: Option<Screen>,
 }
 
@@ -274,43 +278,84 @@ impl MistCacheState {
             fade: 0.0,
             frame_skip: 0,
             last_day_w: -1.0,
+            last_col_a: [-1.0; 3],
+            last_col_b: [-1.0; 3],
+            last_set_w: -1.0,
+            last_eff_wake: -1.0,
             last_screen: None,
+        }
+    }
+
+    /// Compute the effective `uWake` luminance multiplier uploaded to `MIST_FRAG`.
+    #[inline]
+    pub(super) fn effective_wake(&self, f: &KodoFrameState) -> f32 {
+        let veil_home_reveal = if f.boot_veil.phase == crate::state::BootVeilPhase::ExitingToHome
+            && f.boot_veil.alpha > 0.002
+        {
+            (1.0 - f.boot_veil.alpha).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let curtain_vis = (1.0 - f.screen_curtain.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let stage1_wake = if f.awake {
+            let s1 = crate::state::ease_out_cubic_01(f.wake_reveal_u / 0.50) * veil_home_reveal;
+            if s1 <= 0.001 { 0.0 } else { 0.18 + 0.82 * s1 }
+        } else {
+            f.wake
+        } * curtain_vis;
+        if self.fade < 0.999 {
+            stage1_wake * (0.18 + 0.82 * self.fade.clamp(0.0, 1.0))
+        } else {
+            stage1_wake
         }
     }
 
     /// True when periodic `fbo_mist` regeneration should pause while 3D SSAA vehicle rendering
     /// is active (settled Home Stop 3, Home <-> Vehicle glides, i-ELOOP, Maintenance presets and
     /// 60 Hz touch orbit) so Vivante GC2000 reuses the existing obsidian mist texture at 0 ms cost.
-    /// Day/night shifts, wake/curtain fades, pure-2D Economy, and cross-app jumps from
-    /// Settings/FM/Maps into Vehicle still refresh `fbo_mist` immediately.
+    ///
+    /// Returns `false` whenever any visual mist uniform (`col_a`, `col_b`, `screen_w[1]`, `day_w`,
+    /// or `effective_wake` including cold-boot `fade` and Boot Veil exit) has not yet converged
+    /// within `0.005` of the last rendered `fbo_mist` pass, guaranteeing cross-app jumps,
+    /// non-Stop-3 Home jumps, TonePreset changes, day/night shifts, and cold-boot/veil fades all
+    /// converge cleanly before freezing.
     #[inline]
     pub(super) fn should_freeze_for_vehicle_3d(
         &self,
         f: &KodoFrameState,
         active_scroll: bool,
-        cp_bokeh_covers_home: bool,
+        prev_veil_exiting: bool,
     ) -> bool {
         let vehicle_3d_active = f.vehicle_3d.has_depth_buffer
             && f.screen != Screen::Reverse
             && f.reverse.w <= 0.001
             && f.vehicle_3d.car_alpha > 0.005;
-        let day_w_changed = (f.day_w - self.last_day_w).abs() > 0.005;
+        if !vehicle_3d_active || !self.valid {
+            return false;
+        }
+        let in_freeze_phase = f.screen == Screen::Vehicle
+            || f.vehicle_3d.ghost < 0.995
+            || (f.screen == Screen::Home && !active_scroll);
+        if !in_freeze_phase {
+            return false;
+        }
         let veil_exiting_home = f.boot_veil.phase == crate::state::BootVeilPhase::ExitingToHome
             && f.boot_veil.alpha > 0.002;
-        let mist_screen_changed = f.screen != Screen::CarPlay
-            && !cp_bokeh_covers_home
-            && self.last_screen != Some(f.screen);
-        let mist_from_other_app = mist_screen_changed
-            && !matches!(self.last_screen, Some(Screen::Home | Screen::Vehicle));
-        vehicle_3d_active
-            && (f.screen == Screen::Vehicle
-                || f.vehicle_3d.ghost < 0.995
-                || (f.screen == Screen::Home && !active_scroll))
-            && !day_w_changed
-            && !mist_from_other_app
+        if veil_exiting_home || prev_veil_exiting {
+            return false;
+        }
+        let cur_eff_wake = self.effective_wake(f);
+        let wake_settled = cur_eff_wake >= 0.995
+            && (cur_eff_wake - self.last_eff_wake).abs() <= 0.005
             && f.wake >= 0.999
-            && f.screen_curtain <= 0.001
-            && !veil_exiting_home
+            && f.screen_curtain <= 0.001;
+        let day_settled = (f.day_w - self.last_day_w).abs() <= 0.005;
+        let set_w_settled = (f.screen_w[1] - self.last_set_w).abs() <= 0.005;
+        let col_settled = (0..3).all(|k| {
+            (f.col_a[k] - self.last_col_a[k]).abs() <= 0.005
+                && (f.col_b[k] - self.last_col_b[k]).abs() <= 0.005
+        });
+        wake_settled && day_settled && set_w_settled && col_settled
     }
 }
 

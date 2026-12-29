@@ -146,8 +146,8 @@ pub(super) struct Vehicle3dPrewarmFbo {
     pub(super) depth_rbo: GLuint,
 }
 
-/// Bitmask covering all 5 offscreen 3D pipeline predraw variants (depth prepass, blended ghost,
-/// blended main cross-morph, steady opaque main, and 4x SSAA linear downsample blit).
+/// Bitmask covering all 5 offscreen 3D pipeline predraw variants (depth prepass, ghost,
+/// blended main cross-morph, steady opaque main, and shape-matched SSAA linear downsample blit).
 pub(super) const VEHICLE_3D_PREDRAW_ALL_MASK: u8 = 0b1_1111;
 
 /// Private-field owner of all lazy 3D vehicle GPU resources inside [`KodoRenderer`].

@@ -27,25 +27,7 @@ impl KodoRenderer {
         let Some(mist) = self.ensure_mist() else {
             return;
         };
-        let veil_home_reveal = if f.boot_veil.phase == crate::state::BootVeilPhase::ExitingToHome
-            && f.boot_veil.alpha > 0.002
-        {
-            (1.0 - f.boot_veil.alpha).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        let curtain_vis = (1.0 - f.screen_curtain.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-        let stage1_wake = if f.awake {
-            let s1 = crate::state::ease_out_cubic_01(f.wake_reveal_u / 0.50) * veil_home_reveal;
-            if s1 <= 0.001 { 0.0 } else { 0.18 + 0.82 * s1 }
-        } else {
-            f.wake
-        } * curtain_vis;
-        let eff_wake = if self.mist_state.fade < 0.999 {
-            stage1_wake * (0.18 + 0.82 * self.mist_state.fade.clamp(0.0, 1.0))
-        } else {
-            stage1_wake
-        };
+        let eff_wake = self.mist_state.effective_wake(f);
         let gl = &self.gl;
         unsafe {
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_mist.fbo);
@@ -75,6 +57,10 @@ impl KodoRenderer {
         self.mist_state.valid = true;
         self.mist_state.generation = self.mist_state.generation.wrapping_add(1);
         self.mist_state.last_day_w = f.day_w;
+        self.mist_state.last_col_a = f.col_a;
+        self.mist_state.last_col_b = f.col_b;
+        self.mist_state.last_set_w = f.screen_w[1];
+        self.mist_state.last_eff_wake = eff_wake;
         self.mist_state.last_screen = Some(f.screen);
         self.last_stats.draw_calls += 1;
         self.last_stats.mist_ran = true;

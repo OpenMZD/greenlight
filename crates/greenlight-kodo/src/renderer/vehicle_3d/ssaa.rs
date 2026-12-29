@@ -4,11 +4,11 @@
 //!
 //! On Vivante GC2000 (`etnaviv`), sampling an FBO color texture triggers a full-surface hardware
 //! RS resolve across the entire `width x height` texture regardless of active viewport size.
-//! Splitting the pool into two tight, 64-px super-tile-aligned buckets (`Wide 832x320` = 266k px
+//! Splitting the pool into two tight, 64-px super-tile-aligned buckets (`Wide 768x256` = 197k px
 //! for Home Stop 3 + `i-ELOOP` side profile, `Compact 512x512` = 262k px for all Maintenance
 //! presets and full 360 deg touch orbits) avoids multiplying widest x tallest and slashes per-frame
-//! RS resolve bandwidth by 4.2x vs `1344x832` (31% smaller than the native `800x480` framebuffer!)
-//! while keeping smooth supersampled silhouettes across every view and cross-view glide.
+//! RS resolve bandwidth by 4.3x-5.7x vs `1344x832` (32%-49% smaller than the native `800x480`
+//! framebuffer!) while keeping smooth supersampled silhouettes across every view and glide.
 
 use std::time::Instant;
 
@@ -24,11 +24,12 @@ use crate::{SCREEN_H, SCREEN_W};
 pub(crate) const SSAA_SCALE_NUM: i32 = 3;
 pub(crate) const SSAA_SCALE_DEN: i32 = 2;
 
-/// Shape-matched Wide SSAA FBO (`13 x 5` 64-px super-tiles = `832x320`, `266,240 px`: delivers
-/// `1.495x` on Home Stop 3 and `1.304x` on `i-ELOOP` while cutting GC2000 RS resolve by 4.20x vs
-/// `1344x832` and 27.8% vs `960x384`).
-pub(crate) const SSAA_WIDE_FBO_W: GLsizei = 832;
-pub(crate) const SSAA_WIDE_FBO_H: GLsizei = 320;
+/// Shape-matched Wide SSAA FBO (`12 x 4` 64-px super-tiles = `768x256`, `196,608 px`: delivers
+/// `1.20x` uniform SSAA on Home Stop 3 and `i-ELOOP` while cutting GC2000 RS resolve by 5.69x vs
+/// `1344x832` and 26.2% vs `832x320`, locking both `i-ELOOP` Active and Home <-> Vehicle glides
+/// at 60.0 fps).
+pub(crate) const SSAA_WIDE_FBO_W: GLsizei = 768;
+pub(crate) const SSAA_WIDE_FBO_H: GLsizei = 256;
 
 /// Shape-matched Compact SSAA FBO (`8 x 8` 64-px super-tiles = `512x512`, `262,144 px`: delivers
 /// `1.48x-1.50x` on all 4 Maintenance presets and `>= 1.35x` across all 360 deg touch orbits

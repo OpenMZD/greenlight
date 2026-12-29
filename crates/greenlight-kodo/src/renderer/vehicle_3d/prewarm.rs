@@ -323,7 +323,6 @@ impl KodoRenderer {
         let Some(pool) = self.vehicle_3d.ssaa_pool.get() else {
             return;
         };
-        let sf = pool.compact;
         let Some(blit) = self.vehicle_3d.ssaa_blit_program.get() else {
             return;
         };
@@ -332,45 +331,49 @@ impl KodoRenderer {
             return;
         };
         let gl = &self.gl;
-        // First clear the 2x2 corner of `ssaa_fbo` to strictly transparent `(0, 0, 0, 0)` so all
-        // 4 `GL_LINEAR` taps read zero, then blend a single 1x1 scissored pixel at `(0, 0)` with
+        // Clear the 2x2 corner of BOTH `pool.wide` and `pool.compact` to transparent `(0,0,0,0)`
+        // and blend a single 1x1 scissored pixel at `(0, 0)` onto `dst_fbo` with
         // `GL_ONE, GL_ONE_MINUS_SRC_ALPHA` (`dst' = 0 + 1 * dst = dst`: zero visible pixels
-        // modified, zero depth clear on FBO 0, zero swap).
-        let u_max = 2.0 / (sf.width as f32);
-        let v_max = 2.0 / (sf.height as f32);
+        // modified, zero depth clear on FBO 0, zero swap) so `etnaviv` compiles the FBO 0 blit
+        // ISA AND lazily allocates/faults BOTH `wide` and `compact` TILED RS-resolve shadow BOs
+        // during idle prewarm.
         unsafe {
-            (gl.bind_framebuffer)(GL_FRAMEBUFFER, sf.fbo);
-            (gl.enable)(GL_SCISSOR_TEST);
-            (gl.scissor)(0, 0, 2, 2);
-            (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-            (gl.clear_color)(0.0, 0.0, 0.0, 0.0);
-            (gl.clear)(GL_COLOR_BUFFER_BIT);
+            for sf in [pool.wide, pool.compact] {
+                let u_max = 2.0 / (sf.width as f32);
+                let v_max = 2.0 / (sf.height as f32);
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, sf.fbo);
+                (gl.enable)(GL_SCISSOR_TEST);
+                (gl.scissor)(0, 0, 2, 2);
+                (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                (gl.clear_color)(0.0, 0.0, 0.0, 0.0);
+                (gl.clear)(GL_COLOR_BUFFER_BIT);
 
-            (gl.bind_framebuffer)(GL_FRAMEBUFFER, dst_fbo);
-            (gl.viewport)(0, 0, vp_w, vp_h);
-            (gl.enable)(GL_SCISSOR_TEST);
-            (gl.scissor)(0, 0, 1, 1);
-            (gl.disable)(GL_DEPTH_TEST);
-            (gl.disable)(GL_CULL_FACE);
-            (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-            (gl.depth_mask)(GL_TRUE);
-            (gl.enable)(GL_BLEND);
-            (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, dst_fbo);
+                (gl.viewport)(0, 0, vp_w, vp_h);
+                (gl.enable)(GL_SCISSOR_TEST);
+                (gl.scissor)(0, 0, 1, 1);
+                (gl.disable)(GL_DEPTH_TEST);
+                (gl.disable)(GL_CULL_FACE);
+                (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                (gl.depth_mask)(GL_TRUE);
+                (gl.enable)(GL_BLEND);
+                (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
-            (gl.use_program)(blit.prog);
-            (gl.active_texture)(GL_TEXTURE0);
-            (gl.bind_texture)(GL_TEXTURE_2D, sf.color_tex);
-            (gl.uniform_1i)(blit.u_tex, 0);
-            (gl.uniform_4f)(blit.u_ndc_rect, -1.0, -1.0, ndc_x1, ndc_y1);
-            (gl.uniform_2f)(blit.u_uv_max, u_max, v_max);
+                (gl.use_program)(blit.prog);
+                (gl.active_texture)(GL_TEXTURE0);
+                (gl.bind_texture)(GL_TEXTURE_2D, sf.color_tex);
+                (gl.uniform_1i)(blit.u_tex, 0);
+                (gl.uniform_4f)(blit.u_ndc_rect, -1.0, -1.0, ndc_x1, ndc_y1);
+                (gl.uniform_2f)(blit.u_uv_max, u_max, v_max);
 
-            (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_fs_quad);
-            (gl.enable_vertex_attrib_array)(0);
-            (gl.disable_vertex_attrib_array)(1);
-            (gl.disable_vertex_attrib_array)(2);
-            (gl.disable_vertex_attrib_array)(3);
-            (gl.vertex_attrib_pointer)(0, 2, GL_FLOAT, GL_FALSE, 0, core::ptr::null());
-            (gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+                (gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo_fs_quad);
+                (gl.enable_vertex_attrib_array)(0);
+                (gl.disable_vertex_attrib_array)(1);
+                (gl.disable_vertex_attrib_array)(2);
+                (gl.disable_vertex_attrib_array)(3);
+                (gl.vertex_attrib_pointer)(0, 2, GL_FLOAT, GL_FALSE, 0, core::ptr::null());
+                (gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+            }
 
             restore_post_ssaa_blit_gl_state(gl);
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);

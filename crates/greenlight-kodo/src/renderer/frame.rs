@@ -452,11 +452,13 @@ impl KodoRenderer {
     }
 
     fn step_mist_cache(&mut self, f: &KodoFrameState, motion: FrameMotion, ctx: &MistStepContext) {
+        let prev_fade = self.mist_state.fade;
         if self.mist_state.fade < 1.0 {
             self.mist_state.fade = (self.mist_state.fade + (1.0 / 18.0)).min(1.0);
         }
         let veil_exiting_home = f.boot_veil.phase == crate::state::BootVeilPhase::ExitingToHome
             && f.boot_veil.alpha > 0.002;
+        let prev_veil_exiting = self.mist_state.last_veil_exiting;
         let pending_k2_stage =
             matches!(self.cp_blur.stage, CarPlayBlurStage::Stage1PendingK2 { .. });
         let day_w_changed = (f.day_w - self.mist_state.last_day_w).abs() > 0.005;
@@ -464,13 +466,15 @@ impl KodoRenderer {
             && !ctx.cp_bokeh_covers_home
             && self.mist_state.last_screen != Some(f.screen);
         let mist_fading_in = self.mist_state.fade < 0.999;
+        let mist_fade_finished = prev_fade < 0.999 && self.mist_state.fade >= 0.999;
         let mist_force_now = !self.mist_state.valid
             || f.wake < 0.999
             || f.screen_curtain > 0.001
             || day_w_changed
             || mist_screen_changed
             || veil_exiting_home
-            || self.mist_state.last_veil_exiting;
+            || prev_veil_exiting
+            || mist_fade_finished;
         self.mist_state.last_veil_exiting = veil_exiting_home;
 
         let freeze_cp_mist = ctx.animating_cp_transition
@@ -478,7 +482,7 @@ impl KodoRenderer {
         let freeze_vehicle_3d_mist = self.mist_state.should_freeze_for_vehicle_3d(
             f,
             motion.active_scroll,
-            ctx.cp_bokeh_covers_home,
+            prev_veil_exiting,
         );
         let freeze_mist = freeze_cp_mist
             || freeze_vehicle_3d_mist
