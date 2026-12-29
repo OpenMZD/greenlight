@@ -1,0 +1,25 @@
+# Shipped default Greenlight Kodo 3D vehicle pack: 2014-2018 Mazda3 BM/BN Hatchback.
+# Canonical metric coordinates: +Z front, +Y up, y = 0.0 ground plane.
+id = "mazda3-bm-hatch"
+display_name = "Mazda3 Hatchback (2014-2018)"
+scale_fit = 1.0
+wheel_centers = [
+  [-0.7780, 0.3240, 1.3000],
+  [0.7780, 0.3240, 1.3000],
+  [-0.7780, 0.3240, -1.4000],
+  [0.7780, 0.3240, -1.4000]
+]
+engine_bay_anchor = [0.0000, 0.9200, 1.3400]
+ieloop_overlay_fit = [0.0000, 0.0000]
+extract_creases = true
+crease_angle_deg = 42.0
+feature_line_width_m = 0.008
+
+[lamp_bloom_anchors]
+front_l = [-0.6336, 0.6300, 2.0280]
+front_r = [0.6339, 0.6300, 2.0284]
+rear_l = [-0.6293, 0.9220, -2.0423]
+rear_r = [0.6294, 0.9220, -2.0424]
+fog_l = [-0.6351, 0.3350, 2.0156]
+fog_r = [0.6351, 0.3350, 2.0155]
+chmsl = [0.0000, 1.3160, -1.6900]

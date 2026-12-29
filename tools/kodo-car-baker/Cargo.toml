@@ -1,0 +1,19 @@
+[package]
+name = "kodo-car-baker"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Offline glTF 2.0 (.glb) + manifest.toml baker for Greenlight Kodo .glcar vehicle packs"
+
+# Standalone offline build tool: intentionally outside the root workspace so
+# greenlightd keeps zero extra runtime or build dependencies.
+[workspace]
+
+[lints.clippy]
+too_many_lines = "warn"
+too_many_arguments = "warn"
+struct_excessive_bools = "warn"
+fn_params_excessive_bools = "warn"
+cognitive_complexity = "warn"
+match_same_arms = "warn"
+redundant_else = "warn"
