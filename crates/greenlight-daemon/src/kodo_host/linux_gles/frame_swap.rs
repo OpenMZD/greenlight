@@ -6,7 +6,7 @@ use super::{KodoFlipSubmit, KodoGlesHost, KodoSwapMetrics, PendingKodoFlip};
 use crate::kodo_host::carplay_dmabuf::DirectOverlayFlipOutcome;
 use crate::kodo_host::dmabuf_ipc::PacedDmabufClient;
 use greenlight_kodo::renderer::FrameDrawStats;
-use greenlight_kodo::state::{KodoEngine, ReverseExitPhase, Screen};
+use greenlight_kodo::state::{BootVeilPhase, KodoEngine, KodoFrameState, ReverseExitPhase, Screen};
 use mzd_display::FlipSubmission;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 struct SwappedFrameTiming {
     render_us: u64,
     swap_us: u64,
+    did_gles_render: bool,
     stats: FrameDrawStats,
 }
 
@@ -44,6 +45,7 @@ impl KodoGlesHost {
             SwappedFrameTiming {
                 render_us,
                 swap_us,
+                did_gles_render: true,
                 stats,
             },
         );
@@ -82,6 +84,7 @@ impl KodoGlesHost {
                     SwappedFrameTiming {
                         render_us,
                         swap_us,
+                        did_gles_render: true,
                         stats,
                     },
                 );
@@ -97,6 +100,7 @@ impl KodoGlesHost {
                 render_us,
                 submit_t0: t_swap,
                 kawase_ran: stats.kawase_ran,
+                did_gles_render: true,
                 stats,
             })),
         }
@@ -126,6 +130,7 @@ impl KodoGlesHost {
                     SwappedFrameTiming {
                         render_us: 0,
                         swap_us,
+                        did_gles_render: false,
                         stats,
                     },
                 );
@@ -146,6 +151,7 @@ impl KodoGlesHost {
                     render_us: 0,
                     submit_t0: t_swap,
                     kawase_ran: false,
+                    did_gles_render: false,
                     stats: FrameDrawStats::default(),
                 }),
             ))),
@@ -171,6 +177,7 @@ impl KodoGlesHost {
             SwappedFrameTiming {
                 render_us: pending.render_us,
                 swap_us,
+                did_gles_render: pending.did_gles_render,
                 stats: pending.stats,
             },
         );
@@ -203,6 +210,7 @@ impl KodoGlesHost {
             SwappedFrameTiming {
                 render_us: pending.render_us,
                 swap_us,
+                did_gles_render: pending.did_gles_render,
                 stats: pending.stats,
             },
         );
@@ -215,6 +223,44 @@ impl KodoGlesHost {
         }))
     }
 
+    /// Advance at most ONE incremental 3D vehicle prewarm step during a demand-idle CarPlay gap
+    /// (zero flips in flight, zero pending CarPlay DMABUFs, `guest-warmed` already emitted).
+    ///
+    /// Never calls `eglSwapBuffers`, never touches `FBO 0`, and never disturbs `DP-FG` direct
+    /// scanout; updates `WarmupState` so `Boot Veil -> DirectOverlay CarPlay` cleanly settles and
+    /// finishes all 3D shader/mesh/ISA warmup steps even on a static CarPlay screen.
+    pub fn step_idle_vehicle_3d_prewarm(
+        &mut self,
+        engine: &KodoEngine,
+        guest_warmed_emitted: bool,
+    ) -> bool {
+        if self.renderer.is_vehicle_3d_warmed() {
+            return false;
+        }
+        let rev_hw = engine.hw_reverse_engaged();
+        let frame = engine.frame();
+        let settled_direct_cp =
+            is_settled_direct_carplay(frame, self.carplay.has_bound_frame(), self.frames_swapped);
+        let activity = IdlePrewarmHostActivity::from_host(
+            rev_hw,
+            self.display.is_flip_pending(),
+            self.carplay.has_pending(),
+        );
+        if !idle_vehicle_3d_prewarm_allowed(
+            guest_warmed_emitted,
+            self.is_post_warm_ready(),
+            settled_direct_cp,
+            activity,
+        ) {
+            return false;
+        }
+        self.renderer.sync_warmup_gate(engine);
+        if !self.renderer.is_vehicle_3d_warm_allowed() {
+            return false;
+        }
+        self.renderer.warm_next_vehicle_3d_deferred()
+    }
+
     fn finish_swapped_frame(
         &mut self,
         engine: &KodoEngine,
@@ -223,6 +269,11 @@ impl KodoGlesHost {
         timing: SwappedFrameTiming,
     ) {
         let rev_hw = engine.hw_reverse_engaged();
+        if !timing.did_gles_render {
+            // DirectOverlay CarPlay flips bypass `render_frame_with_map()`, so refresh warmup
+            // settle gates here so `vehicle_3d_warm_allowed` never stays stale `false`.
+            self.renderer.sync_warmup_gate(engine);
+        }
         if self.profile_init && self.profile_frames_logged < 3 {
             let ren_ms = timing.render_us as f64 / 1000.0;
             let swap_ms = timing.swap_us as f64 / 1000.0;
@@ -254,10 +305,8 @@ impl KodoGlesHost {
 
         let settled_home_idle = frame.wake >= 0.999 && frame.carplay.w <= 0.001;
         let settled_stealth_dark = !frame.awake && frame.wake <= 0.001 && frame.carplay.w <= 0.001;
-        let settled_direct_cp = frame.screen == Screen::CarPlay
-            && frame.carplay.unblur >= 0.999
-            && self.carplay.has_bound_frame()
-            && self.frames_swapped >= 4;
+        let settled_direct_cp =
+            is_settled_direct_carplay(frame, self.carplay.has_bound_frame(), self.frames_swapped);
         let settled_reverse_idle = rev_hw
             && frame.screen == Screen::Reverse
             && frame.awake
@@ -291,8 +340,15 @@ impl KodoGlesHost {
             // Wait until `post_warm_frames >= 2` so `host.is_post_warm_ready()` (`>= 1`) returns
             // to the supervisor, emits `BOOT_STAGE stage=kodo_warmed`, and stamps
             // `/run/mzd/guest-warmed` with strictly 0 ms delay from 3D shader/mesh prewarm.
-            if post_warm_frames_allow_vehicle_3d_prewarm(self.post_warm_frames, warmed_step, rev_hw)
-                && self.renderer.is_all_warmed()
+            // On active DirectOverlay CarPlay flips (`!did_gles_render`), pace to every 2nd VSync
+            // so CPU shader compilation never causes back-to-back flip jitter.
+            if post_warm_frames_allow_vehicle_3d_prewarm(
+                self.post_warm_frames,
+                warmed_step,
+                rev_hw,
+                timing.did_gles_render,
+                self.frames_swapped,
+            ) && self.renderer.is_all_warmed()
                 && !self.renderer.is_vehicle_3d_warmed()
                 && self.renderer.is_vehicle_3d_warm_allowed()
                 && (settled_home_idle || settled_direct_cp || settled_stealth_dark)
@@ -303,28 +359,151 @@ impl KodoGlesHost {
     }
 }
 
+#[inline]
+fn is_settled_direct_carplay(
+    frame: &KodoFrameState,
+    has_bound_carplay: bool,
+    frames_swapped: u32,
+) -> bool {
+    frame.screen == Screen::CarPlay
+        && frame.boot_veil.phase == BootVeilPhase::Inactive
+        && frame.carplay.w >= 0.995
+        && frame.carplay.unblur >= 0.999
+        && frame.carplay.enter_from.is_none()
+        && has_bound_carplay
+        && frames_swapped >= 4
+}
+
 /// Strictly require `post_warm_frames >= 2` so `KodoGlesHost::is_post_warm_ready()` (`>= 1`)
 /// always emits `BOOT_STAGE stage=kodo_warmed` and stamps `/run/mzd/guest-warmed` before any
-/// deferred 3D vehicle shader/mesh prewarm runs.
+/// deferred 3D vehicle shader/mesh prewarm runs. DirectOverlay flips pace to every 2nd swap.
 #[inline]
 const fn post_warm_frames_allow_vehicle_3d_prewarm(
     post_warm_frames: u8,
     warmed_step: bool,
     rev_hw: bool,
+    did_gles_render: bool,
+    frames_swapped: u32,
 ) -> bool {
-    post_warm_frames >= 2 && !warmed_step && !rev_hw
+    post_warm_frames >= 2
+        && !warmed_step
+        && !rev_hw
+        && (did_gles_render || frames_swapped.is_multiple_of(2))
+}
+
+/// Host display / CarPlay queue activity checked before stepping idle background 3D prewarm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdlePrewarmHostActivity {
+    Quiet,
+    Busy,
+}
+
+impl IdlePrewarmHostActivity {
+    #[inline]
+    const fn from_host(rev_hw: bool, flip_pending: bool, has_pending_dmabuf: bool) -> Self {
+        if rev_hw || flip_pending || has_pending_dmabuf {
+            Self::Busy
+        } else {
+            Self::Quiet
+        }
+    }
+}
+
+/// Pure gate for demand-idle CarPlay 3D prewarm ticks: requires `guest-warmed` already emitted,
+/// zero active Reverse, zero pending/in-flight CarPlay flips, and settled fullscreen CarPlay.
+#[inline]
+const fn idle_vehicle_3d_prewarm_allowed(
+    guest_warmed_emitted: bool,
+    post_warm_ready: bool,
+    settled_direct_cp: bool,
+    activity: IdlePrewarmHostActivity,
+) -> bool {
+    guest_warmed_emitted
+        && post_warm_ready
+        && settled_direct_cp
+        && matches!(activity, IdlePrewarmHostActivity::Quiet)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::post_warm_frames_allow_vehicle_3d_prewarm;
+    use super::{
+        IdlePrewarmHostActivity, idle_vehicle_3d_prewarm_allowed, is_settled_direct_carplay,
+        post_warm_frames_allow_vehicle_3d_prewarm,
+    };
+    use greenlight_kodo::state::{BootVeilPhase, KodoFrameState, Screen};
 
     #[test]
     fn vehicle_3d_prewarm_waits_until_after_guest_warmed_frame() {
-        assert!(!post_warm_frames_allow_vehicle_3d_prewarm(0, false, false));
-        assert!(!post_warm_frames_allow_vehicle_3d_prewarm(1, false, false));
-        assert!(post_warm_frames_allow_vehicle_3d_prewarm(2, false, false));
-        assert!(!post_warm_frames_allow_vehicle_3d_prewarm(2, true, false));
-        assert!(!post_warm_frames_allow_vehicle_3d_prewarm(2, false, true));
+        assert!(!post_warm_frames_allow_vehicle_3d_prewarm(
+            0, false, false, true, 5
+        ));
+        assert!(!post_warm_frames_allow_vehicle_3d_prewarm(
+            1, false, false, true, 5
+        ));
+        assert!(post_warm_frames_allow_vehicle_3d_prewarm(
+            2, false, false, true, 5
+        ));
+        assert!(!post_warm_frames_allow_vehicle_3d_prewarm(
+            2, true, false, true, 5
+        ));
+        assert!(!post_warm_frames_allow_vehicle_3d_prewarm(
+            2, false, true, true, 5
+        ));
+        // DirectOverlay CarPlay flips (`did_gles_render = false`) pace to every 2nd swap
+        assert!(!post_warm_frames_allow_vehicle_3d_prewarm(
+            2, false, false, false, 5
+        ));
+        assert!(post_warm_frames_allow_vehicle_3d_prewarm(
+            2, false, false, false, 6
+        ));
+    }
+
+    #[test]
+    fn idle_direct_overlay_vehicle_3d_prewarm_gate_enforces_safety_and_boot_veil() {
+        let mut f = KodoFrameState {
+            screen: Screen::CarPlay,
+            ..KodoFrameState::default()
+        };
+        f.carplay.w = 1.0;
+        f.carplay.unblur = 1.0;
+        f.carplay.enter_from = None;
+        f.boot_veil.phase = BootVeilPhase::Inactive;
+        assert!(is_settled_direct_carplay(&f, true, 4));
+        assert!(!is_settled_direct_carplay(&f, false, 4));
+        assert!(!is_settled_direct_carplay(&f, true, 3));
+
+        // Boot Veil visible or CarPlay transition strictly blocks settled DirectOverlay
+        f.boot_veil.phase = BootVeilPhase::ExitingToCarPlay;
+        assert!(!is_settled_direct_carplay(&f, true, 8));
+        f.boot_veil.phase = BootVeilPhase::Inactive;
+        f.carplay.enter_from = Some(Screen::Home);
+        assert!(!is_settled_direct_carplay(&f, true, 8));
+
+        // Idle prewarm requires guest-warmed, post-warm ready, settled CarPlay, and quiet host
+        let quiet = IdlePrewarmHostActivity::from_host(false, false, false);
+        assert_eq!(quiet, IdlePrewarmHostActivity::Quiet);
+        assert_eq!(
+            IdlePrewarmHostActivity::from_host(true, false, false),
+            IdlePrewarmHostActivity::Busy
+        );
+        assert_eq!(
+            IdlePrewarmHostActivity::from_host(false, true, false),
+            IdlePrewarmHostActivity::Busy
+        );
+        assert_eq!(
+            IdlePrewarmHostActivity::from_host(false, false, true),
+            IdlePrewarmHostActivity::Busy
+        );
+
+        assert!(idle_vehicle_3d_prewarm_allowed(true, true, true, quiet));
+        assert!(!idle_vehicle_3d_prewarm_allowed(false, true, true, quiet));
+        assert!(!idle_vehicle_3d_prewarm_allowed(true, false, true, quiet));
+        assert!(!idle_vehicle_3d_prewarm_allowed(true, true, false, quiet));
+        assert!(!idle_vehicle_3d_prewarm_allowed(
+            true,
+            true,
+            true,
+            IdlePrewarmHostActivity::Busy
+        ));
     }
 }

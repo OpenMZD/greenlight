@@ -205,6 +205,13 @@ impl KodoRenderer {
         true
     }
 
+    /// Update deferred and 3D warmup motion/settle gates from `engine.frame()` without running a
+    /// GLES2 frame render. Used by zero-GPU `DP-FG` DirectOverlay CarPlay flips and demand-idle
+    /// wakeups so `is_vehicle_3d_warm_allowed()` never stays stale `false` after `Boot Veil -> CarPlay`.
+    pub fn sync_warmup_gate(&mut self, engine: &crate::state::KodoEngine) {
+        let _ = self.warmup.sample_motion_and_update_gate(engine.frame());
+    }
+
     /// Returns `true` when the most recently rendered frame is calm & settled and permits
     /// incremental deferred shader/FBO/NV12 prewarming without risking a mid-scroll hitch.
     #[inline]

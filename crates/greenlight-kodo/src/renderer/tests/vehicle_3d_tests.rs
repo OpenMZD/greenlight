@@ -8,6 +8,10 @@ use std::sync::atomic::Ordering;
 
 use super::{Gc2000TestHarness, assert_gc2000_frame_budget, mock_gl};
 use crate::renderer::geometry::StackStr;
+use crate::renderer::gl::{
+    GL_BGRA_EXT, GL_DEPTH_COMPONENT16, GL_LEQUAL, GL_LESS, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_RGBA,
+    GLuint,
+};
 use crate::renderer::vehicle::ieloop_battery::{
     BATT_IY1, BATT_Y65, IELOOP_RESISTOR_PTS, format_ieloop_batt_soc, ieloop_batt_accent_rgb,
     ieloop_batt_fill_top_y, ieloop_bypass_arch_active, ieloop_show_65pct_ticks,
@@ -729,7 +733,7 @@ fn vehicle_3d_post_reveal_prewarm_respects_boot_veil_reverse_and_depth_buffer_ga
     assert!(!h.renderer.warm_next_vehicle_3d_deferred());
     assert!(!h.renderer.is_vehicle_3d_program_ready());
 
-    // 4. Enable depth16 on settled Home Stop 0 -> incremental 7-step post-reveal 3D warmup runs!
+    // 4. Enable depth16 on settled Home Stop 0 -> incremental 8-step post-reveal 3D warmup runs!
     h.engine.set_has_depth_buffer(true);
     h.step_render(15);
     assert!(h.renderer.is_vehicle_3d_warm_allowed());
@@ -737,24 +741,18 @@ fn vehicle_3d_post_reveal_prewarm_respects_boot_veil_reverse_and_depth_buffer_ga
     let mut steps = 0usize;
     while h.renderer.warm_next_vehicle_3d_deferred() {
         steps += 1;
-        assert!(steps <= 10, "3D deferred prewarm must terminate cleanly");
+        assert!(steps <= 12, "3D deferred prewarm must terminate cleanly");
     }
     assert_eq!(
-        steps, 7,
-        "expected 7 incremental steps (main prog, depth prog, ghost prog, mesh, main/depth/ghost ISA)"
+        steps, 8,
+        "expected 8 incremental steps (main/depth/ghost progs, mesh, 4 depth16 pipeline ISA variants)"
     );
     assert!(h.renderer.is_vehicle_3d_warmed());
     assert!(h.renderer.is_vehicle_3d_program_ready());
     assert!(h.renderer.is_vehicle_3d_depth_program_ready());
     assert!(h.renderer.is_vehicle_3d_ghost_program_ready());
     assert!(h.renderer.is_vehicle_3d_mesh_uploaded());
-    assert_eq!(mock_gl::DEPTH_CLEAR_CALLS.load(Ordering::SeqCst), 0);
-    let predraw_log = mock_gl::take_draw_elements_log();
-    assert_eq!(predraw_log.len(), 3);
-    assert!(
-        predraw_log.iter().all(|e| e.fbo != 0 && e.count == 3),
-        "ISA predraws must target offscreen fbo_c with 3 indices (1 triangle), got {predraw_log:?}"
-    );
+    assert_prewarm_depth_fbo_and_variants(&h);
 
     // 5. Scrolling to Home Stop 3 now incurs ZERO shader compile and ZERO IBO upload!
     while h.engine.frame().home_idx < HOME_STOP_VEHICLE {
@@ -765,6 +763,106 @@ fn vehicle_3d_post_reveal_prewarm_respects_boot_veil_reverse_and_depth_buffer_ga
     h.renderer.render_frame(&h.engine, 0);
     assert_eq!(mock_gl::ELEMENT_BUFFER_DATA_CALLS.load(Ordering::SeqCst), 0);
     assert_eq!(mock_gl::DRAW_ELEMENTS_CALLS.load(Ordering::SeqCst), 2);
+}
+
+fn assert_prewarm_depth_fbo_and_variants(h: &Gc2000TestHarness) {
+    let (pf_fbo, _pf_tex, pf_rbo) = h
+        .renderer
+        .vehicle_3d_prewarm_fbo_ids()
+        .expect("1x1 depth-attached scratch FBO must be created");
+    assert_ne!(pf_fbo, 0);
+    assert_eq!(
+        mock_gl::LAST_RBO_INTERNAL_FMT.load(Ordering::SeqCst),
+        GL_DEPTH_COMPONENT16 as usize
+    );
+    assert_eq!(mock_gl::LAST_RBO_W.load(Ordering::SeqCst), 1);
+    assert_eq!(mock_gl::LAST_RBO_H.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        mock_gl::LAST_DEPTH_ATTACH_RBO.load(Ordering::SeqCst),
+        pf_rbo
+    );
+    assert_eq!(
+        mock_gl::LAST_TEX_FMT.load(Ordering::SeqCst),
+        GL_BGRA_EXT as usize,
+        "GC2000 GLES2 must select GL_BGRA_EXT for frag_rb_swap=0 parity with XRGB8888 FBO 0"
+    );
+    assert_eq!(mock_gl::DEPTH_CLEAR_FBO0_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(mock_gl::DEPTH_CLEAR_CALLS.load(Ordering::SeqCst), 4);
+    assert_eq!(mock_gl::FLUSH_CALLS.load(Ordering::SeqCst), 4);
+
+    let (main_prog, depth_prog, ghost_prog) = h.renderer.vehicle_3d_program_ids();
+    let predraw_log = mock_gl::take_draw_elements_log();
+    assert_eq!(predraw_log.len(), 4);
+    assert_prewarm_4_pipeline_variants(
+        &predraw_log,
+        pf_fbo,
+        depth_prog.unwrap(),
+        ghost_prog.unwrap(),
+        main_prog.unwrap(),
+    );
+    assert_post_prewarm_gl_state_restored();
+}
+
+fn assert_prewarm_4_pipeline_variants(
+    log: &[mock_gl::DrawElementsCall],
+    pf_fbo: GLuint,
+    depth_prog: GLuint,
+    ghost_prog: GLuint,
+    main_prog: GLuint,
+) {
+    // 0: Pass A depth prepass (color_mask=FALSE, depth_mask=TRUE, LESS, blend=OFF, VAA 0..=1)
+    assert_eq!(log[0].fbo, pf_fbo);
+    assert_eq!(log[0].prog, depth_prog);
+    assert_eq!(log[0].vaa_mask, 0b0011);
+    assert!(!log[0].color_mask_r && log[0].depth_mask && log[0].depth_test() && log[0].cull_face());
+    assert!(!log[0].blend() && log[0].depth_func == GL_LESS && log[0].count == 3);
+
+    // 1: Pass B Mode B ghost (color_mask=TRUE, depth_mask=FALSE, LEQUAL, blend=ON ONE/1-SA)
+    assert_eq!(log[1].fbo, pf_fbo);
+    assert_eq!(log[1].prog, ghost_prog);
+    assert_eq!(log[1].vaa_mask, 0b1111);
+    assert!(log[1].color_mask_r && !log[1].depth_mask && log[1].depth_test() && log[1].cull_face());
+    assert!(log[1].blend() && log[1].depth_func == GL_LEQUAL && log[1].count == 3);
+    assert_eq!(
+        (log[1].blend_src, log[1].blend_dst),
+        (GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
+    );
+
+    // 2: Pass B blended main cross-morph (color_mask=TRUE, depth_mask=FALSE, LEQUAL, blend=ON)
+    assert_eq!(log[2].fbo, pf_fbo);
+    assert_eq!(log[2].prog, main_prog);
+    assert_eq!(log[2].vaa_mask, 0b1111);
+    assert!(log[2].color_mask_r && !log[2].depth_mask && log[2].depth_test() && log[2].cull_face());
+    assert!(log[2].blend() && log[2].depth_func == GL_LEQUAL && log[2].count == 3);
+    assert_eq!(
+        (log[2].blend_src, log[2].blend_dst),
+        (GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
+    );
+
+    // 3: Steady opaque main (color_mask=TRUE, depth_mask=TRUE, LEQUAL matching draw.rs, blend=OFF)
+    assert_eq!(log[3].fbo, pf_fbo);
+    assert_eq!(log[3].prog, main_prog);
+    assert_eq!(log[3].vaa_mask, 0b1111);
+    assert!(log[3].color_mask_r && log[3].depth_mask && log[3].depth_test() && log[3].cull_face());
+    assert!(!log[3].blend() && log[3].depth_func == GL_LEQUAL && log[3].count == 3);
+}
+
+fn assert_post_prewarm_gl_state_restored() {
+    assert_eq!(mock_gl::current_bound_fbo(), 0);
+    assert_eq!(mock_gl::LAST_VIEWPORT_W.load(Ordering::SeqCst), 800);
+    assert_eq!(mock_gl::LAST_VIEWPORT_H.load(Ordering::SeqCst), 480);
+    assert_eq!(mock_gl::DEPTH_TEST_ENABLED.load(Ordering::SeqCst), 0);
+    assert_eq!(mock_gl::CULL_FACE_ENABLED.load(Ordering::SeqCst), 0);
+    assert_eq!(mock_gl::BLEND_ENABLED.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        mock_gl::current_blend_func(),
+        (GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
+    );
+    assert!(mock_gl::current_color_mask_r());
+    assert!(mock_gl::current_depth_mask());
+    assert_eq!(mock_gl::current_depth_func(), GL_LESS);
+    assert_eq!(mock_gl::current_vaa_mask(), 0);
+    assert_eq!(mock_gl::BOUND_ELEMENT_VBO.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -942,4 +1040,147 @@ fn economy_serene_empty_saved_history_and_early_drive_render_within_budget() {
     let early_stats = h.renderer.last_stats();
     assert_gc2000_frame_budget("economy:early_drive_parked", early_stats);
     assert!(early_stats.text_verts > 0 && early_stats.ribbon_verts > 0);
+}
+
+#[test]
+fn vehicle_3d_boot_veil_to_direct_overlay_carplay_warms_via_sync_warmup_gate() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    mock_gl::reset_counters();
+    let mut h = Gc2000TestHarness::new();
+    h.engine.set_has_depth_buffer(true);
+
+    // 1. Cold Boot Veil with paired phone -> core shaders warm, 3D stays strictly blocked.
+    h.engine
+        .set_paired_devices(&[PairedDeviceUi::new("Driver iPhone", false, true)]);
+    assert!(h.engine.try_arm_boot_veil());
+    h.renderer.warm_boot_veil_fast_path();
+    h.step_render(30);
+    h.warm_all();
+    assert!(h.renderer.is_all_warmed());
+    assert!(!h.renderer.is_vehicle_3d_warm_allowed());
+
+    // 2. Paired iPhone auto-connects CarPlay + first IDR arrives -> ExitingToCarPlay renders
+    //    via GLES until settled fullscreen CarPlay, leaving `vehicle_3d_warm_allowed == false`.
+    h.engine
+        .handle_input(KodoInput::CarPlayConnected(true), h.now);
+    h.engine
+        .handle_input(KodoInput::CarPlayVideoReady(true), h.now);
+    for _ in 0..90 {
+        h.step_only(1);
+        if h.engine.frame().screen == Screen::CarPlay
+            && h.engine.frame().boot_veil.phase == crate::state::BootVeilPhase::Inactive
+            && h.engine.frame().carplay.w >= 0.999
+            && h.engine.frame().carplay.unblur >= 0.999
+            && h.engine.frame().carplay.enter_from.is_none()
+        {
+            break;
+        }
+        h.renderer.render_frame(&h.engine, 0);
+        // Must remain blocked through BOTH Stage A (veil fade) and Stage B (CarPlay lift).
+        assert!(!h.renderer.is_vehicle_3d_warm_allowed());
+    }
+    assert_eq!(h.engine.frame().screen, Screen::CarPlay);
+    assert_eq!(
+        h.engine.frame().boot_veil.phase,
+        crate::state::BootVeilPhase::Inactive
+    );
+    assert!(
+        !h.renderer.is_vehicle_3d_warm_allowed(),
+        "DirectOverlay takes over on frame 1 of settled CarPlay while scroll settle hold is still non-zero"
+    );
+
+    // 3. DirectOverlay CarPlay bypasses `render_frame_with_map()`; calling `sync_warmup_gate()`
+    //    on flips / idle wakeups settles the hold window and warms all 8 3D steps with ZERO GLES swaps.
+    mock_gl::reset_counters();
+    let mut steps = 0usize;
+    for _ in 0..30 {
+        h.step_only(1);
+        h.renderer.sync_warmup_gate(&h.engine);
+        if h.renderer.warm_next_vehicle_3d_deferred() {
+            steps += 1;
+        }
+    }
+    assert_eq!(steps, 8);
+    assert!(h.renderer.is_vehicle_3d_warm_allowed());
+    assert!(h.renderer.is_vehicle_3d_warmed());
+    assert_eq!(mock_gl::DEPTH_CLEAR_FBO0_CALLS.load(Ordering::SeqCst), 0);
+    assert_post_prewarm_gl_state_restored();
+
+    // 4. Reverse engagement immediately flips `vehicle_3d_warm_allowed` back to false via `sync_warmup_gate`.
+    h.engine
+        .handle_input(KodoInput::ReverseChanged { engaged: true }, h.now);
+    h.renderer.sync_warmup_gate(&h.engine);
+    assert!(!h.renderer.is_vehicle_3d_warm_allowed());
+}
+
+#[test]
+fn vehicle_3d_prewarm_fbo_bgra_fallback_incomplete_fallback_and_drop_cleanup() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Case A: GLES2 rejects GL_BGRA_EXT FBO -> cleans up rejected handles, falls back to GL_RGBA + DEPTH16.
+    mock_gl::reset_counters();
+    mock_gl::FORCE_INCOMPLETE_DEPTH_FBO.store(1, Ordering::SeqCst);
+    let mut h = Gc2000TestHarness::new();
+    h.engine.set_has_depth_buffer(true);
+    h.warm_all();
+    h.step_render(90);
+    assert!(h.renderer.is_vehicle_3d_warm_allowed());
+    mock_gl::reset_counters();
+    mock_gl::FORCE_INCOMPLETE_DEPTH_FBO.store(1, Ordering::SeqCst);
+    let mut steps = 0usize;
+    while h.renderer.warm_next_vehicle_3d_deferred() {
+        steps += 1;
+    }
+    assert_eq!(steps, 8);
+    assert!(h.renderer.is_vehicle_3d_warmed());
+    let (pf_fbo, pf_tex, pf_rbo) = h
+        .renderer
+        .vehicle_3d_prewarm_fbo_ids()
+        .expect("GL_RGBA + DEPTH16 fallback FBO must succeed when GL_BGRA_EXT FBO is incomplete");
+    assert_eq!(
+        mock_gl::LAST_TEX_FMT.load(Ordering::SeqCst),
+        GL_RGBA as usize
+    );
+    // Rejected BGRA attempt must have deleted its FBO, color tex, and depth RBO (zero leaks).
+    assert_eq!(mock_gl::take_deleted_framebuffers().len(), 1);
+    assert_eq!(mock_gl::take_deleted_textures().len(), 1);
+    assert_eq!(mock_gl::take_deleted_renderbuffers().len(), 1);
+    assert_post_prewarm_gl_state_restored();
+
+    // Dropping KodoRenderer must cleanly destroy the dedicated scratch FBO, color tex, and depth RBO.
+    drop(h);
+    assert!(mock_gl::take_deleted_framebuffers().contains(&pf_fbo));
+    assert!(mock_gl::take_deleted_textures().contains(&pf_tex));
+    assert!(mock_gl::take_deleted_renderbuffers().contains(&pf_rbo));
+
+    // Case B: Driver rejects ALL depth-attached FBOs -> cleans up, falls back to color-only fbo_c cleanly.
+    mock_gl::reset_counters();
+    mock_gl::FORCE_INCOMPLETE_DEPTH_FBO.store(2, Ordering::SeqCst);
+    let mut h2 = Gc2000TestHarness::new();
+    h2.engine.set_has_depth_buffer(true);
+    h2.warm_all();
+    h2.step_render(90);
+    mock_gl::reset_counters();
+    mock_gl::FORCE_INCOMPLETE_DEPTH_FBO.store(2, Ordering::SeqCst);
+    let mut steps_b = 0usize;
+    while h2.renderer.warm_next_vehicle_3d_deferred() {
+        steps_b += 1;
+        assert!(steps_b <= 12);
+    }
+    assert_eq!(steps_b, 8);
+    assert!(h2.renderer.is_vehicle_3d_warmed());
+    assert!(h2.renderer.vehicle_3d_prewarm_fbo_ids().is_none());
+    assert_eq!(mock_gl::DEPTH_CLEAR_CALLS.load(Ordering::SeqCst), 0);
+    let log_b = mock_gl::take_draw_elements_log();
+    assert_eq!(log_b.len(), 4);
+    assert!(
+        log_b
+            .iter()
+            .all(|e| e.fbo != 0 && !e.depth_test() && e.count == 3)
+    );
+    assert_post_prewarm_gl_state_restored();
+    // Both failed attempts (BGRA + RGBA) must have released all scratch handles.
+    assert_eq!(mock_gl::take_deleted_framebuffers().len(), 2);
+    assert_eq!(mock_gl::take_deleted_renderbuffers().len(), 2);
+    mock_gl::FORCE_INCOMPLETE_DEPTH_FBO.store(0, Ordering::SeqCst);
 }

@@ -126,12 +126,26 @@ impl LazyMeshSlot {
     }
 }
 
+/// Dedicated 1x1 color + 16-bit depth scratch FBO strictly for offscreen Vivante GC2000
+/// 3D shader/ISA pre-draws (never touches `FBO 0` or `fbo_c`).
+#[derive(Clone, Copy)]
+pub(super) struct Vehicle3dPrewarmFbo {
+    pub(super) fbo: GLuint,
+    pub(super) color_tex: GLuint,
+    pub(super) depth_rbo: GLuint,
+}
+
+/// Bitmask covering all 4 offscreen 3D pipeline predraw variants (depth prepass, blended ghost,
+/// blended main cross-morph, and steady opaque main).
+pub(super) const VEHICLE_3D_PREDRAW_ALL_MASK: u8 = 0b1111;
+
 /// Private-field owner of all lazy 3D vehicle GPU resources inside [`KodoRenderer`].
 pub(super) struct Vehicle3dResources {
     pub(super) program: LazySlot<Vehicle3dProgram>,
     pub(super) depth_program: LazySlot<Vehicle3dDepthProgram>,
     pub(super) ghost_program: LazySlot<Vehicle3dGhostProgram>,
     pub(super) mesh: LazyMeshSlot,
+    pub(super) prewarm_fbo: LazySlot<Vehicle3dPrewarmFbo>,
     pub(super) predraw_warmed_mask: u8,
     pub(super) custom_pack_path: Option<PathBuf>,
     pub(super) preloaded_mesh: Option<GlCarMesh>,
@@ -145,6 +159,7 @@ impl Vehicle3dResources {
             depth_program: LazySlot::Uninit,
             ghost_program: LazySlot::Uninit,
             mesh: LazyMeshSlot::Uninit,
+            prewarm_fbo: LazySlot::Uninit,
             predraw_warmed_mask: 0,
             custom_pack_path: None,
             preloaded_mesh: None,
@@ -175,10 +190,16 @@ impl Vehicle3dResources {
             if let Some(gp) = self.ghost_program.get() {
                 (gl.delete_program)(gp.prog);
             }
+            if let Some(pf) = self.prewarm_fbo.get() {
+                (gl.delete_framebuffers)(1, &pf.fbo);
+                (gl.delete_textures)(1, &pf.color_tex);
+                (gl.delete_renderbuffers)(1, &pf.depth_rbo);
+            }
         }
         self.program = LazySlot::Uninit;
         self.depth_program = LazySlot::Uninit;
         self.ghost_program = LazySlot::Uninit;
+        self.prewarm_fbo = LazySlot::Uninit;
         self.predraw_warmed_mask = 0;
     }
 }
@@ -484,7 +505,16 @@ impl KodoRenderer {
             && self.vehicle_3d.depth_program.is_ready()
             && self.vehicle_3d.ghost_program.is_ready()
             && self.vehicle_3d.mesh.is_ready()
-            && self.vehicle_3d.predraw_warmed_mask == 0b111
+            && self.vehicle_3d.predraw_warmed_mask == VEHICLE_3D_PREDRAW_ALL_MASK
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn vehicle_3d_prewarm_fbo_ids(&self) -> Option<(GLuint, GLuint, GLuint)> {
+        self.vehicle_3d
+            .prewarm_fbo
+            .get()
+            .map(|pf| (pf.fbo, pf.color_tex, pf.depth_rbo))
     }
 
     #[cfg(test)]

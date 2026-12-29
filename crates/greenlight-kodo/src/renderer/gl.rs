@@ -80,7 +80,10 @@ pub const GL_RENDERER: GLenum = 0x1F01;
 pub const GL_EXTENSIONS: GLenum = 0x1F03;
 
 pub const GL_FRAMEBUFFER: GLenum = 0x8D40;
+pub const GL_RENDERBUFFER: GLenum = 0x8D41;
+pub const GL_DEPTH_COMPONENT16: GLenum = 0x81A5;
 pub const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
+pub const GL_DEPTH_ATTACHMENT: GLenum = 0x8D00;
 pub const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
 pub const GL_NUM_PROGRAM_BINARY_FORMATS_OES: GLenum = 0x87FE;
 
@@ -95,6 +98,7 @@ pub struct Gl {
     pub bind_attrib_location: unsafe extern "C" fn(GLuint, GLuint, *const GLchar),
     pub bind_buffer: unsafe extern "C" fn(GLenum, GLuint),
     pub bind_framebuffer: unsafe extern "C" fn(GLenum, GLuint),
+    pub bind_renderbuffer: unsafe extern "C" fn(GLenum, GLuint),
     pub bind_texture: unsafe extern "C" fn(GLenum, GLuint),
     pub blend_func: unsafe extern "C" fn(GLenum, GLenum),
     pub buffer_data: unsafe extern "C" fn(GLenum, GLsizeiptr, *const c_void, GLenum),
@@ -112,6 +116,7 @@ pub struct Gl {
     pub delete_buffers: unsafe extern "C" fn(GLsizei, *const GLuint),
     pub delete_framebuffers: unsafe extern "C" fn(GLsizei, *const GLuint),
     pub delete_program: unsafe extern "C" fn(GLuint),
+    pub delete_renderbuffers: unsafe extern "C" fn(GLsizei, *const GLuint),
     pub delete_shader: unsafe extern "C" fn(GLuint),
     pub delete_textures: unsafe extern "C" fn(GLsizei, *const GLuint),
     pub depth_func: unsafe extern "C" fn(GLenum),
@@ -123,10 +128,13 @@ pub struct Gl {
     pub enable: unsafe extern "C" fn(GLenum),
     pub enable_vertex_attrib_array: unsafe extern "C" fn(GLuint),
     pub finish: unsafe extern "C" fn(),
+    pub flush: unsafe extern "C" fn(),
+    pub framebuffer_renderbuffer: unsafe extern "C" fn(GLenum, GLenum, GLenum, GLuint),
     pub framebuffer_texture_2d: unsafe extern "C" fn(GLenum, GLenum, GLenum, GLuint, GLint),
     pub front_face: unsafe extern "C" fn(GLenum),
     pub gen_buffers: unsafe extern "C" fn(GLsizei, *mut GLuint),
     pub gen_framebuffers: unsafe extern "C" fn(GLsizei, *mut GLuint),
+    pub gen_renderbuffers: unsafe extern "C" fn(GLsizei, *mut GLuint),
     pub gen_textures: unsafe extern "C" fn(GLsizei, *mut GLuint),
     pub get_attrib_location: unsafe extern "C" fn(GLuint, *const GLchar) -> GLint,
     pub get_error: unsafe extern "C" fn() -> GLenum,
@@ -141,6 +149,7 @@ pub struct Gl {
     pub pixel_store_i: unsafe extern "C" fn(GLenum, GLint),
     pub read_pixels:
         unsafe extern "C" fn(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, *mut c_void),
+    pub renderbuffer_storage: unsafe extern "C" fn(GLenum, GLenum, GLsizei, GLsizei),
     pub scissor: unsafe extern "C" fn(GLint, GLint, GLsizei, GLsizei),
     pub shader_source: unsafe extern "C" fn(GLuint, GLsizei, *const *const GLchar, *const GLint),
     pub tex_image_2d: unsafe extern "C" fn(
@@ -233,6 +242,7 @@ impl Gl {
             bind_attrib_location: load!("glBindAttribLocation"),
             bind_buffer: load!("glBindBuffer"),
             bind_framebuffer: load_fb!("glBindFramebuffer", "glBindFramebufferEXT"),
+            bind_renderbuffer: load_fb!("glBindRenderbuffer", "glBindRenderbufferEXT"),
             bind_texture: load!("glBindTexture"),
             blend_func: load!("glBlendFunc"),
             buffer_data: load!("glBufferData"),
@@ -253,6 +263,7 @@ impl Gl {
             delete_buffers: load!("glDeleteBuffers"),
             delete_framebuffers: load_fb!("glDeleteFramebuffers", "glDeleteFramebuffersEXT"),
             delete_program: load!("glDeleteProgram"),
+            delete_renderbuffers: load_fb!("glDeleteRenderbuffers", "glDeleteRenderbuffersEXT"),
             delete_shader: load!("glDeleteShader"),
             delete_textures: load!("glDeleteTextures"),
             depth_func: load!("glDepthFunc"),
@@ -264,10 +275,16 @@ impl Gl {
             enable: load!("glEnable"),
             enable_vertex_attrib_array: load!("glEnableVertexAttribArray"),
             finish: load!("glFinish"),
+            flush: load!("glFlush"),
+            framebuffer_renderbuffer: load_fb!(
+                "glFramebufferRenderbuffer",
+                "glFramebufferRenderbufferEXT"
+            ),
             framebuffer_texture_2d: load_fb!("glFramebufferTexture2D", "glFramebufferTexture2DEXT"),
             front_face: load!("glFrontFace"),
             gen_buffers: load!("glGenBuffers"),
             gen_framebuffers: load_fb!("glGenFramebuffers", "glGenFramebuffersEXT"),
+            gen_renderbuffers: load_fb!("glGenRenderbuffers", "glGenRenderbuffersEXT"),
             gen_textures: load!("glGenTextures"),
             get_attrib_location: load!("glGetAttribLocation"),
             get_error: load!("glGetError"),
@@ -281,6 +298,7 @@ impl Gl {
             link_program: load!("glLinkProgram"),
             pixel_store_i: load!("glPixelStorei"),
             read_pixels: load!("glReadPixels"),
+            renderbuffer_storage: load_fb!("glRenderbufferStorage", "glRenderbufferStorageEXT"),
             scissor: load!("glScissor"),
             shader_source: load!("glShaderSource"),
             tex_image_2d: load!("glTexImage2D"),

@@ -120,8 +120,9 @@ impl WarmupState {
             && !in_rev_now
             && !vol_visible_now
             && !modal_animating;
+        let boot_veil_inactive = f.boot_veil.phase == crate::state::BootVeilPhase::Inactive;
         let settled_home_for_warm = f.screen == Screen::Home
-            && !f.boot_veil_visible()
+            && boot_veil_inactive
             && f.screen_w[0] >= 0.99
             && f.carplay.w <= 0.005
             && f.pairing.dive_s.abs() <= 0.005
@@ -130,8 +131,10 @@ impl WarmupState {
             && !f.pairing.horizon.is_pairing_open()
             && !any_motion_for_warm;
         let settled_cp_for_warm = f.screen == Screen::CarPlay
+            && boot_veil_inactive
             && f.carplay.w >= 0.995
             && f.carplay.unblur >= 0.999
+            && f.carplay.enter_from.is_none()
             && !modal_animating;
         let settled_boot_veil_for_warm = f.boot_veil.phase == crate::state::BootVeilPhase::Active
             && f.boot_veil.elapsed_s >= crate::state::BOOT_VEIL_REVEAL_FADE_SECS
@@ -170,12 +173,13 @@ impl WarmupState {
             self.deferred_warm_allowed = false;
         }
 
-        // Post-reveal 3D vehicle prewarm gate: strictly blocked during Boot Veil, cold-boot
-        // First Breath reveal, FMVSS 111 Reverse, active scroll, or non-depth16 hosts.
+        // Post-reveal 3D vehicle prewarm gate: strictly blocked during Boot Veil (including both
+        // Stage A veil fade and Stage B CarPlay/Home reveal), cold-boot First Breath reveal,
+        // FMVSS 111 Reverse, active scroll, or non-depth16 hosts.
         self.vehicle_3d_warm_allowed = self.deferred_warm_allowed
             && f.vehicle_3d.has_depth_buffer
             && !in_rev_now
-            && !f.boot_veil_visible()
+            && boot_veil_inactive
             && f.screen != Screen::Reverse
             && (settled_home_for_warm || settled_cp_for_warm || settled_stealth_dark);
 

@@ -1,25 +1,151 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Post-reveal incremental deferred 3D vehicle shader/mesh warmup and 1x1 offscreen Vivante
-//! GC2000 ISA pre-draws into the dedicated scratch FBO (`fbo_c`).
+//! Post-reveal incremental deferred 3D vehicle shader/mesh warmup and 1x1 depth-attached
+//! offscreen Vivante GC2000 ISA pre-draws matching every real 3D pipeline state combination.
 
 use core::mem::size_of;
+use std::time::Instant;
 
-use super::LazyMeshSlot;
 use super::draw::{
-    ACCENT_CYAN, CarDrawUniforms, bind_depth_car_attribs, bind_full_car_attribs,
-    restore_post_car_gl_state, upload_car_uniforms, upload_depth_car_uniforms,
-    upload_ghost_car_uniforms,
+    ACCENT_CYAN, CarDrawUniforms, bind_full_car_attribs, draw_blended_front_pass,
+    draw_depth_prepass_count, draw_opaque_main_pass, restore_post_car_gl_state,
+    upload_car_uniforms, upload_ghost_car_uniforms,
 };
-use super::math::{Vehicle3dCameraParams, build_camera_mvp};
+use super::math::{Vehicle3dCamera, Vehicle3dCameraParams, build_camera_mvp};
+use super::{LazyMeshSlot, Vehicle3dPrewarmFbo};
 use crate::renderer::KodoRenderer;
 use crate::renderer::gl::*;
+use crate::renderer::lazy_gl::LazySlot;
 use crate::state::KodoFrameState;
 use crate::{SCREEN_H, SCREEN_W};
 
+const PREDRAW_DEPTH_PREPASS_BIT: u8 = 0b0001;
+const PREDRAW_GHOST_BLENDED_BIT: u8 = 0b0010;
+const PREDRAW_MAIN_BLENDED_BIT: u8 = 0b0100;
+const PREDRAW_MAIN_OPAQUE_BIT: u8 = 0b1000;
+
+fn try_create_depth_prewarm_fbo(
+    gl: &Gl,
+    internal_fmt: GLint,
+    fmt: GLenum,
+) -> Result<Vehicle3dPrewarmFbo, GLenum> {
+    let mut color_tex: GLuint = 0;
+    let mut depth_rbo: GLuint = 0;
+    let mut fbo: GLuint = 0;
+    unsafe {
+        (gl.active_texture)(GL_TEXTURE0);
+        (gl.gen_textures)(1, &mut color_tex);
+        (gl.bind_texture)(GL_TEXTURE_2D, color_tex);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        (gl.tex_image_2d)(
+            GL_TEXTURE_2D,
+            0,
+            internal_fmt,
+            1,
+            1,
+            0,
+            fmt,
+            GL_UNSIGNED_BYTE,
+            core::ptr::null(),
+        );
+
+        (gl.gen_renderbuffers)(1, &mut depth_rbo);
+        (gl.bind_renderbuffer)(GL_RENDERBUFFER, depth_rbo);
+        (gl.renderbuffer_storage)(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, 1, 1);
+
+        (gl.gen_framebuffers)(1, &mut fbo);
+        (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+        (gl.framebuffer_texture_2d)(
+            GL_FRAMEBUFFER,
+            GL_COLOR_ATTACHMENT0,
+            GL_TEXTURE_2D,
+            color_tex,
+            0,
+        );
+        (gl.framebuffer_renderbuffer)(
+            GL_FRAMEBUFFER,
+            GL_DEPTH_ATTACHMENT,
+            GL_RENDERBUFFER,
+            depth_rbo,
+        );
+        let status = (gl.check_framebuffer_status)(GL_FRAMEBUFFER);
+        (gl.bind_renderbuffer)(GL_RENDERBUFFER, 0);
+        (gl.bind_texture)(GL_TEXTURE_2D, 0);
+        (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+        if status != GL_FRAMEBUFFER_COMPLETE || fbo == 0 || color_tex == 0 || depth_rbo == 0 {
+            if fbo != 0 {
+                (gl.delete_framebuffers)(1, &fbo);
+            }
+            if color_tex != 0 {
+                (gl.delete_textures)(1, &color_tex);
+            }
+            if depth_rbo != 0 {
+                (gl.delete_renderbuffers)(1, &depth_rbo);
+            }
+            return Err(status);
+        }
+    }
+    Ok(Vehicle3dPrewarmFbo {
+        fbo,
+        color_tex,
+        depth_rbo,
+    })
+}
+
+fn prewarm_camera(scale_fit: f32) -> Vehicle3dCamera {
+    build_camera_mvp(Vehicle3dCameraParams {
+        yaw: 0.72,
+        pitch: 0.13,
+        dist: 5.95,
+        cx: 400.0,
+        cy: 182.0,
+        fov_px: 620.0,
+        scale_fit,
+    })
+}
+
 impl KodoRenderer {
+    fn ensure_vehicle_3d_prewarm_fbo(&mut self) -> Option<Vehicle3dPrewarmFbo> {
+        match self.vehicle_3d.prewarm_fbo {
+            LazySlot::Ready(pf) => Some(pf),
+            LazySlot::Failed => None,
+            LazySlot::Uninit => {
+                let t0 = Instant::now();
+                // On Vivante GC2000 GLES2 (`etnaviv`), default FBO 0 uses `GBM_FORMAT_XRGB8888`
+                // (native BGRA PE order, `frag_rb_swap = 0`). Try `GL_BGRA_EXT` first when
+                // advertised so predraws compile the exact `frag_rb_swap = 0` ISA variant, then
+                // fall back cleanly to `GL_RGBA` + `GL_DEPTH_COMPONENT16`.
+                let created = if self.gl.is_gles && self.gl.has_bgra_ext {
+                    try_create_depth_prewarm_fbo(&self.gl, GL_BGRA_EXT as GLint, GL_BGRA_EXT)
+                        .or_else(|_| {
+                            try_create_depth_prewarm_fbo(&self.gl, GL_RGBA as GLint, GL_RGBA)
+                        })
+                } else {
+                    try_create_depth_prewarm_fbo(&self.gl, GL_RGBA as GLint, GL_RGBA)
+                };
+                match created {
+                    Ok(pf) => {
+                        self.log_lazy_ms("vehicle_3d_prewarm_fbo", t0);
+                        self.vehicle_3d.prewarm_fbo = LazySlot::Ready(pf);
+                        Some(pf)
+                    }
+                    Err(status) => {
+                        eprintln!(
+                            "KODO_FBO_ERR(vehicle_3d_prewarm_fbo): depth16 scratch FBO incomplete (0x{status:x})"
+                        );
+                        self.vehicle_3d.prewarm_fbo = LazySlot::Failed;
+                        None
+                    }
+                }
+            }
+        }
+    }
+
     /// Incrementally pre-warm at most ONE 3D vehicle GPU resource (`program`, `depth_program`,
-    /// `ghost_program`, static `mesh` VBO/IBO, or 1x1 offscreen ISA predraw) on settled
-    /// post-reveal idle frames.
+    /// `ghost_program`, static `mesh` VBO/IBO, or one of the 4 depth-attached 1x1 offscreen
+    /// Vivante GC2000 pipeline ISA predraws) on settled post-reveal idle frames.
     ///
     /// Strictly gated by [`super::super::state_caches::WarmupState::vehicle_3d_warm_allowed`] so
     /// Boot Veil, cold-boot First Breath, FMVSS 111 Reverse, active scrolling, and
@@ -44,29 +170,38 @@ impl KodoRenderer {
             let _ = self.ensure_vehicle_3d_mesh();
             return true;
         }
-        if (self.vehicle_3d.predraw_warmed_mask & 0b001) == 0 {
-            self.vehicle_3d.predraw_warmed_mask |= 0b001;
-            self.predraw_vehicle_3d_main_isa();
-            return true;
-        }
-        if (self.vehicle_3d.predraw_warmed_mask & 0b010) == 0 {
-            self.vehicle_3d.predraw_warmed_mask |= 0b010;
+        if (self.vehicle_3d.predraw_warmed_mask & PREDRAW_DEPTH_PREPASS_BIT) == 0 {
+            self.vehicle_3d.predraw_warmed_mask |= PREDRAW_DEPTH_PREPASS_BIT;
             self.predraw_vehicle_3d_depth_isa();
             return true;
         }
-        if (self.vehicle_3d.predraw_warmed_mask & 0b100) == 0 {
-            self.vehicle_3d.predraw_warmed_mask |= 0b100;
+        if (self.vehicle_3d.predraw_warmed_mask & PREDRAW_GHOST_BLENDED_BIT) == 0 {
+            self.vehicle_3d.predraw_warmed_mask |= PREDRAW_GHOST_BLENDED_BIT;
             self.predraw_vehicle_3d_ghost_isa();
+            return true;
+        }
+        if (self.vehicle_3d.predraw_warmed_mask & PREDRAW_MAIN_BLENDED_BIT) == 0 {
+            self.vehicle_3d.predraw_warmed_mask |= PREDRAW_MAIN_BLENDED_BIT;
+            self.predraw_vehicle_3d_main_blended_isa();
+            return true;
+        }
+        if (self.vehicle_3d.predraw_warmed_mask & PREDRAW_MAIN_OPAQUE_BIT) == 0 {
+            self.vehicle_3d.predraw_warmed_mask |= PREDRAW_MAIN_OPAQUE_BIT;
+            self.predraw_vehicle_3d_main_opaque_isa();
             return true;
         }
         false
     }
 
     fn predraw_vehicle_3d_offscreen(
-        &self,
+        &mut self,
         draw_fn: impl FnOnce(&Gl, &super::Vehicle3dMeshGpu, GLsizei),
     ) {
-        let Some((_, _, fbo_c)) = self.fbos.blur_abc.get() else {
+        let target = if let Some(pf) = self.ensure_vehicle_3d_prewarm_fbo() {
+            (pf.fbo, true)
+        } else if let Some((_, _, fbo_c)) = self.fbos.blur_abc.get() {
+            (fbo_c.fbo, false)
+        } else {
             return;
         };
         let Some(mesh) = self.vehicle_3d.mesh.get() else {
@@ -77,92 +212,49 @@ impl KodoRenderer {
         }
         let stride = (8 * size_of::<f32>()) as GLsizei;
         let gl = &self.gl;
+        let (fbo, has_depth) = target;
         unsafe {
-            (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_c.fbo);
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
             (gl.viewport)(0, 0, 1, 1);
-            (gl.disable)(GL_DEPTH_TEST);
-            (gl.disable)(GL_CULL_FACE);
-            (gl.disable)(GL_BLEND);
-            (gl.depth_mask)(GL_FALSE);
-            (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            if has_depth {
+                gl.clear_depth(1.0);
+                (gl.depth_mask)(GL_TRUE);
+                (gl.clear)(GL_DEPTH_BUFFER_BIT);
+                (gl.enable)(GL_DEPTH_TEST);
+            } else {
+                (gl.disable)(GL_DEPTH_TEST);
+            }
+            (gl.enable)(GL_CULL_FACE);
+            (gl.cull_face)(GL_BACK);
+            (gl.front_face)(GL_CCW);
             (gl.bind_buffer)(GL_ARRAY_BUFFER, mesh.vbo);
             (gl.bind_buffer)(GL_ELEMENT_ARRAY_BUFFER, mesh.ibo);
             draw_fn(gl, mesh, stride);
             restore_post_car_gl_state(gl);
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
             (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+            (gl.flush)();
         }
     }
 
-    fn predraw_vehicle_3d_main_isa(&self) {
-        let Some(prog) = self.vehicle_3d.program.get() else {
-            return;
-        };
-        let dummy_f = KodoFrameState::default();
-        self.predraw_vehicle_3d_offscreen(|gl, mesh, stride| {
-            let cam = build_camera_mvp(Vehicle3dCameraParams {
-                yaw: 0.72,
-                pitch: 0.13,
-                dist: 5.95,
-                cx: 400.0,
-                cy: 182.0,
-                fov_px: 620.0,
-                scale_fit: mesh.header.scale_fit,
-            });
-            let u = CarDrawUniforms {
-                mvp: cam.mvp,
-                cam_pos: cam.cam_pos,
-                accent: ACCENT_CYAN,
-                car_alpha: 1.0,
-                ghost: 0.0,
-                oil_glow: 0.0,
-            };
-            unsafe {
-                (gl.use_program)(prog.prog);
-                bind_full_car_attribs(gl, stride);
-                upload_car_uniforms(gl, prog, mesh, &dummy_f, &u);
-                (gl.draw_elements)(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, core::ptr::null());
-            }
-        });
-    }
-
-    fn predraw_vehicle_3d_depth_isa(&self) {
+    fn predraw_vehicle_3d_depth_isa(&mut self) {
         let Some(dprog) = self.vehicle_3d.depth_program.get() else {
             return;
         };
         self.predraw_vehicle_3d_offscreen(|gl, mesh, stride| {
-            let cam = build_camera_mvp(Vehicle3dCameraParams {
-                yaw: 0.72,
-                pitch: 0.13,
-                dist: 5.95,
-                cx: 400.0,
-                cy: 182.0,
-                fov_px: 620.0,
-                scale_fit: mesh.header.scale_fit,
-            });
+            let cam = prewarm_camera(mesh.header.scale_fit);
             unsafe {
-                (gl.use_program)(dprog.prog);
-                bind_depth_car_attribs(gl, stride);
-                upload_depth_car_uniforms(gl, dprog, mesh, &cam.mvp, 0.0);
-                (gl.draw_elements)(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, core::ptr::null());
+                draw_depth_prepass_count(gl, dprog, mesh, stride, &cam.mvp, 0.0, 3);
             }
         });
     }
 
-    fn predraw_vehicle_3d_ghost_isa(&self) {
+    fn predraw_vehicle_3d_ghost_isa(&mut self) {
         let Some(gprog) = self.vehicle_3d.ghost_program.get() else {
             return;
         };
         self.predraw_vehicle_3d_offscreen(|gl, mesh, stride| {
-            let cam = build_camera_mvp(Vehicle3dCameraParams {
-                yaw: 0.72,
-                pitch: 0.13,
-                dist: 5.95,
-                cx: 400.0,
-                cy: 182.0,
-                fov_px: 620.0,
-                scale_fit: mesh.header.scale_fit,
-            });
+            let cam = prewarm_camera(mesh.header.scale_fit);
             let u = CarDrawUniforms {
                 mvp: cam.mvp,
                 cam_pos: cam.cam_pos,
@@ -175,7 +267,55 @@ impl KodoRenderer {
                 (gl.use_program)(gprog.prog);
                 bind_full_car_attribs(gl, stride);
                 upload_ghost_car_uniforms(gl, gprog, mesh, 0.0, &u);
-                (gl.draw_elements)(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, core::ptr::null());
+                draw_blended_front_pass(gl, 3);
+            }
+        });
+    }
+
+    fn predraw_vehicle_3d_main_blended_isa(&mut self) {
+        let Some(prog) = self.vehicle_3d.program.get() else {
+            return;
+        };
+        let dummy_f = KodoFrameState::default();
+        self.predraw_vehicle_3d_offscreen(|gl, mesh, stride| {
+            let cam = prewarm_camera(mesh.header.scale_fit);
+            let u = CarDrawUniforms {
+                mvp: cam.mvp,
+                cam_pos: cam.cam_pos,
+                accent: ACCENT_CYAN,
+                car_alpha: 0.5,
+                ghost: 0.5,
+                oil_glow: 0.0,
+            };
+            unsafe {
+                (gl.use_program)(prog.prog);
+                bind_full_car_attribs(gl, stride);
+                upload_car_uniforms(gl, prog, mesh, &dummy_f, &u);
+                draw_blended_front_pass(gl, 3);
+            }
+        });
+    }
+
+    fn predraw_vehicle_3d_main_opaque_isa(&mut self) {
+        let Some(prog) = self.vehicle_3d.program.get() else {
+            return;
+        };
+        let dummy_f = KodoFrameState::default();
+        self.predraw_vehicle_3d_offscreen(|gl, mesh, stride| {
+            let cam = prewarm_camera(mesh.header.scale_fit);
+            let u = CarDrawUniforms {
+                mvp: cam.mvp,
+                cam_pos: cam.cam_pos,
+                accent: ACCENT_CYAN,
+                car_alpha: 1.0,
+                ghost: 0.0,
+                oil_glow: 0.0,
+            };
+            unsafe {
+                (gl.use_program)(prog.prog);
+                bind_full_car_attribs(gl, stride);
+                upload_car_uniforms(gl, prog, mesh, &dummy_f, &u);
+                draw_opaque_main_pass(gl, 3);
             }
         });
     }

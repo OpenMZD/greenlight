@@ -62,6 +62,7 @@ pub struct PendingKodoFlip {
     pub render_us: u64,
     pub submit_t0: Instant,
     pub kawase_ran: bool,
+    pub did_gles_render: bool,
     pub stats: FrameDrawStats,
 }
 

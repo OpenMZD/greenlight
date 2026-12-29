@@ -223,21 +223,20 @@ fn draw_car_mesh_gles2(
                 (gl.use_program)(prog.prog);
                 bind_full_car_attribs(gl, stride);
                 upload_car_uniforms(gl, prog, mesh, f, u);
-                (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                (gl.depth_mask)(GL_TRUE);
-                (gl.depth_func)(GL_LEQUAL);
-                (gl.disable)(GL_BLEND);
-                (gl.draw_elements)(
-                    GL_TRIANGLES,
-                    mesh.index_count,
-                    GL_UNSIGNED_SHORT,
-                    core::ptr::null(),
-                );
+                draw_opaque_main_pass(gl, mesh.index_count);
                 1
             }
             CarPassMode::TwoPassGhost { depth, ghost } => {
                 // Pass A: Minimal depth-only Z-prepass (`CAR_DEPTH_VERT`/`CAR_DEPTH_FRAG`).
-                draw_depth_prepass(gl, depth, mesh, stride, &u.mvp, f.vehicle_3d.wheel_angle);
+                draw_depth_prepass_count(
+                    gl,
+                    depth,
+                    mesh,
+                    stride,
+                    &u.mvp,
+                    f.vehicle_3d.wheel_angle,
+                    mesh.index_count,
+                );
                 // Pass B: Ultra-lean Mode B Horizon Ghost (`CAR_VERT`/`CAR_GHOST_FRAG`).
                 (gl.use_program)(ghost.prog);
                 bind_full_car_attribs(gl, stride);
@@ -247,7 +246,15 @@ fn draw_car_mesh_gles2(
             }
             CarPassMode::TwoPassMain { depth, main } => {
                 // Pass A: Minimal depth-only Z-prepass (`CAR_DEPTH_VERT`/`CAR_DEPTH_FRAG`).
-                draw_depth_prepass(gl, depth, mesh, stride, &u.mvp, f.vehicle_3d.wheel_angle);
+                draw_depth_prepass_count(
+                    gl,
+                    depth,
+                    mesh,
+                    stride,
+                    &u.mvp,
+                    f.vehicle_3d.wheel_angle,
+                    mesh.index_count,
+                );
                 // Pass B: Full material blended cross-morph pass (`CAR_VERT`/`CAR_FRAG`).
                 (gl.use_program)(main.prog);
                 bind_full_car_attribs(gl, stride);
@@ -262,13 +269,29 @@ fn draw_car_mesh_gles2(
     }
 }
 
-unsafe fn draw_depth_prepass(
+pub(super) unsafe fn draw_opaque_main_pass(gl: &Gl, index_count: GLsizei) {
+    unsafe {
+        (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        (gl.depth_mask)(GL_TRUE);
+        (gl.depth_func)(GL_LEQUAL);
+        (gl.disable)(GL_BLEND);
+        (gl.draw_elements)(
+            GL_TRIANGLES,
+            index_count,
+            GL_UNSIGNED_SHORT,
+            core::ptr::null(),
+        );
+    }
+}
+
+pub(super) unsafe fn draw_depth_prepass_count(
     gl: &Gl,
     depth: Vehicle3dDepthProgram,
     mesh: &Vehicle3dMeshGpu,
     stride: GLsizei,
     mvp: &[f32; 16],
     wheel_angle: f32,
+    index_count: GLsizei,
 ) {
     unsafe {
         (gl.use_program)(depth.prog);
@@ -280,14 +303,14 @@ unsafe fn draw_depth_prepass(
         (gl.disable)(GL_BLEND);
         (gl.draw_elements)(
             GL_TRIANGLES,
-            mesh.index_count,
+            index_count,
             GL_UNSIGNED_SHORT,
             core::ptr::null(),
         );
     }
 }
 
-unsafe fn draw_blended_front_pass(gl: &Gl, index_count: GLsizei) {
+pub(super) unsafe fn draw_blended_front_pass(gl: &Gl, index_count: GLsizei) {
     unsafe {
         (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         (gl.depth_mask)(GL_FALSE);
