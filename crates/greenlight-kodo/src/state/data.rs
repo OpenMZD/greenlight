@@ -5,7 +5,8 @@ use core::fmt::{self, Write as _};
 use core::ops::Deref;
 
 use mzd_protocol::{
-    AudioEqParam, CapabilitySupport, HalHello, VehicleSettingKey, VehicleSettingValue,
+    AudioEqParam, CapabilitySupport, HalHello, VehicleRegion, VehicleSettingKey,
+    VehicleSettingValue,
 };
 
 use super::{
@@ -333,8 +334,16 @@ impl VehicleSettingsGroup {
                 VehicleSettingKey::HudTilt,
             ],
             Self::Safety => &[
+                VehicleSettingKey::SbsEnabled,
+                VehicleSettingKey::ScbsEnabled,
+                VehicleSettingKey::SbsWarningDistance,
+                VehicleSettingKey::SbsVolume,
+                VehicleSettingKey::DrssEnabled,
+                VehicleSettingKey::DrssWarningDistance,
                 VehicleSettingKey::BsmEnabled,
                 VehicleSettingKey::BsmVolume,
+                VehicleSettingKey::LdwsTiming,
+                VehicleSettingKey::LdwsWarningSensitivity,
                 VehicleSettingKey::LdwsAlertSound,
                 VehicleSettingKey::LdwsVolume,
             ],
@@ -376,8 +385,16 @@ impl VehicleSettingsGroup {
             | VehicleSettingKey::HudAutoBrightness
             | VehicleSettingKey::HudCalibration
             | VehicleSettingKey::HudTilt => Some(Self::ActiveDrivingDisplay),
-            VehicleSettingKey::BsmEnabled
+            VehicleSettingKey::SbsEnabled
+            | VehicleSettingKey::ScbsEnabled
+            | VehicleSettingKey::SbsWarningDistance
+            | VehicleSettingKey::SbsVolume
+            | VehicleSettingKey::DrssEnabled
+            | VehicleSettingKey::DrssWarningDistance
+            | VehicleSettingKey::BsmEnabled
             | VehicleSettingKey::BsmVolume
+            | VehicleSettingKey::LdwsTiming
+            | VehicleSettingKey::LdwsWarningSensitivity
             | VehicleSettingKey::LdwsAlertSound
             | VehicleSettingKey::LdwsVolume => Some(Self::Safety),
             VehicleSettingKey::WalkAwayLock
@@ -527,11 +544,11 @@ pub const AUDIO_EQ_UI_ORDER: [AudioEqParam; 7] = [
     AudioEqParam::SpeedVolume,
 ];
 
-/// Total number of typed Mazda Gen-1 BCM / ADD HUD / cluster `VehicleSettingKey` slots (`1..=31`).
-pub const VEHICLE_BCM_COUNT: usize = 31;
+/// Total number of typed Mazda Gen-1 BCM / ADD HUD / safety / cluster `VehicleSettingKey` slots (`1..=39`).
+pub const VEHICLE_BCM_COUNT: usize = 39;
 
-/// Driver-expected Vehicle tab order across all 31 typed Mazda ADD HUD, Locks, Lighting,
-/// Turn/Safety, and Cluster Unit settings (Wave 29 `mzd-kit @ cb94a6c` parity).
+/// Driver-expected Vehicle tab order across all 39 typed Mazda ADD HUD, Safety, Locks, Lighting,
+/// Wipers/Turn Signals, and Cluster Unit settings.
 pub const VEHICLE_BCM_UI_ORDER: [VehicleSettingKey; VEHICLE_BCM_COUNT] = [
     // Active Driving Display (ADD HUD)
     VehicleSettingKey::HudActive,
@@ -557,12 +574,20 @@ pub const VEHICLE_BCM_UI_ORDER: [VehicleSettingKey; VEHICLE_BCM_COUNT] = [
     VehicleSettingKey::AfsEnabled,
     VehicleSettingKey::InteriorLightTimeoutSec,
     VehicleSettingKey::InteriorLightDoorOpenMin,
-    // Wipers, Turn Signals & Driver Assistance
+    // Wipers, Turn Signals & Driver Assistance / Safety
     VehicleSettingKey::RainSensingWipers,
     VehicleSettingKey::ThreeBlinkTurnSignal,
     VehicleSettingKey::TurnSignalVolume,
+    VehicleSettingKey::SbsEnabled,
+    VehicleSettingKey::ScbsEnabled,
+    VehicleSettingKey::SbsWarningDistance,
+    VehicleSettingKey::SbsVolume,
+    VehicleSettingKey::DrssEnabled,
+    VehicleSettingKey::DrssWarningDistance,
     VehicleSettingKey::BsmEnabled,
     VehicleSettingKey::BsmVolume,
+    VehicleSettingKey::LdwsTiming,
+    VehicleSettingKey::LdwsWarningSensitivity,
     VehicleSettingKey::LdwsAlertSound,
     VehicleSettingKey::LdwsVolume,
     // Fuel Economy & Cluster Units
@@ -592,6 +617,12 @@ pub const BCM_KEYLESS_UNLOCK_OPTIONS: &[&str] = &["All Doors", "Driver Once"];
 pub const BCM_KEYLESS_BEEP_OPTIONS: &[&str] = &["Off", "Low", "Medium", "High"];
 pub const BCM_TURN_VOL_OPTIONS: &[&str] = &["Low", "High"];
 pub const BCM_VOL_OFF_LOW_HIGH_OPTIONS: &[&str] = &["Off", "Low", "High"];
+pub const BCM_DISTANCE_2STEP_OPTIONS: &[&str] = &["Far", "Near"];
+pub const BCM_DISTANCE_3STEP_OPTIONS: &[&str] = &["Far", "Medium", "Near"];
+pub const BCM_LDWS_TIMING_OPTIONS: &[&str] = &["Adaptive", "Before Line", "At Line", "After Line"];
+pub const BCM_LDWS_SENS_3STEP_OPTIONS: &[&str] = &["Often", "Medium", "Rare"];
+pub const BCM_LDWS_SENS_2STEP_OPTIONS: &[&str] = &["Often", "Rare"];
+pub const BCM_LDWS_SENS_2STEP_VALUES: [i32; 2] = [0, 2];
 pub const BCM_LDWS_SOUND_OPTIONS: &[&str] = &["Beep", "Rumble", "Vibrate"];
 pub const BCM_LDWS_VOL_OPTIONS: &[&str] = &["Low", "Medium", "High"];
 pub const BCM_DISTANCE_UNIT_OPTIONS: &[&str] = &["km", "miles"];
@@ -674,6 +705,14 @@ pub const fn vehicle_setting_key_slot(key: VehicleSettingKey) -> Option<usize> {
         VehicleSettingKey::ComingHomeLightSec => Some(28),
         VehicleSettingKey::LeavingHomeLight => Some(29),
         VehicleSettingKey::AfsEnabled => Some(30),
+        VehicleSettingKey::SbsEnabled => Some(31),
+        VehicleSettingKey::SbsWarningDistance => Some(32),
+        VehicleSettingKey::DrssEnabled => Some(33),
+        VehicleSettingKey::DrssWarningDistance => Some(34),
+        VehicleSettingKey::SbsVolume => Some(35),
+        VehicleSettingKey::ScbsEnabled => Some(36),
+        VehicleSettingKey::LdwsTiming => Some(37),
+        VehicleSettingKey::LdwsWarningSensitivity => Some(38),
         VehicleSettingKey::Custom => None,
     }
 }
@@ -690,6 +729,8 @@ pub const fn vehicle_setting_default_i32(key: VehicleSettingKey) -> i32 {
         | VehicleSettingKey::HudBrightness
         | VehicleSettingKey::HudTilt
         | VehicleSettingKey::HudCalibration
+        | VehicleSettingKey::SbsWarningDistance
+        | VehicleSettingKey::DrssWarningDistance
         | VehicleSettingKey::Custom => 0,
         VehicleSettingKey::ThreeBlinkTurnSignal
         | VehicleSettingKey::RainSensingWipers
@@ -705,8 +746,14 @@ pub const fn vehicle_setting_default_i32(key: VehicleSettingKey) -> i32 {
         | VehicleSettingKey::DistanceUnitMiles
         | VehicleSettingKey::TempUnitFahrenheit
         | VehicleSettingKey::DrlEnabled
-        | VehicleSettingKey::AfsEnabled => 1,
-        VehicleSettingKey::KeylessBeepVolume => 2,
+        | VehicleSettingKey::AfsEnabled
+        | VehicleSettingKey::SbsEnabled
+        | VehicleSettingKey::DrssEnabled
+        | VehicleSettingKey::ScbsEnabled => 1,
+        VehicleSettingKey::KeylessBeepVolume
+        | VehicleSettingKey::SbsVolume
+        | VehicleSettingKey::LdwsTiming
+        | VehicleSettingKey::LdwsWarningSensitivity => 2,
         VehicleSettingKey::AutoHeadlightSensitivity => 3,
         VehicleSettingKey::InteriorLightTimeoutSec => 15,
         VehicleSettingKey::InteriorLightDoorOpenMin | VehicleSettingKey::HeadlightOffTimerSec => 30,
@@ -741,10 +788,18 @@ pub const fn vehicle_setting_ui_label(key: VehicleSettingKey) -> &'static str {
         VehicleSettingKey::AfsEnabled => "Adaptive Headlights",
         VehicleSettingKey::InteriorLightTimeoutSec => "Interior Light",
         VehicleSettingKey::InteriorLightDoorOpenMin => "Door-Open Light",
+        VehicleSettingKey::SbsEnabled => "Smart Brake (SBS)",
+        VehicleSettingKey::SbsWarningDistance => "SBS Distance",
+        VehicleSettingKey::DrssEnabled => "DRSS",
+        VehicleSettingKey::DrssWarningDistance => "DRSS Distance",
+        VehicleSettingKey::SbsVolume => "SBS Volume",
+        VehicleSettingKey::ScbsEnabled => "City Brake (SCBS)",
         VehicleSettingKey::BsmEnabled => "Blind Spot Mon.",
         VehicleSettingKey::BsmVolume => "Blind Spot Vol.",
-        VehicleSettingKey::LdwsAlertSound => "Lane Warn. Sound",
-        VehicleSettingKey::LdwsVolume => "Lane Warn. Vol.",
+        VehicleSettingKey::LdwsTiming => "LDWS Timing",
+        VehicleSettingKey::LdwsWarningSensitivity => "LDWS Sensitivity",
+        VehicleSettingKey::LdwsAlertSound => "LDWS Sound",
+        VehicleSettingKey::LdwsVolume => "LDWS Volume",
         VehicleSettingKey::FuelTripASync => "Sync Avg Fuel & Trip A",
         VehicleSettingKey::DistanceUnitMiles => "Distance Units",
         VehicleSettingKey::TempUnitFahrenheit => "Temperature Units",
@@ -765,8 +820,9 @@ fn nearest_bucket_index(val: i32, table: &[i32]) -> usize {
     best_i
 }
 
-/// Convert a Kodo Cycle option index back to its wire [`VehicleSettingValue`], using canonical
-/// [`VehicleSettingKey::discrete_values`] from `mzd-protocol` for non-contiguous BCM timers.
+/// Convert a Kodo Cycle option index back to its wire [`VehicleSettingValue`] using canonical
+/// default bounds (prefer [`KodoVehicleState::cycle_index_to_value`] for trim/region-aware safety
+/// keys such as NA `LdwsTiming` and `LdwsWarningSensitivity`).
 pub fn vehicle_setting_cycle_to_value(
     key: VehicleSettingKey,
     idx: usize,
@@ -784,11 +840,19 @@ pub fn vehicle_setting_cycle_to_value(
         VehicleSettingKey::KeylessUnlockMode | VehicleSettingKey::TurnSignalVolume => {
             Some(VehicleSettingValue::Int(idx.min(1) as i32))
         }
-        VehicleSettingKey::KeylessBeepVolume => Some(VehicleSettingValue::Int(idx.min(3) as i32)),
+        VehicleSettingKey::KeylessBeepVolume | VehicleSettingKey::LdwsTiming => {
+            Some(VehicleSettingValue::Int(idx.min(3) as i32))
+        }
         VehicleSettingKey::HeadlightOnWarningVol
         | VehicleSettingKey::BsmVolume
         | VehicleSettingKey::LdwsAlertSound
-        | VehicleSettingKey::LdwsVolume => Some(VehicleSettingValue::Int(idx.min(2) as i32)),
+        | VehicleSettingKey::LdwsVolume
+        | VehicleSettingKey::SbsWarningDistance
+        | VehicleSettingKey::DrssWarningDistance
+        | VehicleSettingKey::SbsVolume
+        | VehicleSettingKey::LdwsWarningSensitivity => {
+            Some(VehicleSettingValue::Int(idx.min(2) as i32))
+        }
         VehicleSettingKey::DistanceUnitMiles | VehicleSettingKey::TempUnitFahrenheit => {
             Some(VehicleSettingValue::Bool(idx != 0))
         }
@@ -796,8 +860,17 @@ pub fn vehicle_setting_cycle_to_value(
     }
 }
 
+/// Region-dependent LDWS sensitivity option set (`Often/Medium/Rare` outside NA vs
+/// `Often/Rare` skipping wire value `1` in North America).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LdwsSensitivityMode {
+    #[default]
+    ThreeStep,
+    TwoStepNoMedium,
+}
+
 /// Fixed-size, zero-allocation Layer-2 snapshot of live-verified OEM vehicle capabilities & values
-/// (`#31` Track 3, Wave 29 31-key parity). Strictly obeys Kodo Rule 05: ONLY controls reporting
+/// (`#31` Track 3, 39-key parity). Strictly obeys Kodo Rule 05: ONLY controls reporting
 /// `CapabilitySupport::Verified && live_tx_enabled` are ever exposed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KodoVehicleState {
@@ -806,19 +879,25 @@ pub struct KodoVehicleState {
     pub eq_values: [i8; 7],
     pub hud_verified: bool,
     pub hud_brightness_percent: u8,
+    pub region: VehicleRegion,
+    pub ldws_sens_mode: LdwsSensitivityMode,
     pub bcm_verified: [bool; VEHICLE_BCM_COUNT],
     pub bcm_values: [i32; VEHICLE_BCM_COUNT],
-    pub bcm_max_values: [i32; VEHICLE_BCM_COUNT],
+    pub bcm_min_values: [i8; VEHICLE_BCM_COUNT],
+    pub bcm_max_values: [i8; VEHICLE_BCM_COUNT],
 }
 
 impl Default for KodoVehicleState {
     fn default() -> Self {
         let mut bcm_values = [0i32; VEHICLE_BCM_COUNT];
-        let mut bcm_max_values = [0i32; VEHICLE_BCM_COUNT];
+        let mut bcm_min_values = [0i8; VEHICLE_BCM_COUNT];
+        let mut bcm_max_values = [0i8; VEHICLE_BCM_COUNT];
         for &key in &VEHICLE_BCM_UI_ORDER {
             if let Some(slot) = vehicle_setting_key_slot(key) {
+                let (lo, hi) = key.default_bounds();
                 bcm_values[slot] = vehicle_setting_default_i32(key);
-                bcm_max_values[slot] = key.default_bounds().1;
+                bcm_min_values[slot] = lo.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8;
+                bcm_max_values[slot] = hi.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8;
             }
         }
         Self {
@@ -827,8 +906,11 @@ impl Default for KodoVehicleState {
             eq_values: [0; 7],
             hud_verified: false,
             hud_brightness_percent: 60,
+            region: VehicleRegion::Unknown,
+            ldws_sens_mode: LdwsSensitivityMode::ThreeStep,
             bcm_verified: [false; VEHICLE_BCM_COUNT],
             bcm_values,
+            bcm_min_values,
             bcm_max_values,
         }
     }
@@ -839,6 +921,7 @@ impl KodoVehicleState {
     /// while preserving existing live EQ/BCM values.
     pub fn apply_hal_hello_capabilities(&mut self, hello: &HalHello) {
         self.bose_amp_present = hello.bose_amp;
+        self.region = hello.region;
         self.hud_verified = hello.has_hud
             && hello.hud_support == CapabilitySupport::Verified
             && hello.hud_live_tx_enabled;
@@ -853,6 +936,7 @@ impl KodoVehicleState {
                 self.bcm_verified[slot] = hello.is_setting_live(key);
             }
         }
+        let mut ldws_timing_min_hint: Option<i8> = None;
         for desc in &hello.vehicle_settings {
             if desc.support != CapabilitySupport::Verified || !desc.live_tx {
                 continue;
@@ -862,14 +946,42 @@ impl KodoVehicleState {
             } else {
                 VehicleSettingKey::from_key_str(&desc.key)
             };
+            if resolved == VehicleSettingKey::LdwsTiming
+                && let Some(min_v) = desc.min_value
+            {
+                ldws_timing_min_hint = Some(min_v);
+            }
             if let Some(slot) = vehicle_setting_key_slot(resolved) {
                 self.bcm_verified[slot] = true;
-                if let Some(max_v) = desc.max_value {
-                    let (lo, hi) = resolved.default_bounds();
-                    self.bcm_max_values[slot] = i32::from(max_v).clamp(lo, hi);
+                let (lo, hi) = resolved.default_bounds();
+                let lo_i8 = lo.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8;
+                let hi_i8 = hi.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8;
+                let next_min = desc
+                    .min_value
+                    .map_or(self.bcm_min_values[slot], |v| v.clamp(lo_i8, hi_i8));
+                let next_max = desc
+                    .max_value
+                    .map_or(self.bcm_max_values[slot], |v| v.clamp(lo_i8, hi_i8));
+                if next_min <= next_max {
+                    self.bcm_min_values[slot] = next_min;
+                    self.bcm_max_values[slot] = next_max;
+                } else {
+                    self.bcm_min_values[slot] = lo_i8;
+                    self.bcm_max_values[slot] = hi_i8;
                 }
             }
         }
+        // Prefer live CAN 0x0123 BF01 proof via LdwsTiming descriptor min_value (1 = NA, 0 = non-NA),
+        // falling back to HalHello.region when LdwsTiming is absent.
+        let skip_medium = match ldws_timing_min_hint {
+            Some(min_v) => min_v >= 1,
+            None => hello.region == VehicleRegion::NorthAmerica,
+        };
+        self.ldws_sens_mode = if skip_medium {
+            LdwsSensitivityMode::TwoStepNoMedium
+        } else {
+            LdwsSensitivityMode::ThreeStep
+        };
     }
 
     /// Build a strictly Rule-05-compliant [`KodoVehicleState`] from Layer-1 [`HalHello`]
@@ -964,6 +1076,101 @@ impl KodoVehicleState {
         }
     }
 
+    /// Inclusive `(min, max)` bounds for `key` on the active vehicle trim.
+    pub fn bcm_bounds(&self, key: VehicleSettingKey) -> (i32, i32) {
+        let (def_lo, def_hi) = key.default_bounds();
+        vehicle_setting_key_slot(key).map_or((def_lo, def_hi), |slot| {
+            let lo = i32::from(self.bcm_min_values[slot]).clamp(def_lo, def_hi);
+            let hi = i32::from(self.bcm_max_values[slot]).clamp(lo, def_hi);
+            (lo, hi)
+        })
+    }
+
+    /// Trim- and region-aware conversion from a Kodo Cycle option index back to its wire
+    /// [`VehicleSettingValue`]. Guarantees NA `LdwsTiming` (`1..=2`), NA `LdwsWarningSensitivity`
+    /// (`0 | 2`, skipping `1`), and radar `SbsWarningDistance` (`0..=1`) never emit illegal values.
+    pub fn cycle_index_to_value(
+        &self,
+        key: VehicleSettingKey,
+        idx: usize,
+    ) -> Option<VehicleSettingValue> {
+        match key {
+            VehicleSettingKey::DoorLockMode => {
+                let (_, hi) = self.bcm_bounds(key);
+                Some(VehicleSettingValue::Int(
+                    idx.min(hi.clamp(0, 5) as usize) as i32
+                ))
+            }
+            VehicleSettingKey::SbsWarningDistance => {
+                let (_, hi) = self.bcm_bounds(key);
+                Some(VehicleSettingValue::Int(
+                    idx.min(hi.clamp(1, 2) as usize) as i32
+                ))
+            }
+            VehicleSettingKey::LdwsTiming => {
+                let (lo, hi) = self.bcm_bounds(key);
+                let lo_u = lo.clamp(0, 3) as usize;
+                let hi_u = hi.clamp(lo_u as i32, 3) as usize;
+                Some(VehicleSettingValue::Int((lo_u + idx).min(hi_u) as i32))
+            }
+            VehicleSettingKey::LdwsWarningSensitivity => match self.ldws_sens_mode {
+                LdwsSensitivityMode::TwoStepNoMedium => {
+                    let wire = BCM_LDWS_SENS_2STEP_VALUES[idx.min(1)];
+                    Some(VehicleSettingValue::Int(wire))
+                }
+                LdwsSensitivityMode::ThreeStep => Some(VehicleSettingValue::Int(idx.min(2) as i32)),
+            },
+            _ => vehicle_setting_cycle_to_value(key, idx),
+        }
+    }
+
+    fn build_safety_cycle_kind(&self, key: VehicleSettingKey, raw: i32) -> Option<SettingKind> {
+        match key {
+            VehicleSettingKey::SbsWarningDistance => {
+                let (_, hi) = self.bcm_bounds(key);
+                if hi <= 1 {
+                    Some(SettingKind::Cycle {
+                        options: BCM_DISTANCE_2STEP_OPTIONS,
+                        idx: raw.clamp(0, 1) as usize,
+                    })
+                } else {
+                    Some(SettingKind::Cycle {
+                        options: BCM_DISTANCE_3STEP_OPTIONS,
+                        idx: raw.clamp(0, 2) as usize,
+                    })
+                }
+            }
+            VehicleSettingKey::DrssWarningDistance => Some(SettingKind::Cycle {
+                options: BCM_DISTANCE_3STEP_OPTIONS,
+                idx: raw.clamp(0, 2) as usize,
+            }),
+            VehicleSettingKey::SbsVolume => Some(SettingKind::Cycle {
+                options: BCM_VOL_OFF_LOW_HIGH_OPTIONS,
+                idx: raw.clamp(0, 2) as usize,
+            }),
+            VehicleSettingKey::LdwsTiming => {
+                let (lo, hi) = self.bcm_bounds(key);
+                let lo_u = lo.clamp(0, 3) as usize;
+                let hi_u = hi.clamp(lo_u as i32, 3) as usize;
+                Some(SettingKind::Cycle {
+                    options: &BCM_LDWS_TIMING_OPTIONS[lo_u..=hi_u],
+                    idx: (raw.clamp(lo_u as i32, hi_u as i32) - lo_u as i32) as usize,
+                })
+            }
+            VehicleSettingKey::LdwsWarningSensitivity => match self.ldws_sens_mode {
+                LdwsSensitivityMode::TwoStepNoMedium => Some(SettingKind::Cycle {
+                    options: BCM_LDWS_SENS_2STEP_OPTIONS,
+                    idx: nearest_bucket_index(raw, &BCM_LDWS_SENS_2STEP_VALUES),
+                }),
+                LdwsSensitivityMode::ThreeStep => Some(SettingKind::Cycle {
+                    options: BCM_LDWS_SENS_3STEP_OPTIONS,
+                    idx: raw.clamp(0, 2) as usize,
+                }),
+            },
+            _ => None,
+        }
+    }
+
     /// Build a Kodo [`SettingRow`] for one verified `AudioEqParam`.
     pub fn build_audio_eq_row(&self, param: AudioEqParam) -> SettingRow {
         let val = i32::from(self.eq_value(param));
@@ -1015,130 +1222,141 @@ impl KodoVehicleState {
     /// Build a Kodo [`SettingRow`] for one verified `VehicleSettingKey`.
     pub fn build_vehicle_setting_row(&self, key: VehicleSettingKey) -> SettingRow {
         let raw = self.bcm_value(key);
-        let kind = match key {
-            VehicleSettingKey::WalkAwayLock
-            | VehicleSettingKey::ThreeBlinkTurnSignal
-            | VehicleSettingKey::RainSensingWipers
-            | VehicleSettingKey::BsmEnabled
-            | VehicleSettingKey::FuelTripASync
-            | VehicleSettingKey::HighBeamControl
-            | VehicleSettingKey::HudActive
-            | VehicleSettingKey::HudAutoBrightness
-            | VehicleSettingKey::DrlEnabled
-            | VehicleSettingKey::LeavingHomeLight
-            | VehicleSettingKey::AfsEnabled
-            | VehicleSettingKey::Custom => SettingKind::Toggle { on: raw != 0 },
-            VehicleSettingKey::HudHeight => SettingKind::Slider {
-                val: raw.clamp(-13, 13),
-                step: 1,
-                min: -13,
-                max: 13,
-                unit: "",
-                format: SliderFormat::Signed,
-            },
-            VehicleSettingKey::HudBrightness => SettingKind::Slider {
-                val: raw.clamp(-20, 20),
-                step: 1,
-                min: -20,
-                max: 20,
-                unit: "",
-                format: SliderFormat::Signed,
-            },
-            VehicleSettingKey::HudTilt => SettingKind::Slider {
-                val: raw.clamp(-3, 3),
-                step: 1,
-                min: -3,
-                max: 3,
-                unit: "",
-                format: SliderFormat::Signed,
-            },
-            VehicleSettingKey::HudCalibration => SettingKind::Slider {
-                val: raw.clamp(-2, 2),
-                step: 1,
-                min: -2,
-                max: 2,
-                unit: "",
-                format: SliderFormat::Signed,
-            },
-            VehicleSettingKey::AutoHeadlightSensitivity => SettingKind::Cycle {
-                options: BCM_HEADLIGHT_SENS_OPTIONS,
-                idx: (raw.clamp(1, 5) - 1) as usize,
-            },
-            VehicleSettingKey::DoorLockMode => {
-                let max_opt = vehicle_setting_key_slot(key)
-                    .map_or(5, |slot| self.bcm_max_values[slot])
-                    .clamp(0, (BCM_DOOR_LOCK_OPTIONS.len() - 1) as i32)
-                    as usize;
-                SettingKind::Cycle {
-                    options: &BCM_DOOR_LOCK_OPTIONS[..=max_opt],
-                    idx: raw.clamp(0, max_opt as i32) as usize,
+        let kind = if let Some(safety_kind) = self.build_safety_cycle_kind(key, raw) {
+            safety_kind
+        } else {
+            match key {
+                VehicleSettingKey::WalkAwayLock
+                | VehicleSettingKey::ThreeBlinkTurnSignal
+                | VehicleSettingKey::RainSensingWipers
+                | VehicleSettingKey::BsmEnabled
+                | VehicleSettingKey::FuelTripASync
+                | VehicleSettingKey::HighBeamControl
+                | VehicleSettingKey::HudActive
+                | VehicleSettingKey::HudAutoBrightness
+                | VehicleSettingKey::DrlEnabled
+                | VehicleSettingKey::LeavingHomeLight
+                | VehicleSettingKey::AfsEnabled
+                | VehicleSettingKey::SbsEnabled
+                | VehicleSettingKey::DrssEnabled
+                | VehicleSettingKey::ScbsEnabled
+                | VehicleSettingKey::Custom => SettingKind::Toggle { on: raw != 0 },
+                VehicleSettingKey::HudHeight => SettingKind::Slider {
+                    val: raw.clamp(-13, 13),
+                    step: 1,
+                    min: -13,
+                    max: 13,
+                    unit: "",
+                    format: SliderFormat::Signed,
+                },
+                VehicleSettingKey::HudBrightness => SettingKind::Slider {
+                    val: raw.clamp(-20, 20),
+                    step: 1,
+                    min: -20,
+                    max: 20,
+                    unit: "",
+                    format: SliderFormat::Signed,
+                },
+                VehicleSettingKey::HudTilt => SettingKind::Slider {
+                    val: raw.clamp(-3, 3),
+                    step: 1,
+                    min: -3,
+                    max: 3,
+                    unit: "",
+                    format: SliderFormat::Signed,
+                },
+                VehicleSettingKey::HudCalibration => SettingKind::Slider {
+                    val: raw.clamp(-2, 2),
+                    step: 1,
+                    min: -2,
+                    max: 2,
+                    unit: "",
+                    format: SliderFormat::Signed,
+                },
+                VehicleSettingKey::AutoHeadlightSensitivity => SettingKind::Cycle {
+                    options: BCM_HEADLIGHT_SENS_OPTIONS,
+                    idx: (raw.clamp(1, 5) - 1) as usize,
+                },
+                VehicleSettingKey::DoorLockMode => {
+                    let (_, hi) = self.bcm_bounds(key);
+                    let max_opt = hi.clamp(0, (BCM_DOOR_LOCK_OPTIONS.len() - 1) as i32) as usize;
+                    SettingKind::Cycle {
+                        options: &BCM_DOOR_LOCK_OPTIONS[..=max_opt],
+                        idx: raw.clamp(0, max_opt as i32) as usize,
+                    }
                 }
-            }
-            VehicleSettingKey::AutoRelockTimeSec => SettingKind::Cycle {
-                options: BCM_AUTO_RELOCK_OPTIONS,
-                idx: nearest_bucket_index(
-                    raw,
-                    key.discrete_values().unwrap_or(&BCM_AUTO_RELOCK_VALUES),
-                ),
-            },
-            VehicleSettingKey::InteriorLightTimeoutSec => SettingKind::Cycle {
-                options: BCM_INTERIOR_LIGHT_OPTIONS,
-                idx: nearest_bucket_index(
-                    raw,
-                    key.discrete_values().unwrap_or(&BCM_INTERIOR_LIGHT_VALUES),
-                ),
-            },
-            VehicleSettingKey::InteriorLightDoorOpenMin => SettingKind::Cycle {
-                options: BCM_INTERIOR_DOOR_OPEN_OPTIONS,
-                idx: nearest_bucket_index(
-                    raw,
-                    key.discrete_values()
-                        .unwrap_or(&BCM_INTERIOR_DOOR_OPEN_VALUES),
-                ),
-            },
-            VehicleSettingKey::HeadlightOffTimerSec | VehicleSettingKey::ComingHomeLightSec => {
-                SettingKind::Cycle {
-                    options: BCM_HEADLIGHT_TIMER_OPTIONS,
+                VehicleSettingKey::AutoRelockTimeSec => SettingKind::Cycle {
+                    options: BCM_AUTO_RELOCK_OPTIONS,
                     idx: nearest_bucket_index(
                         raw,
-                        key.discrete_values().unwrap_or(&BCM_HEADLIGHT_TIMER_VALUES),
+                        key.discrete_values().unwrap_or(&BCM_AUTO_RELOCK_VALUES),
                     ),
+                },
+                VehicleSettingKey::InteriorLightTimeoutSec => SettingKind::Cycle {
+                    options: BCM_INTERIOR_LIGHT_OPTIONS,
+                    idx: nearest_bucket_index(
+                        raw,
+                        key.discrete_values().unwrap_or(&BCM_INTERIOR_LIGHT_VALUES),
+                    ),
+                },
+                VehicleSettingKey::InteriorLightDoorOpenMin => SettingKind::Cycle {
+                    options: BCM_INTERIOR_DOOR_OPEN_OPTIONS,
+                    idx: nearest_bucket_index(
+                        raw,
+                        key.discrete_values()
+                            .unwrap_or(&BCM_INTERIOR_DOOR_OPEN_VALUES),
+                    ),
+                },
+                VehicleSettingKey::HeadlightOffTimerSec | VehicleSettingKey::ComingHomeLightSec => {
+                    SettingKind::Cycle {
+                        options: BCM_HEADLIGHT_TIMER_OPTIONS,
+                        idx: nearest_bucket_index(
+                            raw,
+                            key.discrete_values().unwrap_or(&BCM_HEADLIGHT_TIMER_VALUES),
+                        ),
+                    }
                 }
-            }
-            VehicleSettingKey::KeylessUnlockMode => SettingKind::Cycle {
-                options: BCM_KEYLESS_UNLOCK_OPTIONS,
-                idx: raw.clamp(0, 1) as usize,
-            },
-            VehicleSettingKey::KeylessBeepVolume => SettingKind::Cycle {
-                options: BCM_KEYLESS_BEEP_OPTIONS,
-                idx: raw.clamp(0, 3) as usize,
-            },
-            VehicleSettingKey::TurnSignalVolume => SettingKind::Cycle {
-                options: BCM_TURN_VOL_OPTIONS,
-                idx: raw.clamp(0, 1) as usize,
-            },
-            VehicleSettingKey::HeadlightOnWarningVol | VehicleSettingKey::BsmVolume => {
-                SettingKind::Cycle {
-                    options: BCM_VOL_OFF_LOW_HIGH_OPTIONS,
+                VehicleSettingKey::KeylessUnlockMode => SettingKind::Cycle {
+                    options: BCM_KEYLESS_UNLOCK_OPTIONS,
+                    idx: raw.clamp(0, 1) as usize,
+                },
+                VehicleSettingKey::KeylessBeepVolume => SettingKind::Cycle {
+                    options: BCM_KEYLESS_BEEP_OPTIONS,
+                    idx: raw.clamp(0, 3) as usize,
+                },
+                VehicleSettingKey::TurnSignalVolume => SettingKind::Cycle {
+                    options: BCM_TURN_VOL_OPTIONS,
+                    idx: raw.clamp(0, 1) as usize,
+                },
+                VehicleSettingKey::HeadlightOnWarningVol | VehicleSettingKey::BsmVolume => {
+                    SettingKind::Cycle {
+                        options: BCM_VOL_OFF_LOW_HIGH_OPTIONS,
+                        idx: raw.clamp(0, 2) as usize,
+                    }
+                }
+                VehicleSettingKey::LdwsAlertSound => SettingKind::Cycle {
+                    options: BCM_LDWS_SOUND_OPTIONS,
                     idx: raw.clamp(0, 2) as usize,
-                }
+                },
+                VehicleSettingKey::LdwsVolume => SettingKind::Cycle {
+                    options: BCM_LDWS_VOL_OPTIONS,
+                    idx: raw.clamp(0, 2) as usize,
+                },
+                VehicleSettingKey::DistanceUnitMiles => SettingKind::Cycle {
+                    options: BCM_DISTANCE_UNIT_OPTIONS,
+                    idx: usize::from(raw != 0),
+                },
+                VehicleSettingKey::TempUnitFahrenheit => SettingKind::Cycle {
+                    options: BCM_TEMP_UNIT_OPTIONS,
+                    idx: usize::from(raw != 0),
+                },
+                // Handled above by `build_safety_cycle_kind`.
+                VehicleSettingKey::SbsWarningDistance
+                | VehicleSettingKey::DrssWarningDistance
+                | VehicleSettingKey::SbsVolume
+                | VehicleSettingKey::LdwsTiming
+                | VehicleSettingKey::LdwsWarningSensitivity => unreachable!(),
             }
-            VehicleSettingKey::LdwsAlertSound => SettingKind::Cycle {
-                options: BCM_LDWS_SOUND_OPTIONS,
-                idx: raw.clamp(0, 2) as usize,
-            },
-            VehicleSettingKey::LdwsVolume => SettingKind::Cycle {
-                options: BCM_LDWS_VOL_OPTIONS,
-                idx: raw.clamp(0, 2) as usize,
-            },
-            VehicleSettingKey::DistanceUnitMiles => SettingKind::Cycle {
-                options: BCM_DISTANCE_UNIT_OPTIONS,
-                idx: usize::from(raw != 0),
-            },
-            VehicleSettingKey::TempUnitFahrenheit => SettingKind::Cycle {
-                options: BCM_TEMP_UNIT_OPTIONS,
-                idx: usize::from(raw != 0),
-            },
         };
         SettingRow {
             id: SettingRowId::VehicleSetting(key),

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! i-ELOOP `0x0153` electrical topology, corroborated moving bypass regen, capacitor voltage/charge,
-//! and i-stop readiness classifiers on [`KodoVehicleTelemetry`].
+//! i-ELOOP `0x0153` electrical topology, 12 V battery SOC, corroborated moving bypass regen,
+//! capacitor voltage/charge, and i-stop readiness classifiers on [`KodoVehicleTelemetry`].
 
 use mzd_protocol::{
     EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS,
@@ -10,7 +10,9 @@ use mzd_protocol::{
 };
 
 use super::super::types::OilLevelTone;
-use super::{Direct12vSub, IeloopElectricalState, KodoVehicleTelemetry};
+use super::{
+    BATT_SOC_CHARGING_12V_MAX_X10, Direct12vSub, IeloopElectricalState, KodoVehicleTelemetry,
+};
 
 /// Minimum forward vehicle speed (`3.0 km/h` in `0.1 km/h` units) required before corroborated
 /// regeneration can override closed-bypass `Charging12V` mode.
@@ -19,6 +21,39 @@ const BYPASS_REGEN_MIN_SPEED_KPH_X10: u16 = 30;
 const BYPASS_REGEN_MIN_PCM_SPEED_KPH_X100: u16 = 300;
 
 impl KodoVehicleTelemetry {
+    /// Validated 12 V battery state-of-charge in `0.1%` units (`0..=1000` -> `0.0%..100.0%`),
+    /// preferring live `EEM_VALID_BATT_SOC` from `EvtEnergyEconomy` (`0x015E`/`0x0123`) and
+    /// falling back to `batt_soc_preview_pct_x10` for preview harnesses and unit tests.
+    #[inline]
+    pub const fn batt_soc_pct_x10(&self) -> Option<u16> {
+        match self.eco.battery_soc_pct_x10() {
+            Some(v) => Some(v),
+            None => match self.batt_soc_preview_pct_x10 {
+                Some(v) if v <= 1_000 => Some(v),
+                _ => None,
+            },
+        }
+    }
+
+    /// Validated live 12 V battery state-of-charge percentage (`0.0..=100.0%`).
+    #[inline]
+    pub const fn batt_soc_pct(&self) -> Option<f32> {
+        match self.batt_soc_pct_x10() {
+            Some(v) => Some(v as f32 * 0.1),
+            None => None,
+        }
+    }
+
+    /// True when Mazda's `0x0153` recovery flag (`DcdcSocChrgOver_U_Rq == 17`) or live 12 V
+    /// battery SOC (`<= 65.0%`) confirms 12 V battery recovery charging while bypass is closed.
+    #[inline]
+    fn is_charging_12v_recovery(&self) -> bool {
+        self.eco.dcdc_charging_12v_recovery()
+            || self
+                .batt_soc_pct_x10()
+                .is_some_and(|soc| soc <= BATT_SOC_CHARGING_12V_MAX_X10)
+    }
+
     /// Raw validated `0x0112` `cap_soc_pct_warn` (`0..=100`, where Mazda3 real-car span is `[36..=94]`).
     #[inline]
     pub const fn cap_soc_raw_valid(&self) -> Option<u8> {
@@ -119,17 +154,17 @@ impl KodoVehicleTelemetry {
 
         // 1. Active deceleration regeneration via canonical `EnergyEconomyEvent::is_regen_active()`
         //    (strictly prioritizes live `0x0149` Watts over stale `0x0147` bars). While closed-bypass
-        //    12 V battery recovery (`Charging12V`, `dir_rly == 1 && DcdcSocChrgOver_U_Rq == 17`) is
-        //    active, fail closed on stationary/idle alternator surges and single-channel spikes, but
-        //    allow corroborated forward-moving deceleration regen (`0x0149 > 0` AND `0x0147 1..=10`)
-        //    to enter `Regenerating` cleanly. Legacy `0x0179` fallback applies only when `0x0153`,
-        //    `0x0147`, and `0x0149` are ALL absent so boot-time `0x0179 = [01, 00, 00]` never fakes
-        //    active regen.
+        //    12 V battery recovery (`Charging12V`, `dir_rly == 1` with `DcdcSocChrgOver_U_Rq == 17`
+        //    or live `battery_soc_pct_x10 <= 650`) is active, fail closed on stationary/idle
+        //    alternator surges and single-channel spikes, but allow corroborated forward-moving
+        //    deceleration regen (`0x0149 > 0` AND `0x0147 1..=10`) to enter `Regenerating` cleanly.
+        //    Legacy `0x0179` fallback applies only when `0x0153`, `0x0147`, and `0x0149` are ALL
+        //    absent so boot-time `0x0179 = [01, 00, 00]` never fakes active regen.
         let dcdc_valid = self.eco.dcdc_valid();
         let ctl_start = self.eco.dcdc_ctl_start().unwrap_or(false);
         let forced_term = self.eco.dcdc_forced_termination().unwrap_or(false);
         let dir_rly = self.eco.dcdc_direct_connect_relay().unwrap_or(false);
-        let charging_12v_bypass = dcdc_valid && dir_rly && self.eco.dcdc_charging_12v_recovery();
+        let charging_12v_bypass = dcdc_valid && dir_rly && self.is_charging_12v_recovery();
         if !charging_12v_bypass {
             let totals_live = self.eco.regen_watts().is_some();
             let is_regen_live = if totals_live {
@@ -176,7 +211,7 @@ impl KodoVehicleTelemetry {
     /// Classify Mazda's 4 documented Direct-12 V bypass triggers (`DirCnnctRlyCtl == 1` with
     /// DC-DC active and not force-terminated):
     /// 1. Diesel DPF regeneration (`ISTOP_FLAG_DENY_DPF`)
-    /// 2. 12 V battery recovery charging (`DcdcSocChrgOver_U_Rq == 17`)
+    /// 2. 12 V battery recovery charging (`DcdcSocChrgOver_U_Rq == 17` or live `battery_soc_pct_x10 <= 650`)
     /// 3. High cabin electrical load (`>= 50 A`, or `>= 650 W` fallback if bus voltage unknown)
     /// 4. Normal direct-12 V bypass
     fn classify_direct_12v_bypass(&self) -> Direct12vSub {
@@ -185,7 +220,7 @@ impl KodoVehicleTelemetry {
         if has_istop && (self.eco.istop_flags & ISTOP_FLAG_DENY_DPF) != 0 {
             return Direct12vSub::DpfRegen;
         }
-        if self.eco.dcdc_charging_12v_recovery() {
+        if self.is_charging_12v_recovery() {
             return Direct12vSub::Charging12V;
         }
         let high_load = self

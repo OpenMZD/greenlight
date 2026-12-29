@@ -1164,3 +1164,83 @@ fn cycle_oil_mode_holds_cluster_sync_until_ack_and_never_leaks_baselines_on_reje
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m2_safety_rx_hydration_echo_guard_invalid_value_tightening_and_batt_soc_plumbing() {
+    use greenlight_kodo::state::{KodoInput, LdwsSensitivityMode, vehicle_setting_key_slot};
+    use mzd_protocol::{
+        AckStatus, EEM_VALID_BATT_SOC, EnergyEconomyEvent, VehicleSettingKey, VehicleSettingValue,
+    };
+    use std::time::Instant;
+
+    let mut veh = KodoVehicleState::default();
+    let mut guard = VehicleStateEchoGuard::default();
+    let t0 = Instant::now();
+
+    // 1. Live RX hydration updates keys 32..=39 directly on KodoVehicleState.
+    assert!(guard.apply_hal_vehicle_setting(
+        &mut veh,
+        VehicleSettingKey::SbsWarningDistance,
+        &VehicleSettingValue::Int(1),
+        t0,
+    ));
+    assert_eq!(veh.bcm_value(VehicleSettingKey::SbsWarningDistance), 1);
+    assert!(guard.apply_hal_vehicle_setting(
+        &mut veh,
+        VehicleSettingKey::LdwsTiming,
+        &VehicleSettingValue::Int(1),
+        t0,
+    ));
+    assert_eq!(veh.bcm_value(VehicleSettingKey::LdwsTiming), 1);
+
+    // 2. InvalidValue ACK on SbsWarningDistance(2) tightens bcm_max_values to 1 and reverts value.
+    guard.on_local_bcm_tracked(
+        &mut veh,
+        101,
+        VehicleSettingKey::SbsWarningDistance,
+        VehicleSettingValue::Int(2),
+        t0,
+    );
+    assert_eq!(veh.bcm_value(VehicleSettingKey::SbsWarningDistance), 2);
+    let (_, status, changed) = guard
+        .on_bcm_ack(&mut veh, 101, AckStatus::InvalidValue)
+        .expect("tracked SbsWarningDistance ACK");
+    assert_eq!(status, AckStatus::InvalidValue);
+    assert!(changed);
+    assert_eq!(veh.bcm_value(VehicleSettingKey::SbsWarningDistance), 1);
+    assert_eq!(
+        veh.bcm_max_values
+            [vehicle_setting_key_slot(VehicleSettingKey::SbsWarningDistance).unwrap()],
+        1
+    );
+
+    // 3. InvalidValue ACK on LdwsWarningSensitivity(1) switches mode to TwoStepNoMedium & reverts.
+    assert_eq!(veh.ldws_sens_mode, LdwsSensitivityMode::ThreeStep);
+    guard.on_local_bcm_tracked(
+        &mut veh,
+        102,
+        VehicleSettingKey::LdwsWarningSensitivity,
+        VehicleSettingValue::Int(1),
+        t0,
+    );
+    let (_, status2, changed2) = guard
+        .on_bcm_ack(&mut veh, 102, AckStatus::InvalidValue)
+        .expect("tracked LdwsWarningSensitivity ACK");
+    assert_eq!(status2, AckStatus::InvalidValue);
+    assert!(changed2);
+    assert_eq!(veh.ldws_sens_mode, LdwsSensitivityMode::TwoStepNoMedium);
+    assert_eq!(veh.bcm_value(VehicleSettingKey::LdwsWarningSensitivity), 2);
+
+    // 4. EnergyEconomyEvent with EEM_VALID_BATT_SOC hydrates KodoEngine telemetry cleanly.
+    let mut engine = KodoEngine::new_live();
+    engine.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_BATT_SOC,
+            battery_soc_pct_x10: 642,
+            ..EnergyEconomyEvent::default()
+        }),
+        1.0,
+    );
+    assert_eq!(engine.vehicle_telemetry().batt_soc_pct_x10(), Some(642));
+    assert!((engine.vehicle_telemetry().batt_soc_pct().unwrap() - 64.2).abs() < 1e-4);
+}

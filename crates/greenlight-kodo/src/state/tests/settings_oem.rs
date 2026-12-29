@@ -246,7 +246,7 @@ fn assert_issue31_full_5tab_trim(eng: &mut KodoEngine, hello_default: HalHello, 
         .iter()
         .map(|&g| eng.vehicle_group_rows(g).len())
         .sum();
-    assert_eq!(total_grouped, 28);
+    assert_eq!(total_grouped, VEHICLE_BCM_COUNT - SYSTEM_BCM_UI_ORDER.len());
     let sys_idx = eng.category_index(SettingCategoryId::System).unwrap();
     let sys_top: Vec<&str> = eng.settings_cats()[sys_idx]
         .rows
@@ -519,7 +519,7 @@ fn wave29_all_31_vehicle_settings_roundtrip_door_lock_slicing_and_interlocks() {
 
     // 2. Dynamic DoorLockMode slicing: MT (max=2 -> 3 opts), AT5 (max=4 -> 5 opts), AT6 (max=5 -> 6 opts).
     let dlm_slot = vehicle_setting_key_slot(VehicleSettingKey::DoorLockMode).unwrap();
-    for (max_val, expected_len) in [(2, 3), (4, 5), (5, 6)] {
+    for (max_val, expected_len) in [(2i8, 3), (4, 5), (5, 6)] {
         let mut st = full_state;
         st.bcm_max_values[dlm_slot] = max_val;
         st.bcm_values[dlm_slot] = 5;
@@ -1346,4 +1346,268 @@ fn auto_screen_off_modal_udp_silent_reverse_critical_warning_and_screen_departur
     eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.08);
     assert_eq!(eng.frame().screen, Screen::Home);
     assert_eq!(eng.frame().confirm.active, None);
+}
+
+#[test]
+fn safety_m2_base_trim_hides_all_safety_rows_and_group() {
+    let mut eng = wake_engine();
+    let locks_only = make_veh_state(&[VehicleSettingKey::WalkAwayLock], false);
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(locks_only), 1.0);
+    assert!(
+        eng.vehicle_group_rows(VehicleSettingsGroup::Safety)
+            .is_empty()
+    );
+    for &key in VehicleSettingsGroup::Safety.keys() {
+        assert!(
+            eng.find_setting_row(SettingRowId::VehicleSetting(key))
+                .is_none(),
+            "base trim must never expose unadvertised safety key {key:?}"
+        );
+    }
+}
+
+#[test]
+fn safety_m2_na_gt_trim_radar_2step_and_ldws_na_bounds_roundtrip() {
+    let na_hello = HalHello {
+        region: VehicleRegion::NorthAmerica,
+        audio_eq: Vec::new(),
+        vehicle_settings: vec![
+            VehicleSettingKey::SbsEnabled.verified_descriptor(true),
+            VehicleSettingKey::SbsWarningDistance.verified_descriptor_with_bounds(true, 0, 1),
+            VehicleSettingKey::DrssEnabled.verified_descriptor(true),
+            VehicleSettingKey::DrssWarningDistance.verified_descriptor_with_bounds(true, 0, 2),
+            VehicleSettingKey::SbsVolume.verified_descriptor_with_bounds(true, 0, 2),
+            VehicleSettingKey::ScbsEnabled.verified_descriptor(true),
+            VehicleSettingKey::LdwsTiming.verified_descriptor_with_bounds(true, 1, 2),
+            VehicleSettingKey::LdwsWarningSensitivity.verified_descriptor_with_bounds(true, 0, 2),
+            VehicleSettingKey::WalkAwayLock.verified_descriptor(true),
+        ],
+        ..make_base_hal_hello()
+    };
+    let st = KodoVehicleState::from_hal_hello(&na_hello, 60, |_| 0, bcm_default_value);
+    assert_eq!(st.ldws_sens_mode, LdwsSensitivityMode::TwoStepNoMedium);
+
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.0);
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        1.0,
+    );
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(st), 1.0);
+    let safety_rows = eng.vehicle_group_rows(VehicleSettingsGroup::Safety);
+    let labels: Vec<&str> = safety_rows.iter().map(|r| r.label_str()).collect();
+    assert_eq!(
+        labels,
+        vec![
+            "Smart Brake (SBS)",
+            "City Brake (SCBS)",
+            "SBS Distance",
+            "SBS Volume",
+            "DRSS",
+            "DRSS Distance",
+            "LDWS Timing",
+            "LDWS Sensitivity",
+        ]
+    );
+
+    // Verify exact NA option sets: radar 2-step Far/Near, NA 2-step Before Line/At Line, NA Often/Rare.
+    let sbs_dist_row = eng
+        .find_setting_row(SettingRowId::VehicleSetting(
+            VehicleSettingKey::SbsWarningDistance,
+        ))
+        .unwrap();
+    assert!(matches!(
+        sbs_dist_row.kind,
+        SettingKind::Cycle { options, idx: 0 } if options == ["Far", "Near"]
+    ));
+    let ldws_timing_row = eng
+        .find_setting_row(SettingRowId::VehicleSetting(VehicleSettingKey::LdwsTiming))
+        .unwrap();
+    assert!(matches!(
+        ldws_timing_row.kind,
+        SettingKind::Cycle { options, idx: 1 } if options == ["Before Line", "At Line"]
+    ));
+    let ldws_sens_row = eng
+        .find_setting_row(SettingRowId::VehicleSetting(
+            VehicleSettingKey::LdwsWarningSensitivity,
+        ))
+        .unwrap();
+    assert!(matches!(
+        ldws_sens_row.kind,
+        SettingKind::Cycle { options, idx: 1 } if options == ["Often", "Rare"]
+    ));
+
+    // Round-trip cycles through set_row_cycle_in -> KodoAction::SetVehicleSetting wire values.
+    let target = super::settings::SettingsRowTarget::VehicleGroup(VehicleSettingsGroup::Safety);
+    let _ = eng.drain_actions().count();
+    let idx_of = |e: &KodoEngine, k: VehicleSettingKey| {
+        e.vehicle_group_rows(VehicleSettingsGroup::Safety)
+            .iter()
+            .position(|r| r.id == SettingRowId::VehicleSetting(k))
+            .unwrap()
+    };
+
+    // Radar SbsWarningDistance: 0 -> 1 ("Near", wire Int(1)); never emits Int(2).
+    let sbs_d = idx_of(&eng, VehicleSettingKey::SbsWarningDistance);
+    eng.set_row_cycle_in(target, sbs_d, 1);
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::SetVehicleSetting {
+            key: VehicleSettingKey::SbsWarningDistance,
+            value: KodoSettingValue::Int(1),
+        }]
+    );
+
+    // NA LdwsTiming: cycle idx 0 -> wire Int(1) ("Before Line"), idx 1 -> wire Int(2) ("At Line").
+    let ldws_t = idx_of(&eng, VehicleSettingKey::LdwsTiming);
+    eng.set_row_cycle_in(target, ldws_t, 0);
+    eng.set_row_cycle_in(target, ldws_t, 1);
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![
+            KodoAction::SetVehicleSetting {
+                key: VehicleSettingKey::LdwsTiming,
+                value: KodoSettingValue::Int(1),
+            },
+            KodoAction::SetVehicleSetting {
+                key: VehicleSettingKey::LdwsTiming,
+                value: KodoSettingValue::Int(2),
+            },
+        ]
+    );
+
+    // NA LdwsWarningSensitivity: cycle idx 0 -> wire Int(0) ("Often"), idx 1 -> wire Int(2) ("Rare").
+    // Never emits Int(1) ("Medium")!
+    let ldws_s = idx_of(&eng, VehicleSettingKey::LdwsWarningSensitivity);
+    eng.set_row_cycle_in(target, ldws_s, 0);
+    eng.set_row_cycle_in(target, ldws_s, 1);
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![
+            KodoAction::SetVehicleSetting {
+                key: VehicleSettingKey::LdwsWarningSensitivity,
+                value: KodoSettingValue::Int(0),
+            },
+            KodoAction::SetVehicleSetting {
+                key: VehicleSettingKey::LdwsWarningSensitivity,
+                value: KodoSettingValue::Int(2),
+            },
+        ]
+    );
+}
+
+#[test]
+fn safety_m2_facelift_eu_camera_scbs_and_eu_ldws_full_ranges() {
+    // Facelift EU camera SCBS (SbsEnabled absent, SbsWarningDistance 0..=2) + EU LDWS (0..=3, 0..=2).
+    // Even if HalHello.region is NorthAmerica, live CAN BF01 LdwsTiming min_value == 0 selects 3-step!
+    let eu_hello = HalHello {
+        region: VehicleRegion::NorthAmerica,
+        audio_eq: Vec::new(),
+        vehicle_settings: vec![
+            VehicleSettingKey::ScbsEnabled.verified_descriptor(true),
+            VehicleSettingKey::SbsWarningDistance.verified_descriptor_with_bounds(true, 0, 2),
+            VehicleSettingKey::SbsVolume.verified_descriptor_with_bounds(true, 0, 2),
+            VehicleSettingKey::DrssEnabled.verified_descriptor(true),
+            VehicleSettingKey::DrssWarningDistance.verified_descriptor_with_bounds(true, 0, 2),
+            VehicleSettingKey::LdwsTiming.verified_descriptor_with_bounds(true, 0, 3),
+            VehicleSettingKey::LdwsWarningSensitivity.verified_descriptor_with_bounds(true, 0, 2),
+            VehicleSettingKey::WalkAwayLock.verified_descriptor(true),
+        ],
+        ..make_base_hal_hello()
+    };
+    let st = KodoVehicleState::from_hal_hello(&eu_hello, 60, |_| 0, bcm_default_value);
+    assert_eq!(st.ldws_sens_mode, LdwsSensitivityMode::ThreeStep);
+    assert!(!st.bcm_verified[vehicle_setting_key_slot(VehicleSettingKey::SbsEnabled).unwrap()]);
+
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.0);
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        1.0,
+    );
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(st), 1.0);
+    assert!(
+        eng.find_setting_row(SettingRowId::VehicleSetting(VehicleSettingKey::SbsEnabled))
+            .is_none()
+    );
+
+    let sbs_dist = eng
+        .find_setting_row(SettingRowId::VehicleSetting(
+            VehicleSettingKey::SbsWarningDistance,
+        ))
+        .unwrap();
+    assert!(matches!(
+        sbs_dist.kind,
+        SettingKind::Cycle { options, idx: 0 } if options == ["Far", "Medium", "Near"]
+    ));
+    let ldws_timing = eng
+        .find_setting_row(SettingRowId::VehicleSetting(VehicleSettingKey::LdwsTiming))
+        .unwrap();
+    assert!(matches!(
+        ldws_timing.kind,
+        SettingKind::Cycle { options, idx: 2 }
+            if options == ["Adaptive", "Before Line", "At Line", "After Line"]
+    ));
+    let ldws_sens = eng
+        .find_setting_row(SettingRowId::VehicleSetting(
+            VehicleSettingKey::LdwsWarningSensitivity,
+        ))
+        .unwrap();
+    assert!(matches!(
+        ldws_sens.kind,
+        SettingKind::Cycle { options, idx: 2 } if options == ["Often", "Medium", "Rare"]
+    ));
+
+    let target = super::settings::SettingsRowTarget::VehicleGroup(VehicleSettingsGroup::Safety);
+    let _ = eng.drain_actions().count();
+    let idx_of = |e: &KodoEngine, k: VehicleSettingKey| {
+        e.vehicle_group_rows(VehicleSettingsGroup::Safety)
+            .iter()
+            .position(|r| r.id == SettingRowId::VehicleSetting(k))
+            .unwrap()
+    };
+
+    // Camera SbsWarningDistance 0 -> 2 ("Near"), EU LdwsTiming -> 0 ("Adaptive") & 3 ("After Line"),
+    // EU LdwsWarningSensitivity -> 1 ("Medium") all emit exact wire values!
+    eng.set_row_cycle_in(
+        target,
+        idx_of(&eng, VehicleSettingKey::SbsWarningDistance),
+        2,
+    );
+    eng.set_row_cycle_in(target, idx_of(&eng, VehicleSettingKey::LdwsTiming), 0);
+    eng.set_row_cycle_in(target, idx_of(&eng, VehicleSettingKey::LdwsTiming), 3);
+    eng.set_row_cycle_in(
+        target,
+        idx_of(&eng, VehicleSettingKey::LdwsWarningSensitivity),
+        1,
+    );
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![
+            KodoAction::SetVehicleSetting {
+                key: VehicleSettingKey::SbsWarningDistance,
+                value: KodoSettingValue::Int(2),
+            },
+            KodoAction::SetVehicleSetting {
+                key: VehicleSettingKey::LdwsTiming,
+                value: KodoSettingValue::Int(0),
+            },
+            KodoAction::SetVehicleSetting {
+                key: VehicleSettingKey::LdwsTiming,
+                value: KodoSettingValue::Int(3),
+            },
+            KodoAction::SetVehicleSetting {
+                key: VehicleSettingKey::LdwsWarningSensitivity,
+                value: KodoSettingValue::Int(1),
+            },
+        ]
+    );
 }

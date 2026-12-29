@@ -2,7 +2,7 @@
 //! Bounded HAL ACK diagnostics tracker and optimistic BCM/EQ/HUD vehicle-setting echo guard.
 
 use crate::mzd_adapter::{MzdGuestClient, hal_command_label};
-use greenlight_kodo::state::KodoVehicleState;
+use greenlight_kodo::state::{KodoVehicleState, LdwsSensitivityMode};
 use mzd_protocol::{
     AckStatus, AudioEqParam, HUD_BRIGHTNESS_STEP_MAX, HUD_BRIGHTNESS_STEP_MIN, HalCommand,
     VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue, hud_brightness_pct_to_step,
@@ -302,17 +302,30 @@ impl VehicleStateEchoGuard {
         }
 
         let mut state_changed = false;
-        if entry.key == MzdVehicleSettingKey::DoorLockMode
-            && status == AckStatus::InvalidValue
+        if status == AckStatus::InvalidValue
             && let VehicleSettingValue::Int(attempted_int) = entry.attempted_value
-            && let Some(slot) =
-                greenlight_kodo::state::vehicle_setting_key_slot(MzdVehicleSettingKey::DoorLockMode)
         {
-            let cur_max = vehicle_state.bcm_max_values[slot];
-            let tightened = (attempted_int - 1).clamp(0, cur_max);
-            if tightened < cur_max {
-                vehicle_state.bcm_max_values[slot] = tightened;
-                state_changed = true;
+            match entry.key {
+                MzdVehicleSettingKey::DoorLockMode | MzdVehicleSettingKey::SbsWarningDistance => {
+                    if let Some(slot) = greenlight_kodo::state::vehicle_setting_key_slot(entry.key)
+                    {
+                        let cur_min = i32::from(vehicle_state.bcm_min_values[slot]);
+                        let cur_max = i32::from(vehicle_state.bcm_max_values[slot]);
+                        let tightened = (attempted_int - 1).clamp(cur_min, cur_max) as i8;
+                        if i32::from(tightened) < cur_max {
+                            vehicle_state.bcm_max_values[slot] = tightened;
+                            state_changed = true;
+                        }
+                    }
+                }
+                MzdVehicleSettingKey::LdwsWarningSensitivity
+                    if attempted_int == 1
+                        && vehicle_state.ldws_sens_mode != LdwsSensitivityMode::TwoStepNoMedium =>
+                {
+                    vehicle_state.ldws_sens_mode = LdwsSensitivityMode::TwoStepNoMedium;
+                    state_changed = true;
+                }
+                _ => {}
             }
         }
 

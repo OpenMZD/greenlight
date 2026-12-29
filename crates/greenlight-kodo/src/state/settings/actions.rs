@@ -2,7 +2,7 @@
 
 use mzd_protocol::VehicleSettingValue;
 
-use super::super::data::{SettingRowId, vehicle_setting_cycle_to_value};
+use super::super::data::SettingRowId;
 use super::super::{
     ConfirmKind, KodoAction, KodoEngine, KodoSettingValue, LifecycleOpKind, Screen, SettingKind,
     SettingRow, SettingsRowAction, SettingsZone,
@@ -363,7 +363,7 @@ impl KodoEngine {
             };
             match row_id {
                 SettingRowId::VehicleSetting(key) => {
-                    if let Some(hal_val) = vehicle_setting_cycle_to_value(key, new_idx) {
+                    if let Some(hal_val) = self.vehicle_state.cycle_index_to_value(key, new_idx) {
                         self.vehicle_state.set_bcm_value(key, &hal_val);
                         let v = match hal_val {
                             VehicleSettingValue::Bool(b) => KodoSettingValue::Bool(b),

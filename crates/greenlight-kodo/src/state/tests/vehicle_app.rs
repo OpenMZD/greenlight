@@ -2488,3 +2488,205 @@ fn economy_smoother_snaps_on_unit_change_reset_parked_skyline_rollover_and_nan_d
     assert_eq!(sm.avg_for(FuelEconomyUnit::LPer100Km), None);
     assert_eq!(sm.skyline_val_for(FuelEconomyUnit::LPer100Km, 0), None);
 }
+
+#[test]
+fn battery_soc_pct_x10_ingestion_sna_gating_and_charging_12v_bypass() {
+    use mzd_protocol::{
+        DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, EEM_VALID_BATT_SOC, EEM_VALID_DCDC,
+        EEM_VALID_ISTOP_READINESS, EnergyEconomyEvent, ISTOP_FLAG_DENY_DPF, IgnitionState,
+    };
+
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.0);
+    assert_eq!(eng.vehicle_telemetry().batt_soc_pct_x10(), None);
+    assert_eq!(eng.vehicle_telemetry().batt_soc_pct(), None);
+
+    // 1. Flag clear with non-zero payload stays strictly None.
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_DCDC,
+            dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+            dcdc_soc_chrg_over_u_rq: 31,
+            battery_soc_pct_x10: 500,
+            ..EnergyEconomyEvent::default()
+        }),
+        1.1,
+    );
+    assert_eq!(eng.vehicle_telemetry().batt_soc_pct_x10(), None);
+    assert_eq!(eng.vehicle_telemetry().batt_soc_pct(), None);
+    assert_eq!(
+        eng.vehicle_telemetry().electrical_state(),
+        IeloopElectricalState::Direct12V(Direct12vSub::Normal)
+    );
+
+    // 2. SNA (> 1000) with flag set stays strictly None and never triggers Charging12V.
+    for sna in [1_001u16, 0xFFFF] {
+        eng.handle_input(
+            KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+                valid_mask: EEM_VALID_DCDC | EEM_VALID_BATT_SOC,
+                dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+                dcdc_soc_chrg_over_u_rq: 31,
+                battery_soc_pct_x10: sna,
+                ..EnergyEconomyEvent::default()
+            }),
+            1.2,
+        );
+        assert_eq!(eng.vehicle_telemetry().batt_soc_pct_x10(), None);
+        assert_eq!(eng.vehicle_telemetry().batt_soc_pct(), None);
+        assert_eq!(
+            eng.vehicle_telemetry().electrical_state(),
+            IeloopElectricalState::Direct12V(Direct12vSub::Normal)
+        );
+    }
+
+    // 3. Valid SOC values (0, 650, 651, 1000): <= 650 confirms Charging12V while bypass closed.
+    for (raw, expected_sub) in [
+        (0u16, Direct12vSub::Charging12V),
+        (650u16, Direct12vSub::Charging12V),
+        (651u16, Direct12vSub::Normal),
+        (1_000u16, Direct12vSub::Normal),
+    ] {
+        eng.handle_input(
+            KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+                valid_mask: EEM_VALID_DCDC | EEM_VALID_BATT_SOC,
+                dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+                dcdc_soc_chrg_over_u_rq: 31,
+                battery_soc_pct_x10: raw,
+                ..EnergyEconomyEvent::default()
+            }),
+            1.3,
+        );
+        assert_eq!(eng.vehicle_telemetry().batt_soc_pct_x10(), Some(raw));
+        let pct = eng.vehicle_telemetry().batt_soc_pct().unwrap();
+        assert!((pct - f32::from(raw) * 0.1).abs() < 1e-4);
+        assert_eq!(
+            eng.vehicle_telemetry().electrical_state(),
+            IeloopElectricalState::Direct12V(expected_sub)
+        );
+    }
+
+    // 4. Legacy o17 == 17 recovery still classifies Charging12V when SOC is absent or > 650.
+    for (mask, soc) in [
+        (EEM_VALID_DCDC, 0u16),
+        (EEM_VALID_DCDC | EEM_VALID_BATT_SOC, 720u16),
+    ] {
+        eng.handle_input(
+            KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+                valid_mask: mask,
+                dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+                dcdc_soc_chrg_over_u_rq: 17,
+                battery_soc_pct_x10: soc,
+                ..EnergyEconomyEvent::default()
+            }),
+            1.4,
+        );
+        assert_eq!(
+            eng.vehicle_telemetry().electrical_state(),
+            IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+        );
+    }
+
+    // 5. DPF regen retains priority over low SOC, and open bypass stays CapacitorSupply.
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_DCDC | EEM_VALID_BATT_SOC | EEM_VALID_ISTOP_READINESS,
+            dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+            dcdc_soc_chrg_over_u_rq: 31,
+            istop_flags: ISTOP_FLAG_DENY_DPF,
+            battery_soc_pct_x10: 600,
+            ..EnergyEconomyEvent::default()
+        }),
+        1.5,
+    );
+    assert_eq!(
+        eng.vehicle_telemetry().electrical_state(),
+        IeloopElectricalState::Direct12V(Direct12vSub::DpfRegen)
+    );
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_DCDC | EEM_VALID_BATT_SOC,
+            dcdc_flags: DCDC_FLAG_CTL_START,
+            dcdc_soc_chrg_over_u_rq: 31,
+            battery_soc_pct_x10: 600,
+            ..EnergyEconomyEvent::default()
+        }),
+        1.6,
+    );
+    assert_eq!(
+        eng.vehicle_telemetry().electrical_state(),
+        IeloopElectricalState::CapacitorSupply
+    );
+
+    // 6. Clearing EEM_VALID_BATT_SOC or writing SNA into tel.eco drops batt_soc_pct_x10()
+    //    immediately to None (single source of truth in tel.eco, zero stale shadow).
+    eng.vehicle_telemetry_mut().eco.valid_mask &= !EEM_VALID_BATT_SOC;
+    assert_eq!(eng.vehicle_telemetry().batt_soc_pct_x10(), None);
+    assert_eq!(eng.vehicle_telemetry().batt_soc_pct(), None);
+}
+
+#[test]
+fn battery_soc_low_bypass_regen_composition_and_stability_feed() {
+    use mzd_protocol::{
+        DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, EEM_VALID_BATT_SOC, EEM_VALID_DCDC,
+        EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_TOTALS, EnergyEconomyEvent, IgnitionState,
+        VehicleGear,
+    };
+
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.0);
+    let low_soc_coast = EnergyEconomyEvent {
+        valid_mask: EEM_VALID_DCDC
+            | EEM_VALID_BATT_SOC
+            | EEM_VALID_IELOOP_BARS
+            | EEM_VALID_IELOOP_TOTALS,
+        dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+        dcdc_soc_chrg_over_u_rq: 31,
+        battery_soc_pct_x10: 585,
+        regen_bar_lvl: 6,
+        regen_power_iel_raw: 369,
+        ..EnergyEconomyEvent::default()
+    };
+
+    // Low live 12 V SOC (58.5%, <= 650) with closed bypass + o31 feeds step_batt_soc(),
+    // fails closed on stationary alternator surges into Charging12V, and allows
+    // corroborated forward-moving coasts to enter Regenerating cleanly.
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        1.1,
+    );
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(low_soc_coast), 1.1);
+    let t = step_frames(&mut eng, 5, 1.0 / 60.0, 1.1);
+    assert_eq!(
+        eng.vehicle_telemetry().stability.display_batt_soc_pct(),
+        Some(59)
+    );
+    assert_eq!(
+        eng.vehicle_telemetry().electrical_state(),
+        IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+    );
+
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 420,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        t,
+    );
+    assert_eq!(
+        eng.vehicle_telemetry().electrical_state(),
+        IeloopElectricalState::Regenerating
+    );
+
+    // Clearing EEM_VALID_BATT_SOC clears DisplayStabilityFilter::display_batt_soc_pct().
+    eng.vehicle_telemetry_mut().eco.valid_mask &= !EEM_VALID_BATT_SOC;
+    let _ = step_frames(&mut eng, 2, 1.0 / 60.0, t);
+    assert_eq!(
+        eng.vehicle_telemetry().stability.display_batt_soc_pct(),
+        None
+    );
+}

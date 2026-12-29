@@ -707,8 +707,99 @@ fn wave29_hello_respects_live_tx_false_kill_switches_despite_nonzero_masks() {
         assert!(st_legacy.eq_verified[audio_eq_param_slot(p)]);
     }
     for &k in &VEHICLE_BCM_UI_ORDER {
-        assert!(st_legacy.bcm_verified[vehicle_setting_key_slot(k).unwrap()]);
+        assert_eq!(
+            st_legacy.bcm_verified[vehicle_setting_key_slot(k).unwrap()],
+            k.mask_bit() != 0,
+            "legacy mask-only Hello must verify 1..=31 and fail closed on extended keys 32..=39 ({k:?})"
+        );
     }
+}
+
+#[test]
+fn hello_hydrates_m2_safety_keys_min_max_bounds_and_ldws_region_mode() {
+    use greenlight_kodo::state::LdwsSensitivityMode;
+
+    let make_hello = |region: VehicleRegion, descs: Vec<VehicleSettingDescriptor>| HalHello {
+        board_id: "mazda-gen1-imx6q".into(),
+        display: [800, 480],
+        has_backup_camera: true,
+        has_carplay: true,
+        has_tuner: true,
+        has_hud: false,
+        hud_support: CapabilitySupport::Unsupported,
+        hud_live_tx_enabled: false,
+        bose_amp: false,
+        max_volume: 63,
+        region,
+        boot1_bytes: 0,
+        verified_eq_mask: 0,
+        verified_bcm_mask: 0,
+        audio_eq: Vec::new(),
+        vehicle_settings: descs,
+        guest_storage: GuestStorageInfo {
+            path: "/var/lib/mzd/guest/greenlight".into(),
+            backing: GuestStorageBacking::Memory,
+            quota_bytes: 0,
+        },
+    };
+
+    let sbs_dist_slot = vehicle_setting_key_slot(VehicleSettingKey::SbsWarningDistance).unwrap();
+    let ldws_t_slot = vehicle_setting_key_slot(VehicleSettingKey::LdwsTiming).unwrap();
+
+    // NA GT trim: radar SbsWarningDistance (0..=1), NA LdwsTiming (1..=2) -> TwoStepNoMedium.
+    let na_st = mzd_hello_to_kodo_vehicle_state(
+        &make_hello(
+            VehicleRegion::NorthAmerica,
+            vec![
+                VehicleSettingKey::SbsEnabled.verified_descriptor(true),
+                VehicleSettingKey::SbsWarningDistance.verified_descriptor_with_bounds(true, 0, 1),
+                VehicleSettingKey::LdwsTiming.verified_descriptor_with_bounds(true, 1, 2),
+                VehicleSettingKey::LdwsWarningSensitivity
+                    .verified_descriptor_with_bounds(true, 0, 2),
+            ],
+        ),
+        &KodoVehicleState::default(),
+    );
+    assert_eq!(
+        na_st.bcm_bounds(VehicleSettingKey::SbsWarningDistance),
+        (0, 1)
+    );
+    assert_eq!(na_st.bcm_bounds(VehicleSettingKey::LdwsTiming), (1, 2));
+    assert_eq!(na_st.ldws_sens_mode, LdwsSensitivityMode::TwoStepNoMedium);
+    assert_eq!(na_st.bcm_min_values[ldws_t_slot], 1);
+    assert_eq!(na_st.bcm_max_values[sbs_dist_slot], 1);
+
+    // EU facelift camera SCBS + EU LDWS: camera SbsWarningDistance (0..=2), LdwsTiming (0..=3) -> ThreeStep.
+    let eu_st = mzd_hello_to_kodo_vehicle_state(
+        &make_hello(
+            VehicleRegion::Europe,
+            vec![
+                VehicleSettingKey::ScbsEnabled.verified_descriptor(true),
+                VehicleSettingKey::SbsWarningDistance.verified_descriptor_with_bounds(true, 0, 2),
+                VehicleSettingKey::LdwsTiming.verified_descriptor_with_bounds(true, 0, 3),
+                VehicleSettingKey::LdwsWarningSensitivity
+                    .verified_descriptor_with_bounds(true, 0, 2),
+            ],
+        ),
+        &na_st,
+    );
+    assert!(!eu_st.bcm_verified[vehicle_setting_key_slot(VehicleSettingKey::SbsEnabled).unwrap()]);
+    assert_eq!(
+        eu_st.bcm_bounds(VehicleSettingKey::SbsWarningDistance),
+        (0, 2)
+    );
+    assert_eq!(eu_st.bcm_bounds(VehicleSettingKey::LdwsTiming), (0, 3));
+    assert_eq!(eu_st.ldws_sens_mode, LdwsSensitivityMode::ThreeStep);
+
+    // Malformed min > max descriptor falls back safely to canonical key defaults.
+    let bad_st = mzd_hello_to_kodo_vehicle_state(
+        &make_hello(
+            VehicleRegion::Europe,
+            vec![VehicleSettingKey::LdwsTiming.verified_descriptor_with_bounds(true, 3, 1)],
+        ),
+        &KodoVehicleState::default(),
+    );
+    assert_eq!(bad_st.bcm_bounds(VehicleSettingKey::LdwsTiming), (0, 3));
 }
 
 #[test]
