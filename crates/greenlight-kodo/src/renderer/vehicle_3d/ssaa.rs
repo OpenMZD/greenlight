@@ -4,11 +4,11 @@
 //!
 //! On Vivante GC2000 (`etnaviv`), sampling an FBO color texture triggers a full-surface hardware
 //! RS resolve across the entire `width x height` texture regardless of active viewport size.
-//! Splitting the pool into two tight, 64-px super-tile-aligned buckets (`Wide` for Home Stop 3 +
-//! `i-ELOOP` side profile, `Compact` for all Maintenance presets and full 360 deg touch orbits)
-//! avoids multiplying widest x tallest and slashes per-frame RS resolve bandwidth by 3.0x-3.4x
-//! (smaller than the native `800x480` framebuffer!) while keeping smooth supersampled silhouettes
-//! across every view and cross-view glide.
+//! Splitting the pool into two tight, 64-px super-tile-aligned buckets (`Wide 832x320` = 266k px
+//! for Home Stop 3 + `i-ELOOP` side profile, `Compact 512x512` = 262k px for all Maintenance
+//! presets and full 360 deg touch orbits) avoids multiplying widest x tallest and slashes per-frame
+//! RS resolve bandwidth by 4.2x vs `1344x832` (31% smaller than the native `800x480` framebuffer!)
+//! while keeping smooth supersampled silhouettes across every view and cross-view glide.
 
 use std::time::Instant;
 
@@ -24,15 +24,17 @@ use crate::{SCREEN_H, SCREEN_W};
 pub(crate) const SSAA_SCALE_NUM: i32 = 3;
 pub(crate) const SSAA_SCALE_DEN: i32 = 2;
 
-/// Shape-matched Wide SSAA FBO (`15 x 6` 64-px super-tiles = `960x384`, `368,640 px`, covers
-/// Home Stop 3 `452x214` and `i-ELOOP` `638x210` at full `1.5x` SSAA).
-pub(crate) const SSAA_WIDE_FBO_W: GLsizei = 960;
-pub(crate) const SSAA_WIDE_FBO_H: GLsizei = 384;
+/// Shape-matched Wide SSAA FBO (`13 x 5` 64-px super-tiles = `832x320`, `266,240 px`: delivers
+/// `1.495x` on Home Stop 3 and `1.304x` on `i-ELOOP` while cutting GC2000 RS resolve by 4.20x vs
+/// `1344x832` and 27.8% vs `960x384`).
+pub(crate) const SSAA_WIDE_FBO_W: GLsizei = 832;
+pub(crate) const SSAA_WIDE_FBO_H: GLsizei = 320;
 
-/// Shape-matched Compact SSAA FBO (`9 x 9` 64-px super-tiles = `576x576`, `331,776 px`, covers
-/// all 4 Maintenance presets and all 360 deg touch orbits up to `384x384` at full `1.5x` SSAA).
-pub(crate) const SSAA_COMPACT_FBO_W: GLsizei = 576;
-pub(crate) const SSAA_COMPACT_FBO_H: GLsizei = 576;
+/// Shape-matched Compact SSAA FBO (`8 x 8` 64-px super-tiles = `512x512`, `262,144 px`: delivers
+/// `1.48x-1.50x` on all 4 Maintenance presets and `>= 1.35x` across all 360 deg touch orbits
+/// while cutting GC2000 RS resolve by 4.27x vs `1344x832` and 21.0% vs `576x576`).
+pub(crate) const SSAA_COMPACT_FBO_W: GLsizei = 512;
+pub(crate) const SSAA_COMPACT_FBO_H: GLsizei = 512;
 
 const GL_MAX_TEXTURE_SIZE: GLenum = 0x0D33;
 const GL_MAX_RENDERBUFFER_SIZE: GLenum = 0x84E8;

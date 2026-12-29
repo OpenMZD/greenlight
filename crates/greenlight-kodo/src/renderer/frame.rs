@@ -475,7 +475,13 @@ impl KodoRenderer {
 
         let freeze_cp_mist = ctx.animating_cp_transition
             && (f.screen == Screen::CarPlay || (f.carplay.w >= 0.85 && !mist_screen_changed));
+        let freeze_vehicle_3d_mist = self.mist_state.should_freeze_for_vehicle_3d(
+            f,
+            motion.active_scroll,
+            ctx.cp_bokeh_covers_home,
+        );
         let freeze_mist = freeze_cp_mist
+            || freeze_vehicle_3d_mist
             || motion.modal_animating
             || pending_k2_stage
             || (ctx.cp_bokeh_covers_home

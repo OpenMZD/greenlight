@@ -134,17 +134,18 @@ impl KodoRenderer {
             day_boost,
         );
 
-        // Soft dark obsidian cushion halos when hovering over the 3D side-profile vehicle.
+        // Soft dark obsidian cushion halos when hovering over the 3D side-profile vehicle
+        // (radii tightly trimmed around each node rim to save ~11.5k blended exp() pixels on GC2000).
         if self.vehicle_3d_active_frame().is_some() {
             let scrim_a = 0.78 * vis;
             self.ribbons
-                .push_radial_glow(alt_x, alt_y, 38.0, 0.06, [0.0, 0.0, 0.0, scrim_a]);
+                .push_radial_glow(alt_x, alt_y, 32.0, 0.072, [0.0, 0.0, 0.0, scrim_a]);
             self.ribbons
-                .push_radial_glow(cap_x, cap_y, 68.0, 0.045, [0.0, 0.0, 0.0, 0.84 * vis]);
+                .push_radial_glow(cap_x, cap_y, 60.0, 0.052, [0.0, 0.0, 0.0, 0.84 * vis]);
             self.ribbons
-                .push_radial_glow(BATT_CX, alt_y, 50.0, 0.05, [0.0, 0.0, 0.0, 0.82 * vis]);
+                .push_radial_glow(BATT_CX, alt_y, 42.0, 0.060, [0.0, 0.0, 0.0, 0.82 * vis]);
             self.ribbons
-                .push_radial_glow(load_x, load_y, 38.0, 0.06, [0.0, 0.0, 0.0, scrim_a]);
+                .push_radial_glow(load_x, load_y, 32.0, 0.072, [0.0, 0.0, 0.0, scrim_a]);
         }
 
         self.draw_ieloop_alt_node((alt_x, alt_y), alt_r, v, style);
@@ -202,7 +203,7 @@ impl KodoRenderer {
             },
             if is_regen || is_direct { 2.4 } else { 1.5 },
             alt_stroke,
-            36,
+            24,
             false,
         );
         self.text.push_text(
@@ -456,7 +457,7 @@ impl KodoRenderer {
             },
             if load_active { 2.4 } else { 1.5 },
             load_stroke,
-            36,
+            24,
             false,
         );
 

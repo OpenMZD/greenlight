@@ -277,6 +277,41 @@ impl MistCacheState {
             last_screen: None,
         }
     }
+
+    /// True when periodic `fbo_mist` regeneration should pause while 3D SSAA vehicle rendering
+    /// is active (settled Home Stop 3, Home <-> Vehicle glides, i-ELOOP, Maintenance presets and
+    /// 60 Hz touch orbit) so Vivante GC2000 reuses the existing obsidian mist texture at 0 ms cost.
+    /// Day/night shifts, wake/curtain fades, pure-2D Economy, and cross-app jumps from
+    /// Settings/FM/Maps into Vehicle still refresh `fbo_mist` immediately.
+    #[inline]
+    pub(super) fn should_freeze_for_vehicle_3d(
+        &self,
+        f: &KodoFrameState,
+        active_scroll: bool,
+        cp_bokeh_covers_home: bool,
+    ) -> bool {
+        let vehicle_3d_active = f.vehicle_3d.has_depth_buffer
+            && f.screen != Screen::Reverse
+            && f.reverse.w <= 0.001
+            && f.vehicle_3d.car_alpha > 0.005;
+        let day_w_changed = (f.day_w - self.last_day_w).abs() > 0.005;
+        let veil_exiting_home = f.boot_veil.phase == crate::state::BootVeilPhase::ExitingToHome
+            && f.boot_veil.alpha > 0.002;
+        let mist_screen_changed = f.screen != Screen::CarPlay
+            && !cp_bokeh_covers_home
+            && self.last_screen != Some(f.screen);
+        let mist_from_other_app = mist_screen_changed
+            && !matches!(self.last_screen, Some(Screen::Home | Screen::Vehicle));
+        vehicle_3d_active
+            && (f.screen == Screen::Vehicle
+                || f.vehicle_3d.ghost < 0.995
+                || (f.screen == Screen::Home && !active_scroll))
+            && !day_w_changed
+            && !mist_from_other_app
+            && f.wake >= 0.999
+            && f.screen_curtain <= 0.001
+            && !veil_exiting_home
+    }
 }
 
 /// Transient 1-pass K1 frosted right-wing cache in `fbo_blur_a` for Volume HUD.

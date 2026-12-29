@@ -1408,15 +1408,60 @@ fn vehicle_3d_ssaa_subrect_projection_parity_and_preset_orbit_containment() {
     // 2. All canonical presets fit at FULL nominal SSAA scale inside their shape-matched bucket
     //    with 0.000 px subrect shift (HOME/IELOOP -> Wide; Maintenance/Economy -> Compact).
     let presets = [
-        ("HOME", 0.72f32, 0.13, 5.95, 400.0, 182.0, 620.0, true),
-        ("IELOOP", FRAC_PI_2, 0.025, 5.45, 400.0, 244.0, 680.0, true),
-        ("MAINT_OIL", 2.74, 1.06, 8.65, 162.4, 266.0, 640.0, false),
-        ("MAINT_TIRES", 2.40, 0.42, 8.55, 154.9, 274.0, 640.0, false),
-        ("MAINT_SCHED", PI, 1.48, 8.80, 172.0, 266.0, 640.0, false),
-        ("MAINT_WARN", 2.58, 0.34, 8.35, 152.6, 274.0, 640.0, false),
-        ("ECONOMY", PI, 0.28, 10.6, 400.0, 260.0, 620.0, false),
+        (
+            "HOME", 0.72f32, 0.13, 5.95, 400.0, 182.0, 620.0, true, 1.45f32,
+        ),
+        (
+            "IELOOP", FRAC_PI_2, 0.025, 5.45, 400.0, 244.0, 680.0, true, 1.30,
+        ),
+        (
+            "MAINT_OIL",
+            2.74,
+            1.06,
+            8.65,
+            162.4,
+            266.0,
+            640.0,
+            false,
+            1.49,
+        ),
+        (
+            "MAINT_TIRES",
+            2.40,
+            0.42,
+            8.55,
+            154.9,
+            274.0,
+            640.0,
+            false,
+            1.49,
+        ),
+        (
+            "MAINT_SCHED",
+            PI,
+            1.48,
+            8.80,
+            172.0,
+            266.0,
+            640.0,
+            false,
+            1.45,
+        ),
+        (
+            "MAINT_WARN",
+            2.58,
+            0.34,
+            8.35,
+            152.6,
+            274.0,
+            640.0,
+            false,
+            1.49,
+        ),
+        ("ECONOMY", PI, 0.28, 10.6, 400.0, 260.0, 620.0, false, 1.49),
     ];
-    for (name, yaw, pitch, dist, cx, cy, fov_px, expect_wide) in presets {
+    let max_scale = (SSAA_SCALE_NUM as f32) / (SSAA_SCALE_DEN as f32);
+    for (name, yaw, pitch, dist, cx, cy, fov_px, expect_wide, min_scale) in presets {
         let params = Vehicle3dCameraParams {
             yaw,
             pitch,
@@ -1437,13 +1482,11 @@ fn vehicle_3d_ssaa_subrect_projection_parity_and_preset_orbit_containment() {
             (SSAA_COMPACT_FBO_W, SSAA_COMPACT_FBO_H)
         };
         assert_eq!((fw, fh), expected_bucket, "{name} bucket mismatch");
-        assert_eq!(
-            (vpw, vph),
-            (
-                (rect.w * SSAA_SCALE_NUM) / SSAA_SCALE_DEN,
-                (rect.h * SSAA_SCALE_NUM) / SSAA_SCALE_DEN
-            ),
-            "{name} must run at exact full nominal SSAA scale"
+        assert!(vpw >= rect.w && vpw <= fw && vph >= rect.h && vph <= fh);
+        let eff_scale = ((vpw as f32) / (rect.w as f32)).min((vph as f32) / (rect.h as f32));
+        assert!(
+            eff_scale >= min_scale && eff_scale <= max_scale + 1e-4,
+            "{name} expected [{min_scale:.2}x..={max_scale:.2}x] SSAA, got {eff_scale:.3}x ({vpw}x{vph} for {rect:?})"
         );
         let sub = build_camera_mvp_for_subrect(params, rect);
         for pt in [
@@ -1503,13 +1546,17 @@ fn vehicle_3d_ssaa_orbit_containment_and_near_plane_fail_closed() {
                 let (fw, fh, vpw, vph) = select_ssaa_bucket_dims(rect).unwrap_or_else(|| {
                     panic!("orbit yaw={yaw:.2} pitch={pitch:.2} exceeded SSAA pool")
                 });
-                assert_eq!((fw, fh), (SSAA_COMPACT_FBO_W, SSAA_COMPACT_FBO_H));
-                assert_eq!(
-                    (vpw, vph),
-                    (
-                        (rect.w * SSAA_SCALE_NUM) / SSAA_SCALE_DEN,
-                        (rect.h * SSAA_SCALE_NUM) / SSAA_SCALE_DEN
-                    )
+                assert!(
+                    (fw, fh) == (SSAA_COMPACT_FBO_W, SSAA_COMPACT_FBO_H)
+                        || (fw, fh) == (SSAA_WIDE_FBO_W, SSAA_WIDE_FBO_H),
+                    "orbit yaw={yaw:.2} pitch={pitch:.2} must pick Compact or Wide bucket"
+                );
+                assert!(vpw >= rect.w && vpw <= fw && vph >= rect.h && vph <= fh);
+                let eff_scale =
+                    ((vpw as f32) / (rect.w as f32)).min((vph as f32) / (rect.h as f32));
+                assert!(
+                    eff_scale >= 1.34,
+                    "orbit yaw={yaw:.2} pitch={pitch:.2} dropped below 1.34x ({eff_scale:.3}x)"
                 );
             }
         }
@@ -1928,8 +1975,8 @@ fn vehicle_3d_ssaa_shape_matched_transitions_never_fallback_and_oversized_fails_
                 let eff_scale =
                     ((vpw as f32) / (rect.w as f32)).min((vph as f32) / (rect.h as f32));
                 assert!(
-                    eff_scale >= 1.25,
-                    "expected >= 1.25x adaptive SSAA during transition, got {eff_scale:.2}x for {rect:?}"
+                    eff_scale >= 1.10,
+                    "expected >= 1.10x adaptive SSAA during transition, got {eff_scale:.2}x for {rect:?}"
                 );
             }
         }
@@ -1943,5 +1990,98 @@ fn vehicle_3d_ssaa_shape_matched_transitions_never_fallback_and_oversized_fails_
             h: 470,
         })
         .is_none()
+    );
+}
+
+#[test]
+fn vehicle_3d_freezes_periodic_mist_while_active_and_refreshes_on_day_or_cross_app_jump() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    mock_gl::reset_counters();
+    let mut h = Gc2000TestHarness::new();
+    seed_ieloop_3d_engine(&mut h, Some(780));
+    h.warm_all();
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Home), h.now);
+    while h.engine.frame().home_idx < HOME_STOP_VEHICLE {
+        h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+    }
+    h.step_render(90);
+
+    // 1. Settled Home Stop 3 keeps fbo_mist frozen (0 mist redraws across 30 frames).
+    let mut stop3_mist = 0usize;
+    for _ in 0..30 {
+        h.step_render(1);
+        stop3_mist += usize::from(h.renderer.last_stats().mist_ran);
+    }
+    assert_eq!(
+        stop3_mist, 0,
+        "settled Home Stop 3 must freeze periodic mist"
+    );
+
+    // 2. Home Stop 3 -> Vehicle glide + steady i-ELOOP + Maintenance keep mist frozen (0 redraws).
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
+    h.engine.select_vehicle_tab(VehicleTab::IEloop);
+    let mut veh_mist = 0usize;
+    for _ in 0..60 {
+        h.step_render(1);
+        veh_mist += usize::from(h.renderer.last_stats().mist_ran);
+    }
+    h.engine.select_vehicle_tab(VehicleTab::Maintenance);
+    for _ in 0..60 {
+        h.step_render(1);
+        veh_mist += usize::from(h.renderer.last_stats().mist_ran);
+    }
+    assert_eq!(
+        veh_mist, 0,
+        "Home->Vehicle glide, i-ELOOP, and Maintenance must run with 0 periodic mist spikes"
+    );
+
+    // 3. Day/night palette transition while on Vehicle MUST refresh fbo_mist immediately!
+    h.engine
+        .handle_input(KodoInput::IlluminationChanged { day_mode: true }, h.now);
+    let mut day_mist = 0usize;
+    for _ in 0..20 {
+        h.step_render(1);
+        day_mist += usize::from(h.renderer.last_stats().mist_ran);
+    }
+    assert!(
+        day_mist > 0,
+        "day/night palette change on Vehicle must still refresh fbo_mist"
+    );
+
+    // 4. Switching to pure-2D Economy resumes periodic ambient mist once car_alpha fades out.
+    h.engine.select_vehicle_tab(VehicleTab::Economy);
+    h.step_render(90);
+    let mut econ_mist = 0usize;
+    for _ in 0..20 {
+        h.step_render(1);
+        econ_mist += usize::from(h.renderer.last_stats().mist_ran);
+    }
+    assert!(
+        econ_mist > 0,
+        "pure-2D Economy tab must resume periodic ambient mist"
+    );
+
+    // 5. Cross-app jump Settings -> Vehicle refreshes fbo_mist ONCE on entry, then freezes cleanly.
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Settings), h.now);
+    h.step_render(40);
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
+    h.engine.select_vehicle_tab(VehicleTab::Maintenance);
+    h.step_render(1);
+    assert!(
+        h.renderer.last_stats().mist_ran,
+        "Settings -> Vehicle cross-app jump must refresh fbo_mist once on entry"
+    );
+    let mut post_jump_mist = 0usize;
+    for _ in 0..30 {
+        h.step_render(1);
+        post_jump_mist += usize::from(h.renderer.last_stats().mist_ran);
+    }
+    assert_eq!(
+        post_jump_mist, 0,
+        "post-entry Maintenance frames after Settings -> Vehicle must stay frozen"
     );
 }
