@@ -1370,8 +1370,16 @@ fn vehicle_3d_ssaa_subrect_projection_parity_and_preset_orbit_containment() {
             );
         }
     }
+}
 
-    // 3. Full 360 deg Maintenance orbit sweep across all 4 Maintenance poses fits with zero clipping.
+#[test]
+fn vehicle_3d_ssaa_orbit_containment_and_near_plane_fail_closed() {
+    use core::f32::consts::TAU;
+
+    let mesh = bundled_default_glcar().expect("bundled mazda3 glcar");
+    let aabbs = build_conservative_mesh_aabbs(&mesh);
+
+    // 1. Full 360 deg Maintenance orbit sweep across all 4 Maintenance poses fits with zero clipping.
     for (dist, cx, cy) in [
         (8.65f32, 162.4f32, 266.0f32),
         (8.55, 154.9, 274.0),
@@ -1404,7 +1412,7 @@ fn vehicle_3d_ssaa_subrect_projection_parity_and_preset_orbit_containment() {
         }
     }
 
-    // 4. Fail-closed guards: empty, behind-camera, and oversized boxes return None.
+    // 4. Fail-closed guards: empty, behind-camera, near-plane (0.001 < cw <= NEAR_M=0.25), and oversized boxes return None.
     let cam_ieloop = build_camera_mvp(Vehicle3dCameraParams {
         yaw: FRAC_PI_2,
         pitch: 0.025,
@@ -1425,6 +1433,28 @@ fn vehicle_3d_ssaa_subrect_projection_parity_and_preset_orbit_containment() {
     assert!(
         compute_ssaa_logical_rect(
             &behind,
+            &cam_ieloop.mvp,
+            SSAA_MAX_LOGICAL_W,
+            SSAA_MAX_LOGICAL_H
+        )
+        .is_none()
+    );
+    // Corner at x = 5.30 (eye is at x ~ 5.448, so cw ~ 0.15 m: strictly in front of eye > 0.001
+    // yet strictly inside near clip plane <= NEAR_M = 0.25 m) must fail closed to None.
+    let near_pt = [5.30f32, 0.62, 0.0];
+    let near_proj = project_world_to_screen(near_pt, &cam_ieloop.mvp).expect("in front of eye");
+    assert!(
+        near_proj[2] > 0.001 && near_proj[2] <= 0.25,
+        "expected cw in (0.001, 0.25], got {}",
+        near_proj[2]
+    );
+    let straddling_near = [Aabb3 {
+        min: [4.50, 0.50, -0.10],
+        max: [5.30, 0.70, 0.10],
+    }];
+    assert!(
+        compute_ssaa_logical_rect(
+            &straddling_near,
             &cam_ieloop.mvp,
             SSAA_MAX_LOGICAL_W,
             SSAA_MAX_LOGICAL_H
@@ -1569,11 +1599,80 @@ fn vehicle_3d_ssaa_fbo_incomplete_max_dim_and_oom_fallbacks_are_leak_free() {
         || mock_gl::FORCE_MAX_SURFACE_DIM.store(1024, Ordering::SeqCst),
         0,
     );
-    // 3. GL_OUT_OF_MEMORY during FBO storage -> frees FBO/tex/RBO cleanly, renders directly onto FBO 0.
+    // 3. Multi-op GL_OUT_OF_MEMORY during FBO storage (2 consecutive queued errors) -> frees
+    //    FBO/tex/RBO cleanly, drains ALL queued errors, and renders directly onto FBO 0.
     assert_ssaa_fallback_to_direct_fbo0(
-        || mock_gl::FORCE_GL_ERROR_ONCE.store(0x0505, Ordering::SeqCst),
+        || {
+            mock_gl::FORCE_GL_ERROR_ONCE.store(0x0505, Ordering::SeqCst);
+            mock_gl::FORCE_GL_ERROR_COUNT.store(2, Ordering::SeqCst);
+        },
         1,
     );
+    assert_eq!(
+        mock_gl::FORCE_GL_ERROR_ONCE.load(Ordering::SeqCst),
+        0,
+        "all queued GL errors must be drained on multi-op SSAA FBO failure"
+    );
+    assert_eq!(mock_gl::FORCE_GL_ERROR_COUNT.load(Ordering::SeqCst), 0);
+    mock_gl::reset_counters();
+}
+
+#[test]
+fn vehicle_3d_ssaa_blit_compile_failure_skips_fbo_alloc_in_both_draw_and_prewarm() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. Live draw path: when CAR_SSAA_BLIT compile fails, zero 1344x832 SSAA FBO/tex/RBO is
+    //    allocated and rendering falls back directly to FBO 0 cleanly.
+    mock_gl::reset_counters();
+    let mut h = Gc2000TestHarness::new();
+    h.warm_all();
+    seed_ieloop_3d_engine(&mut h, Some(780));
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
+    h.step_only(90);
+    mock_gl::reset_counters();
+    mock_gl::FORCE_SSAA_BLIT_COMPILE_FAIL.store(1, Ordering::SeqCst);
+    h.renderer.render_frame(&h.engine, 0);
+    assert!(!h.renderer.is_vehicle_3d_ssaa_blit_program_ready());
+    assert!(!h.renderer.is_vehicle_3d_ssaa_fbo_ready());
+    assert!(h.renderer.vehicle_3d_ssaa_fbo_ids().is_none());
+    assert_eq!(mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(mock_gl::LAST_RBO_W.load(Ordering::SeqCst), 0);
+    assert_eq!(mock_gl::LAST_TEX_W.load(Ordering::SeqCst), 0);
+    let log = mock_gl::take_draw_elements_log();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].fbo, 0);
+
+    // 2. Post-reveal deferred prewarm path: blit compile failure skips allocating the 1344x832
+    //    SSAA FBO and falls through cleanly to the 1x1 BGRA+depth16 scratch FBO matching FBO 0.
+    mock_gl::reset_counters();
+    let mut h2 = Gc2000TestHarness::new();
+    h2.engine.set_has_depth_buffer(true);
+    h2.warm_all();
+    h2.step_render(90);
+    assert!(h2.renderer.is_vehicle_3d_warm_allowed());
+    mock_gl::reset_counters();
+    mock_gl::FORCE_SSAA_BLIT_COMPILE_FAIL.store(1, Ordering::SeqCst);
+    let mut steps = 0usize;
+    while h2.renderer.warm_next_vehicle_3d_deferred() {
+        steps += 1;
+        assert!(steps <= 16);
+    }
+    assert_eq!(steps, 11);
+    assert!(h2.renderer.is_vehicle_3d_warmed());
+    assert!(!h2.renderer.is_vehicle_3d_ssaa_blit_program_ready());
+    assert!(h2.renderer.vehicle_3d_ssaa_fbo_ids().is_none());
+    let (pf_fbo, _, _) = h2
+        .renderer
+        .vehicle_3d_prewarm_fbo_ids()
+        .expect("prewarm must fall through to 1x1 BGRA scratch FBO when blit shader fails");
+    assert_eq!(mock_gl::LAST_RBO_W.load(Ordering::SeqCst), 1);
+    assert_eq!(mock_gl::LAST_RBO_H.load(Ordering::SeqCst), 1);
+    let predraw = mock_gl::take_draw_elements_log();
+    assert_eq!(predraw.len(), 4);
+    assert!(predraw.iter().all(|e| e.fbo == pf_fbo));
+    assert!(mock_gl::take_draw_arrays_log().is_empty());
+    assert_post_prewarm_gl_state_restored();
     mock_gl::reset_counters();
 }
 

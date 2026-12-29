@@ -50,12 +50,22 @@ pub(super) struct Vehicle3dSsaaBlitProgram {
     pub(super) u_tex: GLint,
 }
 
-fn drain_gl_errors(gl: &Gl) {
+fn take_first_and_drain_gl_errors(gl: &Gl) -> GLenum {
+    let mut first = GL_NO_ERROR;
     for _ in 0..8 {
-        if unsafe { (gl.get_error)() } == GL_NO_ERROR {
+        let err = unsafe { (gl.get_error)() };
+        if err == GL_NO_ERROR {
             break;
         }
+        if first == GL_NO_ERROR {
+            first = err;
+        }
     }
+    first
+}
+
+fn drain_gl_errors(gl: &Gl) {
+    let _ = take_first_and_drain_gl_errors(gl);
 }
 
 fn try_create_ssaa_fbo(
@@ -125,7 +135,7 @@ fn try_create_ssaa_fbo(
         );
 
         let status = (gl.check_framebuffer_status)(GL_FRAMEBUFFER);
-        let gl_err = (gl.get_error)();
+        let gl_err = take_first_and_drain_gl_errors(gl);
 
         (gl.bind_renderbuffer)(GL_RENDERBUFFER, 0);
         (gl.bind_texture)(GL_TEXTURE_2D, 0);
@@ -274,6 +284,10 @@ impl KodoRenderer {
             LazySlot::Ready(fbo) => Some(fbo),
             LazySlot::Failed => None,
             LazySlot::Uninit => {
+                if matches!(self.vehicle_3d.ssaa_blit_program, LazySlot::Failed) {
+                    self.vehicle_3d.ssaa_fbo = LazySlot::Failed;
+                    return None;
+                }
                 let t0 = Instant::now();
                 match try_create_ssaa_fbo(&self.gl, SSAA_FBO_W, SSAA_FBO_H, restore_fbo) {
                     Ok(fbo) => {

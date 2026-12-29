@@ -177,7 +177,13 @@ impl KodoRenderer {
             return true;
         }
         if self.vehicle_3d.ssaa_fbo.is_uninit() {
-            let _ = self.ensure_vehicle_3d_ssaa_fbo(0);
+            if self.vehicle_3d.ssaa_blit_program.is_ready() {
+                let _ = self.ensure_vehicle_3d_ssaa_fbo(0);
+            } else {
+                // Blit shader failed: skip allocating the ~6.4 MiB SSAA FBO so Steps 7..10 fall
+                // through cleanly to the 1x1 fallback scratch FBO matching direct FBO 0 fallback.
+                self.vehicle_3d.ssaa_fbo = LazySlot::Failed;
+            }
             return true;
         }
         if (self.vehicle_3d.predraw_warmed_mask & PREDRAW_DEPTH_PREPASS_BIT) == 0 {

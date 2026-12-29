@@ -198,9 +198,11 @@ impl KodoRenderer {
             self.flush_ribbons(&ORTHO_800X480, false);
         }
 
+        // Compile the lightweight blit shader BEFORE allocating the ~6.4 MiB SSAA FBO so a blit
+        // shader compile failure skips FBO allocation entirely and falls back directly to target_fbo.
         let ssaa_pair = ssaa_rect.and_then(|rect| {
-            let ssaa = self.ensure_vehicle_3d_ssaa_fbo(target_fbo)?;
             let blit = self.ensure_vehicle_3d_ssaa_blit_program()?;
+            let ssaa = self.ensure_vehicle_3d_ssaa_fbo(target_fbo)?;
             Some((rect, ssaa, blit))
         });
 

@@ -38,8 +38,13 @@ pub static LAST_VIEWPORT_H: AtomicUsize = AtomicUsize::new(0);
 pub static FORCE_INCOMPLETE_DEPTH_FBO: AtomicUsize = AtomicUsize::new(0);
 /// Fault injection for `GL_MAX_TEXTURE_SIZE` / `GL_MAX_RENDERBUFFER_SIZE` (`0` = default 8192).
 pub static FORCE_MAX_SURFACE_DIM: AtomicUsize = AtomicUsize::new(0);
-/// Fault injection for `glGetError` (`0` = `GL_NO_ERROR`, non-zero returned once after drain).
+/// Fault injection for `glGetError` (`0` = `GL_NO_ERROR`; when non-zero, returned `FORCE_GL_ERROR_COUNT`
+/// times, defaulting to 1 when count is 0, while a depth-attached FBO is active).
 pub static FORCE_GL_ERROR_ONCE: AtomicU32 = AtomicU32::new(0);
+pub static FORCE_GL_ERROR_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Fault injection causing `CAR_SSAA_BLIT_VERT` (`u_ndcRect`) shader compilation to fail.
+pub static FORCE_SSAA_BLIT_COMPILE_FAIL: AtomicUsize = AtomicUsize::new(0);
+static FAILED_SHADER_ID: AtomicU32 = AtomicU32::new(0);
 pub static LAST_TEX_MIN_FILTER: AtomicUsize = AtomicUsize::new(0);
 pub static LAST_TEX_MAG_FILTER: AtomicUsize = AtomicUsize::new(0);
 pub static LAST_TEX_WRAP_S: AtomicUsize = AtomicUsize::new(0);
@@ -281,6 +286,9 @@ pub fn reset_counters() {
     FORCE_INCOMPLETE_DEPTH_FBO.store(0, Ordering::SeqCst);
     FORCE_MAX_SURFACE_DIM.store(0, Ordering::SeqCst);
     FORCE_GL_ERROR_ONCE.store(0, Ordering::SeqCst);
+    FORCE_GL_ERROR_COUNT.store(0, Ordering::SeqCst);
+    FORCE_SSAA_BLIT_COMPILE_FAIL.store(0, Ordering::SeqCst);
+    FAILED_SHADER_ID.store(0, Ordering::SeqCst);
     LAST_TEX_MIN_FILTER.store(0, Ordering::SeqCst);
     LAST_TEX_MAG_FILTER.store(0, Ordering::SeqCst);
     LAST_TEX_WRAP_S.store(0, Ordering::SeqCst);
@@ -618,6 +626,12 @@ unsafe extern "C" fn mock_get_attrib_location(_: GLuint, _: *const GLchar) -> GL
 unsafe extern "C" fn mock_get_error() -> GLenum {
     let err = FORCE_GL_ERROR_ONCE.load(Ordering::SeqCst);
     if err != 0 && FBO_HAS_DEPTH_ATTACH.load(Ordering::SeqCst) != 0 {
+        let rem = FORCE_GL_ERROR_COUNT.load(Ordering::SeqCst);
+        if rem > 1 {
+            FORCE_GL_ERROR_COUNT.store(rem - 1, Ordering::SeqCst);
+            return err;
+        }
+        FORCE_GL_ERROR_COUNT.store(0, Ordering::SeqCst);
         return FORCE_GL_ERROR_ONCE.swap(0, Ordering::SeqCst);
     }
     0
@@ -642,8 +656,11 @@ unsafe extern "C" fn mock_get_info_log(_: GLuint, _: GLsizei, len: *mut GLsizei,
         }
     }
 }
-unsafe extern "C" fn mock_get_iv(_: GLuint, pname: GLenum, out: *mut GLint) {
-    let val = if pname == GL_COMPILE_STATUS || pname == GL_LINK_STATUS {
+unsafe extern "C" fn mock_get_iv(id: GLuint, pname: GLenum, out: *mut GLint) {
+    let val = if pname == GL_COMPILE_STATUS {
+        let failed = FAILED_SHADER_ID.load(Ordering::SeqCst);
+        i32::from(failed == 0 || id != failed)
+    } else if pname == GL_LINK_STATUS {
         1
     } else {
         0
@@ -709,11 +726,25 @@ unsafe extern "C" fn mock_scissor(x: GLint, _y: GLint, width: GLsizei, _height: 
     LAST_SCISSOR_W.store(width.max(0) as usize, Ordering::SeqCst);
 }
 unsafe extern "C" fn mock_shader_source(
-    _: GLuint,
-    _: GLsizei,
-    _: *const *const c_char,
-    _: *const GLint,
+    sh: GLuint,
+    count: GLsizei,
+    strings: *const *const c_char,
+    lengths: *const GLint,
 ) {
+    if FORCE_SSAA_BLIT_COMPILE_FAIL.load(Ordering::SeqCst) != 0
+        && count >= 1
+        && !strings.is_null()
+        && !lengths.is_null()
+    {
+        let ptr = unsafe { *strings };
+        let len = unsafe { *lengths };
+        if !ptr.is_null() && len > 0 {
+            let bytes = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), len as usize) };
+            if bytes.windows(9).any(|w| w == b"u_ndcRect") {
+                FAILED_SHADER_ID.store(sh, Ordering::SeqCst);
+            }
+        }
+    }
 }
 unsafe extern "C" fn mock_tex_image_2d(
     _: GLenum,

@@ -329,7 +329,10 @@ pub(crate) fn compute_ssaa_logical_rect(
         for x in [b.min[0], b.max[0]] {
             for y in [b.min[1], b.max[1]] {
                 for z in [b.min[2], b.max[2]] {
-                    let [sx, sy, _] = project_world_to_screen([x, y, z], full_mvp)?;
+                    let [sx, sy, cw] = project_world_to_screen([x, y, z], full_mvp)?;
+                    if !cw.is_finite() || cw <= NEAR_M {
+                        return None;
+                    }
                     min_x = min_x.min(sx);
                     min_y = min_y.min(sy);
                     max_x = max_x.max(sx);
