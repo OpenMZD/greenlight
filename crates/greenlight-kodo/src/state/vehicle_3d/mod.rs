@@ -56,7 +56,7 @@ pub struct Vehicle3dFrame {
     pub front_glow: f32,
     /// Maintenance Row 3 (`Warnings`) crimson Fresnel rim pulse (`0.0..=1.0`).
     pub warn_pulse: f32,
-    /// Diagnostic / reset scan plane Z in canonical meters (`+2.4 -> -2.4 m`, `< -50.0` inactive).
+    /// Diagnostic / reset scan plane Z in canonical meters (`+3.8 -> -3.8 m`, `< -50.0` inactive).
     pub scan_z: f32,
     /// Linear RGB color for the active diagnostic scan ribbon (ice-cyan or emerald reset).
     pub scan_rgb: [f32; 3],

@@ -1336,3 +1336,34 @@ fn touch_down_on_carplay_return_pills_preserves_pending_carplay_foreground_while
     );
     assert!(!eng.is_pending_carplay_foreground());
 }
+
+#[test]
+fn carplay_oem_return_touch_corner_restores_stateful_target_and_emits_return_action() {
+    use crate::layout::HIT_CARPLAY_OEM_RETURN;
+
+    let mut eng = wake_engine();
+    let mut t = 1.0;
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02);
+    eng.handle_input(KodoInput::CommanderRotate(2), t + 0.04);
+    assert_eq!(eng.frame().screen, Screen::Vehicle);
+    assert_eq!(eng.frame().vehicle.maint_focus_row, 2);
+
+    t += 0.1;
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    let _ = eng.drain_actions().count();
+
+    let (cx, cy) = HIT_CARPLAY_OEM_RETURN.center();
+    tap_at(&mut eng, cx, cy, t + 0.1, t + 0.15);
+    assert_eq!(eng.frame().screen, Screen::Vehicle);
+    assert_eq!(eng.frame().vehicle.maint_focus_row, 2);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_VEHICLE);
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::ReturnFromCarPlay),
+        "direct HIT_CARPLAY_OEM_RETURN touch must emit KodoAction::ReturnFromCarPlay"
+    );
+}

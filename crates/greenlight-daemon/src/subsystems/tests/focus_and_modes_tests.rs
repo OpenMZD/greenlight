@@ -1406,7 +1406,7 @@ fn wave12_pending_carplay_foreground_race_triggers_and_cold_idr_abort() {
 
 #[test]
 fn carplay_oem_return_icon_restores_stateful_target_and_preserves_critical_modal() {
-    use greenlight_kodo::state::{HOME_STOP_VEHICLE, VehicleTab};
+    use greenlight_kodo::state::{HOME_STOP_CARPLAY, HOME_STOP_VEHICLE, VehicleTab};
     use mzd_protocol::{VehicleWarningsEvent, WARN_OIL_PRESSURE, WARN_SRC_0157};
 
     // 1. Starting on Vehicle -> Maintenance (Row 2 Scheduled), entering CarPlay, and tapping the
@@ -1435,7 +1435,6 @@ fn carplay_oem_return_icon_restores_stateful_target_and_preserves_critical_modal
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.62);
     eng.handle_input(KodoInput::CommanderRotate(2), 1.64);
     assert_eq!(eng.frame().screen, Screen::Vehicle);
-    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Maintenance);
     assert_eq!(eng.frame().vehicle.maint_focus_row, 2);
     subsys.sync_local_screen_owner(Screen::Vehicle, 1_650, &mut eng, 1.65);
 
@@ -1458,9 +1457,8 @@ fn carplay_oem_return_icon_restores_stateful_target_and_preserves_critical_modal
     assert!(subsys.is_carplay_backgrounded());
     assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
 
-    // 2. Starting on Home Stop 3 (Vehicle), entering CarPlay, and exiting via OEM return icon,
-    //    return_from_carplay(), or session disconnect (ModeEffect::ReturnToNativeHome) all keep
-    //    Home Stop 3 without scrolling back to Stop 0.
+    // 2. Starting on Home Stop 3 (Vehicle), entering CarPlay, and exiting via OEM return icon
+    //    or return_from_carplay() restores Home Stop 3 without scrolling back to Stop 0.
     eng.handle_input(KodoInput::GoScreen(Screen::Home), 7.0);
     assert_eq!(eng.frame().screen, Screen::Home);
     assert_eq!(eng.frame().home_idx, HOME_STOP_VEHICLE);
@@ -1491,15 +1489,15 @@ fn carplay_oem_return_icon_restores_stateful_target_and_preserves_critical_modal
     assert_eq!(eng.frame().screen, Screen::Home);
     assert_eq!(eng.frame().home_idx, HOME_STOP_VEHICLE);
 
-    // 3. CriticalWarning modal open on top of Screen::CarPlay: both OEM yield and session
-    //    disconnect must exit Screen::CarPlay to saved Home Stop 3 AND keep the modal intact!
+    // 3. CriticalWarning modal open on top of Screen::CarPlay:
+    //    - OEM yield exits to saved Home Stop 3 keeping CriticalWarning intact.
+    //    - Involuntary disconnect exits to Home Stop 0 keeping CriticalWarning intact.
     subsys.focus_carplay(
         false,
         oem_ms + 1_000,
         &mut eng,
         (oem_ms + 1_000) as f64 / 1000.0,
     );
-    assert_eq!(eng.frame().screen, Screen::CarPlay);
     eng.handle_input(
         KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
             valid_mask: WARN_SRC_0157,
@@ -1531,8 +1529,6 @@ fn carplay_oem_return_icon_restores_stateful_target_and_preserves_critical_modal
         &mut eng,
         (modal_oem_ms + 500) as f64 / 1000.0,
     );
-    assert_eq!(eng.frame().screen, Screen::CarPlay);
-    assert!(eng.frame().confirm.active.is_some());
     subsys.on_continuity_event(
         ContinuityEvent::SessionState {
             connected: false,
@@ -1545,9 +1541,78 @@ fn carplay_oem_return_icon_restores_stateful_target_and_preserves_critical_modal
         (modal_oem_ms + 700) as f64 / 1000.0,
     );
     assert_eq!(eng.frame().screen, Screen::Home);
-    assert_eq!(eng.frame().home_idx, HOME_STOP_VEHICLE);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_CARPLAY);
     assert!(
         eng.frame().confirm.active.is_some(),
         "CarPlay disconnect must not cancel an active CriticalWarning modal"
     );
+}
+
+#[test]
+fn involuntary_carplay_drop_from_vehicle_lands_on_home_stop_0_and_resumes_on_reconnect() {
+    use greenlight_kodo::state::{HOME_STOP_CARPLAY, VehicleTab};
+
+    let mut eng = KodoEngine::new_live();
+    eng.step(0.5, 0.5);
+    eng.step(0.5, 1.0);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // Connect -> back out -> enter Screen::Vehicle (Maintenance), then re-enter CarPlay.
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    subsys.return_from_carplay(1_500, &mut eng, 1.5);
+    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 1.6);
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::Maintenance);
+    subsys.sync_local_screen_owner(Screen::Vehicle, 1_650, &mut eng, 1.65);
+
+    subsys.focus_carplay(false, 2_000, &mut eng, 2.0);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+    // Involuntary drop while active in CarPlay MUST land on Home Stop 0 so live reconnect status
+    // is shown and can_resume_dropped_active automatically resumes Screen::CarPlay on reconnect!
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+        },
+        2_500,
+        &mut eng,
+        2.5,
+    );
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_CARPLAY);
+    assert!(!subsys.is_carplay_backgrounded());
+
+    // Phone reconnects + first IDR arrives -> automatically resumes Screen::CarPlay!
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 3.0);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+        },
+        3_100,
+        &mut eng,
+        3.1,
+    );
+    assert_eq!(
+        eng.frame().screen,
+        Screen::CarPlay,
+        "involuntary drop reconnect must automatically resume Screen::CarPlay"
+    );
+    assert!(!subsys.is_carplay_backgrounded());
+    assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
 }

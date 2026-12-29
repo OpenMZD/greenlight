@@ -381,9 +381,14 @@ impl CarPlayFocusController {
                 ModeEffect::RequestCarPlayKeyframe => {
                     out.push_continuity(ContinuityCommand::RequestKeyframe);
                 }
-                ModeEffect::ShowNativeScreen | ModeEffect::ReturnToNativeHome => {
+                ModeEffect::ShowNativeScreen => {
                     if !engine.hw_reverse_engaged() && engine.frame().screen == Screen::CarPlay {
                         engine.handle_input(KodoInput::ToggleReturnFromCarPlay, now_s);
+                    }
+                }
+                ModeEffect::ReturnToNativeHome => {
+                    if !engine.hw_reverse_engaged() && engine.frame().screen == Screen::CarPlay {
+                        engine.handle_input(KodoInput::GoScreen(Screen::Home), now_s);
                     }
                 }
                 ModeEffect::StopNativeAudio => {

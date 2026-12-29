@@ -130,7 +130,16 @@ impl KodoEngine {
     /// Stateful OS-switcher return from CarPlay (Long-Press Home / Favorites toggle / CarPlay OEM
     /// return icon / Accessory screen yield): restores the exact saved `carplay_return_target`
     /// (screen + `home_idx` + Settings/Vehicle subpage) without clobbering `home_idx` back to Stop 0.
+    ///
+    /// Programmatic `KodoInput::ToggleReturnFromCarPlay` is driven directly by `GuestSubsystems`
+    /// (which already calls `sync_local_screen_owner`), so keep `emit_focus_actions = false`
+    /// (matching `KodoInput::GoScreen`) to prevent a duplicate `KodoAction::ReturnFromCarPlay`
+    /// echo into `cprxd` (non-echo contract).
     pub(crate) fn return_from_carplay_stateful(&mut self) {
+        self.return_from_carplay_stateful_inner(false);
+    }
+
+    pub(crate) fn return_from_carplay_stateful_inner(&mut self, emit_focus_actions: bool) {
         if !self.sleep.is_awake() {
             self.set_awake(true);
         }
@@ -166,11 +175,7 @@ impl KodoEngine {
             self.springs.dot_lead.snap(clamped_home_idx as f32);
             self.springs.dot_trail.snap(clamped_home_idx as f32);
         }
-        // Programmatic `KodoInput::ToggleReturnFromCarPlay` is driven directly by `GuestSubsystems`
-        // (which already calls `sync_local_screen_owner`), so keep `emit_focus_actions = false`
-        // (matching `KodoInput::GoScreen`) to prevent a duplicate `KodoAction::ReturnFromCarPlay`
-        // echo into `cprxd` (non-echo contract).
-        self.go_screen_inner(dest, false, true);
+        self.go_screen_inner(dest, emit_focus_actions, true);
     }
 
     fn go_screen_inner(&mut self, scr: Screen, emit_focus_actions: bool, preserve_home_idx: bool) {

@@ -192,8 +192,7 @@ impl KodoEngine {
             Screen::Reverse => {}
             Screen::CarPlay => {
                 if x < HIT_CARPLAY_OEM_RETURN.x1 && y > HIT_CARPLAY_OEM_RETURN.y0 {
-                    self.disarm_boot_auto_launch();
-                    self.go_screen(Screen::Home);
+                    self.return_from_carplay_stateful_inner(true);
                 }
             }
             Screen::CarPlayStandby => self.tap_carplay_standby(x, y),
