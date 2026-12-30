@@ -172,6 +172,7 @@ impl SupervisorCtx {
                 value,
             } => self.dispatch_setting_change(cat_idx, row_idx, value),
             KodoAction::RetryCarPlay => {
+                self.bt.pairing.on_retry_carplay();
                 self.subsys
                     .push_continuity(ContinuityCommand::RequestKeyframe);
             }

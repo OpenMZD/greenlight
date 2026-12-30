@@ -4,16 +4,23 @@
 
 use super::{make_bt_device, make_clock};
 use crate::guest_storage::{CachedPairedDevice, GuestSettings, GuestStorage};
-use crate::pairing::{BtEventSnapshot, apply_bt_event_to_kodo, apply_bt_ssp_to_kodo};
+use crate::pairing::{
+    BtEventSnapshot, BtFaultAction, apply_bt_event_to_kodo, apply_bt_ssp_to_kodo,
+};
 use crate::subsystems::{
     ActiveCarPlayTransport, ForgetCarPlayScope, GuestSubsystems, PendingTargetState,
 };
+use crate::supervisor::bt_actions::{
+    ActiveCarPlaySessionSnapshot, ForgetContinuityPlan, ForgetDeviceMatchInput,
+    is_forgetting_last_bt_device, plan_forget_paired_device,
+};
+use crate::supervisor::bt_fault::{
+    BtFaultKind, classify_bt_fault, format_transient_pairing_notice,
+};
 use crate::supervisor::bt_pairing::{
-    ActiveCarPlaySessionSnapshot, BtBondedOutcome, BtDeviceBondedInput, BtEventInput,
-    BtPairingSync, CachedPrimaryHint, ForgetContinuityPlan, ForgetDeviceMatchInput,
-    bt_devices_to_cached, connected_bt_mac, is_forgetting_last_bt_device,
-    plan_forget_paired_device, resolve_active_carplay_bt_mac, resolve_live_session_bt_mac,
-    should_preserve_hydrated_bt_cache, should_sync_bt_disk_cache,
+    BtBondedOutcome, BtDeviceBondedInput, BtEventInput, BtPairingSync, CachedPrimaryHint,
+    PAIRING_ACK_GRACE, bt_devices_to_cached, connected_bt_mac, resolve_active_carplay_bt_mac,
+    resolve_live_session_bt_mac, should_preserve_hydrated_bt_cache, should_sync_bt_disk_cache,
 };
 use crate::supervisor::settings_maint::hydrate_kodo_and_subsys_from_settings;
 use crate::supervisor::video::carplay::maybe_promote_cached_carplay_device;
@@ -45,6 +52,23 @@ impl BtHarness {
         }
     }
 
+    fn start_pairing(&mut self, offset_ms: u64) {
+        self.pairing.on_start_pairing(
+            self.t0 + Duration::from_millis(offset_ms),
+            &mut self.engine,
+            (offset_ms as f64) * 1e-3,
+        );
+    }
+
+    fn cancel_pairing(&mut self, expired: bool, offset_ms: u64) {
+        self.pairing.on_cancel_pairing(
+            expired,
+            self.t0 + Duration::from_millis(offset_ms),
+            &mut self.engine,
+            (offset_ms as f64) * 1e-3,
+        );
+    }
+
     fn bt_event(
         &mut self,
         discoverable: bool,
@@ -54,14 +78,26 @@ impl BtHarness {
         offset_ms: u64,
         now_ms: u64,
     ) {
-        self.pairing.on_bt_event(
+        // Mirror real Layer-1 `mzdd` wire semantics (`is_ready() == Ready && fault.is_none()`):
+        // every `HalEvent::Bluetooth` carrying `fault: Some(...)` arrives with `bt_ready: false`.
+        self.bt_event_raw(
             BtEventInput {
                 adapter_name: "Mazda Greenlight",
                 discoverable,
                 remaining_s,
+                bt_ready: fault.is_none(),
+                carplay_live: self.subsys.modes.carplay_connected(),
                 devices,
                 fault,
             },
+            offset_ms,
+            now_ms,
+        );
+    }
+
+    fn bt_event_raw(&mut self, input: BtEventInput<'_>, offset_ms: u64, now_ms: u64) {
+        self.pairing.on_bt_event(
+            input,
             make_clock(
                 self.t0 + Duration::from_millis(offset_ms),
                 now_ms,
@@ -154,7 +190,7 @@ fn open_pairing_from_device_horizon(h: &mut BtHarness, phone_a_addr: &str) {
     assert!(h.engine.frame().pairing.session.is_active());
     let _ = h.engine.drain_actions().count();
 
-    h.pairing.on_start_pairing(h.t0);
+    h.start_pairing(0);
     h.subsys.on_set_pairing_mode(true);
     h.subsys.on_disconnect_carplay_session(
         Some(phone_a_addr.into()),
@@ -185,7 +221,7 @@ fn post_pair_handoff_cancels_bt_flushes_deferred_coex_exits_kodo_and_preserves_p
             remaining_s: 0,
             expired: false,
             devices: &initial_phones,
-            fault: None,
+            fault_action: BtFaultAction::default(),
         },
         0.5,
     );
@@ -285,14 +321,13 @@ fn bt_pairing_sync_preserves_timeout_expiry_and_never_expires_on_manual_stop() {
     let mut h = BtHarness::new();
 
     // 1. Manual stop -> `BtPairingEnded(Cancelled)` must NOT mark expired.
-    h.pairing.on_start_pairing(h.t0);
+    h.start_pairing(0);
     h.subsys.on_set_pairing_mode(true);
     h.bt_event(true, 120, &[], None, 100, 100);
     assert!(h.engine.frame().pairing.session.is_active());
     assert!(!h.engine.frame().pairing.session.is_expired());
 
-    h.pairing
-        .on_cancel_pairing(false, h.t0 + Duration::from_millis(500));
+    h.cancel_pairing(false, 500);
     h.subsys.on_set_pairing_mode(false);
     h.bt_event(false, 0, &[], None, 600, 600);
     h.pairing_ended(BtPairingEndReason::Cancelled, 600);
@@ -300,7 +335,7 @@ fn bt_pairing_sync_preserves_timeout_expiry_and_never_expires_on_manual_stop() {
     assert!(!h.engine.frame().pairing.session.is_expired());
 
     // 2. Layer-1 authoritative timeout -> `BtPairingEnded(TimedOut)` marks expired & persists.
-    h.pairing.on_start_pairing(h.t0 + Duration::from_secs(2));
+    h.start_pairing(2_000);
     h.subsys.on_set_pairing_mode(true);
     h.bt_event(true, 120, &[], None, 2_100, 2_100);
     h.bt_event(false, 0, &[], None, 122_000, 122_000);
@@ -314,12 +349,11 @@ fn bt_pairing_sync_preserves_timeout_expiry_and_never_expires_on_manual_stop() {
     // 3. Kodo local 120 s timer fires `CancelBtPairing { expired: true }` ahead of Layer-1 timer:
     //    subsequent `BtPairingEnded(Cancelled)` + idle `Bluetooth` MUST preserve `expired == true`,
     //    and consume `LocalExpired` so a later external `BtPairingEnded(Cancelled)` clears expired.
-    h.pairing.on_start_pairing(h.t0 + Duration::from_secs(130));
+    h.start_pairing(130_000);
     h.subsys.on_set_pairing_mode(true);
     h.engine
         .set_pairing_state(false, 0.0, true, "Mazda Greenlight");
-    h.pairing
-        .on_cancel_pairing(true, h.t0 + Duration::from_secs(250));
+    h.cancel_pairing(true, 250_000);
     h.subsys.on_set_pairing_mode(false);
     h.bt_event(false, 0, &[], None, 251_000, 251_000);
     h.pairing_ended(BtPairingEndReason::Cancelled, 251_000);
@@ -336,7 +370,7 @@ fn bt_pairing_sync_preserves_timeout_expiry_and_never_expires_on_manual_stop() {
     assert!(!h.engine.frame().pairing.session.is_expired());
 
     // 4. Authoritative `BtPairingEnded(Fault)` clears pairing without marking expired.
-    h.pairing.on_start_pairing(h.t0 + Duration::from_secs(260));
+    h.start_pairing(260_000);
     h.subsys.on_set_pairing_mode(true);
     h.bt_event(true, 120, &[], None, 260_100, 260_100);
     h.bt_event(false, 0, &[], Some("BlueZ fault"), 261_000, 261_000);
@@ -370,7 +404,7 @@ fn walkup4_same_phone_repair_exits_pairing_cancels_bt_flushes_coex_and_arms_hold
     h.engine
         .set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", true, false)]);
 
-    h.pairing.on_start_pairing(h.t0);
+    h.start_pairing(0);
     h.subsys.on_set_pairing_mode(true);
     h.bt_event(false, 0, &existing, None, 3_000, 3_000);
     assert!(h.engine.frame().pairing.session.is_active());
@@ -420,7 +454,7 @@ fn walkup4_same_phone_repair_exits_pairing_cancels_bt_flushes_coex_and_arms_hold
     )));
     assert!(h.engine.is_device_carplay_connecting(0));
 
-    h.pairing.on_start_pairing(h.t0 + Duration::from_secs(10));
+    h.start_pairing(10_000);
     h.subsys.on_set_pairing_mode(true);
     h.bt_event(
         false,
@@ -440,7 +474,7 @@ fn rapid_cancel_try_again_preserves_pair_coex_1_and_fault_still_aborts_pre_ack_g
     let mut h = BtHarness::new();
 
     // Active discoverable pairing session (`last_discoverable == true`).
-    h.pairing.on_start_pairing(h.t0);
+    h.start_pairing(0);
     h.subsys.on_set_pairing_mode(true);
     h.bt_event(true, 120, &[], None, 100, 100);
     assert!(h.subsys.is_bt_pairing_active());
@@ -448,11 +482,9 @@ fn rapid_cancel_try_again_preserves_pair_coex_1_and_fault_still_aborts_pre_ack_g
 
     // Kodo cancels / locally expires, then driver immediately taps "Try Again" BEFORE `mzdd`
     // replies to the earlier `CmdBtCancelPairing`.
-    h.pairing
-        .on_cancel_pairing(true, h.t0 + Duration::from_millis(500));
+    h.cancel_pairing(true, 500);
     h.subsys.on_set_pairing_mode(false);
-    h.pairing
-        .on_start_pairing(h.t0 + Duration::from_millis(550));
+    h.start_pairing(550);
     h.subsys.on_set_pairing_mode(true);
     h.subsys.outbox_continuity.clear();
     h.subsys.outbox_hal.clear();
@@ -484,8 +516,7 @@ fn rapid_cancel_try_again_preserves_pair_coex_1_and_fault_still_aborts_pre_ack_g
     // Immediate re-pair right after a bond also ignores stale `BtPairingEnded(Bonded)` during grace.
     let phone = make_bt_device("11:22:33:44:55:66", "Passenger iPhone", true, false);
     h.device_bonded(&phone.address, &phone.name, true, 1_000, 1_000);
-    h.pairing
-        .on_start_pairing(h.t0 + Duration::from_millis(1_050));
+    h.start_pairing(1_050);
     h.subsys.on_set_pairing_mode(true);
     h.bt_event(false, 0, &[phone], None, 1_080, 1_080);
     h.pairing_ended(BtPairingEndReason::Bonded, 1_080);
@@ -536,7 +567,7 @@ fn wave10_pair_new_phone_while_phone_a_live_protects_bt_coex_and_blocks_hijack()
     );
     assert_eq!(active_mac.as_deref(), Some("02:00:00:00:00:17"));
 
-    h.pairing.on_start_pairing(h.t0);
+    h.start_pairing(0);
     h.subsys.on_set_pairing_mode(true);
     h.subsys
         .on_disconnect_carplay_session(active_mac, false, true, 40_470, &mut h.engine, 40.47);
@@ -1296,4 +1327,491 @@ fn bt_disk_cache_sync_disambiguates_duplicate_macs_folds_apostrophes_and_isolate
         "Alexander's iPhone"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pairing_ack_grace_covers_8s_hci_page_and_aborts_immediately_on_fault() {
+    assert_eq!(PAIRING_ACK_GRACE, Duration::from_secs(9));
+    let mut h = BtHarness::new();
+    let phone_a = make_bt_device("02:00:00:00:00:17", "Driver iPhone", false, false);
+    let phone_b = make_bt_device("02:00:00:00:00:18", "Work iPhone", false, false);
+    let devs = [phone_a, phone_b];
+    h.bt_event(false, 0, &devs, None, 0, 0);
+
+    // 1. BlueZ confirm delayed past 5.12 s BR/EDR HCI page (4.5 s and 7.5 s) stays alive inside 9 s grace.
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Home), 1.0);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::Down), 1.1);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::Right), 1.15);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::Right), 1.18);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.2);
+    assert!(h.engine.frame().pairing.horizon.is_pairing_open());
+    let _ = h.engine.drain_actions().count();
+
+    h.start_pairing(1_200);
+    h.subsys.on_set_pairing_mode(true);
+    h.bt_event(false, 0, &devs, None, 5_700, 5_700); // +4.5 s (would fail old 4 s grace)
+    assert!(h.subsys.is_bt_pairing_active());
+    assert!(h.engine.frame().pairing.session.is_active());
+    assert!(h.engine.frame().pairing.horizon.is_pairing_open());
+
+    h.bt_event(false, 0, &devs, None, 8_700, 8_700); // +7.5 s (inside mzdd 8 s confirm window)
+    assert!(h.subsys.is_bt_pairing_active());
+    assert!(h.engine.frame().pairing.session.is_active());
+
+    // BlueZ confirms Discoverable=true at +7.8 s -> session confirmed cleanly.
+    h.bt_event(true, 120, &devs, None, 9_000, 9_000);
+    assert!(h.subsys.is_bt_pairing_active());
+    assert!(h.engine.frame().pairing.session.is_active());
+
+    // 2. Explicit fault during pre-ack grace STILL aborts immediately at +150 ms (never waits 9 s).
+    h.cancel_pairing(false, 10_000);
+    h.subsys.on_set_pairing_mode(false);
+    h.bt_event(false, 0, &devs, None, 10_100, 10_100);
+    h.start_pairing(11_000);
+    h.subsys.on_set_pairing_mode(true);
+    h.bt_event(
+        false,
+        0,
+        &devs,
+        Some("dbus error org.bluez.Error.Busy: "),
+        11_150,
+        11_150,
+    );
+    assert!(!h.subsys.is_bt_pairing_active());
+    assert!(!h.engine.frame().pairing.session.is_active());
+    assert!(!h.engine.frame().pairing.horizon.is_pairing_open());
+}
+
+#[test]
+fn transient_bt_notice_formatting_and_post_cancel_suppression() {
+    // Real `mzdd` wire semantics (`bt_ready == false` whenever `fault.is_some()`) AND
+    // forward-compatible `bt_ready == true` transient faults must classify accurately.
+    assert_eq!(
+        classify_bt_fault(false, "dbus error org.bluez.Error.Busy: "),
+        BtFaultKind::TransientPairing
+    );
+    assert_eq!(
+        classify_bt_fault(true, "dbus error org.bluez.Error.Busy: "),
+        BtFaultKind::TransientPairing
+    );
+    assert_eq!(
+        classify_bt_fault(false, "dbus error org.bluez.Error.InProgress: "),
+        BtFaultKind::TransientPairing
+    );
+    assert_eq!(
+        classify_bt_fault(false, "dbus timeout"),
+        BtFaultKind::TransientPairing
+    );
+    assert_eq!(
+        classify_bt_fault(false, "Bluetooth adapter powered off"),
+        BtFaultKind::TransientPairing
+    );
+    assert_eq!(
+        classify_bt_fault(false, "Bluetooth adapter (hci0) unavailable"),
+        BtFaultKind::PersistentHardware
+    );
+    assert_eq!(
+        classify_bt_fault(false, "Bluetooth D-Bus service unavailable"),
+        BtFaultKind::PersistentHardware
+    );
+    assert_eq!(
+        classify_bt_fault(false, "no bluez adapter"),
+        BtFaultKind::PersistentHardware
+    );
+    assert_eq!(
+        classify_bt_fault(
+            false,
+            "dbus error org.freedesktop.DBus.Error.ServiceUnknown: org.bluez"
+        ),
+        BtFaultKind::PersistentHardware
+    );
+    assert_eq!(
+        classify_bt_fault(false, "dbus disconnected"),
+        BtFaultKind::PersistentHardware
+    );
+
+    assert_eq!(
+        format_transient_pairing_notice("dbus error org.bluez.Error.Busy: "),
+        "Bluetooth busy, try pairing again"
+    );
+    assert_eq!(
+        format_transient_pairing_notice("org.bluez.Error.InProgress"),
+        "Bluetooth busy, try pairing again"
+    );
+    assert_eq!(
+        format_transient_pairing_notice("dbus timeout"),
+        "Bluetooth busy, try pairing again"
+    );
+    assert_eq!(
+        format_transient_pairing_notice("Bluetooth adapter powered off"),
+        "Bluetooth radio off, try pairing again"
+    );
+    assert_eq!(
+        format_transient_pairing_notice("dbus error org.bluez.Error.Failed: generic"),
+        "Bluetooth pairing failed, try again"
+    );
+    assert_eq!(
+        format_transient_pairing_notice("Bluetooth adapter unavailable"),
+        "Bluetooth adapter unavailable"
+    );
+
+    let mut h = BtHarness::new();
+    let phone_idle = make_bt_device("02:00:00:00:00:17", "Driver iPhone", false, false);
+    h.start_pairing(1_000);
+    h.subsys.on_set_pairing_mode(true);
+    h.cancel_pairing(false, 1_100);
+    h.subsys.on_set_pairing_mode(false);
+    h.bt_event(
+        false,
+        0,
+        std::slice::from_ref(&phone_idle),
+        Some("dbus error org.bluez.Error.InProgress: "),
+        1_150,
+        1_150,
+    );
+    assert!(h.engine.frame().status_notice.is_empty());
+    assert_ne!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+}
+
+#[test]
+fn transient_bt_busy_fault_exits_pairing_without_sticky_carplay_unavailable() {
+    let mut h = BtHarness::new();
+    let phone_idle = make_bt_device("02:00:00:00:00:17", "Driver iPhone", false, false);
+    let phone_work = make_bt_device("02:00:00:00:00:18", "Work iPhone", false, false);
+    let phone_conn = make_bt_device("02:00:00:00:00:17", "Driver iPhone", true, false);
+    let devs_idle = [phone_idle, phone_work.clone()];
+    let devs_conn = [phone_conn, phone_work];
+    h.bt_event(false, 0, &devs_idle, None, 0, 0);
+
+    // Open Pairing Horizon from Device Horizon and hit BlueZ Error.Busy while bt_ready == true.
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Home), 1.0);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::Down), 1.1);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::Right), 1.15);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::Right), 1.18);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.2);
+    assert!(h.engine.frame().pairing.horizon.is_pairing_open());
+    // Step springs so Pairing Horizon is visually bloomed before the transient fault exits it.
+    for i in 0..30 {
+        h.engine.step(1.0 / 60.0, 1.2 + f64::from(i) / 60.0);
+    }
+    let _ = h.engine.drain_actions().count();
+
+    h.start_pairing(1_200);
+    h.subsys.on_set_pairing_mode(true);
+    let busy = Some("dbus error org.bluez.Error.Busy: ");
+    h.bt_event(false, 0, &devs_idle, busy, 1_500, 1_500);
+    // Outgoing dismiss latch preserves Active sapphire-ice visual session (zero gray flash!).
+    assert!(h.engine.frame().pairing.visual_session.is_active());
+    h.pairing_ended(BtPairingEndReason::Fault, 1_510);
+
+    assert!(!h.subsys.is_bt_pairing_active());
+    assert!(!h.engine.frame().pairing.horizon.is_pairing_open());
+    assert!(h.engine.frame().pairing.horizon.is_device_horizon_open());
+    assert!(!h.engine.frame().pairing.session.is_active());
+    assert_ne!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+    assert!(h.engine.frame().carplay.fault_reason.is_empty());
+    assert_eq!(
+        h.engine.frame().status_notice.as_str(),
+        "Bluetooth busy, try pairing again"
+    );
+
+    // Notice expires naturally; repeated stale mzdd snapshots carrying the same latched fault
+    // string on phone ACL changes MUST NOT re-fire notices or paint "CarPlay Unavailable".
+    for i in 0..300 {
+        h.engine.step(1.0 / 60.0, 2.0 + f64::from(i) / 60.0);
+    }
+    assert!(h.engine.frame().status_notice.is_empty());
+    h.bt_event(false, 0, &devs_conn, busy, 7_000, 7_000);
+    assert!(h.engine.frame().status_notice.is_empty());
+    assert_ne!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+    assert!(h.engine.frame().carplay.fault_reason.is_empty());
+
+    // Back-to-back retry: a stale in-flight pre-command snapshot carrying the OLD latched fault
+    // before mzdd processes CmdBtStartPairing MUST NOT kill the new pairing session; once mzdd
+    // clears its latch (`fault: None`), a genuine second Error.Busy surfaces cleanly again!
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 8.0);
+    assert!(h.engine.frame().pairing.horizon.is_pairing_open());
+    let _ = h.engine.drain_actions().count();
+    h.start_pairing(8_000);
+    h.subsys.on_set_pairing_mode(true);
+    h.bt_event(false, 0, &devs_conn, busy, 8_020, 8_020);
+    assert!(h.subsys.is_bt_pairing_active());
+    assert!(h.engine.frame().pairing.horizon.is_pairing_open());
+    h.bt_event(false, 0, &devs_conn, None, 8_050, 8_050);
+    assert!(h.subsys.is_bt_pairing_active());
+    h.bt_event(false, 0, &devs_conn, busy, 8_500, 8_500);
+    assert!(!h.subsys.is_bt_pairing_active());
+    assert!(!h.engine.frame().pairing.horizon.is_pairing_open());
+    assert_eq!(
+        h.engine.frame().status_notice.as_str(),
+        "Bluetooth busy, try pairing again"
+    );
+    assert_ne!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+}
+
+#[test]
+fn pairing_fault_respects_reverse_and_out_of_order_ended_never_strands_ui() {
+    let mut h = BtHarness::new();
+
+    // 1. Out-of-order BtPairingEnded(Fault) without a prior faulted Bluetooth snapshot still
+    //    exits Pairing Horizon cleanly (zero stranded blank screen, zero amber CarPlayFault).
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 0.5);
+    assert!(h.engine.frame().pairing.horizon.is_pairing_open());
+    let _ = h.engine.drain_actions().count();
+    h.start_pairing(500);
+    h.subsys.on_set_pairing_mode(true);
+    h.pairing_ended(BtPairingEndReason::Fault, 600);
+    assert!(!h.engine.frame().pairing.horizon.is_pairing_open());
+    assert!(!h.subsys.is_bt_pairing_active());
+    assert_ne!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+    assert_eq!(
+        h.engine.frame().status_notice.as_str(),
+        "Bluetooth pairing failed, try again"
+    );
+
+    // 2. Transient pairing fault during active FMVSS 111 Reverse closes Pairing Horizon silently
+    //    without leaving Screen::Reverse or flashing a status notice over the camera feed.
+    h.engine.set_status_notice(None);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.0);
+    assert!(h.engine.frame().pairing.horizon.is_pairing_open());
+    let _ = h.engine.drain_actions().count();
+    h.start_pairing(2_000);
+    h.subsys.on_set_pairing_mode(true);
+    h.engine
+        .handle_input(KodoInput::ReverseChanged { engaged: true }, 2.1);
+    assert_eq!(h.engine.frame().screen, Screen::Reverse);
+    h.bt_event(
+        false,
+        0,
+        &[],
+        Some("dbus error org.bluez.Error.Busy: "),
+        2_200,
+        2_200,
+    );
+    assert_eq!(h.engine.frame().screen, Screen::Reverse);
+    assert!(!h.engine.frame().pairing.horizon.is_pairing_open());
+    assert!(h.engine.frame().status_notice.is_empty());
+    assert_ne!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+    // Reverse over Home (where boot standby_mode defaults to Pairing) must NOT mark expired!
+    assert!(!h.engine.frame().pairing.session.is_expired());
+    h.engine
+        .handle_input(KodoInput::ReverseChanged { engaged: false }, 2.3);
+    assert_eq!(h.engine.frame().screen, Screen::Home);
+    assert!(!h.engine.frame().pairing.session.is_expired());
+
+    // Reverse over idle Home (horizon closed, boot standby_mode == StandbyMode::Pairing) must
+    // also NOT mark `session.is_expired()` when `on_bt_pairing_failed` runs.
+    h.engine
+        .handle_input(KodoInput::ReverseChanged { engaged: true }, 2.4);
+    assert_eq!(h.engine.frame().screen, Screen::Reverse);
+    h.engine.on_bt_pairing_failed("Bluetooth busy");
+    assert_eq!(h.engine.frame().screen, Screen::Reverse);
+    assert!(!h.engine.frame().pairing.session.is_expired());
+    assert!(h.engine.frame().status_notice.is_empty());
+}
+
+#[test]
+fn standby_zero_phone_fault_preserves_pair_again_cta_and_dismisses_ssp_modal() {
+    let mut h = BtHarness::new();
+
+    // 1. On Screen::CarPlayStandby with 0 paired phones (StandbyMode::Pairing), real mzdd emits
+    //    HalEvent::Bluetooth(bt_ready=false, fault=Error.Busy) followed immediately by
+    //    HalEvent::BtPairingEnded(Fault): expired MUST stay true so "Pair Again" CTA renders!
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), 0.5);
+    h.engine
+        .set_pairing_state(true, 120.0, false, "Mazda Greenlight");
+    assert_eq!(h.engine.frame().screen, Screen::CarPlayStandby);
+    assert!(h.engine.frame().pairing.session.is_active());
+
+    h.start_pairing(500);
+    h.subsys.on_set_pairing_mode(true);
+    let busy = Some("dbus error org.bluez.Error.Busy: ");
+    h.bt_event(false, 0, &[], busy, 800, 800);
+    h.pairing_ended(BtPairingEndReason::Fault, 810);
+
+    assert_eq!(h.engine.frame().screen, Screen::CarPlayStandby);
+    assert!(!h.engine.frame().pairing.session.is_active());
+    assert!(
+        h.engine.frame().pairing.session.is_expired(),
+        "BtPairingEnded(Fault) must preserve expired=true on 0-phone CarPlayStandby for Pair Again CTA"
+    );
+    assert_ne!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+    assert_eq!(
+        h.engine.frame().status_notice.as_str(),
+        "Bluetooth busy, try pairing again"
+    );
+
+    // Stale repeated fault frame on CarPlayStandby must NOT re-trigger expired notices.
+    for i in 0..300 {
+        h.engine.step(1.0 / 60.0, 1.0 + f64::from(i) / 60.0);
+    }
+    assert!(h.engine.frame().status_notice.is_empty());
+    h.bt_event(false, 0, &[], busy, 6_500, 6_500);
+    assert!(h.engine.frame().status_notice.is_empty());
+    assert!(h.engine.frame().pairing.session.is_expired());
+
+    // 2. Active SSP passkey modal is dismissed cleanly on pairing failure (even without a prior
+    //    BtSspCleared) so a stale passkey dialog can never linger after BlueZ aborts pairing.
+    let mut h2 = BtHarness::new();
+    h2.start_pairing(1_000);
+    h2.subsys.on_set_pairing_mode(true);
+    h2.bt_event(true, 120, &[], None, 1_100, 1_100);
+    apply_bt_ssp_to_kodo(&mut h2.engine, "Phone A", 123_456, 1.2);
+    assert!(matches!(
+        h2.engine.frame().confirm.active,
+        Some(ConfirmKind::SspPasskey {
+            passkey: 123_456,
+            ..
+        })
+    ));
+
+    h2.bt_event(false, 0, &[], busy, 1_300, 1_300);
+    assert_eq!(
+        h2.engine.frame().confirm.active,
+        None,
+        "on_bt_pairing_failed must dismiss any active SSP passkey modal"
+    );
+}
+
+#[test]
+fn persistent_bt_hw_fault_surfaces_loudly_shields_live_carplay_and_preserves_external_faults() {
+    let mut h = BtHarness::new();
+    let phone = make_bt_device("02:00:00:00:00:17", "Driver iPhone", false, false);
+    let devs = [phone];
+
+    // 1. Genuine persistent hardware fault (`bt_ready == false`) surfaces loudly on Home and
+    //    clears immediately once BlueZ recovers (`bt_ready == true && fault == None`).
+    h.bt_event_raw(
+        BtEventInput {
+            adapter_name: "Mazda Greenlight",
+            discoverable: false,
+            remaining_s: 0,
+            bt_ready: false,
+            carplay_live: false,
+            devices: &devs,
+            fault: Some("Bluetooth adapter (hci0) unavailable"),
+        },
+        100,
+        100,
+    );
+    assert_eq!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+    assert_eq!(
+        h.engine.frame().carplay.fault_reason.as_str(),
+        "Bluetooth adapter (hci0) unavailable"
+    );
+
+    h.bt_event(false, 0, &devs, None, 200, 200);
+    assert_ne!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+    assert!(h.engine.frame().carplay.fault_reason.is_empty());
+
+    // 2. While CarPlay IS live, a `!bt_ready` hardware fault MUST NOT clobber active CarPlay,
+    //    and surfaces on Home immediately if CarPlay disconnects before BlueZ recovers!
+    h.engine
+        .handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+    h.connect_session("Driver iPhone", 1_000);
+    h.pairing.sync_carplay_live(true, &mut h.engine, 1.0);
+    assert_eq!(
+        h.engine.frame().carplay.status,
+        CarPlayLinkStatus::Connected
+    );
+
+    h.bt_event_raw(
+        BtEventInput {
+            adapter_name: "Mazda Greenlight",
+            discoverable: false,
+            remaining_s: 0,
+            bt_ready: false,
+            carplay_live: true,
+            devices: &devs,
+            fault: Some("Bluetooth D-Bus service unavailable"),
+        },
+        1_200,
+        1_200,
+    );
+    assert_eq!(
+        h.engine.frame().carplay.status,
+        CarPlayLinkStatus::Connected
+    );
+    assert!(h.engine.frame().carplay.fault_reason.is_empty());
+
+    // CarPlay disconnects while BlueZ is still down -> persistent HW fault surfaces loudly!
+    h.subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: true,
+            bt_mac: None,
+        },
+        1_500,
+        &mut h.engine,
+        1.5,
+    );
+    h.pairing.sync_carplay_live(false, &mut h.engine, 1.5);
+    assert_eq!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+    assert_eq!(
+        h.engine.frame().carplay.fault_reason.as_str(),
+        "Bluetooth D-Bus service unavailable"
+    );
+
+    // HAL disconnect clears Bluetooth-owned persistent fault cleanly.
+    h.pairing.reset_on_hal_disconnect(&mut h.engine, 1.8);
+    assert_ne!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+    assert!(h.engine.frame().carplay.fault_reason.is_empty());
+
+    // 3. Hydrated-cache early-return path follows the exact same persistent vs transient rules
+    //    for both real mzdd wire (`bt_ready == false`) and forward-compatible (`bt_ready == true`).
+    h.pairing.reconcile_hydrated_cache_fault(
+        false,
+        Some("dbus error org.bluez.Error.Busy: "),
+        false,
+        &mut h.engine,
+        2.0,
+    );
+    assert_ne!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+    h.pairing.reconcile_hydrated_cache_fault(
+        true,
+        Some("dbus error org.bluez.Error.Busy: "),
+        false,
+        &mut h.engine,
+        2.05,
+    );
+    assert_ne!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+    h.pairing.reconcile_hydrated_cache_fault(
+        false,
+        Some("Bluetooth adapter (hci0) unavailable"),
+        false,
+        &mut h.engine,
+        2.1,
+    );
+    assert_eq!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+    h.pairing
+        .reconcile_hydrated_cache_fault(true, None, false, &mut h.engine, 2.2);
+    assert_ne!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+
+    // 4. Non-BT `CarPlayFault` (e.g. MFi / Wi-Fi) MUST NOT be clobbered by healthy BT snapshots!
+    h.engine.handle_input(
+        KodoInput::CarPlayFault(Some(StackStr::from_str_trunc("MFi Auth Chip Fault"))),
+        3.0,
+    );
+    assert_eq!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+    h.bt_event(false, 0, &devs, None, 3_100, 3_100);
+    assert_eq!(h.engine.frame().carplay.status, CarPlayLinkStatus::Fault);
+    assert_eq!(
+        h.engine.frame().carplay.fault_reason.as_str(),
+        "MFi Auth Chip Fault"
+    );
 }

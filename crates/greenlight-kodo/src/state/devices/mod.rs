@@ -152,6 +152,47 @@ impl KodoEngine {
         self.sync_frame_immediate();
     }
 
+    /// Exit an active Bluetooth pairing flow cleanly after a transient pairing-start failure
+    /// (for example BlueZ `Error.Busy` while the adapter is ready), displaying an optional bounded
+    /// bottom status notice without poisoning Home with a sticky amber `"CarPlay Unavailable"`
+    /// fault, emitting a duplicate `CancelBtPairing` action, or interrupting FMVSS 111 Reverse.
+    pub fn on_bt_pairing_failed(&mut self, notice: &str) {
+        let in_reverse = self.reverse.hw_engaged || self.screen == Screen::Reverse;
+        let had_active_ssp = matches!(self.modals.active(), Some(ConfirmKind::SspPasskey { .. }));
+        self.modals
+            .dismiss_matching(|k| matches!(k, ConfirmKind::SspPasskey { .. }));
+        if had_active_ssp {
+            self.sync_critical_warning_modal();
+        }
+        if self.horizon.is_pairing_open() {
+            if in_reverse {
+                self.bt.pairing.clear_silently();
+                self.bt.pairing_origin_screen = Screen::Home;
+                self.horizon.close();
+                self.clear_pairing_dismiss_immediate();
+            } else {
+                self.exit_pairing_horizon_inner(false);
+            }
+        } else {
+            self.bt.pairing.clear_silently();
+            let on_standby_pairing = self.bt.standby_mode == StandbyMode::Pairing
+                && (self.screen == Screen::CarPlayStandby
+                    || (in_reverse && self.prev_screen == Screen::CarPlayStandby));
+            if on_standby_pairing {
+                if self.paired_devices.is_empty() {
+                    self.bt.pairing.sync_external(false, 0.0, true);
+                } else {
+                    self.bt.standby_mode = StandbyMode::DeviceList;
+                }
+            }
+        }
+        let trimmed = notice.trim();
+        if !trimmed.is_empty() && !in_reverse {
+            self.set_status_notice_for(trimmed, 4.5);
+        }
+        self.sync_frame_immediate();
+    }
+
     /// Exit active Bluetooth pairing UI cleanly after a brand-new or re-paired phone completes
     /// pairing, without emitting a duplicate `CancelBtPairing` action or interrupting active Reverse.
     /// Arms `explicit_launch_pending` and a 30 s fresh-pair handoff hold so Home Stop 0 holds steady

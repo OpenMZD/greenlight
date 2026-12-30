@@ -127,7 +127,9 @@ impl SupervisorCtx {
         }
         if disconnected_edge {
             self.bt.live_devices_authoritative = false;
-            self.bt.pairing.reset_on_hal_disconnect();
+            self.bt
+                .pairing
+                .reset_on_hal_disconnect(&mut self.engine, clock.elapsed_s);
             self.motion.ignition_observed = false;
             self.dev_sync.on_hal_disconnected();
             self.engine

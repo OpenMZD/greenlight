@@ -4,14 +4,14 @@
 
 use super::FrameClock;
 use super::bt_pairing::{
-    ActiveCarPlaySessionSnapshot, BtDeviceBondedInput, BtEventInput, CachedPrimaryHint,
-    ForgetContinuityPlan, ForgetDeviceMatchInput, bt_devices_to_cached, connected_bt_mac,
-    is_forgetting_last_bt_device, plan_forget_paired_device, resolve_active_carplay_bt_mac,
-    should_preserve_hydrated_bt_cache, should_sync_bt_disk_cache,
+    BtDeviceBondedInput, BtEventInput, CachedPrimaryHint, bt_devices_to_cached, connected_bt_mac,
+    resolve_active_carplay_bt_mac, should_preserve_hydrated_bt_cache, should_sync_bt_disk_cache,
 };
 use super::ctx::SupervisorCtx;
-use crate::subsystems::ForgetCarPlayScope;
-use greenlight_kodo::state::{KodoInput, StackStr};
+use crate::subsystems::{
+    ActiveCarPlayTransport, ForgetCarPlayScope, PendingTargetState, normalize_device_name,
+};
+use greenlight_kodo::state::StackStr;
 use mzd_protocol::{BluetoothDevice, HalCommand};
 
 /// Narrow typed Bluetooth action set guaranteeing compiler-verified exhaustive dispatch.
@@ -33,7 +33,9 @@ impl SupervisorCtx {
             BtAction::StartPairing => {
                 self.bt.hydrating_from_cache = false;
                 self.bt.active_connect_mac = None;
-                self.bt.pairing.on_start_pairing(clock.now);
+                self.bt
+                    .pairing
+                    .on_start_pairing(clock.now, &mut self.engine, clock.elapsed_s);
                 let active_mac = resolve_active_carplay_bt_mac(
                     &self.bt.devices,
                     self.bt.last_active_carplay_mac.as_deref(),
@@ -56,7 +58,12 @@ impl SupervisorCtx {
                 self.subsys.push_hal(HalCommand::BtStartPairing);
             }
             BtAction::CancelPairing { expired } => {
-                self.bt.pairing.on_cancel_pairing(expired, clock.now);
+                self.bt.pairing.on_cancel_pairing(
+                    expired,
+                    clock.now,
+                    &mut self.engine,
+                    clock.elapsed_s,
+                );
                 self.subsys.on_set_pairing_mode(false);
                 self.subsys.push_hal(HalCommand::BtCancelPairing);
             }
@@ -272,6 +279,7 @@ impl SupervisorCtx {
         fault: Option<&str>,
         clock: FrameClock,
     ) {
+        let carplay_live = self.video.is_carplay_live() || self.subsys.modes.carplay_connected();
         if should_preserve_hydrated_bt_cache(
             self.bt.hydrating_from_cache,
             &devices,
@@ -279,15 +287,20 @@ impl SupervisorCtx {
             bt_ready,
             fault,
         ) {
+            self.bt.pairing.reconcile_hydrated_cache_fault(
+                bt_ready,
+                fault,
+                carplay_live,
+                &mut self.engine,
+                clock.elapsed_s,
+            );
+            let keep_expired = self.engine.frame().pairing.session.is_expired();
             self.engine.set_pairing_state(
                 discoverable,
                 f32::from(remaining_s),
-                false,
+                keep_expired,
                 adapter_name.trim(),
             );
-            let fault_val = fault.map(StackStr::from_str_trunc);
-            self.engine
-                .handle_input(KodoInput::CarPlayFault(fault_val), clock.elapsed_s);
             return;
         }
         self.bt.hydrating_from_cache = false;
@@ -296,6 +309,8 @@ impl SupervisorCtx {
                 adapter_name,
                 discoverable,
                 remaining_s,
+                bt_ready,
+                carplay_live,
                 devices: &devices,
                 fault,
             },
@@ -359,4 +374,158 @@ impl SupervisorCtx {
             repaired
         );
     }
+}
+
+/// Returns `true` when forgetting `addr` removes the last remaining paired Bluetooth phone.
+pub(super) fn is_forgetting_last_bt_device(devices: &[BluetoothDevice], addr: &str) -> bool {
+    !devices
+        .iter()
+        .any(|d| !d.address.eq_ignore_ascii_case(addr))
+}
+
+/// Snapshot of any currently active CarPlay session used to decide whether forgetting a Bluetooth
+/// phone should tear down CarPlay or leave an unrelated phone's session uninterrupted.
+#[derive(Clone, Copy)]
+pub(super) struct ActiveCarPlaySessionSnapshot<'a> {
+    pub(super) session_live: bool,
+    pub(super) video_live: bool,
+    pub(super) transport: &'a ActiveCarPlayTransport,
+    pub(super) last_active_mac: Option<&'a str>,
+    pub(super) device_name: Option<&'a str>,
+}
+
+/// Inputs for [`plan_forget_paired_device`].
+#[derive(Clone, Copy)]
+pub(super) struct ForgetDeviceMatchInput<'a> {
+    pub(super) addr: &'a str,
+    pub(super) name: &'a str,
+    pub(super) dev_bt_connected: bool,
+    pub(super) forgetting_last: bool,
+    pub(super) active_session: ActiveCarPlaySessionSnapshot<'a>,
+    pub(super) active_connect_mac: Option<&'a str>,
+    pub(super) explicit_target: PendingTargetState,
+    pub(super) pairing_handoff: PendingTargetState,
+    pub(super) devices: &'a [BluetoothDevice],
+}
+
+/// Mutually exclusive Continuity command chosen for a `ForgetPairedDevice` action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForgetContinuityPlan {
+    ClearPairings { force_local_teardown: bool },
+    ForgetDevice(ForgetCarPlayScope),
+}
+
+/// Complete, side-effect-free supervisor plan for forgetting a paired Bluetooth phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ForgetDevicePlan {
+    pub(super) scope: ForgetCarPlayScope,
+    pub(super) continuity: ForgetContinuityPlan,
+    pub(super) clear_active_connect_mac: bool,
+    pub(super) clear_last_active_carplay_mac: bool,
+    pub(super) teardown_local_video: bool,
+}
+
+/// Determine whether forgetting `inp.addr` affects an active CarPlay session, cancels an
+/// in-flight connect for that phone, or is completely unrelated to another phone's session.
+pub(super) fn plan_forget_paired_device(inp: ForgetDeviceMatchInput<'_>) -> ForgetDevicePlan {
+    let scope = classify_forget_device_scope(inp);
+    let clear_active_connect_mac = inp
+        .active_connect_mac
+        .is_some_and(|m| m.eq_ignore_ascii_case(inp.addr));
+    let clear_last_active_carplay_mac = scope == ForgetCarPlayScope::ActiveSession
+        || inp
+            .active_session
+            .last_active_mac
+            .is_some_and(|m| m.eq_ignore_ascii_case(inp.addr));
+    let teardown_local_video = scope == ForgetCarPlayScope::ActiveSession
+        && (inp.active_session.video_live || inp.active_session.session_live);
+    let continuity = match scope {
+        ForgetCarPlayScope::ActiveSession if inp.forgetting_last => {
+            ForgetContinuityPlan::ClearPairings {
+                force_local_teardown: inp.active_session.session_live,
+            }
+        }
+        ForgetCarPlayScope::PendingConnect | ForgetCarPlayScope::Unrelated
+            if inp.forgetting_last && !inp.active_session.session_live =>
+        {
+            ForgetContinuityPlan::ClearPairings {
+                force_local_teardown: false,
+            }
+        }
+        other => ForgetContinuityPlan::ForgetDevice(other),
+    };
+    ForgetDevicePlan {
+        scope,
+        continuity,
+        clear_active_connect_mac,
+        clear_last_active_carplay_mac,
+        teardown_local_video,
+    }
+}
+
+fn matches_active_wireless_carplay(inp: ForgetDeviceMatchInput<'_>) -> bool {
+    let sess = inp.active_session;
+    if !sess.session_live || sess.transport.is_wired_usb() {
+        return false;
+    }
+    if let Some(active_mac) = sess.transport.wireless_bt_mac() {
+        return active_mac.eq_ignore_ascii_case(inp.addr);
+    }
+    if let Some(live_norm) = sess.device_name.and_then(normalize_device_name) {
+        let target_matches_name =
+            normalize_device_name(inp.name).as_deref() == Some(live_norm.as_str());
+        if target_matches_name {
+            let tracked_is_other_known_device = sess.last_active_mac.is_some_and(|m| {
+                !m.eq_ignore_ascii_case(inp.addr)
+                    && inp
+                        .devices
+                        .iter()
+                        .any(|d| d.address.eq_ignore_ascii_case(m))
+            });
+            return !tracked_is_other_known_device;
+        }
+        let other_matches_name = inp.devices.iter().any(|d| {
+            !d.address.eq_ignore_ascii_case(inp.addr)
+                && normalize_device_name(&d.name).as_deref() == Some(live_norm.as_str())
+        });
+        if other_matches_name {
+            return false;
+        }
+    }
+    if let Some(tracked_mac) = sess.last_active_mac.filter(|m| !m.is_empty()) {
+        return tracked_mac.eq_ignore_ascii_case(inp.addr);
+    }
+    if inp.forgetting_last
+        && (matches!(sess.transport, ActiveCarPlayTransport::Wireless { .. })
+            || sess.device_name.is_none())
+    {
+        return true;
+    }
+    inp.dev_bt_connected
+        && !inp
+            .devices
+            .iter()
+            .any(|d| !d.address.eq_ignore_ascii_case(inp.addr) && d.connected)
+}
+
+fn classify_forget_device_scope(inp: ForgetDeviceMatchInput<'_>) -> ForgetCarPlayScope {
+    if matches_active_wireless_carplay(inp) {
+        return ForgetCarPlayScope::ActiveSession;
+    }
+    let matches_active_connect = inp
+        .active_connect_mac
+        .is_some_and(|m| m.eq_ignore_ascii_case(inp.addr));
+    let matches_pending = matches_active_connect
+        || inp.explicit_target == PendingTargetState::MatchesDevice
+        || inp.pairing_handoff == PendingTargetState::MatchesDevice;
+    if matches_pending {
+        return ForgetCarPlayScope::PendingConnect;
+    }
+    let other_pending = inp.active_connect_mac.is_some()
+        || inp.explicit_target == PendingTargetState::OtherDevice
+        || inp.pairing_handoff == PendingTargetState::OtherDevice;
+    if !inp.active_session.session_live && !other_pending && inp.dev_bt_connected {
+        return ForgetCarPlayScope::PendingConnect;
+    }
+    ForgetCarPlayScope::Unrelated
 }

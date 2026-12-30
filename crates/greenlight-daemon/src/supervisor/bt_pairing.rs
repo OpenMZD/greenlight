@@ -2,19 +2,18 @@
 //! Bluetooth paired-device cache hydration, CarPlay MAC resolution, and pairing/bond state sync.
 
 use super::FrameClock;
+use super::bt_fault::{BtFaultEvalInput, BtFaultTracker, is_kodo_pairing_ui_open};
 use crate::guest_storage::{CachedPairedDevice, MAX_CACHED_PAIRED_DEVICES};
-use crate::pairing::{BtEventSnapshot, apply_bt_event_to_kodo};
-use crate::subsystems::{
-    ActiveCarPlayTransport, ForgetCarPlayScope, GuestSubsystems, PendingTargetState,
-    normalize_device_name,
-};
+use crate::pairing::{BtEventSnapshot, apply_bt_event_to_kodo, apply_bt_fault_action_to_kodo};
+use crate::subsystems::{ActiveCarPlayTransport, GuestSubsystems, normalize_device_name};
 use greenlight_kodo::state::{KodoEngine, PairedDeviceUi, StackStr};
 use mzd_protocol::{BluetoothDevice, BtPairingEndReason, HalCommand};
 use std::time::{Duration, Instant};
 
-/// Bounded grace while `mzdd` enables BlueZ `Powered -> Pairable -> Discoverable` (up to <= 3 s
-/// retries before `mzdd` emits `discoverable=true` or `fault=Some(...)`), plus post-cancel grace.
-pub(super) const PAIRING_ACK_GRACE: Duration = Duration::from_secs(4);
+/// Bounded grace while `mzdd` enables BlueZ `Powered -> Pairable -> Discoverable` (just above
+/// `mzdd`'s 8 s confirm window covering a 5.12 s BR/EDR HCI page before `mzdd` emits
+/// `discoverable=true` or `fault=Some(...)`), plus post-cancel grace.
+pub(super) const PAIRING_ACK_GRACE: Duration = Duration::from_secs(9);
 
 /// Returns `true` when an early non-ready or faulted empty `HalEvent::Bluetooth` snapshot should
 /// preserve Frame-0 hydrated paired phones until BlueZ reports `bt_ready == true && fault.is_none()`.
@@ -203,166 +202,14 @@ pub(super) fn resolve_live_session_bt_mac(
         .or_else(|| resolve_active_carplay_bt_mac(devices, tracked_mac, live_device_name, None))
 }
 
-/// Returns `true` when forgetting `addr` removes the last remaining paired Bluetooth phone.
-pub(super) fn is_forgetting_last_bt_device(devices: &[BluetoothDevice], addr: &str) -> bool {
-    !devices
-        .iter()
-        .any(|d| !d.address.eq_ignore_ascii_case(addr))
-}
-
-/// Snapshot of any currently active CarPlay session used to decide whether forgetting a Bluetooth
-/// phone should tear down CarPlay or leave an unrelated phone's session uninterrupted.
-#[derive(Clone, Copy)]
-pub(super) struct ActiveCarPlaySessionSnapshot<'a> {
-    pub(super) session_live: bool,
-    pub(super) video_live: bool,
-    pub(super) transport: &'a ActiveCarPlayTransport,
-    pub(super) last_active_mac: Option<&'a str>,
-    pub(super) device_name: Option<&'a str>,
-}
-
-/// Inputs for [`plan_forget_paired_device`].
-#[derive(Clone, Copy)]
-pub(super) struct ForgetDeviceMatchInput<'a> {
-    pub(super) addr: &'a str,
-    pub(super) name: &'a str,
-    pub(super) dev_bt_connected: bool,
-    pub(super) forgetting_last: bool,
-    pub(super) active_session: ActiveCarPlaySessionSnapshot<'a>,
-    pub(super) active_connect_mac: Option<&'a str>,
-    pub(super) explicit_target: PendingTargetState,
-    pub(super) pairing_handoff: PendingTargetState,
-    pub(super) devices: &'a [BluetoothDevice],
-}
-
-/// Mutually exclusive Continuity command chosen for a `ForgetPairedDevice` action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ForgetContinuityPlan {
-    ClearPairings { force_local_teardown: bool },
-    ForgetDevice(ForgetCarPlayScope),
-}
-
-/// Complete, side-effect-free supervisor plan for forgetting a paired Bluetooth phone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ForgetDevicePlan {
-    pub(super) scope: ForgetCarPlayScope,
-    pub(super) continuity: ForgetContinuityPlan,
-    pub(super) clear_active_connect_mac: bool,
-    pub(super) clear_last_active_carplay_mac: bool,
-    pub(super) teardown_local_video: bool,
-}
-
-/// Determine whether forgetting `inp.addr` affects an active CarPlay session, cancels an
-/// in-flight connect for that phone, or is completely unrelated to another phone's session.
-pub(super) fn plan_forget_paired_device(inp: ForgetDeviceMatchInput<'_>) -> ForgetDevicePlan {
-    let scope = classify_forget_device_scope(inp);
-    let clear_active_connect_mac = inp
-        .active_connect_mac
-        .is_some_and(|m| m.eq_ignore_ascii_case(inp.addr));
-    let clear_last_active_carplay_mac = scope == ForgetCarPlayScope::ActiveSession
-        || inp
-            .active_session
-            .last_active_mac
-            .is_some_and(|m| m.eq_ignore_ascii_case(inp.addr));
-    let teardown_local_video = scope == ForgetCarPlayScope::ActiveSession
-        && (inp.active_session.video_live || inp.active_session.session_live);
-    let continuity = match scope {
-        ForgetCarPlayScope::ActiveSession if inp.forgetting_last => {
-            ForgetContinuityPlan::ClearPairings {
-                force_local_teardown: inp.active_session.session_live,
-            }
-        }
-        ForgetCarPlayScope::PendingConnect | ForgetCarPlayScope::Unrelated
-            if inp.forgetting_last && !inp.active_session.session_live =>
-        {
-            ForgetContinuityPlan::ClearPairings {
-                force_local_teardown: false,
-            }
-        }
-        other => ForgetContinuityPlan::ForgetDevice(other),
-    };
-    ForgetDevicePlan {
-        scope,
-        continuity,
-        clear_active_connect_mac,
-        clear_last_active_carplay_mac,
-        teardown_local_video,
-    }
-}
-
-fn matches_active_wireless_carplay(inp: ForgetDeviceMatchInput<'_>) -> bool {
-    let sess = inp.active_session;
-    if !sess.session_live || sess.transport.is_wired_usb() {
-        return false;
-    }
-    if let Some(active_mac) = sess.transport.wireless_bt_mac() {
-        return active_mac.eq_ignore_ascii_case(inp.addr);
-    }
-    if let Some(live_norm) = sess.device_name.and_then(normalize_device_name) {
-        let target_matches_name =
-            normalize_device_name(inp.name).as_deref() == Some(live_norm.as_str());
-        if target_matches_name {
-            let tracked_is_other_known_device = sess.last_active_mac.is_some_and(|m| {
-                !m.eq_ignore_ascii_case(inp.addr)
-                    && inp
-                        .devices
-                        .iter()
-                        .any(|d| d.address.eq_ignore_ascii_case(m))
-            });
-            return !tracked_is_other_known_device;
-        }
-        let other_matches_name = inp.devices.iter().any(|d| {
-            !d.address.eq_ignore_ascii_case(inp.addr)
-                && normalize_device_name(&d.name).as_deref() == Some(live_norm.as_str())
-        });
-        if other_matches_name {
-            return false;
-        }
-    }
-    if let Some(tracked_mac) = sess.last_active_mac.filter(|m| !m.is_empty()) {
-        return tracked_mac.eq_ignore_ascii_case(inp.addr);
-    }
-    if inp.forgetting_last
-        && (matches!(sess.transport, ActiveCarPlayTransport::Wireless { .. })
-            || sess.device_name.is_none())
-    {
-        return true;
-    }
-    inp.dev_bt_connected
-        && !inp
-            .devices
-            .iter()
-            .any(|d| !d.address.eq_ignore_ascii_case(inp.addr) && d.connected)
-}
-
-fn classify_forget_device_scope(inp: ForgetDeviceMatchInput<'_>) -> ForgetCarPlayScope {
-    if matches_active_wireless_carplay(inp) {
-        return ForgetCarPlayScope::ActiveSession;
-    }
-    let matches_active_connect = inp
-        .active_connect_mac
-        .is_some_and(|m| m.eq_ignore_ascii_case(inp.addr));
-    let matches_pending = matches_active_connect
-        || inp.explicit_target == PendingTargetState::MatchesDevice
-        || inp.pairing_handoff == PendingTargetState::MatchesDevice;
-    if matches_pending {
-        return ForgetCarPlayScope::PendingConnect;
-    }
-    let other_pending = inp.active_connect_mac.is_some()
-        || inp.explicit_target == PendingTargetState::OtherDevice
-        || inp.pairing_handoff == PendingTargetState::OtherDevice;
-    if !inp.active_session.session_live && !other_pending && inp.dev_bt_connected {
-        return ForgetCarPlayScope::PendingConnect;
-    }
-    ForgetCarPlayScope::Unrelated
-}
-
 /// Snapshot of one `HalEvent::Bluetooth` frame fed into [`BtPairingSync::on_bt_event`].
 #[derive(Clone, Copy)]
 pub(super) struct BtEventInput<'a> {
     pub(super) adapter_name: &'a str,
     pub(super) discoverable: bool,
     pub(super) remaining_s: u16,
+    pub(super) bt_ready: bool,
+    pub(super) carplay_live: bool,
     pub(super) devices: &'a [BluetoothDevice],
     pub(super) fault: Option<&'a str>,
 }
@@ -400,14 +247,21 @@ pub(super) struct BtPairingSync {
     last_adapter_name: String,
     last_discoverable: bool,
     cancel_kind: PairingCancelKind,
+    faults: BtFaultTracker,
 }
 
 impl BtPairingSync {
-    pub(super) fn on_start_pairing(&mut self, now: Instant) {
+    pub(super) fn on_start_pairing(
+        &mut self,
+        now: Instant,
+        engine: &mut KodoEngine,
+        elapsed_s: f64,
+    ) {
         self.requested_at = Some(now);
         self.cancel_grace_until = None;
         self.last_discoverable = false;
         self.cancel_kind = PairingCancelKind::None;
+        self.faults.on_start_pairing(engine, elapsed_s);
     }
 
     fn in_pre_ack_grace(&self, now: Instant, subsys: &GuestSubsystems) -> bool {
@@ -418,7 +272,13 @@ impl BtPairingSync {
                 .is_some_and(|t| now.saturating_duration_since(t) < PAIRING_ACK_GRACE)
     }
 
-    pub(super) fn on_cancel_pairing(&mut self, expired: bool, now: Instant) {
+    pub(super) fn on_cancel_pairing(
+        &mut self,
+        expired: bool,
+        now: Instant,
+        engine: &mut KodoEngine,
+        elapsed_s: f64,
+    ) {
         self.requested_at = None;
         self.cancel_grace_until = Some(now + PAIRING_ACK_GRACE);
         self.cancel_kind = if expired {
@@ -426,13 +286,50 @@ impl BtPairingSync {
         } else {
             PairingCancelKind::Manual
         };
+        self.faults.on_cancel_pairing(engine, elapsed_s);
     }
 
-    pub(super) fn reset_on_hal_disconnect(&mut self) {
+    pub(super) fn on_retry_carplay(&mut self) {
+        self.faults.on_retry_carplay();
+    }
+
+    pub(super) fn sync_carplay_live(
+        &mut self,
+        carplay_live: bool,
+        engine: &mut KodoEngine,
+        elapsed_s: f64,
+    ) {
+        self.faults
+            .sync_carplay_live(carplay_live, engine, elapsed_s);
+    }
+
+    pub(super) fn reconcile_hydrated_cache_fault(
+        &mut self,
+        bt_ready: bool,
+        fault: Option<&str>,
+        carplay_live: bool,
+        engine: &mut KodoEngine,
+        elapsed_s: f64,
+    ) {
+        let action = self.faults.evaluate(
+            BtFaultEvalInput {
+                bt_ready,
+                raw_fault: fault,
+                pairing_was_active: false,
+                carplay_live,
+                in_pre_ack_grace: false,
+            },
+            engine,
+        );
+        apply_bt_fault_action_to_kodo(engine, action.as_borrowed(), elapsed_s);
+    }
+
+    pub(super) fn reset_on_hal_disconnect(&mut self, engine: &mut KodoEngine, elapsed_s: f64) {
         self.requested_at = None;
         self.cancel_grace_until = None;
         self.last_discoverable = false;
         self.cancel_kind = PairingCancelKind::None;
+        self.faults.reset_on_hal_disconnect(engine, elapsed_s);
     }
 
     pub(super) fn on_bt_event(
@@ -447,20 +344,34 @@ impl BtPairingSync {
             self.last_adapter_name.clear();
             self.last_adapter_name.push_str(trimmed_name);
         }
+        let pairing_was_active =
+            subsys.is_bt_pairing_active() || self.requested_at.is_some() || self.last_discoverable;
         if ev.discoverable {
             self.requested_at = None;
         } else {
             self.cancel_grace_until = None;
         }
 
-        let pre_ack_grace =
-            !ev.discoverable && ev.fault.is_none() && self.in_pre_ack_grace(clock.now, subsys);
+        let in_grace = self.in_pre_ack_grace(clock.now, subsys);
+        let eff_fault = self.faults.effective_fault(ev.bt_ready, ev.fault, in_grace);
+        let pre_ack_grace = !ev.discoverable && eff_fault.is_none() && in_grace;
 
         if !ev.discoverable && !pre_ack_grace && subsys.is_bt_pairing_active() {
             self.requested_at = None;
             subsys.on_set_pairing_mode(false);
         }
         subsys.on_bt_devices_observed(ev.devices, clock.now_ms);
+
+        let fault_action = self.faults.evaluate(
+            BtFaultEvalInput {
+                bt_ready: ev.bt_ready,
+                raw_fault: ev.fault,
+                pairing_was_active,
+                carplay_live: ev.carplay_live,
+                in_pre_ack_grace: in_grace,
+            },
+            engine,
+        );
 
         self.last_discoverable = ev.discoverable;
         let post_cancel_grace = ev.discoverable
@@ -487,7 +398,7 @@ impl BtPairingSync {
                 remaining_s: eff_remaining,
                 expired: eff_expired,
                 devices: ev.devices,
-                fault: ev.fault,
+                fault_action: fault_action.as_borrowed(),
             },
             clock.elapsed_s,
         );
@@ -559,7 +470,13 @@ impl BtPairingSync {
             }
             BtPairingEndReason::Fault => {
                 self.cancel_kind = PairingCancelKind::None;
-                engine.set_pairing_state(false, 0.0, false, &self.last_adapter_name);
+                if is_kodo_pairing_ui_open(engine) {
+                    let notice = self.faults.fallback_notice_on_pairing_ended_fault();
+                    engine.on_bt_pairing_failed(&notice);
+                } else {
+                    let keep_expired = engine.frame().pairing.session.is_expired();
+                    engine.set_pairing_state(false, 0.0, keep_expired, &self.last_adapter_name);
+                }
             }
         }
     }

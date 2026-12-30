@@ -185,6 +185,19 @@ pub fn format_local_clock_and_date(unix_secs: i64, tz: TimezoneChoice) -> LocalC
     }
 }
 
+/// Explicit fault-mirroring directive computed by the supervisor's Bluetooth fault tracker so
+/// `apply_bt_event_to_kodo` never blindly overwrites unrelated `CarPlayFault` owners or paints
+/// transient pairing errors as sticky `"CarPlay Unavailable"` hardware faults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BtFaultAction<'a> {
+    /// Clear a Bluetooth-owned `KodoInput::CarPlayFault` before updating the paired-device list.
+    pub clear_carplay_fault: bool,
+    /// Publish a genuine persistent Bluetooth hardware/service fault (`!bt_ready`).
+    pub set_persistent_fault: Option<&'a str>,
+    /// Exit active pairing cleanly with a bounded notice (empty string exits silently).
+    pub transient_pairing_notice: Option<&'a str>,
+}
+
 /// Snapshot of Layer-1 Bluetooth pairing state mirrored into `KodoEngine`.
 pub struct BtEventSnapshot<'a> {
     pub adapter_name: &'a str,
@@ -192,19 +205,45 @@ pub struct BtEventSnapshot<'a> {
     pub remaining_s: u16,
     pub expired: bool,
     pub devices: &'a [BluetoothDevice],
-    pub fault: Option<&'a str>,
+    pub fault_action: BtFaultAction<'a>,
+}
+
+/// Apply a [`BtFaultAction`] directly to `KodoEngine` (used both by [`apply_bt_event_to_kodo`]
+/// and by the Frame-0 hydrated-cache early-return path).
+pub fn apply_bt_fault_action_to_kodo(
+    engine: &mut KodoEngine,
+    action: BtFaultAction<'_>,
+    now_s: f64,
+) {
+    if action.clear_carplay_fault {
+        engine.handle_input(KodoInput::CarPlayFault(None), now_s);
+    }
+    if let Some(reason) = action.set_persistent_fault {
+        engine.handle_input(
+            KodoInput::CarPlayFault(Some(StackStr::from_str_trunc(reason))),
+            now_s,
+        );
+    }
+    if let Some(notice) = action.transient_pairing_notice {
+        engine.on_bt_pairing_failed(notice);
+    }
 }
 
 /// Mirror `HalEvent::Bluetooth` from `mzdd` into `KodoEngine`.
 pub fn apply_bt_event_to_kodo(engine: &mut KodoEngine, snapshot: &BtEventSnapshot<'_>, now_s: f64) {
-    engine.set_pairing_state(
-        snapshot.discoverable,
-        f32::from(snapshot.remaining_s),
-        snapshot.expired,
-        snapshot.adapter_name.trim(),
-    );
-    let fault_val = snapshot.fault.map(StackStr::from_str_trunc);
-    engine.handle_input(KodoInput::CarPlayFault(fault_val), now_s);
+    if snapshot.fault_action.clear_carplay_fault {
+        engine.handle_input(KodoInput::CarPlayFault(None), now_s);
+    }
+    let exiting_pairing_by_fault = snapshot.fault_action.set_persistent_fault.is_some()
+        || snapshot.fault_action.transient_pairing_notice.is_some();
+    if !exiting_pairing_by_fault {
+        engine.set_pairing_state(
+            snapshot.discoverable,
+            f32::from(snapshot.remaining_s),
+            snapshot.expired,
+            snapshot.adapter_name.trim(),
+        );
+    }
     let ui_devs: Vec<PairedDeviceUi> = snapshot
         .devices
         .iter()
@@ -218,6 +257,26 @@ pub fn apply_bt_event_to_kodo(engine: &mut KodoEngine, snapshot: &BtEventSnapsho
         .map(|d| StackStr::from_str_trunc(d.address.trim()))
         .collect();
     engine.set_paired_devices_with_macs(&ui_devs, &ui_macs);
+    // Capture active pairing session in Kodo's dismiss latch BEFORE syncing idle state so the
+    // outgoing Pairing Horizon never flashes gray/idle during its smooth 320 ms exit animation.
+    if let Some(reason) = snapshot.fault_action.set_persistent_fault {
+        engine.handle_input(
+            KodoInput::CarPlayFault(Some(StackStr::from_str_trunc(reason))),
+            now_s,
+        );
+    }
+    if let Some(notice) = snapshot.fault_action.transient_pairing_notice {
+        engine.on_bt_pairing_failed(notice);
+    }
+    if exiting_pairing_by_fault {
+        let keep_expired = snapshot.expired || engine.frame().pairing.session.is_expired();
+        engine.set_pairing_state(
+            snapshot.discoverable,
+            f32::from(snapshot.remaining_s),
+            keep_expired,
+            snapshot.adapter_name.trim(),
+        );
+    }
 }
 
 /// Mirror `HalEvent::BtSspRequest` into Kodo's 6-digit confirmation modal.
@@ -268,7 +327,7 @@ mod tests {
                 remaining_s: 120,
                 expired: false,
                 devices: &[],
-                fault: None,
+                fault_action: BtFaultAction::default(),
             },
             1.0,
         );
@@ -285,7 +344,7 @@ mod tests {
                 remaining_s: 115,
                 expired: false,
                 devices: &[],
-                fault: None,
+                fault_action: BtFaultAction::default(),
             },
             2.0,
         );
@@ -302,7 +361,7 @@ mod tests {
                 remaining_s: 110,
                 expired: false,
                 devices: &[],
-                fault: None,
+                fault_action: BtFaultAction::default(),
             },
             3.0,
         );
@@ -320,7 +379,7 @@ mod tests {
                 remaining_s: 0,
                 expired: true,
                 devices: &[],
-                fault: None,
+                fault_action: BtFaultAction::default(),
             },
             4.0,
         );

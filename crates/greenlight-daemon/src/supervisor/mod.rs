@@ -14,6 +14,7 @@
 mod boot_init;
 mod boot_waterfall;
 mod bt_actions;
+mod bt_fault;
 mod bt_pairing;
 mod ctx;
 mod dev_sync;
@@ -211,6 +212,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) -> Result<(), String> {
             ctx.input.reset_hid_session_log();
             ctx.bt.last_active_carplay_mac = None;
         }
+        let carplay_live_now = ctx.video.is_carplay_live() || ctx.subsys.modes.carplay_connected();
+        ctx.bt
+            .pairing
+            .sync_carplay_live(carplay_live_now, &mut ctx.engine, clock.elapsed_s);
 
         let screen_off = (snap.flags & MzdFlags::SCREEN_OFF) != 0
             || snap.display_power_mode() == DisplayPowerMode::StealthDark;

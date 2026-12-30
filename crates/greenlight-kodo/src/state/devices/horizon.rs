@@ -162,8 +162,14 @@ impl KodoEngine {
     /// Exit the bloomed Pairing Horizon cleanly back to `Settings -> Phones`, Spatial Device Horizon,
     /// or Home Stop 0, stopping 120 s Bluetooth discoverability immediately (WL1285Q coex #11).
     pub(crate) fn exit_pairing_horizon(&mut self) {
+        self.exit_pairing_horizon_inner(true);
+    }
+
+    pub(crate) fn exit_pairing_horizon_inner(&mut self, emit_cancel: bool) {
         let latched = self.bt.pairing;
-        self.stop_pairing_if_active();
+        if emit_cancel {
+            self.stop_pairing_if_active();
+        }
         self.bt.pairing.clear_silently();
         self.bt.pairing_origin_screen = Screen::Home;
         match self.horizon.exit_pairing(!self.paired_devices.is_empty()) {
