@@ -408,7 +408,7 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
 }
 
 #[test]
-fn setup_server_enforces_token_pin_validation_and_immediate_shutdown() {
+fn setup_server_direct_http_same_origin_json_validation_and_immediate_shutdown() {
     let loopback_zero = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let mut initial = DevSyncConfig::default();
     initial.developer_mode_enabled = true;
@@ -419,60 +419,55 @@ fn setup_server_enforces_token_pin_validation_and_immediate_shutdown() {
     let srv = SetupServerHandle::start(
         SetupServerConfig {
             bind_addr: loopback_zero,
-            timeout: Duration::from_secs(30),
+            timeout: None,
             initial_config: initial,
-            require_pin: false,
             ..SetupServerConfig::default()
         },
         None,
     )
     .unwrap();
     let addr = srv.bind_addr();
-    let tok = srv.token().to_string();
+    assert_eq!(srv.setup_url(), format!("HTTP://{addr}"));
 
-    // Debug redacts token and pin
-    let dbg = format!("{srv:?}");
-    assert!(!dbg.contains(&tok));
-    assert!(!dbg.contains(srv.pin()));
-
-    // 1. Missing or wrong token rejected with 403
-    let (st_missing, _) = raw_http_exchange(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    assert_eq!(st_missing, 403);
-    let (st_wrong, _) = raw_http_exchange(
-        addr,
-        "GET /?token=0000000000000000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
-    );
-    assert_eq!(st_wrong, 403);
-
-    // 2. Valid token returns mobile Safari form WITHOUT leaking existing PSK
-    let (st_get, body_get) = raw_http_exchange(
-        addr,
-        &format!("GET /?token={tok} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
-    );
+    // 1. Direct GET / works immediately with 200 OK (zero tokens, zero cookies) and never leaks PSK
+    let (st_get, body_get) =
+        raw_http_exchange(addr, &format!("GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n"));
     assert_eq!(st_get, 200);
-    assert!(body_get.contains("Greenlight Developer Setup"));
-    assert!(body_get.contains("OldNet"));
+    assert!(body_get.contains("<h1 class=\"title\">Greenlight</h1>"));
     assert!(!body_get.contains("OldSecretPass123"));
 
-    // 3. Invalid POST rejected with 400 (keeps server alive)
-    let bad_body = format!(
-        "token={tok}&wifi_ssid=HomeNet&wifi_psk=ValidPass123&upload_url=file%3A%2F%2F%2Fetc%2Fpasswd"
+    // 2. Non-JSON Content-Type on POST /save rejected fail-closed with 415
+    let form_body = "wifi_ssid=HomeNet&wifi_psk=ValidPass123";
+    let (st_form, _) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /save HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{form_body}",
+            form_body.len()
+        ),
     );
+    assert_eq!(st_form, 415);
+
+    // 3. Invalid JSON POST /save rejected with 400 (keeps server alive)
+    let bad_json = serde_json::json!({
+        "wifi_ssid": "HomeNet",
+        "wifi_psk": "ValidPass123",
+        "upload_url": "file:///etc/passwd"
+    })
+    .to_string();
     let (st_bad, _) = raw_http_exchange(
         addr,
         &format!(
-            "POST /save HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{bad_body}",
-            bad_body.len()
+            "POST /save HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_json}",
+            bad_json.len()
         ),
     );
     assert_eq!(st_bad, 400);
     assert!(srv.try_recv_config().is_err());
 
-    // 4. Valid POST saves config, sends on channel, and shuts server down immediately
+    // 4. Valid JSON POST /save saves config, sends on channel, and shuts server down immediately
     let ed = sample_ed25519_key(0x61, "iphone@safari");
     let ca_key = sample_ed25519_key(0x62, "ca@safari");
     let json_body = serde_json::json!({
-        "token": tok,
         "developer_mode_enabled": true,
         "auto_upload_on_park": true,
         "wifi_ssid": "HomeWiFi",
@@ -486,7 +481,7 @@ fn setup_server_enforces_token_pin_validation_and_immediate_shutdown() {
     let (st_ok, resp_ok) = raw_http_exchange(
         addr,
         &format!(
-            "POST /save HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json_body}",
+            "POST /save HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json_body}",
             json_body.len()
         ),
     );
@@ -507,59 +502,28 @@ fn setup_server_enforces_token_pin_validation_and_immediate_shutdown() {
     assert_eq!(saved.ssh_trusted_user_ca_keys.len(), 1);
     srv.shutdown();
 
-    // 5. require_pin=true rejects wrong PIN and accepts valid token + PIN
-    let pin_srv = SetupServerHandle::start(
+    // 5. Optional timeout shuts server down cleanly when configured; None stays open until cancelled
+    let timed_srv = SetupServerHandle::start(
         SetupServerConfig {
             bind_addr: loopback_zero,
-            timeout: Duration::from_secs(30),
+            timeout: Some(Duration::from_millis(80)),
             initial_config: DevSyncConfig::default(),
-            require_pin: true,
             ..SetupServerConfig::default()
         },
         None,
     )
     .unwrap();
-    let p_addr = pin_srv.bind_addr();
-    let p_tok = pin_srv.token().to_string();
-    let p_pin = pin_srv.pin().to_string();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(timed_srv.is_finished());
+    timed_srv.shutdown();
 
-    let wrong_pin = serde_json::json!({ "token": p_tok, "pin": "000000" }).to_string();
-    let (st_pbad, _) = raw_http_exchange(
-        p_addr,
-        &format!(
-            "POST /save HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{wrong_pin}",
-            wrong_pin.len()
-        ),
-    );
-    if p_pin != "000000" {
-        assert_eq!(st_pbad, 403);
-    }
-    let good_pin = serde_json::json!({
-        "token": p_tok,
-        "pin": p_pin,
-        "developer_mode_enabled": true
-    })
-    .to_string();
-    let (st_pok, _) = raw_http_exchange(
-        p_addr,
-        &format!(
-            "POST /save HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{good_pin}",
-            good_pin.len()
-        ),
-    );
-    assert_eq!(st_pok, 200);
-    let saved_pin = pin_srv.recv_config_timeout(Duration::from_secs(2)).unwrap();
-    assert!(saved_pin.developer_mode_enabled);
-    pin_srv.shutdown();
-
-    // 6. Cooperative cancel flag aborts listener cleanly
+    // 6. Cooperative cancel flag aborts listener cleanly (with default timeout: None)
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_srv = SetupServerHandle::start(
         SetupServerConfig {
             bind_addr: loopback_zero,
-            timeout: Duration::from_secs(30),
+            timeout: None,
             initial_config: DevSyncConfig::default(),
-            require_pin: false,
             ..SetupServerConfig::default()
         },
         Some(Arc::clone(&cancel)),
@@ -577,16 +541,14 @@ fn setup_server_handles_safari_preconnect_fast_cancel_and_strict_http_framing() 
     let srv = SetupServerHandle::start(
         SetupServerConfig {
             bind_addr: loopback_zero,
-            timeout: Duration::from_secs(30),
+            timeout: None,
             initial_config: DevSyncConfig::default(),
-            require_pin: false,
             ..SetupServerConfig::default()
         },
         None,
     )
     .unwrap();
     let addr = srv.bind_addr();
-    let tok = srv.token().to_string();
 
     // 1. Hold an idle Safari speculative preconnect socket open (sending 0 bytes!)
     let _preconnect = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
@@ -606,27 +568,17 @@ fn setup_server_handles_safari_preconnect_fast_cancel_and_strict_http_framing() 
     );
     assert_eq!(st_dup_cl, 400);
 
+    let (st_dup_host, _) = raw_http_exchange(
+        addr,
+        "GET / HTTP/1.1\r\nHost: localhost\r\nHost: evil.com\r\n\r\n",
+    );
+    assert_eq!(st_dup_host, 400);
+
     let (st_bad_reqline, _) = raw_http_exchange(addr, "GET / HTTP/2.0\r\nHost: localhost\r\n\r\n");
     assert_eq!(st_bad_reqline, 400);
 
-    let (st_bad_pct_q, _) = raw_http_exchange(
-        addr,
-        &format!("GET /?token={tok}&x=%A HTTP/1.1\r\nHost: localhost\r\n\r\n"),
-    );
-    assert_eq!(st_bad_pct_q, 400);
-
-    let bad_form = format!("token={tok}&wifi_ssid=Home%");
-    let (st_bad_pct_body, _) = raw_http_exchange(
-        addr,
-        &format!(
-            "POST /save HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{bad_form}",
-            bad_form.len()
-        ),
-    );
-    assert_eq!(st_bad_pct_body, 400);
-
     // 3. Real POST /save completes immediately even while the preconnect socket stays open!
-    let ok_json = serde_json::json!({ "token": tok, "developer_mode_enabled": true }).to_string();
+    let ok_json = serde_json::json!({ "developer_mode_enabled": true }).to_string();
     let t_save = Instant::now();
     let (st_ok, _) = raw_http_exchange(
         addr,
@@ -652,9 +604,8 @@ fn setup_server_handles_safari_preconnect_fast_cancel_and_strict_http_framing() 
     let slow_srv = SetupServerHandle::start(
         SetupServerConfig {
             bind_addr: loopback_zero,
-            timeout: Duration::from_secs(30),
+            timeout: None,
             initial_config: DevSyncConfig::default(),
-            require_pin: false,
             ..SetupServerConfig::default()
         },
         None,

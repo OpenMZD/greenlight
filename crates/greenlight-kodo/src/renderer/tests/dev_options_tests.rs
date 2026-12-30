@@ -261,11 +261,9 @@ fn smooth_liquid_inverted_qr_v2q_v3h_and_v4m_stay_under_vbo_budget_across_all_ph
     h.engine.handle_input(
         KodoInput::DevWifiSetupUpdate(DevWifiSetupUi {
             phase: DevQrPhase::Waiting,
-            url: StackStr::from_str_trunc("HTTP://192.168.100.1/A7K9M2P4"),
+            url: StackStr::from_str_trunc("HTTP://192.168.100.1"),
             ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
             host_port: StackStr::new(),
-            short_code: StackStr::from_str_trunc("A7K9M2P4"),
-            remaining_s: Some(298),
             saved_ssid: StackStr::new(),
             ssh_configured: false,
             error: StackStr::new(),
@@ -291,11 +289,9 @@ fn smooth_liquid_inverted_qr_v2q_v3h_and_v4m_stay_under_vbo_budget_across_all_ph
     h.engine.handle_input(
         KodoInput::DevWifiSetupUpdate(DevWifiSetupUi {
             phase: DevQrPhase::PageOpened,
-            url: StackStr::from_str_trunc("HTTP://192.168.100.1:8790/A7K9M2P4"),
+            url: StackStr::from_str_trunc("HTTP://192.168.100.1:8790/COMPANION"),
             ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
             host_port: StackStr::new(),
-            short_code: StackStr::from_str_trunc("A7K9M2P4"),
-            remaining_s: Some(240),
             saved_ssid: StackStr::new(),
             ssh_configured: false,
             error: StackStr::new(),
@@ -325,8 +321,6 @@ fn smooth_liquid_inverted_qr_v2q_v3h_and_v4m_stay_under_vbo_budget_across_all_ph
                 url: StackStr::from_str_trunc(v4_url),
                 ap_ssid: StackStr::from_str_trunc("Mazda Greenlight Wi-Fi"),
                 host_port: StackStr::new(),
-                short_code: StackStr::from_str_trunc("A7K9-M2P4"),
-                remaining_s: Some(180),
                 saved_ssid: StackStr::from_str_trunc(saved_ssid),
                 ssh_configured: true,
                 error: StackStr::from_str_trunc(err),

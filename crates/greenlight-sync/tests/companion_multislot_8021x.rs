@@ -5,21 +5,20 @@
 //! - 802.1X EAP-TLS (.p12 & .pem) + EAP-PEAP `wpa_supplicant.conf`, `<= 64 KiB` cert storage/cleanup
 //! - Unified S3-compatible public-PUT uploader (`PUT <base>/<device_id>/<ts>-<ver>.tar.gz`),
 //!   on-car privacy scrubber (GPS, names, SSIDs, salted MAC hash), and `<= 2 KiB` `summary.json`
-//! - Quiet Kodo Obsidian Mobile Companion Server (port-80 29-char Alphanumeric QR URL,
-//!   `GET /<TOKEN>` -> `HttpOnly; SameSite=Strict` cookie -> `302 /`, CSRF-guarded JSON/multipart
-//!   API, live RAM log download, `iw` scan unescaping, and 10-attempt lockout)
+//! - Quiet Kodo Obsidian Mobile Companion Server (direct bookmarkable `HTTP://192.168.100.1`,
+//!   same-origin Host/Origin/Sec-Fetch-Site + `application/json` enforcement, `can_scan_wifi`,
+//!   live RAM log download, and `iw` scan unescaping)
 
 use flate2::read::GzDecoder;
 use greenlight_sync::{
     CARPLAY_AP_IP, CompanionEvent, CompanionStatusSnapshot, DEFAULT_SETUP_SERVER_PORT,
     DEFAULT_TELEMETRY_UPLOAD_URL, DevSyncConfig, HomeWifiProfile, HttpLogUploader,
-    HttpUploadConfig, LogBundleSources, LogUploader, MAX_FAILED_TOKEN_ATTEMPTS,
-    MAX_SUMMARY_JSON_BYTES, MAX_WIFI_CERT_BYTES, MockWifiPlatform, PrivacyScrubConfig,
-    SHORT_TOKEN_LEN, SavedWifiNetwork, SetupServerConfig, SetupServerHandle, StaFirewallPolicy,
-    UploadMethod, UploadUrlPolicy, WifiAuth, WifiCertKind, WifiConnectMode, WifiStaController,
-    base64_encode, build_ram_log_bundle, build_s3_object_url, default_setup_bind_addr,
-    format_s3_bundle_filename, hash_mac_address, parse_iw_scan_ssids, scrub_public_log_bytes,
-    store_wifi_cert, validate_uuid_v4, wifi_certs_dir,
+    HttpUploadConfig, LogBundleSources, LogUploader, MAX_SUMMARY_JSON_BYTES, MAX_WIFI_CERT_BYTES,
+    MockWifiPlatform, PrivacyScrubConfig, SavedWifiNetwork, SetupServerConfig, SetupServerHandle,
+    StaFirewallPolicy, UploadMethod, UploadUrlPolicy, WifiAuth, WifiCertKind, WifiConnectMode,
+    WifiStaController, base64_encode, build_ram_log_bundle, build_s3_object_url,
+    default_setup_bind_addr, format_s3_bundle_filename, hash_mac_address, parse_iw_scan_ssids,
+    scrub_public_log_bytes, store_wifi_cert, validate_uuid_v4, wifi_certs_dir,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -505,7 +504,7 @@ BSS cc:dd:ee:ff:00:11(on wlan0)
 }
 
 #[test]
-fn companion_server_path_token_cookie_csrf_api_and_eap_tls_upload() {
+fn companion_server_direct_http_ui_ux_and_eap_tls_upload() {
     let td = TempDir::new("companion-api");
     let state_dir = td.path().join("state");
     let tmp_logs = td.path().join("tmp-logs");
@@ -515,7 +514,7 @@ fn companion_server_path_token_cookie_csrf_api_and_eap_tls_upload() {
     let srv = SetupServerHandle::start(
         SetupServerConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            timeout: Duration::from_secs(30),
+            timeout: None,
             state_dir: Some(state_dir.clone()),
             log_sources: Some(LogBundleSources {
                 tmp_dir: tmp_logs,
@@ -542,52 +541,17 @@ fn companion_server_path_token_cookie_csrf_api_and_eap_tls_upload() {
     .unwrap();
 
     let addr = srv.bind_addr();
-    let tok = srv.token().to_string();
-    assert_eq!(tok.len(), SHORT_TOKEN_LEN);
-    assert!(
-        tok.bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-    );
-    assert!(srv.setup_url().starts_with("HTTP://"));
-    assert!(srv.setup_url().ends_with(&format!("/{tok}")));
+    assert_eq!(srv.setup_url(), format!("HTTP://{addr}"));
 
-    // 2. Unauthenticated `/api/state` rejected with 403
-    let (st_noauth, _, _) = raw_http_bytes(addr, b"GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n");
-    assert_eq!(st_noauth, 403);
-
-    // 3. Path token exchange: `GET /<TOKEN>` -> `302 /` + `HttpOnly; SameSite=Strict` cookie
-    let (st_tok, head_tok, _) = raw_http_bytes(
-        addr,
-        format!("GET /{tok} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(),
-    );
-    assert_eq!(st_tok, 302);
-    assert!(head_tok.contains("Location: /\r\n"));
-    let cookie_line = head_tok
-        .lines()
-        .find(|l| l.starts_with("Set-Cookie: gl_session="))
-        .expect("Set-Cookie header");
-    assert!(cookie_line.contains("HttpOnly"));
-    assert!(cookie_line.contains("SameSite=Strict"));
-    let cookie = cookie_line
-        .strip_prefix("Set-Cookie: ")
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    assert_eq!(
-        srv.recv_event_timeout(Duration::from_secs(2)).unwrap(),
-        CompanionEvent::ClientConnected
-    );
-
-    // 4. `GET /` with session cookie & `Accept-Encoding: gzip` returns quiet Kodo Companion HTML
+    // 1. Direct `GET /` with `Accept-Encoding: gzip` returns 200 OK Kodo Companion HTML immediately
+    //    with zero tokens/cookies/redirects, emitting ClientConnected once!
     let (st_ui, head_ui, body_ui) = raw_http_bytes(
         addr,
-        format!("GET / HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nAccept-Encoding: gzip\r\n\r\n")
-            .as_bytes(),
+        format!("GET / HTTP/1.1\r\nHost: {addr}\r\nAccept-Encoding: gzip\r\n\r\n").as_bytes(),
     );
     assert_eq!(st_ui, 200);
     assert!(head_ui.contains("Content-Encoding: gzip\r\n"));
+    assert!(!head_ui.contains("Set-Cookie:"));
     let mut ui_html = String::new();
     GzDecoder::new(&body_ui[..])
         .read_to_string(&mut ui_html)
@@ -596,26 +560,47 @@ fn companion_server_path_token_cookie_csrf_api_and_eap_tls_upload() {
     assert!(ui_html.contains("Custom Server (Advanced)"));
     assert!(ui_html.contains("Download Latest Flight Log"));
     assert!(!ui_html.contains('\u{2014}'));
+    assert!(!ui_html.contains("csrf_token"));
+    assert!(!ui_html.contains("X-CSRF-Token"));
+    // Real-iPhone UX invariants: 16 px inputs (no Safari auto-zoom), #scan-box outside .fld,
+    // Show/Hide password toggles, keyboard attrs, and friendly disconnect message.
+    assert!(ui_html.contains("font-size:16px"));
+    assert!(ui_html.contains("autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\""));
+    assert!(ui_html.contains("class=\"pw-tog\""));
+    assert!(ui_html.contains("Disconnected from car. Re-open Wi-Fi Setup on the dash."));
+    let ssid_pos = ui_html.find("id=\"ed-ssid\"").unwrap();
+    let fld_close_pos = ui_html[ssid_pos..].find("</div>").unwrap() + ssid_pos;
+    let scan_box_pos = ui_html.find("id=\"scan-box\"").unwrap();
+    assert!(
+        scan_box_pos > fld_close_pos,
+        "#scan-box must live outside the Network Name .fld container"
+    );
+    assert_eq!(
+        srv.recv_event_timeout(Duration::from_secs(2)).unwrap(),
+        CompanionEvent::ClientConnected
+    );
 
-    // 5. `GET /api/state` returns CSRF token; `GET /api/wifi/scan` returns scanned SSIDs
+    // 2. `GET /api/state` exposes `can_scan_wifi: true` (custom scanner present) and zero csrf_token
     let (st_s, _, body_s) = raw_http_bytes(
         addr,
-        format!("GET /api/state HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\n\r\n").as_bytes(),
+        format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
     );
     assert_eq!(st_s, 200);
     let state_json: serde_json::Value = serde_json::from_slice(&body_s).unwrap();
-    let csrf = state_json["csrf_token"].as_str().unwrap().to_string();
+    assert!(state_json.get("csrf_token").is_none());
+    assert_eq!(state_json["can_scan_wifi"], true);
     assert_eq!(state_json["queued_logs_count"], 2);
 
     let (st_scan, _, body_scan) = raw_http_bytes(
         addr,
-        format!("GET /api/wifi/scan HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\n\r\n").as_bytes(),
+        format!("GET /api/wifi/scan HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
     );
     assert_eq!(st_scan, 200);
     let scan_val: serde_json::Value = serde_json::from_slice(&body_scan).unwrap();
+    assert_eq!(scan_val["supported"], true);
     assert_eq!(scan_val["ssids"][0], "🍂");
 
-    // 6. Missing CSRF header fails closed (403); valid CSRF adds 802.1X EAP-TLS slot with certs!
+    // 3. Cross-origin POST rejected with 403; non-JSON rejected with 415; valid JSON adds EAP-TLS slot!
     let add_json = serde_json::json!({
         "id": "slot-1",
         "ssid": "🍂",
@@ -628,20 +613,20 @@ fn companion_server_path_token_cookie_csrf_api_and_eap_tls_upload() {
         "domain_suffix_match": "radius.example.org"
     })
     .to_string();
-    let (st_nocsrf, _, _) = raw_http_bytes(
+    let (st_xorigin, _, _) = raw_http_bytes(
         addr,
         format!(
-            "POST /api/networks HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{add_json}",
+            "POST /api/networks HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{add_json}",
             add_json.len()
         )
         .as_bytes(),
     );
-    assert_eq!(st_nocsrf, 403);
+    assert_eq!(st_xorigin, 403);
 
     let (st_add, _, body_add) = raw_http_bytes(
         addr,
         format!(
-            "POST /api/networks HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{add_json}",
+            "POST /api/networks HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{add_json}",
             add_json.len()
         )
         .as_bytes(),
@@ -659,8 +644,8 @@ fn companion_server_path_token_cookie_csrf_api_and_eap_tls_upload() {
 }
 
 #[test]
-fn companion_server_handles_multipart_certs_delete_settings_upload_now_and_log_download() {
-    let td = TempDir::new("companion-mp");
+fn companion_server_handles_delete_settings_upload_now_log_download_and_no_scan_mode() {
+    let td = TempDir::new("companion-api-2");
     let state_dir = td.path().join("state");
     let tmp_logs = td.path().join("tmp-logs");
     fs::create_dir_all(&tmp_logs).unwrap();
@@ -669,7 +654,7 @@ fn companion_server_handles_multipart_certs_delete_settings_upload_now_and_log_d
     let srv = SetupServerHandle::start(
         SetupServerConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            timeout: Duration::from_secs(30),
+            timeout: None,
             state_dir: Some(state_dir.clone()),
             log_sources: Some(LogBundleSources {
                 tmp_dir: tmp_logs,
@@ -684,47 +669,50 @@ fn companion_server_handles_multipart_certs_delete_settings_upload_now_and_log_d
     )
     .unwrap();
     let addr = srv.bind_addr();
-    let tok = srv.token().to_string();
-    let (st_tok, head_tok, _) = raw_http_bytes(
-        addr,
-        format!("GET /{tok} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(),
-    );
-    assert_eq!(st_tok, 302);
-    let cookie = head_tok
-        .lines()
-        .find(|l| l.starts_with("Set-Cookie: gl_session="))
-        .unwrap()
-        .strip_prefix("Set-Cookie: ")
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let _ = srv.recv_event_timeout(Duration::from_secs(2)).unwrap();
 
-    let (_, _, body_s) = raw_http_bytes(
+    // Without a scan-capable interface or custom scanner, `can_scan_wifi` is false!
+    let (st_state, _, body_state) = raw_http_bytes(
         addr,
-        format!("GET /api/state HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\n\r\n").as_bytes(),
+        format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
     );
-    let state_json: serde_json::Value = serde_json::from_slice(&body_s).unwrap();
-    let csrf = state_json["csrf_token"].as_str().unwrap().to_string();
+    assert_eq!(st_state, 200);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body_state).unwrap()["can_scan_wifi"],
+        false
+    );
+    assert_eq!(
+        srv.recv_event_timeout(Duration::from_secs(2)).unwrap(),
+        CompanionEvent::ClientConnected
+    );
+    let (st_scan, _, body_scan) = raw_http_bytes(
+        addr,
+        format!("GET /api/wifi/scan HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(st_scan, 200);
+    let scan_json: serde_json::Value = serde_json::from_slice(&body_scan).unwrap();
+    assert_eq!(scan_json["supported"], false);
+    assert!(scan_json["ssids"].as_array().unwrap().is_empty());
 
-    // Multipart/form-data cert upload + DELETE cleanup + settings + upload-now + log download
-    let mp_body = build_multipart_network_body();
-    let (st_mp, _, _) = raw_http_bytes(
+    // JSON cert upload + DELETE cleanup + settings + upload-now + log download
+    let peap_body = serde_json::json!({
+        "id": "slot-2",
+        "ssid": "Corp-Json",
+        "mode": "on_demand_only",
+        "auth_type": "eap_peap",
+        "identity": "user1",
+        "password": "JsonPass123",
+        "ca_cert_b64": base64_encode(SAMPLE_CA_PEM)
+    })
+    .to_string();
+    let (st_add, _, _) = raw_http_bytes(
         addr,
-        [
-            format!(
-                "POST /api/networks HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: multipart/form-data; boundary=GLBOUND\r\nContent-Length: {}\r\n\r\n",
-                mp_body.len()
-            )
-            .into_bytes(),
-            mp_body,
-        ]
-        .concat()
-        .as_slice(),
+        format!(
+            "POST /api/networks HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{peap_body}",
+            peap_body.len()
+        )
+        .as_bytes(),
     );
-    assert_eq!(st_mp, 200);
+    assert_eq!(st_add, 200);
     assert!(matches!(
         srv.recv_event_timeout(Duration::from_secs(2)).unwrap(),
         CompanionEvent::ConfigUpdated(_)
@@ -737,7 +725,7 @@ fn companion_server_handles_multipart_certs_delete_settings_upload_now_and_log_d
 
     let (st_del, _, _) = raw_http_bytes(
         addr,
-        format!("DELETE /api/networks/slot-2 HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n\r\n")
+        format!("DELETE /api/networks/slot-2 HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\r\n")
             .as_bytes(),
     );
     assert_eq!(st_del, 200);
@@ -755,7 +743,7 @@ fn companion_server_handles_multipart_certs_delete_settings_upload_now_and_log_d
     let (st_set, _, _) = raw_http_bytes(
         addr,
         format!(
-            "POST /api/settings HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{set_body}",
+            "POST /api/settings HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{set_body}",
             set_body.len()
         )
         .as_bytes(),
@@ -768,7 +756,7 @@ fn companion_server_handles_multipart_certs_delete_settings_upload_now_and_log_d
 
     let (st_up, _, _) = raw_http_bytes(
         addr,
-        format!("POST /api/upload-now HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Length: 0\r\n\r\n")
+        format!("POST /api/upload-now HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}")
             .as_bytes(),
     );
     assert_eq!(st_up, 200);
@@ -779,7 +767,7 @@ fn companion_server_handles_multipart_certs_delete_settings_upload_now_and_log_d
 
     let (st_log, head_log, body_log) = raw_http_bytes(
         addr,
-        format!("GET /api/logs/latest HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\n\r\n").as_bytes(),
+        format!("GET /api/logs/latest HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
     );
     assert_eq!(st_log, 200);
     assert!(head_log.contains("Content-Type: application/gzip\r\n"));
@@ -792,20 +780,22 @@ fn companion_server_handles_multipart_certs_delete_settings_upload_now_and_log_d
 }
 
 #[test]
-fn companion_server_locks_out_after_10_failed_token_attempts() {
-    let srv = SetupServerHandle::start(
+fn companion_server_safari_probes_404_and_reopen_works_without_stale_session_errors() {
+    let td = TempDir::new("companion-reopen");
+    let state_dir = td.path().join("state");
+
+    // 1. Start server #1 on an ephemeral port, verify Safari auto-probes return 404 cleanly.
+    let srv1 = SetupServerHandle::start(
         SetupServerConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            timeout: Duration::from_secs(30),
+            timeout: None,
+            state_dir: Some(state_dir.clone()),
             ..SetupServerConfig::default()
         },
         None,
     )
     .unwrap();
-    let addr = srv.bind_addr();
-    let real_tok = srv.token().to_string();
-
-    // Safari auto-probes (apple-touch-icon*.png, favicon.ico) return 404 and do NOT burn lockout!
+    let addr = srv1.bind_addr();
     for probe in [
         "/favicon.ico",
         "/apple-touch-icon.png",
@@ -813,27 +803,45 @@ fn companion_server_locks_out_after_10_failed_token_attempts() {
     ] {
         let (st, _, _) = raw_http_bytes(
             addr,
-            format!("GET {probe} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(),
+            format!("GET {probe} HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
         );
         assert_eq!(st, 404);
     }
-
-    for attempt in 1..=MAX_FAILED_TOKEN_ATTEMPTS {
-        let (st, _, _) = raw_http_bytes(addr, b"GET /WRONGTOK HTTP/1.1\r\nHost: x\r\n\r\n");
-        if attempt < MAX_FAILED_TOKEN_ATTEMPTS {
-            assert_eq!(st, 403);
-        } else {
-            assert_eq!(st, 429);
-        }
-    }
-
-    // Even the REAL token is now permanently locked out until setup restarts on dash!
-    let (st_locked, _, _) = raw_http_bytes(
+    let (st_get1, _, _) = raw_http_bytes(
         addr,
-        format!("GET /{real_tok} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(),
+        format!("GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
     );
-    assert_eq!(st_locked, 429);
-    srv.shutdown();
+    assert_eq!(st_get1, 200);
+    srv1.shutdown();
+
+    // 2. Re-open server #2 (simulating closing & re-opening Wi-Fi Setup on the dash while Safari
+    //    stays open on http://192.168.100.1) -> immediate POST succeeds 200 with zero stale errors!
+    let srv2 = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: addr,
+            timeout: None,
+            state_dir: Some(state_dir),
+            ..SetupServerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let (st_reload, _, _) = raw_http_bytes(
+        addr,
+        format!("GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(st_reload, 200);
+    let patch = r#"{"auto_download_updates":true}"#;
+    let (st_mut, _, _) = raw_http_bytes(
+        addr,
+        format!(
+            "POST /api/settings HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{patch}",
+            patch.len()
+        )
+        .as_bytes(),
+    );
+    assert_eq!(st_mut, 200);
+    srv2.shutdown();
 }
 
 #[test]
@@ -844,7 +852,7 @@ fn companion_server_rejects_bare_pem_without_key_and_prunes_stale_certs() {
     let srv = SetupServerHandle::start(
         SetupServerConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            timeout: Duration::from_secs(30),
+            timeout: None,
             state_dir: Some(state_dir.clone()),
             ..SetupServerConfig::default()
         },
@@ -852,31 +860,6 @@ fn companion_server_rejects_bare_pem_without_key_and_prunes_stale_certs() {
     )
     .unwrap();
     let addr = srv.bind_addr();
-    let tok = srv.token().to_string();
-    let (st_tok, head_tok, _) = raw_http_bytes(
-        addr,
-        format!("GET /{tok} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(),
-    );
-    assert_eq!(st_tok, 302);
-    let cookie = head_tok
-        .lines()
-        .find(|l| l.starts_with("Set-Cookie: gl_session="))
-        .unwrap()
-        .strip_prefix("Set-Cookie: ")
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let _ = srv.recv_event_timeout(Duration::from_secs(2)).unwrap();
-    let (_, _, body_s) = raw_http_bytes(
-        addr,
-        format!("GET /api/state HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\n\r\n").as_bytes(),
-    );
-    let csrf = serde_json::from_slice::<serde_json::Value>(&body_s).unwrap()["csrf_token"]
-        .as_str()
-        .unwrap()
-        .to_string();
 
     // 1. Bare PEM client_cert without private_key fails closed AND leaves ZERO orphan certs!
     let bad_pem = serde_json::json!({
@@ -892,7 +875,7 @@ fn companion_server_rejects_bare_pem_without_key_and_prunes_stale_certs() {
     let (st_bad, _, _) = raw_http_bytes(
         addr,
         format!(
-            "POST /api/networks HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_pem}",
+            "POST /api/networks HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_pem}",
             bad_pem.len()
         )
         .as_bytes(),
@@ -914,7 +897,7 @@ fn companion_server_rejects_bare_pem_without_key_and_prunes_stale_certs() {
     let (st_peap, _, _) = raw_http_bytes(
         addr,
         format!(
-            "POST /api/networks HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{peap}",
+            "POST /api/networks HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{peap}",
             peap.len()
         )
         .as_bytes(),
@@ -937,7 +920,7 @@ fn companion_server_rejects_bare_pem_without_key_and_prunes_stale_certs() {
     let (st_psk, _, _) = raw_http_bytes(
         addr,
         format!(
-            "POST /api/networks HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{psk}",
+            "POST /api/networks HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{psk}",
             psk.len()
         )
         .as_bytes(),
@@ -950,25 +933,4 @@ fn companion_server_rejects_bare_pem_without_key_and_prunes_stale_certs() {
     );
 
     srv.shutdown();
-}
-
-fn build_multipart_network_body() -> Vec<u8> {
-    let mut b = Vec::new();
-    let push_field = |dst: &mut Vec<u8>, name: &str, val: &[u8]| {
-        dst.extend_from_slice(
-            format!("--GLBOUND\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n")
-                .as_bytes(),
-        );
-        dst.extend_from_slice(val);
-        dst.extend_from_slice(b"\r\n");
-    };
-    push_field(&mut b, "id", b"slot-2");
-    push_field(&mut b, "ssid", b"Corp-Multipart");
-    push_field(&mut b, "mode", b"on_demand_only");
-    push_field(&mut b, "auth_type", b"eap_peap");
-    push_field(&mut b, "identity", b"user1");
-    push_field(&mut b, "password", b"MultipartPass123");
-    push_field(&mut b, "ca_cert", SAMPLE_CA_PEM);
-    b.extend_from_slice(b"--GLBOUND--\r\n");
-    b
 }

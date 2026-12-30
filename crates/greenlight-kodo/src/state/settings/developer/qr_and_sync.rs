@@ -1,11 +1,11 @@
-//! Ephemeral iPhone QR Internet Wi-Fi setup lifecycle, fail-closed timers/interlocks, and hydration.
+//! Parked iPhone QR Internet Wi-Fi setup lifecycle, fail-closed interlocks, and hydration.
 
 use super::super::super::data::{SettingCategoryId, SettingRowId};
 use super::super::super::nav::NavRoute;
 use super::super::super::{
-    ConfirmKind, DEV_DEFAULT_AP_SSID, DEV_WIFI_QR_SAVED_HOLD_SECS, DEV_WIFI_QR_TIMEOUT_SECS,
-    DevLiveSshState, DevLiveSshUi, DevQrPhase, DevSshAuthPromptUi, DevSyncConfigUi,
-    DevUploadStatusUi, DevWifiSetupUi, KodoAction, KodoEngine, SettingsZone, SshAuthDecision,
+    ConfirmKind, DEV_DEFAULT_AP_SSID, DEV_WIFI_QR_SAVED_HOLD_SECS, DevLiveSshState, DevLiveSshUi,
+    DevQrPhase, DevSshAuthPromptUi, DevSyncConfigUi, DevUploadStatusUi, DevWifiSetupUi, KodoAction,
+    KodoEngine, SettingsZone, SshAuthDecision,
 };
 use crate::qr::{QrMatrix, encode_setup_url};
 
@@ -45,11 +45,9 @@ impl KodoEngine {
         self.dev.qr.phase = DevQrPhase::Waiting;
         self.dev.qr.session_active = true;
         self.dev.qr.encode_failed = false;
-        self.dev.qr.remaining_s = DEV_WIFI_QR_TIMEOUT_SECS;
         self.dev.qr.saved_hold_s = 0.0;
         self.dev.qr.error.clear();
         self.dev.qr.host_port.clear();
-        self.dev.qr.short_code.clear();
         self.dev.qr.matrix = QrMatrix::empty();
         if self.dev.qr.ap_ssid.is_empty() {
             self.dev.qr.ap_ssid.set_trunc(DEV_DEFAULT_AP_SSID);
@@ -154,7 +152,7 @@ impl KodoEngine {
         self.stop_dev_live_ssh_if_active();
     }
 
-    /// Advance rolling 3.0 s version-tap timer, active 60 s SSH auth window, and QR setup timers.
+    /// Advance rolling 3.0 s version-tap timer, active 60 s SSH auth window, and brief post-save hold.
     pub(crate) fn step_dev_timers(&mut self, dt: f32) {
         if self.dev.version_tap_timer_s > 0.0 {
             self.dev.version_tap_timer_s = (self.dev.version_tap_timer_s - dt).max(0.0);
@@ -173,19 +171,10 @@ impl KodoEngine {
         if self.nav_stack.top() != NavRoute::SettingsDevWifiQr {
             return;
         }
-        if self.dev.qr.phase == DevQrPhase::Saved {
-            if self.dev.qr.saved_hold_s > 0.0 {
-                self.dev.qr.saved_hold_s = (self.dev.qr.saved_hold_s - dt).max(0.0);
-                if self.dev.qr.saved_hold_s == 0.0 {
-                    self.close_dev_wifi_qr(None);
-                }
-            }
-            return;
-        }
-        if self.dev.qr.session_active {
-            self.dev.qr.remaining_s = (self.dev.qr.remaining_s - dt).max(0.0);
-            if self.dev.qr.remaining_s == 0.0 {
-                self.close_dev_wifi_qr(Some("Wi-Fi setup timed out"));
+        if self.dev.qr.phase == DevQrPhase::Saved && self.dev.qr.saved_hold_s > 0.0 {
+            self.dev.qr.saved_hold_s = (self.dev.qr.saved_hold_s - dt).max(0.0);
+            if self.dev.qr.saved_hold_s == 0.0 {
+                self.close_dev_wifi_qr(None);
             }
         }
     }
@@ -254,9 +243,6 @@ impl KodoEngine {
         } else if let Some(hp) = extract_host_port(upd.url.as_str()) {
             self.dev.qr.host_port.set_trunc(hp);
         }
-        if !upd.short_code.is_empty() {
-            self.dev.qr.short_code = upd.short_code;
-        }
         if !upd.url.is_empty() {
             match encode_setup_url(upd.url.as_str()) {
                 Some(mat) => {
@@ -268,9 +254,6 @@ impl KodoEngine {
                     self.dev.qr.encode_failed = true;
                 }
             }
-        }
-        if let Some(rem) = upd.remaining_s {
-            self.dev.qr.remaining_s = f32::from(rem);
         }
         self.dev.qr.phase = upd.phase;
         match upd.phase {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Parked Quiet Kodo Companion QR server lifecycle (`StartDevWifiSetup`, `StopDevWifiSetup`,
-//! `CompanionEvent` dispatch, legacy `POST /save` handling, and 300 s auto-timeout cleanup)
-//! owned exclusively by [`Wlan0RadioState::ApCompanion`].
+//! `CompanionEvent` dispatch, and legacy `POST /save` handling) owned exclusively by
+//! [`Wlan0RadioState::ApCompanion`].
 
 use super::env::{
     format_host_port, format_upload_age, push_qr_failed, read_live_ap_ssid, short_err,
@@ -10,11 +10,10 @@ use super::radio_fsm::{PostDriveHoldState, QrSetupTrack, Wlan0RadioState};
 use super::{DevSyncController, DevSyncOutputs, DevSyncVehicleCtx};
 use greenlight_kodo::state::{DevQrPhase, DevWifiSetupUi, KodoInput, StackStr};
 use greenlight_sync::{
-    CompanionEvent, CompanionStatusSnapshot, DEFAULT_SETUP_SERVER_TIMEOUT_SECS, SetupServerConfig,
-    SetupServerHandle, select_sta_iface,
+    CompanionEvent, CompanionStatusSnapshot, SetupServerConfig, SetupServerHandle, select_sta_iface,
 };
 use std::sync::mpsc::TryRecvError;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 impl DevSyncController {
     pub(super) fn start_qr_setup(
@@ -62,6 +61,9 @@ impl DevSyncController {
 
         let ifaces = self.env.available_wlan_ifaces();
         let scan_iface = select_sta_iface(&self.env.ap_iface, &ifaces, false);
+        // Single-radio AP mode on WL1285Q (`scan_iface == ap_iface`) cannot run concurrent
+        // `iw scan`; only expose scan capability when a dedicated non-AP STA interface exists.
+        let wifi_scan_iface = (scan_iface != self.env.ap_iface).then_some(scan_iface);
         let (queued_count, queued_bytes) = self.queued_stats();
         let last_sync = if self.last_upload_at.is_some() {
             format_upload_age(self.last_upload_at, now)
@@ -70,9 +72,8 @@ impl DevSyncController {
         };
         let srv_cfg = SetupServerConfig {
             bind_addr: self.env.setup_bind_addr,
-            timeout: Duration::from_secs(DEFAULT_SETUP_SERVER_TIMEOUT_SECS),
+            timeout: None,
             initial_config: self.config.clone(),
-            require_pin: false,
             state_dir: (!vctx.is_live_usb()).then(|| self.state_dir.clone()),
             log_sources: self.env.log_sources_override.clone(),
             status: CompanionStatusSnapshot {
@@ -85,7 +86,7 @@ impl DevSyncController {
                 } else {
                     "Offline".to_string()
                 },
-                wifi_scan_iface: Some(scan_iface),
+                wifi_scan_iface,
             },
             wifi_scanner: self.env.wifi_scanner.clone(),
         };
@@ -94,7 +95,6 @@ impl DevSyncController {
             Ok(handle) => {
                 let url = handle.setup_url();
                 let host_port = format_host_port(handle.bind_addr());
-                let short_code = handle.token().to_string();
                 gl_log!(
                     "DEV_SYNC_QR_STARTED: bind={} ap_ssid={ap_ssid}",
                     handle.bind_addr()
@@ -105,17 +105,13 @@ impl DevSyncController {
                         ap_ssid: StackStr::from_str_trunc(&ap_ssid),
                         url: StackStr::from_str_trunc(&url),
                         host_port: StackStr::from_str_trunc(&host_port),
-                        short_code: StackStr::from_str_trunc(&short_code),
                         saved_ssid: StackStr::new(),
                         ssh_configured: self.config.has_ssh_credentials(),
                         error: StackStr::new(),
-                        remaining_s: Some(DEFAULT_SETUP_SERVER_TIMEOUT_SECS as u16),
                     }));
                 self.wlan0 = Wlan0RadioState::ApCompanion(QrSetupTrack {
                     handle,
-                    started_at: now,
                     host_port,
-                    short_code,
                     ap_ssid,
                 });
             }
@@ -149,12 +145,7 @@ impl DevSyncController {
         }
     }
 
-    pub(super) fn poll_qr_setup(
-        &mut self,
-        vctx: DevSyncVehicleCtx,
-        now: Instant,
-        out: &mut DevSyncOutputs,
-    ) {
+    pub(super) fn poll_qr_setup(&mut self, vctx: DevSyncVehicleCtx, out: &mut DevSyncOutputs) {
         let mut events = Vec::new();
         let mut legacy_saved = None;
         let mut finished = false;
@@ -169,34 +160,23 @@ impl DevSyncController {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
             }
             finished = qr.handle.is_finished();
-            let elapsed = now.saturating_duration_since(qr.started_at).as_secs();
-            let rem_s = DEFAULT_SETUP_SERVER_TIMEOUT_SECS
-                .saturating_sub(elapsed)
-                .min(u16::MAX as u64) as u16;
-            meta = Some((
-                qr.ap_ssid.clone(),
-                qr.host_port.clone(),
-                qr.short_code.clone(),
-                rem_s,
-            ));
+            meta = Some((qr.ap_ssid.clone(), qr.host_port.clone()));
         }
 
         let mut upload_requested = false;
         for ev in events {
             match ev {
                 CompanionEvent::ClientConnected => {
-                    if let Some((ref ap_ssid, ref host_port, ref short_code, rem_s)) = meta {
+                    if let Some((ref ap_ssid, ref host_port)) = meta {
                         out.kodo_inputs
                             .push(KodoInput::DevWifiSetupUpdate(DevWifiSetupUi {
                                 phase: DevQrPhase::PageOpened,
                                 ap_ssid: StackStr::from_str_trunc(ap_ssid),
                                 url: StackStr::new(),
                                 host_port: StackStr::from_str_trunc(host_port),
-                                short_code: StackStr::from_str_trunc(short_code),
                                 saved_ssid: StackStr::new(),
                                 ssh_configured: self.config.has_ssh_credentials(),
                                 error: StackStr::new(),
-                                remaining_s: Some(rem_s),
                             }));
                     }
                 }

@@ -280,7 +280,7 @@ impl DevSyncController {
             self.enforce_unparked_or_sleep_interlock(vctx.should_restore_ap_on_cancel(), &mut out);
         }
 
-        self.poll_qr_setup(vctx, now, &mut out);
+        self.poll_qr_setup(vctx, &mut out);
         self.poll_live_ssh(vctx, &mut out);
         self.poll_upload(vctx, now, &mut out);
         self.step_power_hold(vctx, now, &mut out);

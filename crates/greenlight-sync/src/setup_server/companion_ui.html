@@ -54,20 +54,24 @@ button.row,a.row{cursor:pointer}
 .seg.three{grid-template-columns:repeat(3,1fr)}
 .seg button{appearance:none;border:0;background:transparent;color:rgba(148,163,184,.82);font:600 12px inherit;padding:7px 6px;border-radius:8px;cursor:pointer}
 .seg button.active{background:rgba(255,255,255,.12);color:#fff}
-.fld{padding:11px 0 9px;position:relative}
-.fld::after{content:'';position:absolute;left:0;right:0;bottom:0;height:1px;background:rgba(255,255,255,.09)}
-.fld:focus-within::after{background:rgba(125,211,252,.65)}
-.fld-top{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:4px}
-.fld label{display:block;font-size:11px;font-weight:600;letter-spacing:.04em;color:rgba(148,163,184,.72)}
-.link-btn{appearance:none;border:0;background:transparent;padding:0;font:500 11.5px inherit;color:var(--ice);cursor:pointer}
-.fld input{width:100%;border:0;outline:0;background:transparent;color:#fff;font:400 14px inherit;padding:2px 0}
-.fld input::placeholder{color:rgba(100,116,139,.65)}
-.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
-.chip{appearance:none;border:1px solid rgba(255,255,255,.10);background:rgba(255,255,255,.03);color:rgba(226,232,240,.85);font:400 11.5px inherit;padding:4px 10px;border-radius:999px;cursor:pointer}
-.cta{width:100%;margin-top:20px;padding:12px 16px;border-radius:12px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.10);color:#fff;font:600 14.5px inherit;cursor:pointer}
+.fld{margin:12px 0 0}
+.fld-top{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px}
+.fld label{display:block;font-size:11.5px;font-weight:600;letter-spacing:.03em;color:rgba(148,163,184,.80);margin-bottom:6px}
+.fld-top label{margin-bottom:0}
+.link-btn{appearance:none;border:0;background:transparent;padding:2px 0;font:500 12px inherit;color:var(--ice);cursor:pointer}
+.fld input{width:100%;appearance:none;-webkit-appearance:none;border:1px solid rgba(255,255,255,.14);border-radius:11px;outline:0;background:rgba(255,255,255,.06);color:#fff;font-family:inherit;font-size:16px;line-height:1.35;padding:11px 14px;transition:border-color .16s ease,box-shadow .16s ease,background .16s ease}
+.fld input:focus{border-color:rgba(125,211,252,.78);background:rgba(255,255,255,.085);box-shadow:0 0 0 3px rgba(125,211,252,.18)}
+.fld input::placeholder{color:rgba(148,163,184,.52)}
+.pw-wrap{position:relative;display:flex;align-items:center}
+.pw-wrap input{padding-right:64px}
+.pw-tog{position:absolute;right:8px;appearance:none;border:0;background:transparent;padding:6px 8px;font:600 12.5px inherit;color:var(--ice);cursor:pointer;border-radius:7px}
+.pw-tog:active{background:rgba(125,211,252,.14)}
+.scan-box{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 2px;font-size:12px;color:rgba(148,163,184,.82)}
+.chip{appearance:none;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.05);color:rgba(226,232,240,.92);font:500 12.5px inherit;padding:6px 12px;border-radius:999px;cursor:pointer}
+.cta{width:100%;margin-top:20px;padding:13px 16px;border-radius:12px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.10);color:#fff;font:600 15px inherit;cursor:pointer}
 .cta.ok{border-color:rgba(110,231,183,.38);background:rgba(110,231,183,.14);color:#d1fae5}
-.danger{width:100%;margin-top:10px;padding:10px 12px;border:0;background:transparent;color:rgba(248,113,113,.84);font:500 13.5px inherit;cursor:pointer}
-.toast{margin-top:10px;min-height:16px;font-size:11.5px;color:rgba(110,231,183,.90);text-align:center}
+.danger{width:100%;margin-top:10px;padding:10px 12px;border:0;background:transparent;color:rgba(248,113,113,.84);font:500 14px inherit;cursor:pointer}
+.toast{margin-top:12px;min-height:18px;font-size:12.5px;line-height:1.4;color:rgba(110,231,183,.92);text-align:center}
 .toast.err{color:#fca5a5}
 .hidden{display:none!important}
 </style>
@@ -111,11 +115,14 @@ button.row,a.row{cursor:pointer}
       <div id="adv-body" class="hidden">
         <div class="fld">
           <div class="fld-top"><label for="in-url">Endpoint URL</label><button id="btn-url-reset" class="link-btn" type="button">Reset</button></div>
-          <input id="in-url" type="url" placeholder="https://telemetry.greenlight.harding.dev/v1/upload/" autocomplete="off">
+          <input id="in-url" type="url" placeholder="https://telemetry.greenlight.harding.dev/v1/upload/" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
         </div>
         <div class="fld">
           <label for="in-tok">Bearer Token (Optional)</label>
-          <input id="in-tok" type="password" placeholder="Leave blank for Greenlight default" autocomplete="off">
+          <div class="pw-wrap">
+            <input id="in-tok" type="password" placeholder="Leave blank for Greenlight default" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+            <button class="pw-tog" data-pw="in-tok" type="button" aria-label="Toggle Bearer Token visibility">Show</button>
+          </div>
         </div>
         <button id="btn-save-srv" class="cta" type="button" style="margin-top:14px">Save Server</button>
       </div>
@@ -129,11 +136,11 @@ button.row,a.row{cursor:pointer}
       <span class="sub-title" id="ed-title">Add Network</span>
       <span class="sub-sp"></span>
     </div>
-    <div class="fld" style="padding-top:2px">
-      <div class="fld-top"><label for="ed-ssid">Network Name</label><button id="btn-scan" class="link-btn" type="button">Scan nearby</button></div>
-      <input id="ed-ssid" type="text" placeholder="SSID" autocomplete="off">
-      <div id="scan-box" class="chips hidden"></div>
+    <div class="fld" style="margin-top:0">
+      <div class="fld-top"><label for="ed-ssid">Network Name</label><button id="btn-scan" class="link-btn hidden" type="button">Scan nearby</button></div>
+      <input id="ed-ssid" type="text" placeholder="SSID" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
     </div>
+    <div id="scan-box" class="scan-box hidden"></div>
 
     <div class="sec-row" style="margin-top:20px"><span class="sec">When to Connect</span></div>
     <div class="seg two" role="group">
@@ -150,23 +157,41 @@ button.row,a.row{cursor:pointer}
     </div>
 
     <div id="auth-psk" style="margin-top:6px">
-      <div class="fld"><label for="ed-psk">Password</label><input id="ed-psk" type="password" placeholder="Enter passphrase" autocomplete="off"></div>
+      <div class="fld">
+        <label for="ed-psk">Password</label>
+        <div class="pw-wrap">
+          <input id="ed-psk" type="password" placeholder="Enter passphrase" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+          <button class="pw-tog" data-pw="ed-psk" type="button" aria-label="Toggle Password visibility">Show</button>
+        </div>
+      </div>
     </div>
 
     <div id="auth-tls" class="hidden" style="margin-top:6px">
-      <div class="fld"><label for="ed-tls-id">Identity</label><input id="ed-tls-id" type="text" placeholder="device@example.com" autocomplete="off"></div>
+      <div class="fld"><label for="ed-tls-id">Identity</label><input id="ed-tls-id" type="text" placeholder="device@example.com" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></div>
       <button id="btn-client-cert" class="row" type="button"><div class="rmain"><div class="rt">Client Certificate (.p12 or .pem)</div><div class="rs" id="lbl-client">Not loaded</div></div><span class="rr"><span class="val" id="val-client">Choose</span><span class="chev">&rsaquo;</span></span></button>
       <button id="btn-priv-key" class="row" type="button"><div class="rmain"><div class="rt">Private Key (.pem, optional for .p12)</div><div class="rs" id="lbl-key">Not loaded</div></div><span class="rr"><span class="val" id="val-key">Choose</span><span class="chev">&rsaquo;</span></span></button>
-      <div class="fld"><label for="ed-key-pw">Key / PKCS#12 Passphrase (Optional)</label><input id="ed-key-pw" type="password" placeholder="Leave blank if unencrypted" autocomplete="off"></div>
+      <div class="fld">
+        <label for="ed-key-pw">Key / PKCS#12 Passphrase (Optional)</label>
+        <div class="pw-wrap">
+          <input id="ed-key-pw" type="password" placeholder="Leave blank if unencrypted" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+          <button class="pw-tog" data-pw="ed-key-pw" type="button" aria-label="Toggle Passphrase visibility">Show</button>
+        </div>
+      </div>
       <button id="btn-tls-ca" class="row" type="button"><div class="rmain"><div class="rt">Root CA (.pem)</div><div class="rs" id="lbl-tls-ca">Not loaded</div></div><span class="rr"><span class="val" id="val-tls-ca">Choose</span><span class="chev">&rsaquo;</span></span></button>
-      <div class="fld"><label for="ed-tls-dom">RADIUS Domain</label><input id="ed-tls-dom" type="text" placeholder="radius.example.com" autocomplete="off"></div>
+      <div class="fld"><label for="ed-tls-dom">RADIUS Domain</label><input id="ed-tls-dom" type="text" placeholder="radius.example.com" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></div>
     </div>
 
     <div id="auth-peap" class="hidden" style="margin-top:6px">
-      <div class="fld"><label for="ed-peap-id">Username</label><input id="ed-peap-id" type="text" placeholder="username" autocomplete="off"></div>
-      <div class="fld"><label for="ed-peap-pw">Password</label><input id="ed-peap-pw" type="password" placeholder="password" autocomplete="off"></div>
+      <div class="fld"><label for="ed-peap-id">Username</label><input id="ed-peap-id" type="text" placeholder="username" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></div>
+      <div class="fld">
+        <label for="ed-peap-pw">Password</label>
+        <div class="pw-wrap">
+          <input id="ed-peap-pw" type="password" placeholder="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+          <button class="pw-tog" data-pw="ed-peap-pw" type="button" aria-label="Toggle Password visibility">Show</button>
+        </div>
+      </div>
       <button id="btn-peap-ca" class="row" type="button"><div class="rmain"><div class="rt">Root CA (.pem)</div><div class="rs" id="lbl-peap-ca">Not loaded</div></div><span class="rr"><span class="val" id="val-peap-ca">Choose</span><span class="chev">&rsaquo;</span></span></button>
-      <div class="fld"><label for="ed-peap-dom">RADIUS Domain</label><input id="ed-peap-dom" type="text" placeholder="radius.example.com" autocomplete="off"></div>
+      <div class="fld"><label for="ed-peap-dom">RADIUS Domain</label><input id="ed-peap-dom" type="text" placeholder="radius.example.com" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></div>
     </div>
 
     <input id="file-picker" type="file" class="hidden">
@@ -207,14 +232,27 @@ button.row,a.row{cursor:pointer}
 (()=>{
 'use strict';
 const $=id=>document.getElementById(id);
+const DISCONNECTED_MSG='Disconnected from car. Re-open Wi-Fi Setup on the dash.';
 let S=null,curTab='wifi',edId=null,edMode='auto_on_park',edAuth='wpa_psk',pickTarget=null;
 let certs={ca:null,client:null,key:null,p12:null};
 
 function toast(id,msg,err){const el=$(id);el.textContent=msg||'';el.className='toast'+(err?' err':'');}
+function resetPwToggles(){
+  document.querySelectorAll('.pw-tog').forEach(btn=>{
+    const inp=$(btn.dataset.pw);
+    if(inp)inp.type='password';
+    btn.textContent='Show';
+  });
+}
 async function api(path,opts={}){
   const h=Object.assign({},opts.headers||{});
-  if(opts.method&&opts.method!=='GET'&&S&&S.csrf_token)h['X-CSRF-Token']=S.csrf_token;
-  const r=await fetch(path,Object.assign({credentials:'same-origin',headers:h},opts));
+  if(opts.method&&opts.method!=='GET'&&!h['Content-Type'])h['Content-Type']='application/json';
+  let r;
+  try{
+    r=await fetch(path,Object.assign({headers:h},opts));
+  }catch(_e){
+    throw new Error(DISCONNECTED_MSG);
+  }
   const data=await r.json().catch(()=>({error:'Request failed'}));
   if(!r.ok)throw new Error(data.error||('HTTP '+r.status));
   return data;
@@ -242,6 +280,7 @@ function renderState(){
     list.appendChild(btn);
   });
   $('btn-add').disabled=S.networks.length>=S.max_networks;
+  $('btn-scan').classList.toggle('hidden',!S.can_scan_wifi);
   $('tog-ota').classList.toggle('on',!!S.auto_download_updates);
   $('tog-diag').classList.toggle('on',!!S.share_diagnostics);
   $('adv-badge').textContent=S.is_custom_upload_url?'Custom':'Default';
@@ -269,6 +308,7 @@ function setAuth(a){
 }
 function openEditor(n){
   certs={ca:null,client:null,key:null,p12:null};
+  resetPwToggles();
   edId=n?n.id:null;
   $('ed-title').textContent=n?'Edit Network':'Add Network';
   $('ed-ssid').value=n?n.ssid:'';
@@ -287,7 +327,9 @@ function openEditor(n){
   $('lbl-tls-ca').textContent=$('lbl-peap-ca').textContent=hasCa?'Loaded on car':'Not loaded';
   $('val-tls-ca').textContent=$('val-peap-ca').textContent=hasCa?'Loaded':'Choose';
   $('btn-del-net').classList.toggle('hidden',!n);
+  $('btn-scan').classList.toggle('hidden',!(S&&S.can_scan_wifi));
   $('scan-box').classList.add('hidden');
+  $('scan-box').innerHTML='';
   setMode(n?n.mode:'auto_on_park');
   setAuth(n?n.auth_type:'wpa_psk');
   toast('ed-toast','');
@@ -324,6 +366,14 @@ $('file-picker').onchange=e=>{
 document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));
 document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
 document.querySelectorAll('[data-auth]').forEach(b=>b.onclick=()=>setAuth(b.dataset.auth));
+document.querySelectorAll('.pw-tog').forEach(btn=>{
+  btn.onclick=()=>{
+    const inp=$(btn.dataset.pw);if(!inp)return;
+    const show=inp.type==='password';
+    inp.type=show?'text':'password';
+    btn.textContent=show?'Hide':'Show';
+  };
+});
 $('btn-add').onclick=()=>openEditor(null);
 $('btn-back').onclick=()=>showTab('wifi');
 $('btn-client-cert').onclick=()=>pickCert('client','.p12,.pfx,.pem,.crt,.cer');
@@ -355,7 +405,7 @@ $('btn-save-net').onclick=async()=>{
 $('btn-del-net').onclick=async()=>{
   if(!edId)return;
   try{
-    S=await api('/api/networks/'+encodeURIComponent(edId),{method:'DELETE'});
+    S=await api('/api/networks/'+encodeURIComponent(edId),{method:'DELETE',headers:{'Content-Type':'application/json'}});
     renderState();showTab('wifi');toast('list-toast','Network removed');
   }catch(err){toast('ed-toast',err.message,true);}
 };
@@ -370,7 +420,7 @@ $('tog-diag').onclick=()=>S&&saveSettings({share_diagnostics:!S.share_diagnostic
 $('btn-url-reset').onclick=()=>saveSettings({upload_url:'',clear_bearer_token:true},'Reset to Greenlight default');
 $('btn-save-srv').onclick=()=>saveSettings({upload_url:$('in-url').value.trim(),upload_bearer_token:$('in-tok').value.trim()||null},'Server updated');
 $('btn-upload').onclick=async()=>{
-  try{await api('/api/upload-now',{method:'POST'});toast('sys-toast','Upload requested on car');}
+  try{await api('/api/upload-now',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});toast('sys-toast','Upload requested on car');}
   catch(err){toast('sys-toast',err.message,true);}
 };
 api('/api/state').then(d=>{S=d;renderState();}).catch(err=>toast('list-toast',err.message,true));

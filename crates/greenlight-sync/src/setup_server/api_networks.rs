@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Network slot mutation handlers (`POST /api/networks`, `DELETE /api/networks/<id>`) supporting
-//! JSON + base64 AND `multipart/form-data` `<= 64 KiB` 802.1X certificate/key uploads.
+//! Network slot mutation handlers (`POST /api/networks`, `DELETE /api/networks/<id>`) accepting
+//! strict JSON payloads (including base64-encoded `<= 64 KiB` 802.1X certificate/key uploads).
 
 use super::ServerState;
 use super::api::{CompanionEvent, clean_opt, send_json_error, send_state_json};
 use super::http::HttpRequest;
-use super::multipart::{ZeroizingMultipart, parse_multipart_form_data};
 use crate::config::{
     ConfigError, DevSyncConfig, MAX_SAVED_WIFI_NETWORKS, SavedWifiNetwork, WifiAuth, WifiCertKind,
     WifiConnectMode, next_slot_cert_path, prune_unused_slot_certs, store_wifi_cert_at_path,
@@ -45,14 +44,6 @@ struct NetworkInput {
     private_key_b64: Option<String>,
     #[serde(default)]
     client_pkcs12_b64: Option<String>,
-    #[serde(skip)]
-    ca_cert_raw: Option<Vec<u8>>,
-    #[serde(skip)]
-    client_cert_raw: Option<Vec<u8>>,
-    #[serde(skip)]
-    private_key_raw: Option<Vec<u8>>,
-    #[serde(skip)]
-    client_pkcs12_raw: Option<Vec<u8>>,
 }
 
 impl Drop for NetworkInput {
@@ -72,12 +63,6 @@ impl Drop for NetworkInput {
         if let Some(ref mut s) = self.client_pkcs12_b64 {
             zeroize_string(s);
         }
-        if let Some(ref mut b) = self.private_key_raw {
-            zeroize_bytes(b);
-        }
-        if let Some(ref mut b) = self.client_pkcs12_raw {
-            zeroize_bytes(b);
-        }
     }
 }
 
@@ -95,23 +80,14 @@ impl StagedCerts {
         state_dir: Option<&Path>,
         slot_id: &str,
         kind: WifiCertKind,
-        raw: Option<&[u8]>,
         b64: Option<&str>,
     ) -> Result<Option<PathBuf>, String> {
-        let mut bytes: Option<Vec<u8>> = if let Some(raw_bytes) = raw {
-            Some(raw_bytes.to_vec())
-        } else if let Some(b64_str) = clean_opt(b64) {
-            let compact: String = b64_str.chars().filter(|c| !c.is_whitespace()).collect();
-            let decoded = base64_decode_strict(&compact)
-                .map_err(|_| "Invalid base64 certificate upload".to_string())?;
-            Some(decoded)
-        } else {
-            None
-        };
-
-        let Some(buf) = bytes.take() else {
+        let Some(b64_str) = clean_opt(b64) else {
             return Ok(None);
         };
+        let compact: String = b64_str.chars().filter(|c| !c.is_whitespace()).collect();
+        let buf = base64_decode_strict(&compact)
+            .map_err(|_| "Invalid base64 certificate upload".to_string())?;
         let dir = state_dir
             .ok_or_else(|| "Certificate storage directory is not configured".to_string())?;
         if let Err(e) = validate_wifi_cert_bytes(kind, &buf) {
@@ -162,12 +138,11 @@ pub(super) fn handle_api_post_network(
     stream: &mut TcpStream,
     req: &HttpRequest,
     state: &ServerState,
-    csrf_token: &str,
 ) {
-    let input = match parse_network_input(req) {
+    let input: NetworkInput = match serde_json::from_slice(&req.body) {
         Ok(inp) => inp,
-        Err(msg) => {
-            send_json_error(stream, 400, &msg);
+        Err(_) => {
+            send_json_error(stream, 400, "Invalid network JSON payload");
             return;
         }
     };
@@ -246,14 +221,13 @@ pub(super) fn handle_api_post_network(
     *guard = next_cfg.clone();
     drop(guard);
     state.emit_event(CompanionEvent::ConfigUpdated(next_cfg.clone()));
-    send_state_json(stream, &next_cfg, &state.status, csrf_token);
+    send_state_json(stream, &next_cfg, &state.status, state.can_scan_wifi());
 }
 
 pub(super) fn handle_api_delete_network(
     stream: &mut TcpStream,
     slot_id: &str,
     state: &ServerState,
-    csrf_token: &str,
 ) {
     if let Err(e) = validate_slot_id(slot_id) {
         send_json_error(stream, 400, &e.to_string());
@@ -283,61 +257,7 @@ pub(super) fn handle_api_delete_network(
     *guard = next_cfg.clone();
     drop(guard);
     state.emit_event(CompanionEvent::ConfigUpdated(next_cfg.clone()));
-    send_state_json(stream, &next_cfg, &state.status, csrf_token);
-}
-
-fn parse_network_input(req: &HttpRequest) -> Result<NetworkInput, String> {
-    let ct = req
-        .headers
-        .get("content-type")
-        .map(String::as_str)
-        .unwrap_or("");
-    if ct.to_ascii_lowercase().starts_with("multipart/form-data") {
-        let parts = parse_multipart_form_data(ct, &req.body)
-            .map_err(|_| "Malformed multipart/form-data payload".to_string())?;
-        return build_input_from_multipart(parts);
-    }
-    serde_json::from_slice(&req.body).map_err(|_| "Invalid network JSON payload".to_string())
-}
-
-fn build_input_from_multipart(mut parts: ZeroizingMultipart) -> Result<NetworkInput, String> {
-    let take_str = |map: &mut ZeroizingMultipart, k: &str| -> Result<Option<String>, String> {
-        let Some(raw) = map.remove(k) else {
-            return Ok(None);
-        };
-        let s = match String::from_utf8(raw) {
-            Ok(s) => s,
-            Err(e) => {
-                let mut bad = e.into_bytes();
-                zeroize_bytes(&mut bad);
-                return Err(format!("field {k:?} must be valid UTF-8"));
-            }
-        };
-        Ok((!s.is_empty()).then_some(s))
-    };
-    let mode = match take_str(&mut parts, "mode")?.as_deref() {
-        Some("on_demand_only") => WifiConnectMode::OnDemandOnly,
-        _ => WifiConnectMode::AutoOnPark,
-    };
-    Ok(NetworkInput {
-        id: take_str(&mut parts, "id")?,
-        ssid: take_str(&mut parts, "ssid")?.unwrap_or_default(),
-        mode,
-        auth_type: take_str(&mut parts, "auth_type")?.unwrap_or_else(|| "wpa_psk".to_string()),
-        psk: take_str(&mut parts, "psk")?,
-        identity: take_str(&mut parts, "identity")?,
-        password: take_str(&mut parts, "password")?,
-        key_passphrase: take_str(&mut parts, "key_passphrase")?,
-        domain_suffix_match: take_str(&mut parts, "domain_suffix_match")?,
-        ca_cert_b64: take_str(&mut parts, "ca_cert_b64")?,
-        client_cert_b64: take_str(&mut parts, "client_cert_b64")?,
-        private_key_b64: take_str(&mut parts, "private_key_b64")?,
-        client_pkcs12_b64: take_str(&mut parts, "client_pkcs12_b64")?,
-        ca_cert_raw: parts.remove("ca_cert").filter(|b| !b.is_empty()),
-        client_cert_raw: parts.remove("client_cert").filter(|b| !b.is_empty()),
-        private_key_raw: parts.remove("private_key").filter(|b| !b.is_empty()),
-        client_pkcs12_raw: parts.remove("client_pkcs12").filter(|b| !b.is_empty()),
-    })
+    send_state_json(stream, &next_cfg, &state.status, state.can_scan_wifi());
 }
 
 fn resolve_slot_id(raw_id: &Option<String>, cfg: &DevSyncConfig) -> Result<String, String> {
@@ -409,23 +329,19 @@ fn build_eap_tls_auth(
         state_dir,
         slot_id,
         WifiCertKind::CaPem,
-        input.ca_cert_raw.as_deref(),
         input.ca_cert_b64.as_deref(),
     )? {
         Some(p) => Some(p),
         None => prev.and_then(|p| p.1.clone()),
     };
-    let uploaded_p12 = input.client_pkcs12_raw.is_some()
-        || clean_opt(input.client_pkcs12_b64.as_deref()).is_some();
-    let uploaded_private_key =
-        input.private_key_raw.is_some() || clean_opt(input.private_key_b64.as_deref()).is_some();
+    let uploaded_p12 = clean_opt(input.client_pkcs12_b64.as_deref()).is_some();
+    let uploaded_private_key = clean_opt(input.private_key_b64.as_deref()).is_some();
     let (client_cert_path, private_key_path) = if uploaded_p12 {
         let p12 = staged
             .stage_optional(
                 state_dir,
                 slot_id,
                 WifiCertKind::ClientPkcs12,
-                input.client_pkcs12_raw.as_deref(),
                 input.client_pkcs12_b64.as_deref(),
             )?
             .ok_or_else(|| "missing PKCS#12 payload".to_string())?;
@@ -435,7 +351,6 @@ fn build_eap_tls_auth(
             state_dir,
             slot_id,
             WifiCertKind::ClientCertPem,
-            input.client_cert_raw.as_deref(),
             input.client_cert_b64.as_deref(),
         )? {
             Some(p) => p,
@@ -447,7 +362,6 @@ fn build_eap_tls_auth(
             state_dir,
             slot_id,
             WifiCertKind::PrivateKeyPem,
-            input.private_key_raw.as_deref(),
             input.private_key_b64.as_deref(),
         )? {
             Some(p) => Some(p),
@@ -499,7 +413,6 @@ fn build_eap_peap_auth(
         state_dir,
         slot_id,
         WifiCertKind::CaPem,
-        input.ca_cert_raw.as_deref(),
         input.ca_cert_b64.as_deref(),
     )? {
         Some(p) => Some(p),

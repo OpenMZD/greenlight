@@ -21,9 +21,7 @@ use std::time::Instant;
 /// Active Companion QR HTTP server metadata owned exclusively by [`Wlan0RadioState::ApCompanion`].
 pub(super) struct QrSetupTrack {
     pub(super) handle: SetupServerHandle,
-    pub(super) started_at: Instant,
     pub(super) host_port: String,
-    pub(super) short_code: String,
     pub(super) ap_ssid: String,
 }
 

@@ -68,11 +68,9 @@ fn unlock_and_open_dev_options(eng: &mut KodoEngine, start_t: f64) -> f64 {
 fn sample_qr_v2q_waiting() -> DevWifiSetupUi {
     DevWifiSetupUi {
         phase: DevQrPhase::Waiting,
-        url: StackStr::from_str_trunc("HTTP://192.168.100.1/A7K9M2P4"),
+        url: StackStr::from_str_trunc("HTTP://192.168.100.1"),
         ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
         host_port: StackStr::new(),
-        short_code: StackStr::from_str_trunc("A7K9M2P4"),
-        remaining_s: Some(300),
         saved_ssid: StackStr::new(),
         ssh_configured: false,
         error: StackStr::new(),
@@ -82,11 +80,9 @@ fn sample_qr_v2q_waiting() -> DevWifiSetupUi {
 fn sample_qr_v3h_waiting() -> DevWifiSetupUi {
     DevWifiSetupUi {
         phase: DevQrPhase::Waiting,
-        url: StackStr::from_str_trunc("http://192.168.100.1:8790/A7K9M2P4"),
+        url: StackStr::from_str_trunc("http://192.168.100.1:8790/COMPANION"),
         ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
         host_port: StackStr::new(),
-        short_code: StackStr::from_str_trunc("A7K9M2P4"),
-        remaining_s: Some(295),
         saved_ssid: StackStr::new(),
         ssh_configured: false,
         error: StackStr::new(),
@@ -96,11 +92,9 @@ fn sample_qr_v3h_waiting() -> DevWifiSetupUi {
 fn sample_qr_legacy_waiting() -> DevWifiSetupUi {
     DevWifiSetupUi {
         phase: DevQrPhase::Waiting,
-        url: StackStr::from_str_trunc("http://192.168.100.1:8790/?t=A7K9M2P4X3Q8"),
+        url: StackStr::from_str_trunc("http://192.168.100.1:8790/?mode=setup"),
         ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
         host_port: StackStr::new(),
-        short_code: StackStr::from_str_trunc("A7K9-M2P4"),
-        remaining_s: Some(300),
         saved_ssid: StackStr::new(),
         ssh_configured: false,
         error: StackStr::new(),
@@ -768,16 +762,13 @@ fn wifi_qr_setup_v2q_v3h_fallback_saved_auto_return_and_cancel_paths() {
         vec![KodoAction::StopDevWifiSetup]
     );
 
-    // Re-open and let 300 s timeout expire (stepping at 35 ms max per-frame clamp)
+    // Re-open and step past 5+ minutes while parked: QR screen MUST NEVER time out on its own!
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
     let _ = eng.drain_actions().count();
-    let _ = step_frames(&mut eng, 8_600, 0.035, t + 0.15);
-    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
-    assert_eq!(notice_str(&eng), "Wi-Fi setup timed out");
-    assert_eq!(
-        eng.drain_actions().collect::<Vec<_>>(),
-        vec![KodoAction::StopDevWifiSetup]
-    );
+    let _ = step_frames(&mut eng, 10_000, 0.035, t + 0.15);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDevWifiQr);
+    assert!(eng.dev_state().qr.session_active);
+    assert!(eng.drain_actions().next().is_none());
 }
 
 #[test]

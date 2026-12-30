@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! HTTP request router for the parked Kodo Companion server (short path-token exchange,
-//! session cookie + CSRF enforcement, quiet Kodo UI delivery, and legacy fallback routes).
+//! Direct bookmarkable HTTP router for the parked Kodo Companion server.
+//!
+//! Enforces strict same-origin `Host`, `Origin`, and `Sec-Fetch-Site` validation plus
+//! `Content-Type: application/json` on all mutating routes, with zero rotating tokens,
+//! session cookies, or CSRF headers so iPhone bookmarks and reloads always work cleanly.
 
 use super::ServerState;
 use super::api::{
-    CompanionEvent, handle_api_get_state, handle_api_logs_latest, handle_api_post_settings,
-    handle_api_upload_now, handle_api_wifi_scan,
+    handle_api_get_state, handle_api_logs_latest, handle_api_post_settings, handle_api_upload_now,
+    handle_api_wifi_scan, send_json_error,
 };
 use super::api_networks::{handle_api_delete_network, handle_api_post_network};
 use super::http::{
-    HttpRequest, ReadReqError, accepts_gzip, json_quote, parse_form_urlencoded, read_http_request,
-    render_setup_html, write_companion_html_response, write_redirect_with_cookie, write_response,
+    HttpRequest, ReadReqError, accepts_gzip, read_http_request, write_companion_html_response,
+    write_response,
 };
 use super::payload::handle_legacy_save_post;
-use std::net::TcpStream;
+use std::collections::BTreeMap;
+use std::net::{SocketAddr, TcpStream};
 use std::time::Instant;
 
 const COMPANION_UI_HTML: &str = include_str!("companion_ui.html");
@@ -33,42 +37,77 @@ pub(super) fn handle_client(stream: &mut TcpStream, state: &ServerState, req_dea
         }
     };
 
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") => handle_get_root(stream, &req, state),
-        ("POST", "/save") => handle_legacy_save_post(stream, &req, state),
-        ("GET", "/api/state") => match state.authenticate_cookie(&req) {
-            Some(csrf) => handle_api_get_state(stream, state, &csrf),
-            None => reject_auth(stream, 403, "Forbidden: session required"),
-        },
-        ("GET", "/api/wifi/scan") => match state.authenticate_cookie(&req) {
-            Some(_) => handle_api_wifi_scan(stream, state),
-            None => reject_auth(stream, 403, "Forbidden: session required"),
-        },
-        ("GET", "/api/logs/latest") => match state.authenticate_cookie(&req) {
-            Some(_) => handle_api_logs_latest(stream, state),
-            None => reject_auth(stream, 403, "Forbidden: session required"),
-        },
-        ("POST", "/api/networks") => match state.authenticate_csrf(&req) {
-            Some(csrf) => handle_api_post_network(stream, &req, state, &csrf),
-            None => reject_auth(stream, 403, "Forbidden: invalid session or CSRF token"),
-        },
-        ("POST", "/api/settings") => match state.authenticate_csrf(&req) {
-            Some(csrf) => handle_api_post_settings(stream, &req, state, &csrf),
-            None => reject_auth(stream, 403, "Forbidden: invalid session or CSRF token"),
-        },
-        ("POST", "/api/upload-now") => match state.authenticate_csrf(&req) {
-            Some(_) => handle_api_upload_now(stream, state),
-            None => reject_auth(stream, 403, "Forbidden: invalid session or CSRF token"),
-        },
-        ("DELETE", p) if p.starts_with("/api/networks/") => {
-            let slot_id = &p["/api/networks/".len()..];
-            match state.authenticate_csrf(&req) {
-                Some(csrf) => handle_api_delete_network(stream, slot_id, state, &csrf),
-                None => reject_auth(stream, 403, "Forbidden: invalid session or CSRF token"),
-            }
+    let is_api = req.path.starts_with("/api/") || req.path == "/save";
+    let is_mutating = matches!(req.method.as_str(), "POST" | "DELETE" | "PUT" | "PATCH");
+    if let Err(reason) = check_same_origin(&req, state.bind_addr, is_api || is_mutating) {
+        if is_api {
+            send_json_error(stream, 403, reason);
+        } else {
+            let _ = write_response(
+                stream,
+                403,
+                "text/plain; charset=utf-8",
+                &format!("{reason}\n"),
+            );
         }
-        ("GET", p) if is_single_segment_token_path(p) => {
-            handle_path_token_exchange(stream, &p[1..], state);
+        return;
+    }
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => {
+            state.mark_client_connected();
+            let _ = write_companion_html_response(
+                stream,
+                COMPANION_UI_HTML,
+                accepts_gzip(&req.headers),
+            );
+        }
+        ("GET", "/api/state") => {
+            state.mark_client_connected();
+            handle_api_get_state(stream, state);
+        }
+        ("GET", "/api/wifi/scan") => {
+            state.mark_client_connected();
+            handle_api_wifi_scan(stream, state);
+        }
+        ("GET", "/api/logs/latest") => {
+            state.mark_client_connected();
+            handle_api_logs_latest(stream, state);
+        }
+        ("POST", "/api/networks") => {
+            if !require_json_content_type(stream, &req.headers) {
+                return;
+            }
+            state.mark_client_connected();
+            handle_api_post_network(stream, &req, state);
+        }
+        ("POST", "/api/settings") => {
+            if !require_json_content_type(stream, &req.headers) {
+                return;
+            }
+            state.mark_client_connected();
+            handle_api_post_settings(stream, &req, state);
+        }
+        ("POST", "/api/upload-now") => {
+            if !require_json_content_type(stream, &req.headers) {
+                return;
+            }
+            state.mark_client_connected();
+            handle_api_upload_now(stream, state);
+        }
+        ("DELETE", p) if p.starts_with("/api/networks/") => {
+            if !require_json_content_type(stream, &req.headers) {
+                return;
+            }
+            state.mark_client_connected();
+            let slot_id = &p["/api/networks/".len()..];
+            handle_api_delete_network(stream, slot_id, state);
+        }
+        ("POST", "/save") => {
+            if !require_json_content_type(stream, &req.headers) {
+                return;
+            }
+            handle_legacy_save_post(stream, &req, state);
         }
         _ => {
             let _ = write_response(stream, 404, "text/plain; charset=utf-8", "Not Found\n");
@@ -76,81 +115,111 @@ pub(super) fn handle_client(stream: &mut TcpStream, state: &ServerState, req_dea
     }
 }
 
-fn is_single_segment_token_path(path: &str) -> bool {
-    let seg = path.strip_prefix('/').unwrap_or("");
-    // Ignore dotted browser auto-probes (favicon.ico, apple-touch-icon*.png, robots.txt)
-    // so iOS Safari never burns failed-token lockout attempts on asset probes.
-    !seg.is_empty() && !seg.contains('/') && !seg.contains('.') && seg != "save" && seg != "api"
+fn require_json_content_type(stream: &mut TcpStream, headers: &BTreeMap<String, String>) -> bool {
+    if has_json_content_type(headers) {
+        return true;
+    }
+    send_json_error(stream, 415, "Content-Type must be application/json");
+    false
 }
 
-fn handle_path_token_exchange(stream: &mut TcpStream, candidate: &str, state: &ServerState) {
-    let normalized = candidate.to_ascii_uppercase();
-    if let Err(code) = state.verify_token_with_lockout(&normalized) {
-        let msg = if code == 429 {
-            "Too many failed attempts; restart Wi-Fi setup on dash\n"
-        } else {
-            "Forbidden: invalid setup token\n"
+fn has_json_content_type(headers: &BTreeMap<String, String>) -> bool {
+    let Some(ct) = headers.get("content-type") else {
+        return false;
+    };
+    let media_type = ct.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
+/// Enforce DNS-rebinding (`Host`) and cross-origin browser tab (`Origin` / `Sec-Fetch-Site`)
+/// isolation without rotating cookies or tokens.
+fn check_same_origin(
+    req: &HttpRequest,
+    bind_addr: SocketAddr,
+    enforce_fetch_site: bool,
+) -> Result<(), &'static str> {
+    let Some(host_hdr) = req.headers.get("host") else {
+        return Err("Forbidden: Host header required");
+    };
+    if !is_allowed_authority(host_hdr, bind_addr, false) {
+        return Err("Forbidden: invalid Host header");
+    }
+    if let Some(origin_hdr) = req.headers.get("origin")
+        && !is_allowed_origin(origin_hdr, bind_addr)
+    {
+        return Err("Forbidden: cross-origin request rejected");
+    }
+    if enforce_fetch_site && let Some(sfs) = req.headers.get("sec-fetch-site") {
+        let v = sfs.trim();
+        if !v.eq_ignore_ascii_case("same-origin") && !v.eq_ignore_ascii_case("none") {
+            return Err("Forbidden: cross-site request rejected");
+        }
+    }
+    Ok(())
+}
+
+fn is_allowed_origin(raw: &str, bind_addr: SocketAddr) -> bool {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed
+        .as_bytes()
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case(b"http://"))
+        .map(|_| &trimmed[7..])
+    else {
+        return false;
+    };
+    is_allowed_authority(rest, bind_addr, true)
+}
+
+fn is_allowed_authority(raw: &str, bind_addr: SocketAddr, strict_default_port: bool) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || trimmed.contains(['/', '?', '#', '@'])
+    {
+        return false;
+    }
+    let (host, port_opt) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ip_part, after)) = rest.split_once(']') else {
+            return false;
         };
-        let _ = write_response(stream, code, "text/plain; charset=utf-8", msg);
-        return;
-    }
-    let Ok(session_id) = state.issue_session() else {
-        let _ = write_response(
-            stream,
-            500,
-            "text/plain; charset=utf-8",
-            "Session initialization error\n",
-        );
-        return;
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p_str) = after.strip_prefix(':') {
+            let Ok(p) = p_str.parse::<u16>() else {
+                return false;
+            };
+            Some(p)
+        } else {
+            return false;
+        };
+        (ip_part, port)
+    } else if let Some((h, p_str)) = trimmed.rsplit_once(':') {
+        if h.contains(':') {
+            return false;
+        }
+        let Ok(p) = p_str.parse::<u16>() else {
+            return false;
+        };
+        (h, Some(p))
+    } else {
+        (trimmed, None)
     };
-    state.emit_event(CompanionEvent::ClientConnected);
-    let _ = write_redirect_with_cookie(stream, "/", &session_id);
-}
 
-fn handle_get_root(stream: &mut TcpStream, req: &HttpRequest, state: &ServerState) {
-    if state.authenticate_cookie(req).is_some() {
-        let _ =
-            write_companion_html_response(stream, COMPANION_UI_HTML, accepts_gzip(&req.headers));
-        return;
+    if strict_default_port {
+        if port_opt.unwrap_or(80) != bind_addr.port() {
+            return false;
+        }
+    } else if let Some(p) = port_opt
+        && p != bind_addr.port()
+    {
+        return false;
     }
 
-    let Ok(q) = parse_form_urlencoded(&req.query) else {
-        let _ = write_response(stream, 400, "text/plain; charset=utf-8", "Bad Query\n");
-        return;
-    };
-    let provided = q
-        .get("token")
-        .map(String::as_str)
-        .or_else(|| req.headers.get("x-setup-token").map(String::as_str))
-        .unwrap_or("");
-    if provided.is_empty() {
-        let _ = write_response(
-            stream,
-            403,
-            "text/plain; charset=utf-8",
-            "Forbidden: scan the QR code on the dash\n",
-        );
-        return;
-    }
-    if let Err(code) = state.verify_token_with_lockout(provided) {
-        let _ = write_response(
-            stream,
-            code,
-            "text/plain; charset=utf-8",
-            "Forbidden: invalid setup token\n",
-        );
-        return;
-    }
-    let snapshot = state
-        .config
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let page = render_setup_html(&snapshot, &state.token, state.require_pin, None);
-    let _ = write_response(stream, 200, "text/html; charset=utf-8", &page);
-}
-
-fn reject_auth(stream: &mut TcpStream, status: u16, msg: &str) {
-    let body = format!("{{\"error\":{}}}\n", json_quote(msg));
-    let _ = write_response(stream, status, "application/json; charset=utf-8", &body);
+    let bound_ip = bind_addr.ip().to_string();
+    host.eq_ignore_ascii_case(&bound_ip)
+        || host.eq_ignore_ascii_case("192.168.100.1")
+        || host.eq_ignore_ascii_case("127.0.0.1")
+        || host.eq_ignore_ascii_case("localhost")
+        || host.eq_ignore_ascii_case("greenlight.local")
 }

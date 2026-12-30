@@ -74,40 +74,11 @@ fn raw_http(addr: SocketAddr, req: &[u8]) -> (u16, String, Vec<u8>) {
     (status, head, body)
 }
 
-fn auth_session(srv: &SetupServerHandle) -> (String, String) {
-    let addr = srv.bind_addr();
-    let tok = srv.token();
-    let (st, head, _) = raw_http(
-        addr,
-        format!("GET /{tok} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(),
-    );
-    assert_eq!(st, 302);
-    let cookie = head
-        .lines()
-        .find(|l| l.starts_with("Set-Cookie: gl_session="))
-        .unwrap()
-        .strip_prefix("Set-Cookie: ")
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let (_, _, body) = raw_http(
-        addr,
-        format!("GET /api/state HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\n\r\n").as_bytes(),
-    );
-    let csrf = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["csrf_token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    (cookie, csrf)
-}
-
-fn post_json(addr: SocketAddr, path: &str, cookie: &str, csrf: &str, body: &str) -> (u16, Vec<u8>) {
+fn post_json(addr: SocketAddr, path: &str, body: &str) -> (u16, Vec<u8>) {
     let (st, _, resp) = raw_http(
         addr,
         format!(
-            "POST {path} HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
         .as_bytes(),
@@ -203,7 +174,7 @@ fn p1_2_legacy_single_slot_wifi_edits_and_deletes_cleanly_in_companion_api() {
     let srv = SetupServerHandle::start(
         SetupServerConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            timeout: Duration::from_secs(30),
+            timeout: None,
             initial_config: legacy_cfg,
             state_dir: Some(state_dir.clone()),
             ..SetupServerConfig::default()
@@ -212,12 +183,11 @@ fn p1_2_legacy_single_slot_wifi_edits_and_deletes_cleanly_in_companion_api() {
     )
     .unwrap();
     let addr = srv.bind_addr();
-    let (cookie, csrf) = auth_session(&srv);
 
     // 1. GET /api/state exposes legacy slot with ID `"slot-1"` (matching migrate_legacy_wifi)
     let (st_get, _, body_get) = raw_http(
         addr,
-        format!("GET /api/state HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\n\r\n").as_bytes(),
+        format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
     );
     assert_eq!(st_get, 200);
     let st_json: serde_json::Value = serde_json::from_slice(&body_get).unwrap();
@@ -234,7 +204,7 @@ fn p1_2_legacy_single_slot_wifi_edits_and_deletes_cleanly_in_companion_api() {
         "psk": null
     })
     .to_string();
-    let (st_edit, resp_edit) = post_json(addr, "/api/networks", &cookie, &csrf, &edit_body);
+    let (st_edit, resp_edit) = post_json(addr, "/api/networks", &edit_body);
     assert_eq!(st_edit, 200);
     let edit_json: serde_json::Value = serde_json::from_slice(&resp_edit).unwrap();
     assert_eq!(edit_json["networks"].as_array().unwrap().len(), 1);
@@ -243,7 +213,7 @@ fn p1_2_legacy_single_slot_wifi_edits_and_deletes_cleanly_in_companion_api() {
     // 3. DELETE /api/networks/<id> succeeds with 200 and removes the slot cleanly!
     let (st_del, _, resp_del) = raw_http(
         addr,
-        format!("DELETE /api/networks/{slot_id} HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n\r\n")
+        format!("DELETE /api/networks/{slot_id} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\r\n")
             .as_bytes(),
     );
     assert_eq!(st_del, 200);
@@ -261,7 +231,7 @@ fn p1_3_atomic_cert_update_delete_and_forget_preserve_live_certs_when_config_sav
     let srv = SetupServerHandle::start(
         SetupServerConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            timeout: Duration::from_secs(30),
+            timeout: None,
             state_dir: Some(state_dir.clone()),
             ..SetupServerConfig::default()
         },
@@ -269,7 +239,6 @@ fn p1_3_atomic_cert_update_delete_and_forget_preserve_live_certs_when_config_sav
     )
     .unwrap();
     let addr = srv.bind_addr();
-    let (cookie, csrf) = auth_session(&srv);
 
     // Create initial EAP-PEAP slot with CA_PEM_A
     let init_body = serde_json::json!({
@@ -282,10 +251,7 @@ fn p1_3_atomic_cert_update_delete_and_forget_preserve_live_certs_when_config_sav
         "ca_cert_b64": base64_encode(CA_PEM_A)
     })
     .to_string();
-    assert_eq!(
-        post_json(addr, "/api/networks", &cookie, &csrf, &init_body).0,
-        200
-    );
+    assert_eq!(post_json(addr, "/api/networks", &init_body).0, 200);
     let live_ca = wifi_certs_dir(&state_dir).join("slot_slot-1_ca.pem");
     assert_eq!(fs::read(&live_ca).unwrap(), CA_PEM_A);
 
@@ -306,10 +272,7 @@ fn p1_3_atomic_cert_update_delete_and_forget_preserve_live_certs_when_config_sav
         "ca_cert_b64": base64_encode(CA_PEM_B)
     })
     .to_string();
-    assert_eq!(
-        post_json(addr, "/api/networks", &cookie, &csrf, &upd_body).0,
-        500
-    );
+    assert_eq!(post_json(addr, "/api/networks", &upd_body).0, 500);
     assert_eq!(fs::read(&live_ca).unwrap(), CA_PEM_A);
     let cert_files: Vec<_> = fs::read_dir(wifi_certs_dir(&state_dir))
         .unwrap()
@@ -320,7 +283,7 @@ fn p1_3_atomic_cert_update_delete_and_forget_preserve_live_certs_when_config_sav
     // 2. DELETE fails 500 -> live CA_PEM_A is STILL preserved on disk!
     let (st_del_fail, _, _) = raw_http(
         addr,
-        format!("DELETE /api/networks/slot-1 HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n\r\n")
+        format!("DELETE /api/networks/slot-1 HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\r\n")
             .as_bytes(),
     );
     assert_eq!(st_del_fail, 500);
@@ -335,10 +298,7 @@ fn p1_3_atomic_cert_update_delete_and_forget_preserve_live_certs_when_config_sav
     // Restore `dev-sync.json` file; update with CA_PEM_B now succeeds and prunes old CA_PEM_A!
     fs::remove_dir(&cfg_path).unwrap();
     fs::write(&cfg_path, &saved_cfg_bytes).unwrap();
-    assert_eq!(
-        post_json(addr, "/api/networks", &cookie, &csrf, &upd_body).0,
-        200
-    );
+    assert_eq!(post_json(addr, "/api/networks", &upd_body).0, 200);
     let after_files: Vec<PathBuf> = fs::read_dir(wifi_certs_dir(&state_dir))
         .unwrap()
         .flatten()
@@ -377,7 +337,7 @@ fn p1_4_eap_tls_p12_pem_transitions_and_unencrypted_passphrase_rotation() {
     let srv = SetupServerHandle::start(
         SetupServerConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            timeout: Duration::from_secs(30),
+            timeout: None,
             state_dir: Some(state_dir.clone()),
             ..SetupServerConfig::default()
         },
@@ -385,7 +345,6 @@ fn p1_4_eap_tls_p12_pem_transitions_and_unencrypted_passphrase_rotation() {
     )
     .unwrap();
     let addr = srv.bind_addr();
-    let (cookie, csrf) = auth_session(&srv);
 
     // 1. Create encrypted .p12 slot
     let add_p12 = serde_json::json!({
@@ -398,7 +357,7 @@ fn p1_4_eap_tls_p12_pem_transitions_and_unencrypted_passphrase_rotation() {
         "key_passphrase": "OldEncryptedPass"
     })
     .to_string();
-    let (st1, resp1) = post_json(addr, "/api/networks", &cookie, &csrf, &add_p12);
+    let (st1, resp1) = post_json(addr, "/api/networks", &add_p12);
     assert_eq!(st1, 200);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&resp1).unwrap()["networks"][0]["has_key_passphrase"],
@@ -415,10 +374,7 @@ fn p1_4_eap_tls_p12_pem_transitions_and_unencrypted_passphrase_rotation() {
         "private_key_b64": base64_encode(KEY_PEM)
     })
     .to_string();
-    assert_eq!(
-        post_json(addr, "/api/networks", &cookie, &csrf, &bad_key_only).0,
-        400
-    );
+    assert_eq!(post_json(addr, "/api/networks", &bad_key_only).0, 400);
 
     // 3. Rotating to a brand-new UNENCRYPTED .p12 (blank key_passphrase) clears key_passphrase!
     let unenc_p12 = serde_json::json!({
@@ -431,7 +387,7 @@ fn p1_4_eap_tls_p12_pem_transitions_and_unencrypted_passphrase_rotation() {
         "key_passphrase": null
     })
     .to_string();
-    let (st3, resp3) = post_json(addr, "/api/networks", &cookie, &csrf, &unenc_p12);
+    let (st3, resp3) = post_json(addr, "/api/networks", &unenc_p12);
     assert_eq!(st3, 200);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&resp3).unwrap()["networks"][0]["has_key_passphrase"],
@@ -449,10 +405,7 @@ fn p1_4_eap_tls_p12_pem_transitions_and_unencrypted_passphrase_rotation() {
         "private_key_b64": base64_encode(KEY_PEM)
     })
     .to_string();
-    assert_eq!(
-        post_json(addr, "/api/networks", &cookie, &csrf, &to_pem).0,
-        200
-    );
+    assert_eq!(post_json(addr, "/api/networks", &to_pem).0, 200);
     let names: Vec<String> = fs::read_dir(wifi_certs_dir(&state_dir))
         .unwrap()
         .flatten()
@@ -480,14 +433,14 @@ fn p1_4_eap_tls_p12_pem_transitions_and_unencrypted_passphrase_rotation() {
 }
 
 #[test]
-fn p2_2_strict_multipart_framing_spoof_resistance_and_header_cap() {
-    let td = TempDir::new("mp-hard");
+fn p2_2_same_origin_host_origin_content_type_and_header_cap_hardening() {
+    let td = TempDir::new("origin-hard");
     let state_dir = td.path().join("state");
 
     let srv = SetupServerHandle::start(
         SetupServerConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            timeout: Duration::from_secs(30),
+            timeout: None,
             state_dir: Some(state_dir),
             ..SetupServerConfig::default()
         },
@@ -495,124 +448,85 @@ fn p2_2_strict_multipart_framing_spoof_resistance_and_header_cap() {
     )
     .unwrap();
     let addr = srv.bind_addr();
-    let (cookie, csrf) = auth_session(&srv);
 
     // 1. Oversized HTTP headers (> 16 KiB) rejected with 431!
     let big_hdr = "X-Pad: ".to_string() + &"A".repeat(17 * 1024);
     let (st_431, _, _) = raw_http(
         addr,
-        format!("GET /api/state HTTP/1.1\r\nHost: x\r\n{big_hdr}\r\n\r\n").as_bytes(),
+        format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\n{big_hdr}\r\n\r\n").as_bytes(),
     );
     assert_eq!(st_431, 431);
 
-    // 2. Truncated multipart missing closing `--BOUND--` fails closed with 400!
-    let trunc = b"--GLB\r\nContent-Disposition: form-data; name=\"ssid\"\r\n\r\nTest\r\n--GLB\r\n";
-    let (st_trunc, _, _) = raw_http(
-        addr,
-        [
-            format!(
-                "POST /api/networks HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: multipart/form-data; Boundary=\"GLB\"\r\nContent-Length: {}\r\n\r\n",
-                trunc.len()
-            )
-            .into_bytes(),
-            trunc.to_vec(),
-        ]
-        .concat()
-        .as_slice(),
-    );
-    assert_eq!(st_trunc, 400);
+    // 2. DNS-rebinding Host headers & missing Host rejected with 403!
+    for bad_req in [
+        "GET / HTTP/1.1\r\n\r\n".to_string(),
+        "GET / HTTP/1.1\r\nHost: evil.com\r\n\r\n".to_string(),
+        "GET /api/state HTTP/1.1\r\nHost: 192.168.100.1.evil.com\r\n\r\n".to_string(),
+        format!(
+            "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            addr.port().wrapping_add(1)
+        ),
+    ] {
+        let (st, _, _) = raw_http(addr, bad_req.as_bytes());
+        assert_eq!(st, 403, "expected 403 for {bad_req:?}");
+    }
 
-    // 3. Quoted `filename="x;name=psk"; name="ca_cert"` is NOT spoofed, and mixed-case `Boundary=` works!
-    let mut good = Vec::new();
-    let mut push_part = |disp: &str, val: &[u8]| {
-        good.extend_from_slice(format!("--GLB\r\nContent-Disposition: {disp}\r\n\r\n").as_bytes());
-        good.extend_from_slice(val);
-        good.extend_from_slice(b"\r\n");
-    };
-    push_part("form-data; name=\"id\"", b"slot-1");
-    push_part("form-data; name=\"ssid\"", b"SpoofSafe");
-    push_part("form-data; name=\"auth_type\"", b"eap_peap");
-    push_part("form-data; name=\"identity\"", b"bob");
-    push_part("form-data; name=\"password\"", b"SafePass123");
-    push_part(
-        "form-data; filename=\"evil;name=password\"; name=\"ca_cert\"",
-        CA_PEM_A,
-    );
-    good.extend_from_slice(b"--GLB--\r\n");
-    let (st_ok, _, resp_ok) = raw_http(
-        addr,
-        [
+    // 3. Cross-origin web tab Origins & Sec-Fetch-Site rejected with 403!
+    for bad_origin in [
+        "https://evil.com",
+        "http://evil.com",
+        "null",
+        "http://127.0.0.1",
+        "http://192.168.100.1.evil.com",
+        "https://192.168.100.1",
+    ] {
+        let (st, _, _) = raw_http(
+            addr,
             format!(
-                "POST /api/networks HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: multipart/form-data; Boundary=\"GLB\"\r\nContent-Length: {}\r\n\r\n",
-                good.len()
+                "POST /api/upload-now HTTP/1.1\r\nHost: {addr}\r\nOrigin: {bad_origin}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
             )
-            .into_bytes(),
-            good,
-        ]
-        .concat()
-        .as_slice(),
+            .as_bytes(),
+        );
+        assert_eq!(st, 403, "expected 403 for Origin={bad_origin:?}");
+    }
+    let (st_sfs, _, _) = raw_http(
+        addr,
+        format!(
+            "POST /api/upload-now HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(st_sfs, 403);
+
+    // 4. Non-JSON Content-Type (CORS-simple form/multipart/text/missing) rejected with 415 on ALL mutating /api/* routes!
+    for bad_ct_req in [
+        format!(
+            "POST /api/networks HTTP/1.1\r\nHost: {addr}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+        format!(
+            "POST /api/networks HTTP/1.1\r\nHost: {addr}\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: 5\r\n\r\n--B--"
+        ),
+        format!(
+            "POST /api/settings HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\na=1"
+        ),
+        format!("POST /api/upload-now HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\n\r\n"),
+        format!("DELETE /api/networks/slot-1 HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+    ] {
+        let (st, _, _) = raw_http(addr, bad_ct_req.as_bytes());
+        assert_eq!(st, 415, "expected 415 for {bad_ct_req:?}");
+    }
+
+    // 5. Same-origin Origin & Sec-Fetch-Site=same-origin with application/json; charset=utf-8 SUCCEED!
+    let (st_ok, _, _) = raw_http(
+        addr,
+        format!(
+            "POST /api/settings HTTP/1.1\r\nHost: localhost:{}\r\nOrigin: http://localhost:{}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 2\r\n\r\n{{}}",
+            addr.port(),
+            addr.port()
+        )
+        .as_bytes(),
     );
     assert_eq!(st_ok, 200);
-    let ok_json: serde_json::Value = serde_json::from_slice(&resp_ok).unwrap();
-    assert_eq!(ok_json["networks"][0]["has_ca_cert"], true);
-
-    // 4. > 32 multipart parts fails closed with 400 (never silently truncates)!
-    let mut too_many = Vec::new();
-    for idx in 0..33 {
-        too_many.extend_from_slice(
-            format!("--GLB\r\nContent-Disposition: form-data; name=\"f{idx}\"\r\n\r\nv\r\n")
-                .as_bytes(),
-        );
-    }
-    too_many.extend_from_slice(b"--GLB--\r\n");
-    let (st_many, _, _) = raw_http(
-        addr,
-        [
-            format!(
-                "POST /api/networks HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: multipart/form-data; boundary=GLB\r\nContent-Length: {}\r\n\r\n",
-                too_many.len()
-            )
-            .into_bytes(),
-            too_many,
-        ]
-        .concat()
-        .as_slice(),
-    );
-    assert_eq!(st_many, 400);
-
-    // 5. Embedded `--GLB` inside binary `.p12` bytes (without preceding `\r\n`) does NOT split!
-    let mut embedded_p12 = vec![0x30, 0x16, 0x02, 0x01, 0x03];
-    embedded_p12.extend_from_slice(b"xx--GLBzz");
-    embedded_p12.extend_from_slice(&[0xaa; 10]);
-    let mut bin_mp = Vec::new();
-    for (k, v) in [
-        ("id", b"slot-2".as_slice()),
-        ("ssid", b"BinSafe".as_slice()),
-        ("auth_type", b"eap_tls".as_slice()),
-        ("identity", b"car@example.org".as_slice()),
-        ("client_pkcs12", embedded_p12.as_slice()),
-    ] {
-        bin_mp.extend_from_slice(
-            format!("--GLB\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n").as_bytes(),
-        );
-        bin_mp.extend_from_slice(v);
-        bin_mp.extend_from_slice(b"\r\n");
-    }
-    bin_mp.extend_from_slice(b"--GLB--\r\n");
-    let (st_bin, _, _) = raw_http(
-        addr,
-        [
-            format!(
-                "POST /api/networks HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: multipart/form-data; boundary=GLB\r\nContent-Length: {}\r\n\r\n",
-                bin_mp.len()
-            )
-            .into_bytes(),
-            bin_mp,
-        ]
-        .concat()
-        .as_slice(),
-    );
-    assert_eq!(st_bin, 200);
 
     srv.shutdown();
 }

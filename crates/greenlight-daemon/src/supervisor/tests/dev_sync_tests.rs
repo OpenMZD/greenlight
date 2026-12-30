@@ -454,17 +454,6 @@ fn http_raw(addr: SocketAddr, req: &str) -> String {
     resp
 }
 
-fn parse_cookie_from_response(resp: &str) -> String {
-    for line in resp.lines() {
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("set-cookie:") {
-            let val = line.split_once(':').unwrap().1.trim();
-            return val.split(';').next().unwrap().trim().to_string();
-        }
-    }
-    panic!("missing Set-Cookie header in response: {resp}");
-}
-
 fn extract_json_body(resp: &str) -> serde_json::Value {
     let (_, body) = resp.split_once("\r\n\r\n").expect("http header/body sep");
     serde_json::from_str(body).expect("parse companion JSON")
@@ -554,18 +543,15 @@ fn qr_companion_end_to_end_setup_save_and_interlock_teardown() {
     assert_eq!(waiting.phase, DevQrPhase::Waiting);
     assert_eq!(waiting.ap_ssid.as_str(), "Mazda3-Test-AP");
     assert_eq!(waiting.url.as_str(), setup_url.as_str());
-    assert_eq!(waiting.short_code.len(), 8);
 
-    // Parse bound localhost port + token and exchange GET /<TOKEN> -> 302 / + cookie.
-    let rest = setup_url.strip_prefix("HTTP://").unwrap();
-    let (hp, token) = rest.split_once('/').unwrap();
+    // Direct bookmarkable HTTP://127.0.0.1:<port> with zero tokens/cookies/redirects!
+    let hp = setup_url.strip_prefix("HTTP://").unwrap();
     let addr: SocketAddr = hp.parse().unwrap();
-    let exch = http_raw(
+    let get_ui = http_raw(
         addr,
-        &format!("GET /{token} HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"),
+        &format!("GET / HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"),
     );
-    assert!(exch.starts_with("HTTP/1.1 302"));
-    let cookie = parse_cookie_from_response(&exch);
+    assert!(get_ui.starts_with("HTTP/1.1 200"));
 
     let (kodo_evts, _, _) = poll_until(&mut ctrl, vctx, Duration::from_secs(2), |_, o| {
         o.kodo_inputs.iter().any(|k| {
@@ -580,15 +566,14 @@ fn qr_companion_end_to_end_setup_save_and_interlock_teardown() {
         KodoInput::DevWifiSetupUpdate(u) if u.phase == DevQrPhase::PageOpened
     )));
 
-    // Fetch CSRF token and save an AutoOnPark slot via Companion JSON API.
+    // Single-radio wlan0 AP mode exposes can_scan_wifi=false and saves via direct JSON API.
     let st_resp = http_raw(
         addr,
-        &format!(
-            "GET /api/state HTTP/1.1\r\nHost: {hp}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
-        ),
+        &format!("GET /api/state HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"),
     );
     let st_json = extract_json_body(&st_resp);
-    let csrf = st_json["csrf_token"].as_str().unwrap();
+    assert_eq!(st_json["can_scan_wifi"], false);
+    assert!(st_json.get("csrf_token").is_none());
 
     let net_body = serde_json::json!({
         "id": "slot-1",
@@ -601,7 +586,7 @@ fn qr_companion_end_to_end_setup_save_and_interlock_teardown() {
     let post_resp = http_raw(
         addr,
         &format!(
-            "POST /api/networks HTTP/1.1\r\nHost: {hp}\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{net_body}",
+            "POST /api/networks HTTP/1.1\r\nHost: {hp}\r\nOrigin: http://{hp}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{net_body}",
             net_body.len()
         ),
     );
@@ -618,6 +603,35 @@ fn qr_companion_end_to_end_setup_save_and_interlock_teardown() {
     assert!(hal_cmds.contains(&HalCommand::PowerHold { hold: true }));
     assert!(h.env.dev_diag_ram_marker.is_file());
 
+    // Closing & re-opening Wi-Fi Setup on the dash works immediately with zero stale session errors.
+    let _ = ctrl.handle_action(DevSyncAction::StopDevWifiSetup, vctx, Instant::now());
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(2), |c, _| {
+        !c.is_qr_running()
+    });
+    // Wait for draining_qr to reap before re-opening.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+        if ctrl.is_qr_running() {
+            break;
+        }
+        let _ = ctrl.poll(vctx, Instant::now());
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ctrl.is_qr_running());
+    let reopened_url = ctrl.setup_url().expect("reopened setup_url");
+    let reopened_hp = reopened_url.strip_prefix("HTTP://").unwrap();
+    let reopened_addr: SocketAddr = reopened_hp.parse().unwrap();
+    let patch = r#"{"auto_download_updates":true}"#;
+    let reopen_post = http_raw(
+        reopened_addr,
+        &format!(
+            "POST /api/settings HTTP/1.1\r\nHost: {reopened_hp}\r\nOrigin: http://{reopened_hp}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{patch}",
+            patch.len()
+        ),
+    );
+    assert!(reopen_post.starts_with("HTTP/1.1 200"));
+
     // Driving / unparked interlock immediately shuts down QR server.
     let mut driving = vctx;
     driving.interlock = VehicleInterlock::Unparked;
@@ -628,6 +642,26 @@ fn qr_companion_end_to_end_setup_save_and_interlock_teardown() {
         KodoInput::DevWifiSetupUpdate(u) if u.phase == DevQrPhase::Inactive
     )));
     ctrl.shutdown_all();
+
+    // Dual-radio (wlan0 AP + USB wlan1 STA) sets `wifi_scan_iface = Some("wlan1")` so Linux
+    // exposes `can_scan_wifi: true`, while macOS truthfully reports `false` without a scanner.
+    let h_dual = TestHarness::new(
+        "qr-dual-scan",
+        vec!["wlan0".into(), "wlan1".into()],
+        false,
+        false,
+    );
+    let mut ctrl_dual = h_dual.build_controller();
+    let _ = ctrl_dual.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+    let dual_url = ctrl_dual.setup_url().expect("dual QR running");
+    let dual_hp = dual_url.strip_prefix("HTTP://").unwrap();
+    let dual_addr: SocketAddr = dual_hp.parse().unwrap();
+    let dual_st = extract_json_body(&http_raw(
+        dual_addr,
+        &format!("GET /api/state HTTP/1.1\r\nHost: {dual_hp}\r\nConnection: close\r\n\r\n"),
+    ));
+    assert_eq!(dual_st["can_scan_wifi"], cfg!(target_os = "linux"));
+    ctrl_dual.shutdown_all();
 }
 
 #[test]
@@ -1520,8 +1554,7 @@ fn p1_3_qr_teardown_is_non_blocking_under_slow_http_client_and_bounded_on_shutdo
 
     let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
     let setup_url = ctrl.setup_url().expect("QR running");
-    let rest = setup_url.strip_prefix("HTTP://").unwrap();
-    let (hp, _) = rest.split_once('/').unwrap();
+    let hp = setup_url.strip_prefix("HTTP://").unwrap();
     let addr: SocketAddr = hp.parse().unwrap();
 
     // Hold an incomplete HTTP request open so the single-threaded setup server sits inside
@@ -1586,24 +1619,8 @@ fn p1_4_live_usb_ssh_adb_approval_never_writes_state_dir_or_clobbers_config() {
     );
     let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, live_ctx, Instant::now());
     let setup_url = ctrl.setup_url().expect("QR running");
-    let rest = setup_url.strip_prefix("HTTP://").unwrap();
-    let (hp, token) = rest.split_once('/').unwrap();
+    let hp = setup_url.strip_prefix("HTTP://").unwrap();
     let addr: SocketAddr = hp.parse().unwrap();
-    let exch = http_raw(
-        addr,
-        &format!("GET /{token} HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"),
-    );
-    let cookie = parse_cookie_from_response(&exch);
-    let st_resp = http_raw(
-        addr,
-        &format!(
-            "GET /api/state HTTP/1.1\r\nHost: {hp}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
-        ),
-    );
-    let csrf = extract_json_body(&st_resp)["csrf_token"]
-        .as_str()
-        .unwrap()
-        .to_string();
     let net_body = serde_json::json!({
         "id": "slot-1",
         "ssid": "LiveUsbLab",
@@ -1615,7 +1632,7 @@ fn p1_4_live_usb_ssh_adb_approval_never_writes_state_dir_or_clobbers_config() {
     let post_resp = http_raw(
         addr,
         &format!(
-            "POST /api/networks HTTP/1.1\r\nHost: {hp}\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{net_body}",
+            "POST /api/networks HTTP/1.1\r\nHost: {hp}\r\nOrigin: http://{hp}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{net_body}",
             net_body.len()
         ),
     );

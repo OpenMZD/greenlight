@@ -71,9 +71,8 @@ pub use ota::{
     validate_safe_rel_path, verify_signed_envelope,
 };
 pub use setup_server::{
-    CompanionEvent, CompanionStatusSnapshot, DEFAULT_SETUP_SERVER_PORT,
-    DEFAULT_SETUP_SERVER_TIMEOUT_SECS, MAX_FAILED_TOKEN_ATTEMPTS, SHORT_TOKEN_LEN,
-    SetupServerConfig, SetupServerError, SetupServerHandle, WifiScannerFn, default_setup_bind_addr,
+    CompanionEvent, CompanionStatusSnapshot, DEFAULT_SETUP_SERVER_PORT, SetupServerConfig,
+    SetupServerError, SetupServerHandle, WifiScannerFn, default_setup_bind_addr,
     parse_iw_scan_ssids, scan_nearby_ssids, scan_nearby_ssids_cancelable, unescape_iw_ssid,
 };
 pub use ssh::{

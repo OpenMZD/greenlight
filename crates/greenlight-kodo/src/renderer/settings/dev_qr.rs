@@ -7,8 +7,8 @@ use core::fmt::Write;
 use super::SettingsPaneContext;
 use super::qr_art::draw_inverted_smooth_liquid_qr;
 use crate::msdf::{FontWeight, TextAlign};
+use crate::renderer::KodoRenderer;
 use crate::renderer::geometry::BeamSpec;
-use crate::renderer::{KodoRenderer, format_mm_ss};
 use crate::state::{
     DEV_DEFAULT_AP_SSID, DevQrPhase, DevQrSessionState, KodoEngine, KodoFrameState,
 };
@@ -148,29 +148,23 @@ impl KodoRenderer {
             );
         }
 
-        // Dynamic manual fallback below QR (never hardcoded IP; omitted until daemon sends URL/host)
+        // Dynamic bookmarkable URL below QR (never hardcoded IP; omitted until daemon sends URL/host)
         if !qr.host_port.is_empty() {
-            self.text.push_truncated(
-                qr.host_port.as_str(),
-                276.0,
-                [QR_CENTER_X, 392.0],
-                FontWeight::Regular,
-                FONT_MICRO,
-                TextAlign::Center,
-                rgba(RGB_TEXT_HINT, 0.84 * a),
-            );
-        }
-        if !qr.short_code.is_empty() {
             self.str_buf.clear();
-            let _ = write!(self.str_buf, "Code: {}", qr.short_code.as_str());
+            let hp = qr.host_port.as_str();
+            if hp.starts_with("http://") || hp.starts_with("https://") {
+                let _ = write!(self.str_buf, "{hp}");
+            } else {
+                let _ = write!(self.str_buf, "http://{hp}");
+            }
             self.text.push_truncated(
                 self.str_buf.as_str(),
                 276.0,
-                [QR_CENTER_X, 424.0],
-                FontWeight::Medium,
+                [QR_CENTER_X, 396.0],
+                FontWeight::Regular,
                 FONT_MICRO,
                 TextAlign::Center,
-                rgba(RGB_SLATE_LIGHT, 0.90 * a),
+                rgba(RGB_SLATE_LIGHT, 0.88 * a),
             );
         }
     }
@@ -362,16 +356,6 @@ impl KodoRenderer {
                     TextAlign::Left,
                     rgba(RGB_MINT_GLOW, a),
                 );
-                format_mm_ss(&mut self.str_buf, qr.remaining_s.ceil());
-                self.text.push_text(
-                    self.str_buf.as_str(),
-                    QR_RIGHT_EDGE_X,
-                    status_y,
-                    FontWeight::Regular,
-                    FONT_MICRO,
-                    TextAlign::Right,
-                    rgba(RGB_TEXT_HINT, 0.80 * a),
-                );
             }
             DevQrPhase::PageOpened => {
                 self.ribbons.push_radial_glow(
@@ -391,16 +375,6 @@ impl KodoRenderer {
                     FONT_BODY,
                     TextAlign::Left,
                     rgba(RGB_ICE_CYAN, a),
-                );
-                format_mm_ss(&mut self.str_buf, qr.remaining_s.ceil());
-                self.text.push_text(
-                    self.str_buf.as_str(),
-                    QR_RIGHT_EDGE_X,
-                    status_y,
-                    FontWeight::Regular,
-                    FONT_MICRO,
-                    TextAlign::Right,
-                    rgba(RGB_TEXT_HINT, 0.80 * a),
                 );
             }
             DevQrPhase::Saved => {

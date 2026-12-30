@@ -2,11 +2,12 @@
 //!
 //! Supports:
 //! - Compact Alphanumeric mode (`0-9 A-Z $%*+-./:`):
-//!   - Version 2-Q (`25x25`, 25% ECC, max `29` chars, e.g. `HTTP://192.168.100.1/<8-char-token>`)
+//!   - Version 2-Q (`25x25`, 25% ECC, max `29` chars, e.g. `HTTP://192.168.100.1`; intentionally
+//!     kept at V2-Q rather than V1-Q so the 32% center Flying-M crest retains >= 2 spare RS codewords)
 //!   - Version 3-H (`29x29`, 30% max ECC, max `35` chars)
 //! - Byte-mode fallback (Versions 1..=4, EC-M, up to `62` bytes).
 //!
-//! Encodes once when a setup token arrives into a fixed stack-allocated `[u8; 172]` bitset
+//! Encodes once when a setup URL arrives into a fixed stack-allocated `[u8; 172]` bitset
 //! (zero per-frame heap allocations).
 
 mod matrix;

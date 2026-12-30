@@ -6,9 +6,7 @@ use crate::qr::QrMatrix;
 /// Default CarPlay SoftAP fallback SSID displayed when the daemon has not supplied the car's
 /// derived SoftAP SSID yet.
 pub const DEV_DEFAULT_AP_SSID: &str = "Mazda Greenlight Wi-Fi";
-/// Automatic fail-closed timeout (`5 min`) for the ephemeral iPhone QR Wi-Fi setup server.
-pub const DEV_WIFI_QR_TIMEOUT_SECS: f32 = 300.0;
-/// Brief confirmation hold (`1.6 s`) after `DevQrPhase::Saved` before returning to Developer Options.
+/// Brief confirmation hold (`1.6 s`) after `DevQrPhase::Saved` before returning to Wi-Fi & Updates.
 pub const DEV_WIFI_QR_SAVED_HOLD_SECS: f32 = 1.6;
 /// Rolling inter-tap window (`3.0 s`) for the 7-tap `SystemOsVersion` Developer Options unlock.
 pub const DEV_VERSION_TAP_WINDOW_SECS: f32 = 3.0;
@@ -81,18 +79,16 @@ pub struct DevSyncConfigUi {
     pub ap_ssid: StackStr<32>,
 }
 
-/// Live ephemeral iPhone QR setup update pushed from `greenlight-daemon`.
+/// Live parked iPhone QR setup update pushed from `greenlight-daemon`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DevWifiSetupUi {
     pub phase: DevQrPhase,
     pub ap_ssid: StackStr<32>,
     pub url: StackStr<64>,
     pub host_port: StackStr<32>,
-    pub short_code: StackStr<16>,
     pub saved_ssid: StackStr<48>,
     pub ssh_configured: bool,
     pub error: StackStr<48>,
-    pub remaining_s: Option<u16>,
 }
 
 /// Live drive log upload status update pushed from `greenlight-daemon`.
@@ -114,17 +110,15 @@ pub struct DevLiveSshUi {
     pub trusted_ssh_count: Option<u16>,
 }
 
-/// Zero-allocation QR setup session sub-state (encoded once when token URL arrives).
+/// Zero-allocation QR setup session sub-state (encoded once when setup URL arrives).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DevQrSessionState {
     pub phase: DevQrPhase,
     pub session_active: bool,
     pub encode_failed: bool,
-    pub remaining_s: f32,
     pub saved_hold_s: f32,
     pub ap_ssid: StackStr<32>,
     pub host_port: StackStr<32>,
-    pub short_code: StackStr<16>,
     pub error: StackStr<48>,
     pub matrix: QrMatrix,
 }
@@ -135,11 +129,9 @@ impl Default for DevQrSessionState {
             phase: DevQrPhase::Inactive,
             session_active: false,
             encode_failed: false,
-            remaining_s: DEV_WIFI_QR_TIMEOUT_SECS,
             saved_hold_s: 0.0,
             ap_ssid: StackStr::from_str_trunc(DEV_DEFAULT_AP_SSID),
             host_port: StackStr::new(),
-            short_code: StackStr::new(),
             error: StackStr::new(),
             matrix: QrMatrix::empty(),
         }

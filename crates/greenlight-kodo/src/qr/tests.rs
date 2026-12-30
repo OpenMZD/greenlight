@@ -374,7 +374,23 @@ fn qr_format_info_matches_iso_18004_table_c1_for_ec_m_q_and_h() {
 
 #[test]
 fn qr_round_trip_alphanumeric_v2q_and_v3h_and_setup_url_selection() {
-    // Canonical Port-80 29-char Alphanumeric URL -> Version 2-Q (25x25, 25% ECC)
+    // Bookmarkable direct port-80 URL (20 chars) -> Version 2-Q (25x25, 25% ECC, >= 2 spare RS cw with 32% crest)
+    let direct_port80 = "HTTP://192.168.100.1";
+    let mat_direct = encode_setup_url(direct_port80).expect("direct port-80 URL must encode");
+    assert_eq!(mat_direct.dim, 25);
+    assert_eq!(mat_direct.ec_level, QrEcLevel::Q);
+    assert_eq!(decode_and_verify(&mat_direct), direct_port80.as_bytes());
+
+    let mat_direct_lower =
+        encode_setup_url("http://192.168.100.1").expect("lowercase direct URL must normalize");
+    assert_eq!(mat_direct_lower.dim, 25);
+    assert_eq!(mat_direct_lower.ec_level, QrEcLevel::Q);
+    assert_eq!(
+        decode_and_verify(&mat_direct_lower),
+        direct_port80.as_bytes()
+    );
+
+    // Max-capacity 29-char Alphanumeric URL -> Version 2-Q (25x25, 25% ECC)
     let port80 = "HTTP://192.168.100.1/A7K9M2P4";
     assert_eq!(port80.len(), QR_V2_Q_MAX_ALNUM_CHARS);
     let mat_v2q = encode_alphanumeric_v2q(port80).expect("V2-Q must encode 29-char Alnum URL");
