@@ -37,13 +37,32 @@ Guest invariants (enforced automatically via
    dimming state (backed by `mzdd`'s crash-only Layer-1 DRM Reverse failover).
 3. **Bounded Embedded Inputs & Fail-Closed Interlocks:** IPC sockets,
    `$MZD_GUEST_DIR` storage, removable USB/map mounts, parked-only Companion
-   Wi-Fi setup (`http://192.168.100.1`, port `80`), parked ADB-style Live SSH
-   key/CA approval (`ConfirmKind::ApproveSshKey`), and Ed25519-signed OTA
-   staging must enforce explicit size bounds, symlink/traversal rejection
-   (`O_NOFOLLOW` + `st_dev`), and fail-closed verification (zero silent error
-   swallowing, zero cold-boot `Instant::now()` subtraction panics, zero unreaped
-   child processes).
-4. **Clean-Room Licensing & Public Privacy:** GNU `GPL-3.0-or-later`; zero
+   Wi-Fi setup (`http://192.168.100.1`, port `80`, with fail-closed WL1285Q
+   concurrent `scan0` scanning and unconditional RAII VIF teardown), Developer
+   Mode SSH, and Ed25519-signed OTA staging must enforce explicit size bounds,
+   symlink/traversal rejection (`O_NOFOLLOW` + `st_dev`), and fail-closed
+   verification (zero silent error swallowing, zero cold-boot `Instant::now()`
+   subtraction panics, zero unreaped child processes).
+4. **Developer Mode SSH Hardening:** `sshd` stays completely stopped when
+   Developer Mode is OFF, during shutdown/power-hold phases (`PowerHold`,
+   `Quiescing`, `PoweringDown`), or when Developer Mode is ON with `0` trusted
+   keys/CAs (until a parked 60 s Authorize Window or Home Wi-Fi SSH session is
+   opened, or at least one key/CA is present in `authorized_keys`). While
+   running, standing all-interface OpenSSH `sshd` (`0.0.0.0:22` across `eth0`,
+   CarPlay AP `192.168.100.1`, Home Wi-Fi STA, and `wlan1`) enforces
+   pubkey-only authentication (`PubkeyAuthentication yes`, `PermitRootLogin
+   prohibit-password`, passwords and `KbdInteractive` disabled), evaluates
+   native `0600` `/var/lib/mzd/guest/greenlight/authorized_keys`
+   (`AuthorizedKeysFile`, supporting plain keys and `cert-authority` /
+   `principals`) before `AuthorizedKeysCommand`, restricts interactive 60 s
+   ADB-style dash approval (`ConfirmKind::ApproveSshKey`) strictly to parked
+   and awake states, optionally detects an `O_NOFOLLOW`-validated
+   `HostCertificate` (`/var/lib/mzd/guest/greenlight/ssh_host_ed25519_key-cert.pub`)
+   at standing `sshd` start on installed boots only (first installation
+   requires restarting standing `sshd` / toggling Developer Mode; subsequent
+   in-place renewals reload via native `SIGHUP` to `sshd`), and stays strictly
+   RAM-only ephemeral on Live-USB Try boots.
+5. **Clean-Room Licensing & Public Privacy:** GNU `GPL-3.0-or-later`; zero
    proprietary firmware blobs, unlicensed CarPlay binaries, private LAN
    IPs/hostnames, or local developer paths in-tree.
 

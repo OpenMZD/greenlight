@@ -41,20 +41,38 @@ cargo run --locked -p greenlight-daemon --bin greenlightd -- --mzd-smoke /tmp/mz
 # Fast ARMv7 Clippy + stripped release ELF + mzd-check 4/4 gate only
 ./scripts/build-live-usb.sh --elf-only
 
-# Full unified Live-USB + Two-Stage bundle (.tar.zst + flat .zip + SHA256SUMS)
+# Fast local unified Live-USB + Two-Stage bundle (defaults to multi-threaded zstd -3 -T0)
 ./scripts/build-live-usb.sh --zip
 
-# Bit-for-bit reproducible CI/Release build (two independent passes verified via cmp)
+# Bit-for-bit reproducible CI/Release build (strict zstd -19 -T1, two passes verified via cmp)
 ./scripts/build-live-usb.sh --ci --repro --zip
 ```
 
-Optional local-iteration flags for bench development: `--local-mzd-kit <dir>`, `--local-cprxd <dir>`, `--diag` (arms empty `MZD_DRIVE_DIAG` sentinel; forbidden with `--ci`), and `--serve [dir]`.
+Local non-CI repacks default to multi-threaded `zstd -3 -T0` (`--fast`) for rapid iteration while `--ci`, `--repro`, `--strict-zstd`, `GITHUB_ACTIONS=true`, and explicit `SOURCE_DATE_EPOCH` enforce strict deterministic `zstd -19 -T1`. Optional local-iteration flags for bench development: `--local-mzd-kit <dir>`, `--local-cprxd <dir>`, `--diag` (arms empty `MZD_DRIVE_DIAG` sentinel; forbidden with `--ci`), and `--serve [dir]`.
 
 All Layer-1 board payloads (Linux 7.3.7 `zImage`, DTS, sysroot, `mzdd`, `mzd-cam`, `mzd-vpu`, `mzd-persist`, Two-Stage `mzd-boot`) are assembled and locked by [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit) and pinned via [`mzd-kit.lock`](../mzd-kit.lock).
 
 ---
 
-## 3. Push-Button HIL Bench Smoke (`scripts/bench-hil-smoke.py`)
+## 3. Rapid Bench Iteration via Standing Developer Mode SSH (`scripts/bench-push-ssh.sh`)
+
+When **Developer Mode** is enabled (`Settings -> System -> Developer Options`), standing OpenSSH `sshd` listens on `0.0.0.0:22` across `eth0`, CarPlay AP (`192.168.100.1`), Home Wi-Fi STA, and `wlan1` once at least one key/CA is trusted in native `0600` `/var/lib/mzd/guest/greenlight/authorized_keys` or a parked 60 s Authorize Window / Home Wi-Fi SSH session is opened (`sshd` stays completely stopped when Developer Mode is OFF, when `0` keys/CAs are trusted, or during shutdown/power-hold; interactive 60 s ADB dash approval stays parked-only; Live-USB Try stays RAM-only ephemeral). On installed boots, an optional signed host certificate at `/var/lib/mzd/guest/greenlight/ssh_host_ed25519_key-cert.pub` is detected when standing `sshd` starts (first installation requires restarting standing `sshd` / toggling Developer Mode; subsequent in-place renewals reload via native `SIGHUP` to `sshd`), and USB-Ethernet `eth0` runs automatic `metric 200` DHCP with automatic cold-boot UDP SNTP fallback when `< 2025-01-01`.
+
+Use `./scripts/bench-push-ssh.sh` for a `~4 s` binary swap over a single SSH connection with **zero internal eMMC `p4` writes** (streams and SHA-256 verifies the ARMv7 ELF into tmpfs, bind-mounts over `/bin/mzd-guest`, restarts `mzd-guest`, and waits for `/run/mzd/healthy`; reboot restores the installed image):
+
+```bash
+# Build ARMv7 greenlightd (--elf-only) and push to bench CMU
+./scripts/bench-push-ssh.sh --host <cmu-ip> --build
+
+# Or push a pre-built ARMv7 ELF directly (add --ephemeral-host-key for Live-USB Try)
+./scripts/bench-push-ssh.sh --host <cmu-ip> --binary dist/greenlightd-armhf
+```
+
+On installed `p4` CMUs running `supervise.sh --crash-rescue-stock`, always leave `>= 30 s` between restarts so 3 rapid exits within 30 s do not trigger `mzd-boot` recovery fallback. Separately, pass `--wait-healthy 30` if `supervise.sh` restart backoff (up to 15 s) exceeds the default 15 s health-poll timeout (`--wait-healthy` is an upper-bound poll timeout and does not enforce a 30 s gap between restarts).
+
+---
+
+## 4. Push-Button HIL Bench Smoke (`scripts/bench-hil-smoke.py`)
 
 Standardized bare-metal verification harness covering cold-`eth0`, 60 Hz CarPlay drag (`drag_60fps`), frame/flight-recorder telemetry (`glrec_stat`), HID probes, and wire profiling (`ab_wire_prof`):
 
@@ -81,7 +99,7 @@ Use `--dry-run` to render the gate script without opening UART, and repeatable `
 
 ---
 
-## 4. Safety, Modularity & KISS Contributor Rules
+## 5. Safety, Modularity & KISS Contributor Rules
 
 - **Strict Layer-2 Isolation:** Zero direct `/dev/spidev*`, `/sys/class/gpio*`, `/dev/ttymxc*`, `/dev/mem`, `/dev/mtd*`, `mmcblk0boot1`, or hardcoded `/dev/dri/card0` calls inside this repo. All Mazda Gen-1 silicon access belongs in [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit).
 - **0 ms FMVSS 111 Reverse:** Backup camera preemption always wins over every UI, projection, and sleep state (backed by `mzdd`'s crash-only Layer-1 DRM failover).

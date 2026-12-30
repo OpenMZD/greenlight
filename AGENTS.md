@@ -31,7 +31,7 @@ Read [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/architect
    - Never default live Reverse buffers/textures to synthetic or demo imagery (default pure black; keep demo fixtures explicitly opt-in for offline previews/tests).
    - Inhibit sleep/powerdown requests while hardware Reverse is engaged, never let brightness controls blank the backlight to `0` during Reverse, and never allow remote/CarPlay mode requests to cancel or borrow hardware Reverse (`reverse_engaged` is strictly hardware-owned).
    - Never let non-vehicle inputs (e.g. Commander knob rotation) overwrite vehicle steering-angle trajectory guides during Reverse.
-   - Never interrupt active Reverse or a moving vehicle (`speed > 0` / unparked) with USB, Wi-Fi Companion, Live SSH, or lifecycle modals.
+   - Never interrupt active Reverse or a moving vehicle (`speed > 0` / unparked) with USB, Wi-Fi Companion, interactive SSH approval, or lifecycle modals.
 5. **Embedded Real-Time & Vivante GC2000 Discipline (`60.0 fps`):**
    - Strict GLSL ES 1.00: zero `fwidth()` / `OES_standard_derivatives`, never pass potentially negative values to `pow(x, y)` (use `x * x`), and never pass `edge0 >= edge1` to `smoothstep(edge0, edge1, x)` (GLSL ES 1.00 §8.3 UB: use `1.0 - smoothstep(lo, hi, x)`).
    - Bind zero-copy CODA960 DMABUF frames via `GL_TEXTURE_EXTERNAL_OES` + `samplerExternalOES` (never `GL_TEXTURE_2D` / `sampler2D`).
@@ -89,7 +89,10 @@ MZD_REQUIRE_REAL_3PROC_TEST=1 \
 # 4. Pinned Bookworm ARMv7 hard-float Clippy, release ELF & mzd-check 4/4 verification (Docker SSOT)
 ./scripts/build-live-usb.sh --elf-only
 
-# 5. Full deterministic unified Live-USB + Two-Stage bundle (optional --ci --repro --zip)
+# 5. Rapid bench iteration (~4 s tmpfs swap over standing Dev Mode SSH, zero eMMC p4 writes; --build compiles incrementally in Docker first)
+./scripts/bench-push-ssh.sh --host <cmu-ip> --build
+
+# 6. Full unified Live-USB + Two-Stage bundle (fast local zstd -3 -T0; --ci/--repro/--strict-zstd uses zstd -19 -T1)
 ./scripts/build-live-usb.sh --zip
 ```
 
