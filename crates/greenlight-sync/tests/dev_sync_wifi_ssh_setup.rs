@@ -5,10 +5,11 @@
 use greenlight_sync::{
     CARPLAY_AP_IP, DevSyncConfig, Ed25519SigningKey, HomeWifiProfile, MockWifiPlatform,
     SetupServerConfig, SetupServerHandle, SshDebugConfig, SshDebugManager, SshError,
-    StaFirewallPolicy, WifiOp, WifiStaController, build_sta_in_rules, build_sta_out_rules,
-    detect_wlan_ifaces_at, format_openssh_ed25519_public, generate_openssh_ed25519_keypair,
-    render_erofs_eth0_udhcpc_script, render_erofs_udhcpc_script, render_sshd_config,
-    select_sta_iface,
+    StaFirewallPolicy, WifiOp, WifiStaController, base64_encode, build_sta_in_rules,
+    build_sta_out_rules, detect_optional_host_certificate, detect_wlan_ifaces_at,
+    format_openssh_ed25519_public, generate_openssh_ed25519_keypair, host_certificate_path,
+    parse_openssh_host_cert, parse_openssh_user_cert, render_erofs_eth0_udhcpc_script,
+    render_erofs_udhcpc_script, render_sshd_config, select_sta_iface,
 };
 use std::fs;
 use std::io::{Read, Write};
@@ -519,6 +520,186 @@ fn ssh_debug_manager_standing_preserves_persistent_authorized_keys_and_rejects_s
         sym_mgr.start_standing(Ipv4Addr::UNSPECIFIED, &[]),
         Err(SshError::Io(_))
     ));
+}
+
+fn push_ssh_wire_str(dst: &mut Vec<u8>, data: &[u8]) {
+    dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    dst.extend_from_slice(data);
+}
+
+fn build_synthetic_ed25519_cert_line(
+    subject_seed: u8,
+    ca_seed: u8,
+    cert_kind: u32,
+    key_id: &str,
+    principals: &[&str],
+) -> (Vec<u8>, String) {
+    let subj = Ed25519SigningKey::from_seed([subject_seed; 32]);
+    let ca = Ed25519SigningKey::from_seed([ca_seed; 32]);
+    let mut ca_wire = Vec::new();
+    push_ssh_wire_str(&mut ca_wire, b"ssh-ed25519");
+    push_ssh_wire_str(&mut ca_wire, &ca.public_key().0);
+
+    let mut cert = Vec::new();
+    push_ssh_wire_str(&mut cert, b"ssh-ed25519-cert-v01@openssh.com");
+    push_ssh_wire_str(&mut cert, &[0xbb; 32]);
+    push_ssh_wire_str(&mut cert, &subj.public_key().0);
+    cert.extend_from_slice(&7u64.to_be_bytes());
+    cert.extend_from_slice(&cert_kind.to_be_bytes());
+    push_ssh_wire_str(&mut cert, key_id.as_bytes());
+
+    let mut pbuf = Vec::new();
+    for p in principals {
+        push_ssh_wire_str(&mut pbuf, p.as_bytes());
+    }
+    push_ssh_wire_str(&mut cert, &pbuf);
+    cert.extend_from_slice(&1_700_000_000u64.to_be_bytes());
+    cert.extend_from_slice(&2_000_000_000u64.to_be_bytes());
+    push_ssh_wire_str(&mut cert, b"");
+    push_ssh_wire_str(&mut cert, b"");
+    push_ssh_wire_str(&mut cert, b"");
+    push_ssh_wire_str(&mut cert, &ca_wire);
+
+    let sig = ca.sign(&cert);
+    let mut sig_wire = Vec::new();
+    push_ssh_wire_str(&mut sig_wire, b"ssh-ed25519");
+    push_ssh_wire_str(&mut sig_wire, &sig.0);
+    push_ssh_wire_str(&mut cert, &sig_wire);
+
+    let line = format!(
+        "ssh-ed25519-cert-v01@openssh.com {} {key_id}\n",
+        base64_encode(&cert)
+    );
+    (cert, line)
+}
+
+#[test]
+fn ssh_debug_manager_optional_host_certificate_validation_and_live_usb_isolation() {
+    let td = TempDir::new("host-cert");
+    let runtime_dir = td.path().join("ssh-run");
+    let state_dir = td.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let fake_sshd = td.path().join("fake-sshd.sh");
+    fs::write(&fake_sshd, "#!/bin/sh\ntrap 'exit 0' TERM INT\nsleep 30\n").unwrap();
+    fs::set_permissions(&fake_sshd, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. parse_openssh_host_cert accepts IPv4, wildcard DNS, and IPv6 host principals (kind==2)
+    //    while rejecting user certs (kind==1), and parse_openssh_user_cert still rejects kind==2.
+    let (host_blob, host_cert_line) = build_synthetic_ed25519_cert_line(
+        0x71,
+        0x72,
+        2,
+        "bench-cmu.example",
+        &["192.0.2.10", "*.car.example", "2001:db8::1"],
+    );
+    let parsed_host =
+        parse_openssh_host_cert("ssh-ed25519-cert-v01@openssh.com", &host_blob).unwrap();
+    assert_eq!(
+        parsed_host.valid_principals,
+        vec!["192.0.2.10", "*.car.example", "2001:db8::1"]
+    );
+    assert!(parse_openssh_user_cert("ssh-ed25519-cert-v01@openssh.com", &host_blob).is_err());
+
+    let (user_blob, user_cert_line) =
+        build_synthetic_ed25519_cert_line(0x73, 0x72, 1, "dev-user", &["root"]);
+    assert!(parse_openssh_host_cert("ssh-ed25519-cert-v01@openssh.com", &user_blob).is_err());
+
+    // 2. Installed standing sshd emits HostCertificate right after HostKey when valid non-symlink
+    //    `<host_key_path>-cert.pub` exists, and preserves it untouched across stop_standing().
+    let persisted_host_key = state_dir.join("ssh_host_ed25519_key");
+    let cert_path = host_certificate_path(&persisted_host_key);
+    assert_eq!(cert_path, state_dir.join("ssh_host_ed25519_key-cert.pub"));
+    assert_eq!(detect_optional_host_certificate(&persisted_host_key), None);
+
+    fs::write(&cert_path, &host_cert_line).unwrap();
+    fs::set_permissions(&cert_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        detect_optional_host_certificate(&persisted_host_key),
+        Some(cert_path.clone())
+    );
+
+    let mut installed_mgr = SshDebugManager::new(SshDebugConfig {
+        runtime_dir: runtime_dir.clone(),
+        host_key_path: persisted_host_key.clone(),
+        authorized_keys_path: Some(state_dir.join("authorized_keys")),
+        sshd_bin: fake_sshd.clone(),
+        auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
+        allow_interactive_auth: true,
+        port: 2222,
+        ..SshDebugConfig::default()
+    });
+    let files = installed_mgr
+        .start_standing(Ipv4Addr::UNSPECIFIED, &[])
+        .unwrap()
+        .clone();
+    assert_eq!(files.host_cert_path, Some(cert_path.clone()));
+    let conf = fs::read_to_string(&files.sshd_config_path).unwrap();
+    assert!(conf.contains(&format!(
+        "HostKey {}\nHostCertificate {}\n",
+        persisted_host_key.display(),
+        cert_path.display()
+    )));
+    installed_mgr.stop_standing();
+    assert_eq!(fs::read_to_string(&cert_path).unwrap(), host_cert_line);
+
+    // 3. Invalid host cert files (group/world writable, user cert, garbage, symlink) are ignored
+    //    fail-closed without breaking sshd startup.
+    fs::set_permissions(&cert_path, fs::Permissions::from_mode(0o664)).unwrap();
+    assert_eq!(detect_optional_host_certificate(&persisted_host_key), None);
+
+    fs::write(&cert_path, &user_cert_line).unwrap();
+    fs::set_permissions(&cert_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(detect_optional_host_certificate(&persisted_host_key), None);
+
+    fs::write(&cert_path, "not-a-valid-cert\n").unwrap();
+    assert_eq!(detect_optional_host_certificate(&persisted_host_key), None);
+
+    let real_other = td.path().join("other-host-cert.pub");
+    fs::write(&real_other, &host_cert_line).unwrap();
+    fs::set_permissions(&real_other, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_file(&cert_path).unwrap();
+    std::os::unix::fs::symlink(&real_other, &cert_path).unwrap();
+    assert_eq!(detect_optional_host_certificate(&persisted_host_key), None);
+    let fallback_files = installed_mgr
+        .start_standing(Ipv4Addr::UNSPECIFIED, &[])
+        .unwrap()
+        .clone();
+    assert_eq!(fallback_files.host_cert_path, None);
+    assert!(
+        !fs::read_to_string(&fallback_files.sshd_config_path)
+            .unwrap()
+            .contains("HostCertificate")
+    );
+    installed_mgr.stop_standing();
+
+    // 4. Live-USB Try (`host_key_path` inside `runtime_dir`) NEVER reads or emits HostCertificate!
+    fs::create_dir_all(&runtime_dir).unwrap();
+    let eph_host_key = runtime_dir.join("ssh_host_ed25519_key");
+    let eph_cert = host_certificate_path(&eph_host_key);
+    fs::write(&eph_cert, &host_cert_line).unwrap();
+    fs::set_permissions(&eph_cert, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut eph_mgr = SshDebugManager::new(SshDebugConfig {
+        runtime_dir,
+        host_key_path: eph_host_key,
+        authorized_keys_path: None,
+        sshd_bin: fake_sshd,
+        auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
+        allow_interactive_auth: true,
+        port: 2222,
+        ..SshDebugConfig::default()
+    });
+    let eph_files = eph_mgr
+        .start_standing(Ipv4Addr::UNSPECIFIED, &[])
+        .unwrap()
+        .clone();
+    assert!(eph_files.host_key_ephemeral);
+    assert_eq!(eph_files.host_cert_path, None);
+    assert!(
+        !fs::read_to_string(&eph_files.sshd_config_path)
+            .unwrap()
+            .contains("HostCertificate")
+    );
+    eph_mgr.stop_standing();
 }
 
 #[test]

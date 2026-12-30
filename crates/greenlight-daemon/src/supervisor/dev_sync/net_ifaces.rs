@@ -3,8 +3,9 @@
 //! and Developer-Mode-gated non-blocking USB Ethernet (`eth0`) DHCP bring-up.
 
 use greenlight_sync::{
-    DEFAULT_EROFS_RESOLV_CONF_PATH, ensure_secure_dir, remove_wpa_config_secure,
-    render_erofs_eth0_udhcpc_script, write_wpa_config_secure,
+    DEFAULT_EROFS_RESOLV_CONF_PATH, DEFAULT_SNTP_TOTAL_TIMEOUT, SntpError, SntpSyncOutcome,
+    current_wall_clock_unix_secs, ensure_secure_dir, is_clock_unsynced, remove_wpa_config_secure,
+    render_erofs_eth0_udhcpc_script, sync_clock_if_unsynced, write_wpa_config_secure,
 };
 use std::ffi::CStr;
 use std::fs;
@@ -166,18 +167,30 @@ pub(in crate::supervisor) struct Eth0PollCtx<'a> {
     pub(in crate::supervisor) now: Instant,
 }
 
-/// Bounded, non-blocking Developer-Mode-only USB Ethernet (`eth0`) DHCP bring-up helper.
+/// Action selected by [`Eth0DhcpSupervisor::evaluate_poll`] on a 1 Hz poll tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::supervisor) enum Eth0PollAction {
+    None,
+    /// Bring up `eth0`, run bounded `udhcpc`, and run bounded SNTP if bound with unsynced clock.
+    DhcpAndMaybeSntp,
+    /// `eth0` already holds an IPv4 lease and the clock is still `< 2025-01-01`: run bounded SNTP once.
+    SntpOnly,
+}
+
+/// Bounded, non-blocking Developer-Mode-only USB Ethernet (`eth0`) DHCP + cold-boot SNTP helper.
 ///
 /// Strictly inert when `developer_mode == false`, outside real Linux root runtime, during Reverse,
-/// when `eth0` is absent, when `eth0` already has an IPv4 address, or when `eth0` is already
-/// `IFF_UP` with `carrier == 0` (triggers immediately on `carrier` 0 -> 1 edge, and backs off
-/// 10 s -> 30 s -> 60 s when carrier is up without a DHCP server).
+/// when `eth0` is absent, when `eth0` already has an IPv4 address (and clock is synced or SNTP was
+/// already attempted for this lease), or when `eth0` is already `IFF_UP` with `carrier == 0`
+/// (triggers immediately on `carrier` 0 -> 1 edge, and backs off 10 s -> 30 s -> 60 s when carrier
+/// is up without a DHCP server).
 pub(in crate::supervisor) struct Eth0DhcpSupervisor {
     worker: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
     link_brought_up: bool,
     last_carrier_up: bool,
     consecutive_failures: u8,
     last_attempt: Option<Instant>,
+    sntp_attempted_for_lease: Arc<AtomicBool>,
 }
 
 impl Eth0DhcpSupervisor {
@@ -188,6 +201,7 @@ impl Eth0DhcpSupervisor {
             last_carrier_up: false,
             consecutive_failures: 0,
             last_attempt: None,
+            sntp_attempted_for_lease: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -215,35 +229,45 @@ impl Eth0DhcpSupervisor {
         }
     }
 
-    /// Evaluate whether a new bounded `eth0` bring-up / DHCP attempt should spawn right now,
-    /// updating carrier-edge, hotplug, and exponential backoff state cleanly.
+    /// Evaluate whether a new bounded `eth0` bring-up / DHCP / cold-boot SNTP attempt should spawn
+    /// right now, updating carrier-edge, hotplug, lease-scoped SNTP, and exponential backoff state.
     pub(in crate::supervisor) fn evaluate_poll(
         &mut self,
         ctx: Eth0PollCtx<'_>,
         sys_eth0: &Path,
-    ) -> bool {
+        now_unix_secs: u64,
+    ) -> Eth0PollAction {
         self.reap_if_finished();
         if !ctx.enabled_by_env || !ctx.developer_mode || ctx.shutting_down || ctx.reverse_active {
             self.cancel_async();
-            return false;
+            return Eth0PollAction::None;
         }
         if self.worker.is_some() {
-            return false;
+            return Eth0PollAction::None;
         }
         if !sys_eth0.exists() {
             self.link_brought_up = false;
             self.last_carrier_up = false;
             self.consecutive_failures = 0;
             self.last_attempt = None;
-            return false;
+            self.sntp_attempted_for_lease
+                .store(false, Ordering::Release);
+            return Eth0PollAction::None;
         }
         if has_eth0_ipv4(ctx.ifaces) {
             self.link_brought_up = true;
             self.last_carrier_up = true;
             self.consecutive_failures = 0;
-            return false;
+            if is_clock_unsynced(now_unix_secs)
+                && !self.sntp_attempted_for_lease.swap(true, Ordering::AcqRel)
+            {
+                return Eth0PollAction::SntpOnly;
+            }
+            return Eth0PollAction::None;
         }
 
+        self.sntp_attempted_for_lease
+            .store(false, Ordering::Release);
         let iface_up = read_sysfs_iff_up(sys_eth0);
         let carrier_up = read_sysfs_carrier(sys_eth0);
         let carrier_rose = carrier_up && !self.last_carrier_up;
@@ -257,7 +281,7 @@ impl Eth0DhcpSupervisor {
         }
         // Once eth0 is UP with no cable plugged in, do ZERO subprocess polling until carrier rises.
         if self.link_brought_up && !carrier_up {
-            return false;
+            return Eth0PollAction::None;
         }
 
         if let Some(last) = self.last_attempt {
@@ -265,28 +289,49 @@ impl Eth0DhcpSupervisor {
                 .min(ETH0_RETRY_BACKOFF_SECS.len() - 1);
             let backoff = Duration::from_secs(ETH0_RETRY_BACKOFF_SECS[idx]);
             if ctx.now.saturating_duration_since(last) < backoff {
-                return false;
+                return Eth0PollAction::None;
             }
         }
         self.link_brought_up = true;
         self.last_attempt = Some(ctx.now);
         self.consecutive_failures = self.consecutive_failures.saturating_add(1).min(3);
-        true
+        Eth0PollAction::DhcpAndMaybeSntp
     }
 
     pub(super) fn poll(&mut self, ctx: Eth0PollCtx<'_>, runtime_dir: &Path) {
-        if !self.evaluate_poll(ctx, Path::new(SYS_ETH0_DIR)) {
-            return;
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_bg = Arc::clone(&cancel);
-        let run_dir = runtime_dir.to_path_buf();
-        match thread::Builder::new()
-            .name("gl-eth0-dhcp".to_string())
-            .spawn(move || run_eth0_dhcp_once(&run_dir, &cancel_bg))
-        {
-            Ok(handle) => self.worker = Some((cancel, handle)),
-            Err(e) => gl_warn!("DEV_SYNC_ETH0_DHCP_SPAWN_ERR: {e}"),
+        let action =
+            self.evaluate_poll(ctx, Path::new(SYS_ETH0_DIR), current_wall_clock_unix_secs());
+        match action {
+            Eth0PollAction::None => {}
+            Eth0PollAction::DhcpAndMaybeSntp => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let cancel_bg = Arc::clone(&cancel);
+                let sntp_flag = Arc::clone(&self.sntp_attempted_for_lease);
+                let run_dir = runtime_dir.to_path_buf();
+                match thread::Builder::new()
+                    .name("gl-eth0-dhcp".to_string())
+                    .spawn(move || run_eth0_dhcp_once(&run_dir, &cancel_bg, &sntp_flag))
+                {
+                    Ok(handle) => self.worker = Some((cancel, handle)),
+                    Err(e) => gl_warn!("DEV_SYNC_ETH0_DHCP_SPAWN_ERR: {e}"),
+                }
+            }
+            Eth0PollAction::SntpOnly => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let cancel_bg = Arc::clone(&cancel);
+                let sntp_flag = Arc::clone(&self.sntp_attempted_for_lease);
+                match thread::Builder::new()
+                    .name("gl-eth0-sntp".to_string())
+                    .spawn(move || sync_eth0_clock_if_unsynced(&cancel_bg, &sntp_flag))
+                {
+                    Ok(handle) => self.worker = Some((cancel, handle)),
+                    Err(e) => {
+                        self.sntp_attempted_for_lease
+                            .store(false, Ordering::Release);
+                        gl_warn!("DEV_SYNC_ETH0_SNTP_SPAWN_ERR: {e}");
+                    }
+                }
+            }
         }
     }
 }
@@ -305,7 +350,7 @@ pub(super) fn default_eth0_dhcp_enabled() -> bool {
     }
 }
 
-fn run_eth0_dhcp_once(runtime_dir: &Path, cancel: &AtomicBool) {
+fn run_eth0_dhcp_once(runtime_dir: &Path, cancel: &AtomicBool, sntp_attempted: &AtomicBool) {
     if cancel.load(Ordering::Acquire) {
         return;
     }
@@ -363,12 +408,14 @@ fn run_eth0_dhcp_once(runtime_dir: &Path, cancel: &AtomicBool) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+    let mut bound = false;
     if let Ok(mut child) = child_res {
         let deadline = Instant::now() + ETH0_DHCP_TIMEOUT;
         loop {
             match child.try_wait() {
                 Ok(Some(st)) => {
                     if st.success() {
+                        bound = true;
                         gl_log!("DEV_SYNC_ETH0_DHCP_BOUND: iface=eth0");
                     }
                     break;
@@ -390,4 +437,43 @@ fn run_eth0_dhcp_once(runtime_dir: &Path, cancel: &AtomicBool) {
         }
     }
     let _ = remove_wpa_config_secure(&script_path);
+    if bound && !cancel.load(Ordering::Acquire) {
+        sntp_attempted.store(true, Ordering::Release);
+        sync_eth0_clock_if_unsynced(cancel, sntp_attempted);
+    }
+}
+
+/// Record the outcome of an `eth0` cold-boot SNTP attempt: clears `sntp_attempted` strictly on
+/// cancellation (e.g. Reverse preemption) so a follow-up `SntpOnly` can run once clear, while
+/// keeping the per-lease latch set on success or offline/timeout errors to prevent retry spam.
+pub(in crate::supervisor) fn record_eth0_sntp_outcome(
+    outcome: Result<SntpSyncOutcome, SntpError>,
+    sntp_attempted: &AtomicBool,
+) {
+    match outcome {
+        Ok(SntpSyncOutcome::Stepped(t)) => {
+            gl_log!(
+                "DEV_SYNC_ETH0_SNTP_SYNCED: unix_secs={} stratum={}",
+                t.unix_secs,
+                t.stratum
+            );
+        }
+        Ok(SntpSyncOutcome::AlreadyValid) => {}
+        Err(SntpError::Cancelled) => {
+            sntp_attempted.store(false, Ordering::Release);
+        }
+        Err(e) => {
+            gl_warn!("DEV_SYNC_ETH0_SNTP_SKIP: {e}");
+        }
+    }
+}
+
+/// Cold-boot 1970 RTC fallback on bench USB Ethernet (`eth0`): strictly no-op when
+/// `CLOCK_REALTIME >= 2025-01-01`, otherwise runs bounded `<= 2 s` UDP SNTP so time-bounded
+/// OpenSSH user certificates validate immediately after a cold bench reboot.
+fn sync_eth0_clock_if_unsynced(cancel: &AtomicBool, sntp_attempted: &AtomicBool) {
+    record_eth0_sntp_outcome(
+        sync_clock_if_unsynced(DEFAULT_SNTP_TOTAL_TIMEOUT, cancel),
+        sntp_attempted,
+    );
 }

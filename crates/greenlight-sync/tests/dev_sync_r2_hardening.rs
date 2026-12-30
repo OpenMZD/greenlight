@@ -224,12 +224,15 @@ fn p1_3_ssh_auth_cli_flags_and_native_authorized_keys_sshd_config_rendering() {
     .collect();
     assert!(parse_ssh_auth_cli_args(&args_unknown).is_none());
 
-    // 2. render_sshd_config_with_auth points AuthorizedKeysFile directly at native authorized_keys
-    //    and renders explicit --sock on AuthorizedKeysCommand (no TrustedUserCAKeys / --state-dir).
+    // 2. render_sshd_config_with_auth points AuthorizedKeysFile directly at native authorized_keys,
+    //    emits optional HostCertificate right after HostKey, and renders explicit --sock.
     let conf_state = render_sshd_config_with_auth(
         Ipv4Addr::UNSPECIFIED,
         22,
         Path::new("/var/lib/mzd/guest/default/ssh_host_ed25519_key"),
+        Some(Path::new(
+            "/var/lib/mzd/guest/default/ssh_host_ed25519_key-cert.pub",
+        )),
         Path::new("/var/lib/mzd/guest/default/authorized_keys"),
         Path::new("/run/greenlight/ssh/sshd.pid"),
         Some(SshAuthCommandConfig {
@@ -238,6 +241,9 @@ fn p1_3_ssh_auth_cli_flags_and_native_authorized_keys_sshd_config_rendering() {
         }),
     )
     .unwrap();
+    assert!(conf_state.contains(
+        "HostKey /var/lib/mzd/guest/default/ssh_host_ed25519_key\nHostCertificate /var/lib/mzd/guest/default/ssh_host_ed25519_key-cert.pub\n"
+    ));
     assert!(conf_state.contains("AuthorizedKeysFile /var/lib/mzd/guest/default/authorized_keys\n"));
     assert!(conf_state.contains(
         "AuthorizedKeysCommand /usr/bin/greenlightd ssh-auth --sock /run/greenlight/ssh-auth.sock %u %t %k %f\n"
@@ -250,6 +256,7 @@ fn p1_3_ssh_auth_cli_flags_and_native_authorized_keys_sshd_config_rendering() {
         Ipv4Addr::new(192, 168, 1, 50),
         22,
         Path::new("/run/greenlight/ssh/ssh_host_ed25519_key"),
+        None,
         Path::new("/run/greenlight/ssh/authorized_keys"),
         Path::new("/run/greenlight/ssh/sshd.pid"),
         Some(SshAuthCommandConfig {
@@ -258,6 +265,7 @@ fn p1_3_ssh_auth_cli_flags_and_native_authorized_keys_sshd_config_rendering() {
         }),
     )
     .unwrap();
+    assert!(!conf_eph.contains("HostCertificate"));
     assert!(conf_eph.contains("AuthorizedKeysFile /run/greenlight/ssh/authorized_keys\n"));
     assert!(conf_eph.contains(
         "AuthorizedKeysCommand /usr/bin/greenlightd ssh-auth --sock /run/greenlight/ssh-auth.sock %u %t %k %f\n"

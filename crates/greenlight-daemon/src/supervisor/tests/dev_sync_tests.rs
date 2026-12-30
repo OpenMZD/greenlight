@@ -6,7 +6,7 @@
 
 use crate::supervisor::dev_sync::env::{DevSyncEnv, sync_dev_diag_ram_marker};
 use crate::supervisor::dev_sync::net_ifaces::{
-    Eth0DhcpSupervisor, Eth0PollCtx, format_reachable_ssh_ips, has_eth0_ipv4,
+    Eth0DhcpSupervisor, Eth0PollAction, Eth0PollCtx, format_reachable_ssh_ips, has_eth0_ipv4,
 };
 use crate::supervisor::dev_sync::{
     AuxWlan1Tag, DevSyncAction, DevSyncController, DevSyncOutputs, DevSyncVehicleCtx,
@@ -3039,61 +3039,228 @@ fn eth0_dhcp_supervisor_respects_reverse_carrier_edge_and_exponential_backoff() 
         }
     }
 
+    const SYNCED_2026: u64 = 1_770_000_000;
+
     // Absent eth0 -> inert
-    assert!(!sup.evaluate_poll(mk(t0, false, &empty), &sys_eth0));
+    assert_eq!(
+        sup.evaluate_poll(mk(t0, false, &empty), &sys_eth0, SYNCED_2026),
+        Eth0PollAction::None
+    );
 
     // Dongle plugged in DOWN + uncabled: spawns ONCE to bring interface up, then stays 100% inert!
     fs::create_dir_all(&sys_eth0).unwrap();
     fs::write(sys_eth0.join("flags"), "0x1002\n").unwrap();
-    assert!(sup.evaluate_poll(mk(t0, false, &empty), &sys_eth0));
+    assert_eq!(
+        sup.evaluate_poll(mk(t0, false, &empty), &sys_eth0, SYNCED_2026),
+        Eth0PollAction::DhcpAndMaybeSntp
+    );
     fs::write(sys_eth0.join("flags"), "0x1003\n").unwrap();
     fs::write(sys_eth0.join("carrier"), "0\n").unwrap();
-    assert!(!sup.evaluate_poll(mk(t0 + Duration::from_secs(15), false, &empty), &sys_eth0));
-    assert!(!sup.evaluate_poll(mk(t0 + Duration::from_secs(120), false, &empty), &sys_eth0));
+    assert_eq!(
+        sup.evaluate_poll(
+            mk(t0 + Duration::from_secs(15), false, &empty),
+            &sys_eth0,
+            SYNCED_2026
+        ),
+        Eth0PollAction::None
+    );
+    assert_eq!(
+        sup.evaluate_poll(
+            mk(t0 + Duration::from_secs(120), false, &empty),
+            &sys_eth0,
+            SYNCED_2026
+        ),
+        Eth0PollAction::None
+    );
 
     // Reverse suppresses attempts even when carrier rises!
     fs::write(sys_eth0.join("carrier"), "1\n").unwrap();
-    assert!(!sup.evaluate_poll(mk(t0 + Duration::from_secs(121), true, &empty), &sys_eth0));
+    assert_eq!(
+        sup.evaluate_poll(
+            mk(t0 + Duration::from_secs(121), true, &empty),
+            &sys_eth0,
+            SYNCED_2026
+        ),
+        Eth0PollAction::None
+    );
 
     // Leaving Reverse sees carrier 0 -> 1 rising edge and triggers immediately!
     let t_rise = t0 + Duration::from_secs(122);
-    assert!(sup.evaluate_poll(mk(t_rise, false, &empty), &sys_eth0));
+    assert_eq!(
+        sup.evaluate_poll(mk(t_rise, false, &empty), &sys_eth0, SYNCED_2026),
+        Eth0PollAction::DhcpAndMaybeSntp
+    );
 
     // DHCP-less link backs off 10 s -> 30 s -> 60 s!
-    assert!(!sup.evaluate_poll(
-        mk(t_rise + Duration::from_secs(9), false, &empty),
-        &sys_eth0
-    ));
+    assert_eq!(
+        sup.evaluate_poll(
+            mk(t_rise + Duration::from_secs(9), false, &empty),
+            &sys_eth0,
+            SYNCED_2026
+        ),
+        Eth0PollAction::None
+    );
     let t_r2 = t_rise + Duration::from_secs(10);
-    assert!(sup.evaluate_poll(mk(t_r2, false, &empty), &sys_eth0));
+    assert_eq!(
+        sup.evaluate_poll(mk(t_r2, false, &empty), &sys_eth0, SYNCED_2026),
+        Eth0PollAction::DhcpAndMaybeSntp
+    );
 
-    assert!(!sup.evaluate_poll(mk(t_r2 + Duration::from_secs(29), false, &empty), &sys_eth0));
+    assert_eq!(
+        sup.evaluate_poll(
+            mk(t_r2 + Duration::from_secs(29), false, &empty),
+            &sys_eth0,
+            SYNCED_2026
+        ),
+        Eth0PollAction::None
+    );
     let t_r3 = t_r2 + Duration::from_secs(30);
-    assert!(sup.evaluate_poll(mk(t_r3, false, &empty), &sys_eth0));
+    assert_eq!(
+        sup.evaluate_poll(mk(t_r3, false, &empty), &sys_eth0, SYNCED_2026),
+        Eth0PollAction::DhcpAndMaybeSntp
+    );
 
-    assert!(!sup.evaluate_poll(mk(t_r3 + Duration::from_secs(59), false, &empty), &sys_eth0));
+    assert_eq!(
+        sup.evaluate_poll(
+            mk(t_r3 + Duration::from_secs(59), false, &empty),
+            &sys_eth0,
+            SYNCED_2026
+        ),
+        Eth0PollAction::None
+    );
     let t_r4 = t_r3 + Duration::from_secs(60);
-    assert!(sup.evaluate_poll(mk(t_r4, false, &empty), &sys_eth0));
+    assert_eq!(
+        sup.evaluate_poll(mk(t_r4, false, &empty), &sys_eth0, SYNCED_2026),
+        Eth0PollAction::DhcpAndMaybeSntp
+    );
 
-    // Acquiring an IPv4 address stops retries immediately.
+    // Acquiring an IPv4 address stops retries immediately when clock is already valid (>= 2025).
     let bound = vec![("eth0".to_string(), Ipv4Addr::new(10, 20, 30, 40))];
-    assert!(!sup.evaluate_poll(
-        mk(t_r4 + Duration::from_secs(100), false, &bound),
-        &sys_eth0
-    ));
+    assert_eq!(
+        sup.evaluate_poll(
+            mk(t_r4 + Duration::from_secs(100), false, &bound),
+            &sys_eth0,
+            SYNCED_2026
+        ),
+        Eth0PollAction::None
+    );
 
-    // Unplugging & replugging dongle resets state cleanly.
+    // Unplugging & replugging dongle resets DHCP state cleanly.
     fs::remove_dir_all(&sys_eth0).unwrap();
-    assert!(!sup.evaluate_poll(
-        mk(t_r4 + Duration::from_secs(101), false, &empty),
-        &sys_eth0
-    ));
+    assert_eq!(
+        sup.evaluate_poll(
+            mk(t_r4 + Duration::from_secs(101), false, &empty),
+            &sys_eth0,
+            SYNCED_2026
+        ),
+        Eth0PollAction::None
+    );
     fs::create_dir_all(&sys_eth0).unwrap();
     fs::write(sys_eth0.join("flags"), "0x1002\n").unwrap();
-    assert!(sup.evaluate_poll(
-        mk(t_r4 + Duration::from_secs(102), false, &empty),
-        &sys_eth0
-    ));
+    assert_eq!(
+        sup.evaluate_poll(
+            mk(t_r4 + Duration::from_secs(102), false, &empty),
+            &sys_eth0,
+            SYNCED_2026
+        ),
+        Eth0PollAction::DhcpAndMaybeSntp
+    );
+}
+
+#[test]
+fn eth0_dhcp_supervisor_triggers_one_shot_sntp_on_unsynced_bound_lease() {
+    let dir = TempDirGuard::new("eth0-sntp");
+    let sys_eth0 = dir.path().join("eth0");
+    fs::create_dir_all(&sys_eth0).unwrap();
+    fs::write(sys_eth0.join("flags"), "0x1003\n").unwrap();
+    fs::write(sys_eth0.join("carrier"), "1\n").unwrap();
+
+    let mut sup = Eth0DhcpSupervisor::new();
+    let t0 = Instant::now();
+    let empty: Vec<(String, Ipv4Addr)> = Vec::new();
+    let bound = vec![("eth0".to_string(), Ipv4Addr::new(10, 20, 30, 40))];
+    const SYNCED_2026: u64 = 1_770_000_000;
+    const UNSYNCED_1970: u64 = 42;
+    fn mk<'a>(
+        now: Instant,
+        reverse_active: bool,
+        ifaces: &'a [(String, Ipv4Addr)],
+    ) -> Eth0PollCtx<'a> {
+        Eth0PollCtx {
+            enabled_by_env: true,
+            developer_mode: true,
+            shutting_down: false,
+            reverse_active,
+            ifaces,
+            now,
+        }
+    }
+
+    // Valid clock on bound eth0 -> zero SNTP traffic.
+    assert_eq!(
+        sup.evaluate_poll(mk(t0, false, &bound), &sys_eth0, SYNCED_2026),
+        Eth0PollAction::None
+    );
+
+    // Reverse suppresses SNTP even on unsynced 1970 clock.
+    assert_eq!(
+        sup.evaluate_poll(
+            mk(t0 + Duration::from_secs(1), true, &bound),
+            &sys_eth0,
+            UNSYNCED_1970
+        ),
+        Eth0PollAction::None
+    );
+
+    // Unsynced clock on bound eth0 triggers SntpOnly strictly ONCE per lease (no offline loop).
+    assert_eq!(
+        sup.evaluate_poll(
+            mk(t0 + Duration::from_secs(2), false, &bound),
+            &sys_eth0,
+            UNSYNCED_1970
+        ),
+        Eth0PollAction::SntpOnly
+    );
+    assert_eq!(
+        sup.evaluate_poll(
+            mk(t0 + Duration::from_secs(3), false, &bound),
+            &sys_eth0,
+            UNSYNCED_1970
+        ),
+        Eth0PollAction::None
+    );
+
+    // Losing IPv4 / unplugging resets lease-scoped SNTP latch cleanly for the next lease.
+    assert_eq!(
+        sup.evaluate_poll(
+            mk(t0 + Duration::from_secs(4), false, &empty),
+            &sys_eth0,
+            UNSYNCED_1970
+        ),
+        Eth0PollAction::DhcpAndMaybeSntp
+    );
+    assert_eq!(
+        sup.evaluate_poll(
+            mk(t0 + Duration::from_secs(5), false, &bound),
+            &sys_eth0,
+            UNSYNCED_1970
+        ),
+        Eth0PollAction::SntpOnly
+    );
+
+    // Cancelled SNTP (e.g. Reverse preemption) clears the latch for retry, while Timeout keeps it
+    // latched so airgapped benches never spin in an NTP retry loop.
+    let latch = AtomicBool::new(true);
+    crate::supervisor::dev_sync::net_ifaces::record_eth0_sntp_outcome(
+        Err(greenlight_sync::SntpError::Timeout),
+        &latch,
+    );
+    assert!(latch.load(Ordering::Acquire));
+    crate::supervisor::dev_sync::net_ifaces::record_eth0_sntp_outcome(
+        Err(greenlight_sync::SntpError::Cancelled),
+        &latch,
+    );
+    assert!(!latch.load(Ordering::Acquire));
 }
 
 #[test]

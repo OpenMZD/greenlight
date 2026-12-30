@@ -15,7 +15,10 @@
 //!   ephemeral runtime files inside `runtime_dir` on `stop()` / `stop_standing()` and `Drop`.
 
 use crate::config::{count_authorized_keys_file, validate_ssh_authorized_key_line};
-use crate::crypto::{generate_openssh_ed25519_keypair, zeroize_string};
+pub use crate::crypto::host_certificate_path;
+use crate::crypto::{
+    generate_openssh_ed25519_keypair, validate_openssh_host_cert_file, zeroize_string,
+};
 use crate::wifi::{
     WifiError, WifiPlatform, ensure_secure_dir, remove_wpa_config_secure, write_wpa_config_secure,
 };
@@ -115,6 +118,7 @@ pub struct PreparedSshFiles {
     pub listen_addr: Ipv4Addr,
     pub port: u16,
     pub host_key_path: PathBuf,
+    pub host_cert_path: Option<PathBuf>,
     pub authorized_keys_path: PathBuf,
     pub sshd_config_path: PathBuf,
     pub pid_path: PathBuf,
@@ -189,6 +193,11 @@ impl SshDebugManager {
             .host_key_path
             .starts_with(&self.config.runtime_dir);
         ensure_ed25519_host_key(&self.config.host_key_path)?;
+        // Optional CA-signed host certificate (`<host_key_path>-cert.pub`) on installed boots only;
+        // strictly never read on ephemeral / Live-USB Try boots.
+        let host_cert_path = (!host_key_ephemeral)
+            .then(|| detect_optional_host_certificate(&self.config.host_key_path))
+            .flatten();
 
         let authorized_keys_path = self
             .config
@@ -231,6 +240,7 @@ impl SshDebugManager {
             sta_ip,
             self.config.port,
             &self.config.host_key_path,
+            host_cert_path.as_deref(),
             &authorized_keys_path,
             &pid_path,
             auth_cmd_opt,
@@ -242,6 +252,7 @@ impl SshDebugManager {
             listen_addr: sta_ip,
             port: self.config.port,
             host_key_path: self.config.host_key_path.clone(),
+            host_cert_path,
             authorized_keys_path,
             sshd_config_path,
             pid_path,
@@ -350,6 +361,15 @@ pub fn validate_ssh_listen_ip(ip: Ipv4Addr) -> Result<(), SshError> {
     Ok(())
 }
 
+/// Detect an optional valid non-symlink OpenSSH host certificate at `<host_key_path>-cert.pub`.
+/// Returns `None` if absent, a symlink, group/world-writable, invalid path, or not a valid OpenSSH
+/// host certificate (`SSH_CERT_TYPE_HOST == 2`).
+pub fn detect_optional_host_certificate(host_key_path: &Path) -> Option<PathBuf> {
+    let cert_path = host_certificate_path(host_key_path);
+    check_config_path("HostCertificate", &cert_path).ok()?;
+    validate_openssh_host_cert_file(&cert_path).then_some(cert_path)
+}
+
 /// Render a strict, hardened `sshd_config` binding `ListenAddress <sta_ip>:<port>`, pointing
 /// `AuthorizedKeysFile` directly at `authorized_keys_path`, with optional OpenSSH
 /// `AuthorizedKeysCommand <bin> ssh-auth %u %t %k %f` for ADB-style interactive approval.
@@ -369,18 +389,20 @@ pub fn render_sshd_config(
         sta_ip,
         port,
         host_key_path,
+        None,
         authorized_keys_path,
         pid_path,
         auth_cmd,
     )
 }
 
-/// Render a strict, hardened `sshd_config` with explicit `--sock` flag on `AuthorizedKeysCommand`
-/// (surviving OpenSSH `sshd` environment scrubbing) and native `AuthorizedKeysFile`.
+/// Render a strict, hardened `sshd_config` with optional `HostCertificate` (right after `HostKey`),
+/// explicit `--sock` flag on `AuthorizedKeysCommand`, and native `AuthorizedKeysFile`.
 pub fn render_sshd_config_with_auth(
     sta_ip: Ipv4Addr,
     port: u16,
     host_key_path: &Path,
+    host_cert_path: Option<&Path>,
     authorized_keys_path: &Path,
     pid_path: &Path,
     auth_command: Option<SshAuthCommandConfig<'_>>,
@@ -390,6 +412,9 @@ pub fn render_sshd_config_with_auth(
         return Err(SshError::InvalidConfig("SSH port must be >= 1".to_string()));
     }
     let hk = check_config_path("HostKey", host_key_path)?;
+    let hc = host_cert_path
+        .map(|p| check_config_path("HostCertificate", p))
+        .transpose()?;
     let ak = check_config_path("AuthorizedKeysFile", authorized_keys_path)?;
     let pid = check_config_path("PidFile", pid_path)?;
 
@@ -399,6 +424,13 @@ Port {port}
 AddressFamily inet
 ListenAddress {sta_ip}:{port}
 HostKey {hk}
+"
+    );
+    if let Some(cert) = hc {
+        conf.push_str(&format!("HostCertificate {cert}\n"));
+    }
+    conf.push_str(&format!(
+        "\
 PidFile {pid}
 PasswordAuthentication no
 KbdInteractiveAuthentication no
@@ -406,7 +438,7 @@ PermitRootLogin prohibit-password
 PubkeyAuthentication yes
 AuthorizedKeysFile {ak}
 "
-    );
+    ));
 
     if let Some(cmd) = auth_command {
         let cmd_str = check_config_path("AuthorizedKeysCommand", cmd.bin)?;

@@ -12,9 +12,10 @@ mod openssh_cert;
 mod openssh_key;
 mod sha;
 
+pub(crate) use openssh_cert::validate_openssh_host_cert_file;
 pub use openssh_cert::{
-    ParsedSshCertificate, format_ssh_sha256_fingerprint, is_openssh_cert_type,
-    parse_openssh_user_cert,
+    ParsedSshCertificate, format_ssh_sha256_fingerprint, host_certificate_path,
+    is_openssh_cert_type, parse_openssh_host_cert, parse_openssh_user_cert,
 };
 pub use openssh_key::{
     base64_decode_strict, base64_encode, fill_os_random, format_openssh_ed25519_private_pem,

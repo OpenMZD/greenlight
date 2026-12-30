@@ -45,7 +45,7 @@ pub use crypto::{
     Sha256, Sha256Digest, Sha512, base64_decode_strict, base64_encode, ct_eq_bytes, fill_os_random,
     format_openssh_ed25519_private_pem, format_openssh_ed25519_public,
     format_ssh_sha256_fingerprint, generate_openssh_ed25519_keypair, is_openssh_cert_type,
-    parse_openssh_user_cert, zeroize_bytes, zeroize_string,
+    parse_openssh_host_cert, parse_openssh_user_cert, zeroize_bytes, zeroize_string,
 };
 pub use logs::{
     ArchiveEntry, BuiltLogBundle, DEFAULT_CMD_TIMEOUT_MS, DEFAULT_DIAG_QUEUE_DIR,
@@ -94,7 +94,8 @@ pub use sntp::{
 pub use ssh::{
     DEFAULT_SSH_AUTH_CMD_BIN, DEFAULT_SSH_PORT, DEFAULT_SSH_RUNTIME_DIR, DEFAULT_SSHD_BIN,
     PreparedSshFiles, SshAuthCommandConfig, SshDebugConfig, SshDebugManager, SshError,
-    render_sshd_config, render_sshd_config_with_auth, validate_ssh_listen_ip,
+    detect_optional_host_certificate, host_certificate_path, render_sshd_config,
+    render_sshd_config_with_auth, validate_ssh_listen_ip,
 };
 pub use ssh_auth::{
     DEFAULT_ALLOW_ONCE_GRACE_SECS, DEFAULT_AUTHORIZE_WINDOW_SECS, DEFAULT_HELPER_READ_TIMEOUT_SECS,

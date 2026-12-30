@@ -6,8 +6,9 @@
 use greenlight_sync::{
     Ed25519SigningKey, SSH_AUTH_SOCK_ENV, SshAuthBroker, SshAuthBrokerConfig, SshAuthDecision,
     authorized_keys_path, base64_decode_strict, base64_encode, config_path,
-    count_authorized_keys_file, evaluate_ssh_auth, format_openssh_ed25519_public,
-    format_ssh_sha256_fingerprint, generate_openssh_ed25519_keypair, parse_openssh_user_cert,
+    count_authorized_keys_file, detect_optional_host_certificate, evaluate_ssh_auth,
+    format_openssh_ed25519_public, format_ssh_sha256_fingerprint, generate_openssh_ed25519_keypair,
+    parse_openssh_host_cert, parse_openssh_user_cert,
 };
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -198,6 +199,78 @@ fn openssh_cert_fingerprint_matches_real_ssh_keygen_lf_across_key_types() {
             "cert_fingerprint must match OpenSSH `ssh-keygen -lf` / `%f` for {name}"
         );
     }
+}
+
+#[test]
+fn openssh_host_cert_matches_real_ssh_keygen_h() {
+    let td = TempDir::new("real-host-cert");
+    let ca_priv = td.path().join("host_ca");
+    let (ca_pem, _) = generate_openssh_ed25519_keypair("test-host-ca").unwrap();
+    fs::write(&ca_priv, &ca_pem).unwrap();
+    fs::set_permissions(&ca_priv, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let host_priv = td.path().join("ssh_host_ed25519_key");
+    let host_pub = td.path().join("ssh_host_ed25519_key.pub");
+    let (host_pem, host_pub_line) = generate_openssh_ed25519_keypair("greenlight-host").unwrap();
+    fs::write(&host_priv, &host_pem).unwrap();
+    fs::set_permissions(&host_priv, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&host_pub, format!("{host_pub_line}\n")).unwrap();
+
+    let Ok(sign_out) = Command::new("ssh-keygen")
+        .args(["-s"])
+        .arg(&ca_priv)
+        .args(["-I", "cmu-host-01", "-h", "-n", "192.0.2.10,*.car.example"])
+        .arg(&host_pub)
+        .output()
+    else {
+        return;
+    };
+    if !sign_out.status.success() {
+        return;
+    }
+
+    let cert_file = td.path().join("ssh_host_ed25519_key-cert.pub");
+    let cert_line = fs::read_to_string(&cert_file).unwrap();
+    let mut parts = cert_line.split_whitespace();
+    let ct = parts.next().unwrap();
+    let raw = base64_decode_strict(parts.next().unwrap()).unwrap();
+    let parsed = parse_openssh_host_cert(ct, &raw).unwrap();
+    assert_eq!(parsed.key_id, "cmu-host-01");
+    assert_eq!(parsed.valid_principals, vec!["192.0.2.10", "*.car.example"]);
+    assert_eq!(parsed.ca_key_type, "ssh-ed25519");
+    assert!(parse_openssh_user_cert(ct, &raw).is_err());
+    assert_eq!(
+        detect_optional_host_certificate(&host_priv),
+        Some(cert_file.clone())
+    );
+
+    // Also verify an ECDSA P-256 host CA (common CA default) signing our Ed25519 host key.
+    let ecdsa_ca = td.path().join("host_ca_ecdsa");
+    let gen_ca = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ecdsa", "-b", "256", "-N", "", "-f"])
+        .arg(&ecdsa_ca)
+        .output()
+        .unwrap();
+    assert!(gen_ca.status.success());
+    let sign_ecdsa = Command::new("ssh-keygen")
+        .args(["-s"])
+        .arg(&ecdsa_ca)
+        .args(["-I", "cmu-host-ecdsa", "-h", "-n", "192.0.2.10,2001:db8::1"])
+        .arg(&host_pub)
+        .output()
+        .unwrap();
+    assert!(sign_ecdsa.status.success());
+    let ecdsa_line = fs::read_to_string(&cert_file).unwrap();
+    let mut eparts = ecdsa_line.split_whitespace();
+    let ect = eparts.next().unwrap();
+    let eraw = base64_decode_strict(eparts.next().unwrap()).unwrap();
+    let eparsed = parse_openssh_host_cert(ect, &eraw).unwrap();
+    assert_eq!(eparsed.ca_key_type, "ecdsa-sha2-nistp256");
+    assert_eq!(eparsed.valid_principals, vec!["192.0.2.10", "2001:db8::1"]);
+    assert_eq!(
+        detect_optional_host_certificate(&host_priv),
+        Some(cert_file)
+    );
 }
 
 #[test]
