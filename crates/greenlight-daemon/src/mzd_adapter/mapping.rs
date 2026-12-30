@@ -47,6 +47,7 @@ pub fn hal_command_label(cmd: &HalCommand) -> &'static str {
         HalCommand::BtClearAll => "BtClearAll",
         HalCommand::BtRespondSsp { .. } => "BtRespondSsp",
         HalCommand::SyncGuestStorage => "SyncGuestStorage",
+        HalCommand::PowerHold { .. } => "PowerHold",
         HalCommand::RebootStock => "RebootStock",
         HalCommand::EnterBootMenu => "EnterBootMenu",
         HalCommand::UsbUpdate { .. } => "UsbUpdate",

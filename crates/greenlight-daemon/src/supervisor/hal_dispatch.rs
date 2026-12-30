@@ -129,6 +129,7 @@ impl SupervisorCtx {
             self.bt.live_devices_authoritative = false;
             self.bt.pairing.reset_on_hal_disconnect();
             self.motion.ignition_observed = false;
+            self.dev_sync.on_hal_disconnected();
             self.engine
                 .handle_input(KodoInput::ClearVehicleWarnings, clock.elapsed_s);
         }
@@ -163,8 +164,12 @@ impl SupervisorCtx {
                 display_power_mode,
                 ignition,
                 battery_mv,
+                power_phase,
                 ..
-            } => self.handle_hal_power(display_power_mode, ignition, battery_mv, snap, clock),
+            } => {
+                self.motion.last_power_phase = power_phase;
+                self.handle_hal_power(display_power_mode, ignition, battery_mv, snap, clock);
+            }
             HalEvent::Bluetooth {
                 adapter_name,
                 discoverable,

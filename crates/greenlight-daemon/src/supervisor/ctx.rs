@@ -2,11 +2,16 @@
 //! Cohesive [`SupervisorCtx`] runtime state container built from owning sub-controllers
 //! (`HalBridge`, `VideoPresentationPipeline`, `InputPipeline`).
 
+use super::FrameClock;
 use super::boot_waterfall::{BootWaterfall, flush_guest_storage_barrier};
 use super::bt_pairing::BtPairingSync;
+use super::dev_sync::{
+    DevSyncAction, DevSyncController, DevSyncOutputs, DevSyncVehicleCtx, StorageTarget,
+    VehicleInterlock,
+};
 use super::hal_bridge::HalBridge;
 use super::input_dispatch::InputPipeline;
-use super::power::{BacklightScaleSync, DisplayPowerSync};
+use super::power::{BacklightScaleSync, DisplayPowerSync, send_shutdown_carplay_disconnect};
 use super::settings_maint::{MaintSyncState, VehicleMotionGate};
 use super::vehicle_echo::VehicleStateEchoGuard;
 use super::video::{VideoExternalRefs, VideoPresentationPipeline};
@@ -19,7 +24,9 @@ use crate::subsystems::unix_ipc::ContinuityIpcBridge;
 use greenlight_carplay::OemIconSet;
 use greenlight_kodo::state::{KodoEngine, KodoVehicleState};
 use greenlight_recorder::FlightEmitter;
-use mzd_protocol::{AudioStream as MzdAudioStream, BluetoothDevice, IgnitionState, VehicleGear};
+use mzd_protocol::{
+    AudioStream as MzdAudioStream, BluetoothDevice, IgnitionState, PowerPhase, VehicleGear,
+};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -41,6 +48,7 @@ pub(super) struct VehicleMotionCache {
     pub(super) last_parking_brake: bool,
     pub(super) last_ignition: IgnitionState,
     pub(super) ignition_observed: bool,
+    pub(super) last_power_phase: PowerPhase,
 }
 
 pub(super) struct VehicleDisplayCache {
@@ -97,6 +105,7 @@ pub(super) struct SupervisorCtx {
     pub(super) display_cache: VehicleDisplayCache,
     pub(super) bt: BtRuntimeState,
     pub(super) usb_audio: UsbAudioRuntimeState,
+    pub(super) dev_sync: DevSyncController,
     pub(super) last_1hz_sec: u64,
 }
 
@@ -126,7 +135,70 @@ impl SupervisorCtx {
         );
     }
 
+    pub(super) fn dev_sync_vehicle_ctx(&self) -> DevSyncVehicleCtx {
+        let interlock = if self.is_reverse_engaged() {
+            VehicleInterlock::Reverse
+        } else if self.engine.system_lifecycle().is_moving_or_unparked()
+            || self.motion.last_speed_kph_x10 > 0
+            || matches!(
+                self.motion.last_vehicle_gear,
+                VehicleGear::Drive | VehicleGear::Low | VehicleGear::Reverse
+            )
+        {
+            VehicleInterlock::Unparked
+        } else {
+            VehicleInterlock::Parked
+        };
+        let storage = if self.display_cache.last_live_usb_try {
+            StorageTarget::LiveUsbTry
+        } else {
+            StorageTarget::Installed
+        };
+        DevSyncVehicleCtx {
+            interlock,
+            awake: self.power_sync.is_power_awake(),
+            storage,
+            hal_connected: self.hal.is_connected(),
+            power_phase: self.motion.last_power_phase,
+        }
+    }
+
+    pub(super) fn poll_dev_sync(&mut self, clock: FrameClock) {
+        let vctx = self.dev_sync_vehicle_ctx();
+        let out = self.dev_sync.poll(vctx, clock.now);
+        self.apply_dev_sync_outputs(out, clock);
+    }
+
+    pub(super) fn dispatch_dev_sync_action(&mut self, act: DevSyncAction, clock: FrameClock) {
+        let vctx = self.dev_sync_vehicle_ctx();
+        let out = self.dev_sync.handle_action(act, vctx, clock.now);
+        self.apply_dev_sync_outputs(out, clock);
+    }
+
+    pub(super) fn apply_dev_sync_outputs(&mut self, out: DevSyncOutputs, clock: FrameClock) {
+        if out.disconnect_carplay {
+            let disc =
+                send_shutdown_carplay_disconnect(self.continuity_bridge.as_mut(), clock.now_ms);
+            self.subsys
+                .on_shutdown_carplay_disconnect_sent(disc.sent_disconnect);
+            if disc.unix_dropped {
+                self.subsys.on_continuity_disconnected(
+                    clock.now_ms,
+                    &mut self.engine,
+                    clock.elapsed_s,
+                );
+            }
+        }
+        for ki in out.kodo_inputs {
+            self.engine.handle_input(ki, clock.elapsed_s);
+        }
+        for cmd in out.hal_cmds {
+            let _ = self.hal.send_hal(cmd);
+        }
+    }
+
     pub(super) fn shutdown_cleanup(&mut self) {
+        self.dev_sync.shutdown_all();
         let ext = VideoExternalRefs {
             engine: &self.engine,
             run_dir: self.hal.run_dir(),

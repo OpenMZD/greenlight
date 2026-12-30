@@ -11,6 +11,7 @@ use super::ctx::{
     BootRuntimeState, BtRuntimeState, SupervisorCtx, UsbAudioRuntimeState, VehicleDisplayCache,
     VehicleMotionCache,
 };
+use super::dev_sync::DevSyncController;
 use super::env_flag_enabled;
 use super::hal_bridge::HalBridge;
 use super::input_dispatch::InputPipeline;
@@ -33,7 +34,7 @@ use greenlight_daemon::profiler::BootStage;
 use greenlight_kodo::state::{KodoEngine, KodoInput, KodoVehicleState};
 use greenlight_recorder::FlightEmitter;
 use mzd_protocol::{
-    AudioStream as MzdAudioStream, IgnitionState, MzdFlags, StateSnapshot, VehicleGear,
+    AudioStream as MzdAudioStream, IgnitionState, MzdFlags, PowerPhase, StateSnapshot, VehicleGear,
 };
 use std::sync::mpsc;
 use std::thread;
@@ -61,6 +62,11 @@ impl SupervisorCtx {
 
         let (mut engine, mut subsys, power_sync, init_display) =
             init_engine_from_snapshot(&init_snap, &storage);
+        let mut dev_sync = DevSyncController::for_runtime(storage.dir().to_path_buf());
+        engine.handle_input(
+            KodoInput::DevSyncConfigSnapshot(dev_sync.config_snapshot()),
+            0.0,
+        );
         let init_rev = init_snap.is_reverse();
         let init_cam_locked = init_snap.camera_sig_state == 2;
         let init_cam_warming = !init_cam_locked;
@@ -109,6 +115,11 @@ impl SupervisorCtx {
         let init_caps = video.guest_ready_caps();
         if !hal.signal_guest_ready(init_caps) {
             gl_warn!("MZD_GUEST_READY_INIT_SEND_ERR: caps=0x{init_caps:x}");
+        }
+        if hal.is_connected()
+            && let Some(cmd) = dev_sync.take_initial_power_hold_cmd()
+        {
+            let _ = hal.send_hal(cmd);
         }
         let reveal_bl = hal
             .read_state()
@@ -166,16 +177,7 @@ impl SupervisorCtx {
                 drive_recorded_this_boot: false,
                 exit_on_shutdown,
             },
-            motion: VehicleMotionCache {
-                rev_override: false,
-                last_rev_override: false,
-                last_steer_x10: init_snap.steering_deg_x10,
-                last_speed_kph_x10: init_snap.speed_kph_x10,
-                last_vehicle_gear: VehicleGear::Unknown,
-                last_parking_brake: false,
-                last_ignition: IgnitionState::Run,
-                ignition_observed: false,
-            },
+            motion: initial_motion_cache(&init_snap),
             display_cache: init_display,
             bt: BtRuntimeState {
                 devices: bt_devices,
@@ -187,6 +189,7 @@ impl SupervisorCtx {
                 last_active_carplay_mac: None,
             },
             usb_audio: UsbAudioRuntimeState::default(),
+            dev_sync,
             last_1hz_sec: 0,
         })
     }
@@ -263,6 +266,24 @@ impl SupervisorCtx {
             self.is_reverse_engaged(),
             self.boot.reveal_started_at.elapsed().as_millis()
         );
+    }
+}
+
+fn initial_motion_cache(init_snap: &StateSnapshot) -> VehicleMotionCache {
+    VehicleMotionCache {
+        rev_override: false,
+        last_rev_override: false,
+        last_steer_x10: init_snap.steering_deg_x10,
+        last_speed_kph_x10: init_snap.speed_kph_x10,
+        last_vehicle_gear: VehicleGear::Unknown,
+        last_parking_brake: false,
+        last_ignition: IgnitionState::Run,
+        ignition_observed: false,
+        last_power_phase: if init_snap.seq != 0 {
+            PowerPhase::try_from(init_snap.power_phase).unwrap_or(PowerPhase::Running)
+        } else {
+            PowerPhase::Running
+        },
     }
 }
 

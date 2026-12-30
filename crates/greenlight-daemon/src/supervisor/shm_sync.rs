@@ -9,7 +9,7 @@ use super::settings_maint::maybe_sync_maint_cluster_plan;
 use crate::clock_sync::PhoneTimeUpdate;
 use greenlight_carplay::ContinuityEvent;
 use greenlight_kodo::state::KodoInput;
-use mzd_protocol::{HalCommand, MzdFlags, StateSnapshot};
+use mzd_protocol::{HalCommand, MzdFlags, PowerPhase, StateSnapshot};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
@@ -233,6 +233,9 @@ impl SupervisorCtx {
                 .set_live_usb_try(self.display_cache.last_live_usb_try);
         }
         if snap.seq != 0 {
+            if let Ok(phase) = PowerPhase::try_from(snap.power_phase) {
+                self.motion.last_power_phase = phase;
+            }
             let snap_batt_mv = snap.battery_mv_opt();
             if snap_batt_mv.is_some() && snap_batt_mv != self.display_cache.last_battery_mv {
                 self.display_cache.last_battery_mv = snap_batt_mv;

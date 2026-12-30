@@ -7,6 +7,9 @@
 //!   `mzd-vm --gui` / `mzd-vm screenshot`), consuming `/run/mzd/state.shm`, `/run/mzd/input.sock`,
 //!   `/run/mzd/hal.sock`, and zero-copy DMABUF `/run/mzd/camera.sock` + `/run/mzd/video.sock`.
 //! - `--mzd-smoke [run_dir]`: Headless `/run/mzd/*` protocol smoke test against `mzd-vm` / `mzdd`.
+//! - `ssh-auth <user> <key_type> <base64_blob> <fingerprint>`: Fast-path OpenSSH
+//!   `AuthorizedKeysCommand` helper for ADB-style parked SSH approval (0 ms saved-key lookup +
+//!   bounded broker socket query, zero HAL or GLES2 initialization).
 
 #[allow(unused_macros)]
 macro_rules! gl_log {
@@ -35,6 +38,11 @@ mod pairing;
 mod supervisor;
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    // Fast-path OpenSSH `AuthorizedKeysCommand` helper: zero HAL/GLES2/flight-recorder startup.
+    if args.get(1).map(String::as_str) == Some("ssh-auth") {
+        std::process::exit(greenlight_sync::run_ssh_auth_cli(&args[2..]));
+    }
     std::panic::set_hook(Box::new(|info| {
         let msg = info.to_string();
         gl_warn!("GREENLIGHTD_PANIC: {msg}");
@@ -44,7 +52,6 @@ fn main() {
             detail: msg,
         });
     }));
-    let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--mzd-smoke") {
         let run_dir = args
             .get(pos + 1)
@@ -65,6 +72,8 @@ fn main() {
         }
         return;
     }
-    eprintln!("Usage: greenlightd --cmu [--exit-on-shutdown] | --mzd-smoke [run_dir]");
+    eprintln!(
+        "Usage: greenlightd --cmu [--exit-on-shutdown] | --mzd-smoke [run_dir] | ssh-auth <u t k f>"
+    );
     std::process::exit(2);
 }

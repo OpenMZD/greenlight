@@ -16,6 +16,7 @@ mod boot_waterfall;
 mod bt_actions;
 mod bt_pairing;
 mod ctx;
+mod dev_sync;
 mod display_backend;
 mod drm_flip;
 mod hal_bridge;
@@ -171,6 +172,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) -> Result<(), String> {
             }
         };
         ctx.drain_and_dispatch_hal(clock, &snap, &mut scratch.hal_batch);
+        ctx.poll_dev_sync(clock);
         ctx.poll_continuity_and_icons(clock, &mut scratch.cont_batch);
 
         let (mut cp_vid, cam_vid, cp_edge) = ctx.video.drain_and_bind_video(

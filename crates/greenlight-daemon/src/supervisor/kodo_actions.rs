@@ -7,6 +7,7 @@ use super::FrameClock;
 use super::boot_waterfall::flush_guest_storage_barrier;
 use super::bt_actions::BtAction;
 use super::ctx::SupervisorCtx;
+use super::dev_sync::DevSyncAction;
 use super::input_dispatch::compute_in_live_carplay_state;
 use super::settings_maint::{apply_canonical_setting_change, volume_action_to_hal_cmds};
 use crate::guest_storage::AsyncGuestStorageFlusher;
@@ -96,6 +97,10 @@ impl SupervisorCtx {
     }
 
     fn dispatch_kodo_action(&mut self, act: KodoAction, clock: FrameClock) {
+        if let Some(dev_act) = map_dev_sync_action(act) {
+            self.dispatch_dev_sync_action(dev_act, clock);
+            return;
+        }
         match act {
             KodoAction::FocusCarPlay { deep_link_maps } => {
                 self.subsys.focus_carplay(
@@ -487,5 +492,37 @@ impl SupervisorCtx {
         {
             let _ = self.hal.send_hal(HalCommand::SyncGuestStorage);
         }
+    }
+}
+
+fn map_dev_sync_action(act: KodoAction) -> Option<DevSyncAction> {
+    match act {
+        KodoAction::SetDeveloperMode { enabled } => {
+            Some(DevSyncAction::SetDeveloperMode { enabled })
+        }
+        KodoAction::SetAutoDownloadUpdates { enabled } => {
+            Some(DevSyncAction::SetAutoDownloadUpdates { enabled })
+        }
+        KodoAction::SetDevAutoUploadLogs { enabled } => {
+            Some(DevSyncAction::SetDevAutoUploadLogs { enabled })
+        }
+        KodoAction::StartDevWifiSetup => Some(DevSyncAction::StartDevWifiSetup),
+        KodoAction::StopDevWifiSetup => Some(DevSyncAction::StopDevWifiSetup),
+        KodoAction::TriggerDevUploadNow => Some(DevSyncAction::TriggerDevUploadNow),
+        KodoAction::SetDevLiveSshDebug { enabled } => {
+            Some(DevSyncAction::SetDevLiveSshDebug { enabled })
+        }
+        KodoAction::OpenDevSshAuthWindow { duration_secs } => {
+            Some(DevSyncAction::OpenDevSshAuthWindow { duration_secs })
+        }
+        KodoAction::RespondDevSshAuth {
+            request_id,
+            decision,
+        } => Some(DevSyncAction::RespondDevSshAuth {
+            request_id,
+            decision,
+        }),
+        KodoAction::ForgetDevHomeWifi => Some(DevSyncAction::ForgetDevHomeWifi),
+        _ => None,
     }
 }

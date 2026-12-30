@@ -43,7 +43,8 @@ OUT_DIR=""
 META_OUT=""
 LOCAL_MZD_KIT=""
 LOCAL_CPRXD=""
-MAX_BINARY_BYTES="${MAX_BINARY_BYTES:-4194304}"
+# Soft binary size cap (6 MiB; raised from 4 MiB after linking pure-Rust greenlight-sync TLS/Companion/ssh-auth).
+MAX_BINARY_BYTES="${MAX_BINARY_BYTES:-6291456}"
 BUNDLE_CACHE_DIR="${MZD_BUNDLE_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/mzd-build}"
 
 usage() {

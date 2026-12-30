@@ -31,6 +31,7 @@ greenlight-carplay = { path = "crates/greenlight-carplay" }
 greenlight-maps = { path = "crates/greenlight-maps" }
 greenlight-media = { path = "crates/greenlight-media" }
 greenlight-recorder = { path = "crates/greenlight-recorder" }
+greenlight-sync = { path = "crates/greenlight-sync" }
 
 [profile.release]
 opt-level = "z"

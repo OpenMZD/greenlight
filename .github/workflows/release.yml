@@ -29,7 +29,7 @@ env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN_VERSION: "1.100.1"
   MZD_TOOLS_VERSION: "0.4.5"
-  MAX_BINARY_BYTES: "4194304"
+  MAX_BINARY_BYTES: "6291456"
 
 jobs:
   verify-workspace:

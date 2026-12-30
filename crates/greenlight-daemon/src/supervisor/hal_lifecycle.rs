@@ -24,9 +24,11 @@ impl SupervisorCtx {
         if let Some(ref mut flusher) = self.async_storage {
             flusher.wait_idle();
         }
+        let prev_storage_dir = self.storage.dir().to_path_buf();
         let adopted_storage = self
             .storage
             .adopt_hello_storage(&hello.guest_storage.path, hello.guest_storage.quota_bytes);
+        let storage_dir_changed = self.storage.dir() != prev_storage_dir;
         if adopted_storage {
             hydrate_kodo_and_subsys_from_settings(
                 self.storage.settings(),
@@ -85,6 +87,15 @@ impl SupervisorCtx {
             let (mzd, ack_tracker) = self.hal.parts_mut();
             push_display_prefs_to_mzdd(self.storage.settings(), mzd, ack_tracker);
         }
+        if storage_dir_changed {
+            let out = self
+                .dev_sync
+                .adopt_state_dir(self.storage.dir().to_path_buf());
+            self.apply_dev_sync_outputs(out, clock);
+        } else if was_not_guest_ready {
+            let out = self.dev_sync.on_hal_hello_reconnected();
+            self.apply_dev_sync_outputs(out, clock);
+        }
     }
 
     pub(super) fn handle_hal_yield_drm(
@@ -119,6 +130,7 @@ impl SupervisorCtx {
             "MZD_SHUTDOWN_REQUESTED: reason={reason:?} deadline_ms={deadline_ms} -> disconnecting CarPlay & flushing $MZD_GUEST_DIR"
         );
         self.power_sync.on_shutdown_requested();
+        self.dev_sync.on_shutdown_requested(reason);
         self.subsys.set_audio_output_ready(false);
         self.engine
             .handle_input(KodoInput::WakeSleep { awake: false }, clock.elapsed_s);

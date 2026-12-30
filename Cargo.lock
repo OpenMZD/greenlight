@@ -92,6 +92,7 @@ dependencies = [
  "greenlight-maps",
  "greenlight-media",
  "greenlight-recorder",
+ "greenlight-sync",
  "libc",
  "mzd-display",
  "mzd-dmabuf-egl",
