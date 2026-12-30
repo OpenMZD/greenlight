@@ -70,7 +70,7 @@ impl KodoRenderer {
         );
         let (load_x, load_y, load_r) = (IELOOP_LOAD_CX, IELOOP_SPINE_Y, IELOOP_LOAD_R);
 
-        let rest_a = if v.is_cap_bypassed() {
+        let rest_a = if v.is_direct() {
             0.13
         } else if v.is_engine_off() {
             0.16
@@ -99,14 +99,14 @@ impl KodoRenderer {
             vis,
             day_boost,
         );
-        // 2. ALT -> CAP conduit (248.0 -> 289.0; dark when bypassed by Stage 1 dir_rly == 1)
+        // 2. ALT -> CAP conduit (248.0 -> 289.0; cyan strictly for Stage 2 supercapacitor regen)
         push_energy_stream(
             &mut self.ribbons,
             &EnergyStreamSpec {
                 start: (alt_x + alt_r, alt_y),
                 end: (cap_x - cap_r - 1.0, cap_y),
                 rgb: RGB_SKY_CYAN,
-                intensity: v.cap_regen_i,
+                intensity: v.regen_i,
                 flow_px: tel.regen_flow_px,
                 rest_alpha: rest_a,
             },
@@ -128,22 +128,17 @@ impl KodoRenderer {
             day_boost,
         );
         // 4. 12V Battery -> Load conduit (529.0 -> 573.0)
-        let batt_load_rgb = if v.is_cap_bypassed() {
+        let batt_load_rgb = if v.is_direct() {
             v.bypass_rgb
         } else {
             RGB_EMERALD
         };
-        let batt_load_i = if v.is_cap_bypassed() {
+        let batt_load_i = if v.is_direct() {
             v.bypass_i
         } else if !v.is_engine_off() {
             v.supply_i.max(0.55)
         } else {
             0.0
-        };
-        let bypass_flow_px = if v.is_bypass_regen() {
-            tel.regen_flow_px
-        } else {
-            tel.supply_flow_px
         };
         push_energy_stream(
             &mut self.ribbons,
@@ -152,7 +147,7 @@ impl KodoRenderer {
                 end: (load_x - load_r, load_y),
                 rgb: batt_load_rgb,
                 intensity: batt_load_i,
-                flow_px: bypass_flow_px,
+                flow_px: tel.supply_flow_px,
                 rest_alpha: rest_a,
             },
             vis,
@@ -167,7 +162,7 @@ impl KodoRenderer {
                 end: IELOOP_BYPASS_ARC_END,
                 rgb: v.bypass_rgb,
                 intensity: v.bypass_i,
-                flow_px: bypass_flow_px,
+                flow_px: tel.supply_flow_px,
             },
             vis,
             day_boost,
@@ -275,9 +270,9 @@ impl KodoRenderer {
         let vis = style.vis;
         let text_a = style.text_a;
         let day_boost = style.day_boost;
-        let is_cap_regen = v.is_cap_regen();
+        let is_regen = v.is_regen();
         let is_supply = v.is_supply();
-        let is_cap_bypassed = v.is_cap_bypassed();
+        let is_direct = v.is_direct();
         let is_engine_off = v.is_engine_off();
         let is_cold = v.is_cold;
         let cap_frac = v.cap_frac;
@@ -288,7 +283,7 @@ impl KodoRenderer {
             .display_cap_pct()
             .or_else(|| f.vehicle.tel.cap_soc_pct());
 
-        let cap_rgb = if is_cap_regen {
+        let cap_rgb = if is_regen {
             RGB_SKY_CYAN
         } else if is_supply {
             RGB_EMERALD
@@ -316,7 +311,7 @@ impl KodoRenderer {
                 0.030,
                 rgba(RGB_ICE_FROST, (0.16 * vis * day_boost).min(1.0)),
             );
-        } else if cap_frac > 0.02 && !is_cap_bypassed && !is_engine_off {
+        } else if cap_frac > 0.02 && !is_direct && !is_engine_off {
             self.ribbons.push_radial_glow(
                 cap_x,
                 cap_y,
@@ -347,7 +342,7 @@ impl KodoRenderer {
             } else {
                 let _ = write!(self.str_buf, "--%");
             }
-            let pct_col = if is_cap_bypassed || is_engine_off {
+            let pct_col = if is_direct || is_engine_off {
                 rgba(RGB_SLATE_TEXT, 0.70 * text_a)
             } else {
                 rgba(RGB_WHITE, text_a)
@@ -377,9 +372,9 @@ impl KodoRenderer {
         let (cap_rgb, cap_bright) = palette;
         let vis = style.vis;
         let day_boost = style.day_boost;
-        let is_cap_regen = v.is_cap_regen();
+        let is_regen = v.is_regen();
         let is_supply = v.is_supply();
-        let is_cap_bypassed = v.is_cap_bypassed();
+        let is_direct = v.is_direct();
         let is_engine_off = v.is_engine_off();
         let is_cold = v.is_cold;
         let cap_frac = v.cap_frac;
@@ -392,7 +387,7 @@ impl KodoRenderer {
 
         let track_col = if is_cold {
             rgba(RGB_ICE_FROST, 0.22 * vis)
-        } else if is_cap_bypassed {
+        } else if is_direct {
             rgba(RGB_SLATE_LIGHT, 0.16 * vis)
         } else {
             [1.0, 1.0, 1.0, 0.13 * vis]
@@ -436,7 +431,7 @@ impl KodoRenderer {
         if let Some(tip_ang) = tip_end_angle
             && cap_frac > 0.02
             && cap_frac < 0.995
-            && (is_cap_regen || is_supply)
+            && (is_regen || is_supply)
         {
             let (ts, tc) = tip_ang.sin_cos();
             let tx = cap_x + tc * ring_r;
@@ -456,15 +451,12 @@ impl KodoRenderer {
         let (cab_x, cab_y) = center;
         let vis = style.vis;
         let is_chg12v = v.is_chg12v();
-        let is_bypass_regen = v.is_bypass_regen();
         let is_direct = v.is_direct();
         let is_engine_off = v.is_engine_off();
-        let load_supply_active = !is_direct && !is_bypass_regen && !is_engine_off;
+        let load_supply_active = !is_direct && !is_engine_off;
         let load_active = v.supply_i > 0.15 || v.bypass_i > 0.15 || !is_engine_off;
 
-        let load_fill = if is_bypass_regen {
-            [14.0 / 255.0, 42.0 / 255.0, 68.0 / 255.0, vis]
-        } else if load_supply_active {
+        let load_fill = if load_supply_active {
             [10.0 / 255.0, 44.0 / 255.0, 36.0 / 255.0, vis]
         } else if is_direct {
             if is_chg12v {
@@ -475,9 +467,7 @@ impl KodoRenderer {
         } else {
             [6.0 / 255.0, 9.0 / 255.0, 14.0 / 255.0, vis]
         };
-        let load_stroke = if is_bypass_regen {
-            rgba(RGB_SKY_BRIGHT, vis)
-        } else if load_supply_active {
+        let load_stroke = if load_supply_active {
             rgba(RGB_EMERALD_BRIGHT, vis)
         } else if is_direct {
             rgba(
@@ -507,9 +497,7 @@ impl KodoRenderer {
 
         // L0 IEEE/ANSI zig-zag electric load resistor: 9 round-capped segments eliminate acute
         // hairpin miter pinching cleanly with zero heap allocations.
-        let res_col = if is_bypass_regen {
-            rgba(RGB_ICE_LIGHT, vis)
-        } else if load_supply_active {
+        let res_col = if load_supply_active {
             rgba(RGB_MINT_SOFT, vis)
         } else if is_direct {
             if is_chg12v {

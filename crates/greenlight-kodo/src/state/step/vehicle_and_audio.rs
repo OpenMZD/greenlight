@@ -115,12 +115,11 @@ impl KodoEngine {
             .tel
             .stability
             .step_batt_soc(dt, raw_batt_soc_pct);
-        let raw_bypass_closed = self.vehicle_app.tel.is_bypass_relay_closed();
         let elec_state = self
             .vehicle_app
             .tel
             .stability
-            .step_electrical_state_with_bypass(dt, raw_elec_state, raw_bypass_closed);
+            .step_electrical_state(dt, raw_elec_state);
         let speed_kph_x10_now = self.vehicle_app.tel.speed_kph_x10;
         let pt_now = self.vehicle_app.tel.powertrain;
         let eco_now = self.vehicle_app.tel.eco;

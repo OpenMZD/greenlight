@@ -1,24 +1,44 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! i-ELOOP `0x0153` electrical topology, 12 V battery SOC, corroborated moving bypass regen,
-//! capacitor voltage/charge, and i-stop readiness classifiers on [`KodoVehicleTelemetry`].
+//! i-ELOOP `0x0153` two-stage electrical topology, 12 V battery SOC, capacitor voltage/charge,
+//! and i-stop readiness classifiers on [`KodoVehicleTelemetry`].
+//!
+//! ## Two-Stage i-ELOOP UI Contract
+//!
+//! Derived from verified Mazda VIP/CAN telemetry (see `mzd-kit/docs/VIP_SPI_MAP.md`, Section 5:
+//! `0x0153` `CAN 0x20A`, `0x0149` `CAN 0x4DC`, `0x0147` `CAN 0x4DB`, `0x0112`, and `0x015E`):
+//!
+//! - **Stage 1 (Direct-Connect Bypass Closed, `0x0153` `DirCnnctRlyCtl == 1`, or DC-DC Standby
+//!   `!DcdcCtlStrt || DcdcForcedTermination`):**
+//!   The EDLC supercapacitor is physically bypassed while the alternator feeds the 12 V cabin bus
+//!   directly (`ALT -> 12V -> Load`). During deceleration fuel cut-off (DFCO), `0x0149`
+//!   `RgnGrtPwr_IEL` (`~300..700 W`) and `0x0147` `RgnPwr_Lvl_D_Actl` reflect ordinary alternator
+//!   output at unchanged `~14.2-14.5 V` bus voltage and unchanged 12 V battery SOC charge rate
+//!   (`0x015E`), not boosted charging or EDLC supercapacitor capture. Whenever `0x0153` is valid
+//!   and `dir_rly == 1` (or `!ctl_start || forced_term`), [`KodoVehicleTelemetry::electrical_state`]
+//!   stays strictly in `Direct12V(...)` across acceleration, cruise, and deceleration (warm amber
+//!   for `Charging12V` / `DpfRegen` / `HighLoad`, calm silver/grey for `Normal` / `DcDcStandby`),
+//!   never flashing cyan `Regenerating` or `Regen Power` and integrating `0.0 Wh` into
+//!   `regen_wh_accum`.
+//! - **Stage 2 (Bypass Open, `0x0153` `DcdcCtlStrt == 1 && !DcdcForcedTermination && DirCnnctRlyCtl == 0`):**
+//!   The EDLC supercapacitor is online. Active deceleration regeneration (`is_regen_active()`)
+//!   captures real energy into the supercapacitor (`Regenerating`, cyan `ALT -> CAP`, integrating
+//!   `regen_wh_accum`), and non-regen frames supply cabin 12 V loads from the capacitor via the
+//!   DC-DC converter (`CapacitorSupply`, green `CAP -> 12V -> Load`).
+//! - **Legacy fallback (before `0x0153` arrives):**
+//!   Uses canonical `EnergyEconomyEvent::is_regen_active()` (prioritizing live `0x0149` Watts over
+//!   stale `0x0147` bars) and allows `0x0179` flow only when both `0x0147` and `0x0149` are absent.
 
 use mzd_protocol::{
     EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS,
     EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT,
     ISTOP_FLAG_DENY_DPF, ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN, ISTOP_FLAG_PT_READY,
-    ISTOP_FLAG_READY, IgnitionState, VehicleGear,
+    ISTOP_FLAG_READY, IgnitionState,
 };
 
 use super::super::types::OilLevelTone;
 use super::{
     BATT_SOC_CHARGING_12V_MAX_X10, Direct12vSub, IeloopElectricalState, KodoVehicleTelemetry,
 };
-
-/// Minimum forward vehicle speed (`3.0 km/h` in `0.1 km/h` units) required before corroborated
-/// regeneration can override closed-bypass `Charging12V` mode.
-const BYPASS_REGEN_MIN_SPEED_KPH_X10: u16 = 30;
-/// Equivalent high-resolution PCM speed floor (`3.00 km/h` in `0.01 km/h` units).
-const BYPASS_REGEN_MIN_PCM_SPEED_KPH_X100: u16 = 300;
 
 impl KodoVehicleTelemetry {
     /// Validated 12 V battery state-of-charge in `0.1%` units (`0..=1000` -> `0.0%..100.0%`),
@@ -117,30 +137,12 @@ impl KodoVehicleTelemetry {
         None
     }
 
-    /// True when a moving forward vehicle reports corroborated live regeneration across both
-    /// `0x0149` (`regen_watts() > 0`, rejecting SNA) and `0x0147` (`regen_bar_lvl` in `1..=10`).
-    ///
-    /// Allows real deceleration energy harvest to display cyan `Regenerating` and live Regen Power
-    /// even while Mazda's PCM keeps the `0x0153` Direct-Connect Bypass Relay closed for 12 V
-    /// battery recovery (`Charging12V`), while failing closed on stationary/parked/reversing
-    /// alternator surges and uncorroborated single-channel spikes.
-    fn is_corroborated_moving_bypass_regen(&self) -> bool {
-        if matches!(self.gear, VehicleGear::Park | VehicleGear::Reverse) {
-            return false;
-        }
-        let moving_forward = self.speed_kph_x10 >= BYPASS_REGEN_MIN_SPEED_KPH_X10
-            || self
-                .powertrain
-                .pcm_speed_kph_x100
-                .is_some_and(|s| s >= BYPASS_REGEN_MIN_PCM_SPEED_KPH_X100);
-        let has_live_watts = self.eco.regen_watts().is_some_and(|w| w > 0);
-        let has_live_bars = (self.eco.valid_mask & EEM_VALID_IELOOP_BARS) != 0
-            && (1..=10).contains(&self.eco.regen_bar_lvl);
-        moving_forward && has_live_watts && has_live_bars
-    }
-
     /// Authoritative 4-state i-ELOOP electrical topology (`Regenerating`, `CapacitorSupply`,
     /// `Direct12V(Normal | DcDcStandby | DpfRegen | Charging12V | HighLoad)`, or `EngineOff`).
+    ///
+    /// Enforces the two-stage `0x0153` contract documented at the module level: Stage 1
+    /// (`dir_rly == 1` or DC-DC standby) stays strictly in `Direct12V(...)` across accel, cruise,
+    /// and decel; `Regenerating` is reserved for true Stage 2 supercapacitor capture (`dir_rly == 0`).
     pub fn electrical_state(&self) -> IeloopElectricalState {
         if matches!(self.ignition, IgnitionState::Off | IgnitionState::Acc) {
             return IeloopElectricalState::EngineOff;
@@ -152,51 +154,40 @@ impl KodoVehicleTelemetry {
             return IeloopElectricalState::EngineOff;
         }
 
-        // 1. Active deceleration regeneration via canonical `EnergyEconomyEvent::is_regen_active()`
-        //    (strictly prioritizes live `0x0149` Watts over stale `0x0147` bars). While closed-bypass
-        //    12 V battery recovery (`Charging12V`, `dir_rly == 1` with `DcdcSocChrgOver_U_Rq == 17`
-        //    or live `battery_soc_pct_x10 <= 650`) is active, fail closed on stationary/idle
-        //    alternator surges and single-channel spikes, but allow corroborated forward-moving
-        //    deceleration regen (`0x0149 > 0` AND `0x0147 1..=10`) to enter `Regenerating` cleanly.
-        //    Legacy `0x0179` fallback applies only when `0x0153`, `0x0147`, and `0x0149` are ALL
-        //    absent so boot-time `0x0179 = [01, 00, 00]` never fakes active regen.
-        let dcdc_valid = self.eco.dcdc_valid();
-        let ctl_start = self.eco.dcdc_ctl_start().unwrap_or(false);
-        let forced_term = self.eco.dcdc_forced_termination().unwrap_or(false);
-        let dir_rly = self.eco.dcdc_direct_connect_relay().unwrap_or(false);
-        let charging_12v_bypass = dcdc_valid && dir_rly && self.is_charging_12v_recovery();
-        if !charging_12v_bypass {
-            let totals_live = self.eco.regen_watts().is_some();
-            let is_regen_live = if totals_live {
-                self.eco.is_regen_active()
-            } else {
-                let legacy_flow_only = !dcdc_valid
-                    && (self.eco.valid_mask & (EEM_VALID_IELOOP_BARS | EEM_VALID_IELOOP_TOTALS))
-                        == 0;
-                let has_legacy_regen = legacy_flow_only
-                    && (self.eco.valid_mask & EEM_VALID_IELOOP_FLOW) != 0
-                    && (self.eco.energy_flow_state == 1 || self.eco.energy_flow_state == 3);
-                self.eco.is_regen_active() || has_legacy_regen
-            };
-            if is_regen_live {
-                return IeloopElectricalState::Regenerating;
-            }
-        } else if ctl_start && !forced_term && self.is_corroborated_moving_bypass_regen() {
-            return IeloopElectricalState::Regenerating;
-        }
-
-        // 2. Authoritative `0x0153` (`CAN 0x20A`) DC-DC & Direct-Connect Bypass Relay truth:
-        if dcdc_valid {
+        // 1. Authoritative `0x0153` (`CAN 0x20A`) DC-DC & Direct-Connect Bypass Relay truth:
+        //    - Standby / forced termination -> `Direct12V(DcDcStandby)`
+        //    - Stage 1 closed bypass (`dir_rly == 1`) -> strictly `Direct12V(...)` across accel,
+        //      cruise, and decel (DFCO `0x0149` alternator load is NOT supercapacitor regen)
+        //    - Stage 2 open bypass (`dir_rly == 0`) -> `Regenerating` when `is_regen_active()`,
+        //      else `CapacitorSupply`.
+        if self.eco.dcdc_valid() {
+            let ctl_start = self.eco.dcdc_ctl_start().unwrap_or(false);
+            let forced_term = self.eco.dcdc_forced_termination().unwrap_or(false);
+            let dir_rly = self.eco.dcdc_direct_connect_relay().unwrap_or(false);
             if !ctl_start || forced_term {
                 return IeloopElectricalState::Direct12V(Direct12vSub::DcDcStandby);
             }
             if dir_rly {
                 return IeloopElectricalState::Direct12V(self.classify_direct_12v_bypass());
             }
+            if self.eco.is_regen_active() {
+                return IeloopElectricalState::Regenerating;
+            }
             return IeloopElectricalState::CapacitorSupply;
         }
 
-        // 3. Fallback when `0x0153` has not arrived yet:
+        // 2. Fallback when `0x0153` has not arrived yet:
+        //    Strictly prioritize live `0x0149` Watts over stale `0x0147` bars; allow `0x0179`
+        //    only when both `0x0147` and `0x0149` are absent so boot shadows never fake regen.
+        let legacy_flow_only =
+            (self.eco.valid_mask & (EEM_VALID_IELOOP_BARS | EEM_VALID_IELOOP_TOTALS)) == 0;
+        let has_legacy_regen = legacy_flow_only
+            && (self.eco.valid_mask & EEM_VALID_IELOOP_FLOW) != 0
+            && (self.eco.energy_flow_state == 1 || self.eco.energy_flow_state == 3);
+        if self.eco.is_regen_active() || has_legacy_regen {
+            return IeloopElectricalState::Regenerating;
+        }
+
         if ((self.eco.valid_mask & EEM_VALID_IELOOP_BARS) != 0 && self.eco.cap_to_elec_active != 0)
             || ((self.eco.valid_mask & EEM_VALID_IELOOP_BARS) == 0
                 && (self.eco.valid_mask & EEM_VALID_IELOOP_FLOW) != 0
@@ -235,44 +226,13 @@ impl KodoVehicleTelemetry {
         Direct12vSub::Normal
     }
 
-    /// Calm display electrical state with responsive regen entry and calm 400 ms exit hysteresis.
+    /// Calm display electrical state with responsive Stage 2 regen entry and calm 400 ms exit hysteresis.
     #[inline]
     pub fn display_electrical_state(&self) -> IeloopElectricalState {
         self.stability
             .elec_mode
             .held()
             .unwrap_or_else(|| self.electrical_state())
-    }
-
-    /// True when authoritative `0x0153` telemetry reports the Direct-Connect Bypass Relay closed
-    /// (`dir_rly == 1`), routing alternator current around the bypassed EDLC capacitor.
-    #[inline]
-    pub const fn is_bypass_relay_closed(&self) -> bool {
-        self.eco.dcdc_valid() && matches!(self.eco.dcdc_direct_connect_relay(), Some(true))
-    }
-
-    /// True when active regeneration flows over the closed Stage 1 bypass relay (`ALT -> 12 V -> Load`)
-    /// rather than into the bypassed EDLC capacitor.
-    #[inline]
-    pub fn is_bypass_regen(&self) -> bool {
-        self.electrical_state() == IeloopElectricalState::Regenerating
-            && self.is_bypass_relay_closed()
-    }
-
-    /// Display-held Stage 1 bypass regeneration flag synchronized with [`Self::display_electrical_state`].
-    #[inline]
-    pub fn display_is_bypass_regen(&self) -> bool {
-        self.stability
-            .elec_mode
-            .held_bypass_regen()
-            .unwrap_or_else(|| self.is_bypass_regen())
-    }
-
-    /// True if the most recent committed regeneration used the Stage 1 bypass arch (`dir_rly == 1`),
-    /// preventing residual `regen_glow` decay from flashing `ALT -> CAP` after bypass regen exits.
-    #[inline]
-    pub const fn display_last_regen_was_bypass(&self) -> bool {
-        self.stability.elec_mode.last_regen_was_bypass()
     }
 
     /// True when `DcDcStandby` should show the subtle frosted Kodo snowflake inside the

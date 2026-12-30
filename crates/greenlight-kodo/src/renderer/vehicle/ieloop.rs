@@ -25,15 +25,13 @@ use crate::tokens::{RGB_SLATE_LIGHT, RGB_WHITE, rgba};
 /// Derived visual parameters for one i-ELOOP frame.
 pub(in crate::renderer) struct IeloopVisual {
     pub(in crate::renderer) elec_state: IeloopElectricalState,
-    pub(in crate::renderer) bypass_regen: bool,
     pub(super) is_cold: bool,
     pub(super) cap_frac: f32,
     pub(in crate::renderer) regen_i: f32,
-    pub(in crate::renderer) cap_regen_i: f32,
     pub(in crate::renderer) supply_i: f32,
     pub(in crate::renderer) bypass_i: f32,
     pub(in crate::renderer) bypass_rgb: [f32; 3],
-    pub(super) mood_rgb: [f32; 3],
+    pub(in crate::renderer) mood_rgb: [f32; 3],
 }
 
 impl IeloopVisual {
@@ -41,8 +39,6 @@ impl IeloopVisual {
         let tel = &f.vehicle.tel;
         let elec_state = tel.display_electrical_state();
         let is_regen = elec_state == IeloopElectricalState::Regenerating;
-        let bypass_regen = is_regen && tel.display_is_bypass_regen();
-        let is_cap_regen = is_regen && !bypass_regen;
         let is_supply = elec_state == IeloopElectricalState::CapacitorSupply;
         let is_direct = matches!(elec_state, IeloopElectricalState::Direct12V(_));
         let is_cold = tel.display_is_cold_soak_snowflake();
@@ -54,41 +50,30 @@ impl IeloopVisual {
         );
 
         let cap_frac = f.vehicle.cap_s.clamp(0.0, 1.0);
+        // Reserve cyan/blue strictly for Stage 2 supercapacitor capture (`ALT -> CAP`) and its
+        // smooth decay into Stage 2 `CapacitorSupply`; zero out across `Direct12V` and `EngineOff`.
         let regen_i = if is_regen {
             1.0
-        } else {
-            f.vehicle.regen_glow.clamp(0.0, 1.0)
-        };
-        // Stage 1 bypass regen (`dir_rly == 1`) vaults over the bypassed EDLC capacitor, so
-        // `ALT -> CAP` stays dark during bypass regen and after bypass regen winds down.
-        let cap_regen_i = if is_cap_regen {
-            1.0
-        } else if is_direct
-            || bypass_regen
-            || tel.display_last_regen_was_bypass()
-            || elec_state == IeloopElectricalState::EngineOff
-        {
+        } else if is_direct || elec_state == IeloopElectricalState::EngineOff {
             0.0
         } else {
             f.vehicle.regen_glow.clamp(0.0, 1.0)
         };
         let supply_i = if is_supply {
             1.0
-        } else if is_cap_regen && cap_frac > 0.05 {
+        } else if is_regen && cap_frac > 0.05 {
             0.65
-        } else if is_direct || bypass_regen {
+        } else if is_direct || elec_state == IeloopElectricalState::EngineOff {
             0.0
         } else {
             f.vehicle.supply_glow.clamp(0.0, 1.0)
         };
-        let bypass_i = if ieloop_bypass_arch_active(elec_state, bypass_regen) {
+        let bypass_i = if ieloop_bypass_arch_active(elec_state) {
             1.0
         } else {
             0.0
         };
-        let bypass_rgb = if bypass_regen {
-            RGB_SKY_CYAN
-        } else if is_chg12v {
+        let bypass_rgb = if is_chg12v {
             RGB_AMBER_WARM
         } else {
             RGB_SILVER_COOL
@@ -111,11 +96,9 @@ impl IeloopVisual {
 
         Self {
             elec_state,
-            bypass_regen,
             is_cold,
             cap_frac,
             regen_i,
-            cap_regen_i,
             supply_i,
             bypass_i,
             bypass_rgb,
@@ -129,16 +112,6 @@ impl IeloopVisual {
     }
 
     #[inline]
-    pub(super) fn is_bypass_regen(&self) -> bool {
-        self.bypass_regen
-    }
-
-    #[inline]
-    pub(super) fn is_cap_regen(&self) -> bool {
-        self.is_regen() && !self.bypass_regen
-    }
-
-    #[inline]
     pub(super) fn is_supply(&self) -> bool {
         self.elec_state == IeloopElectricalState::CapacitorSupply
     }
@@ -146,11 +119,6 @@ impl IeloopVisual {
     #[inline]
     pub(super) fn is_direct(&self) -> bool {
         matches!(self.elec_state, IeloopElectricalState::Direct12V(_))
-    }
-
-    #[inline]
-    pub(super) fn is_cap_bypassed(&self) -> bool {
-        ieloop_bypass_arch_active(self.elec_state, self.bypass_regen)
     }
 
     #[inline]

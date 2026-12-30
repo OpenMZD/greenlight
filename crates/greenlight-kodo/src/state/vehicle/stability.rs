@@ -279,16 +279,13 @@ impl StabilizedChannel {
 }
 
 /// 400 ms dwell-hold filter preventing transient electrical mode flaps in `col1`,
-/// while latching whether active `Regenerating` flows via the Stage 1 bypass relay (`dir_rly == 1`).
+/// with responsive 100 ms entry into Stage 2 `Regenerating`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ElectricalModeHold {
     initialized: bool,
     held: IeloopElectricalState,
-    held_bypass_regen: bool,
-    last_regen_was_bypass: bool,
     pending: Option<IeloopElectricalState>,
     pending_s: f32,
-    pending_bypass_s: f32,
 }
 
 impl ElectricalModeHold {
@@ -297,11 +294,8 @@ impl ElectricalModeHold {
         Self {
             initialized: false,
             held: IeloopElectricalState::EngineOff,
-            held_bypass_regen: false,
-            last_regen_was_bypass: false,
             pending: None,
             pending_s: 0.0,
-            pending_bypass_s: 0.0,
         }
     }
 
@@ -315,78 +309,27 @@ impl ElectricalModeHold {
     }
 
     #[inline]
-    pub const fn held_bypass_regen(&self) -> Option<bool> {
-        if self.initialized {
-            Some(self.held_bypass_regen)
-        } else {
-            None
-        }
-    }
-
-    /// True if the most recent committed `Regenerating` session used the Stage 1 bypass arch.
-    #[inline]
-    pub const fn last_regen_was_bypass(&self) -> bool {
-        self.last_regen_was_bypass
-    }
-
-    #[inline]
     pub fn snap(&mut self, state: IeloopElectricalState) {
-        self.snap_with_bypass(state, false);
-    }
-
-    #[inline]
-    pub fn snap_with_bypass(&mut self, state: IeloopElectricalState, bypass_closed: bool) {
         self.initialized = true;
         self.held = state;
-        self.held_bypass_regen = state == IeloopElectricalState::Regenerating && bypass_closed;
-        if state == IeloopElectricalState::Regenerating {
-            self.last_regen_was_bypass = bypass_closed;
-        }
         self.pending = None;
         self.pending_s = 0.0;
-        self.pending_bypass_s = 0.0;
     }
 
-    #[inline]
     pub fn update(&mut self, dt: f32, raw: IeloopElectricalState) -> IeloopElectricalState {
-        self.update_with_bypass(dt, raw, false)
-    }
-
-    /// Advance mode hysteresis with `raw` state and live `0x0153` `dir_rly` closed status.
-    /// Freezes `held_bypass_regen` across the 400 ms exit hold so Stage 2 regen never flashes
-    /// the Stage 1 cyan bypass arch while winding down into `Direct12V`.
-    pub fn update_with_bypass(
-        &mut self,
-        dt: f32,
-        raw: IeloopElectricalState,
-        raw_bypass_closed: bool,
-    ) -> IeloopElectricalState {
         if !self.initialized
             || raw == IeloopElectricalState::EngineOff
             || self.held == IeloopElectricalState::EngineOff
         {
-            self.snap_with_bypass(raw, raw_bypass_closed);
+            self.snap(raw);
             return self.held;
         }
         let dt = sanitize_dt(dt);
         if raw == self.held {
             self.pending = None;
             self.pending_s = 0.0;
-            if self.held == IeloopElectricalState::Regenerating {
-                if raw_bypass_closed == self.held_bypass_regen {
-                    self.pending_bypass_s = 0.0;
-                } else {
-                    self.pending_bypass_s += dt;
-                    if self.pending_bypass_s >= ELEC_REGEN_ENTRY_HOLD_S {
-                        self.held_bypass_regen = raw_bypass_closed;
-                        self.last_regen_was_bypass = raw_bypass_closed;
-                        self.pending_bypass_s = 0.0;
-                    }
-                }
-            }
             return self.held;
         }
-        self.pending_bypass_s = 0.0;
         let required_hold = if raw == IeloopElectricalState::Regenerating {
             ELEC_REGEN_ENTRY_HOLD_S
         } else {
@@ -395,7 +338,7 @@ impl ElectricalModeHold {
         if self.pending == Some(raw) {
             self.pending_s += dt;
             if self.pending_s >= required_hold {
-                self.snap_with_bypass(raw, raw_bypass_closed);
+                self.snap(raw);
             }
         } else {
             self.pending = Some(raw);
@@ -465,18 +408,6 @@ impl DisplayStabilityFilter {
         raw: IeloopElectricalState,
     ) -> IeloopElectricalState {
         self.elec_mode.update(dt, raw)
-    }
-
-    /// Step the electrical mode hold filter with live `0x0153` `dir_rly` closed state.
-    #[inline]
-    pub fn step_electrical_state_with_bypass(
-        &mut self,
-        dt: f32,
-        raw: IeloopElectricalState,
-        raw_bypass_closed: bool,
-    ) -> IeloopElectricalState {
-        self.elec_mode
-            .update_with_bypass(dt, raw, raw_bypass_closed)
     }
 
     /// Snap all numeric channels cleanly to quantized raw telemetry (deterministic previews/tests).

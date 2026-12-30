@@ -5,8 +5,8 @@ use core::fmt::Write;
 
 use super::ieloop::IeloopVisual;
 use super::{
-    RGB_AMBER_WARM, RGB_ICE_FROST, RGB_MINT_SOFT, RGB_SILVER_COOL, RGB_SKY_CYAN, RGB_SLATE_DIM,
-    RGB_SLATE_TEXT, VehicleStyle,
+    RGB_AMBER_WARM, RGB_ICE_FROST, RGB_MINT_SOFT, RGB_SILVER_COOL, RGB_SLATE_DIM, RGB_SLATE_TEXT,
+    VehicleStyle,
 };
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::KodoRenderer;
@@ -72,30 +72,21 @@ pub(crate) const fn ieloop_show_65pct_ticks(
     ) && matches!(soc_x10, Some(v) if v <= BATT_SOC_CHARGING_12V_MAX_X10)
 }
 
-/// True strictly when the overhead `ALT -> 12V` bypass arch should render active
-/// (either `Direct12V` bypass or Stage 1 closed-bypass `Regenerating` with `dir_rly == 1`).
+/// True strictly when the overhead `ALT -> 12V` bypass arch should render active (`Direct12V(_)`).
 #[inline]
-pub(crate) const fn ieloop_bypass_arch_active(
-    elec_state: IeloopElectricalState,
-    bypass_regen: bool,
-) -> bool {
+pub(crate) const fn ieloop_bypass_arch_active(elec_state: IeloopElectricalState) -> bool {
     matches!(elec_state, IeloopElectricalState::Direct12V(_))
-        || (matches!(elec_state, IeloopElectricalState::Regenerating) && bypass_regen)
 }
 
 /// Semantic accent RGB for the Concept B 12 V battery cell across all electrical modes.
 #[inline]
-pub(crate) const fn ieloop_batt_accent_rgb(
-    elec_state: IeloopElectricalState,
-    bypass_regen: bool,
-) -> [f32; 3] {
+pub(crate) const fn ieloop_batt_accent_rgb(elec_state: IeloopElectricalState) -> [f32; 3] {
     match elec_state {
         IeloopElectricalState::Direct12V(Direct12vSub::Charging12V) => RGB_AMBER_WARM,
         IeloopElectricalState::Direct12V(Direct12vSub::DcDcStandby) => RGB_ICE_FROST,
         IeloopElectricalState::Direct12V(
             Direct12vSub::HighLoad | Direct12vSub::DpfRegen | Direct12vSub::Normal,
         ) => RGB_SILVER_COOL,
-        IeloopElectricalState::Regenerating if bypass_regen => RGB_SKY_CYAN,
         IeloopElectricalState::Regenerating | IeloopElectricalState::CapacitorSupply => {
             RGB_MINT_SOFT
         }
@@ -125,12 +116,11 @@ impl KodoRenderer {
         let vis = style.vis;
         let text_a = style.text_a;
         let is_charging_12v = v.is_charging_12v_only();
-        let is_bypass_regen = v.is_bypass_regen();
         let is_engine_off = v.is_engine_off();
-        let batt_rgb = ieloop_batt_accent_rgb(v.elec_state, is_bypass_regen);
+        let batt_rgb = ieloop_batt_accent_rgb(v.elec_state);
 
         // Twin top terminal lugs drawn before body backing and border stroke.
-        let lug_a = if is_charging_12v || is_bypass_regen {
+        let lug_a = if is_charging_12v {
             0.94
         } else if is_engine_off {
             0.36
@@ -156,9 +146,7 @@ impl KodoRenderer {
         );
 
         // Opaque obsidian backing fill calibrated per electrical mode so 3D geometry never bleeds behind text.
-        let batt_bg = if is_bypass_regen {
-            [10.0 / 255.0, 32.0 / 255.0, 52.0 / 255.0, vis]
-        } else if is_charging_12v {
+        let batt_bg = if is_charging_12v {
             [42.0 / 255.0, 31.0 / 255.0, 13.0 / 255.0, vis]
         } else if v.is_direct() {
             [18.0 / 255.0, 25.0 / 255.0, 36.0 / 255.0, vis]
@@ -187,7 +175,7 @@ impl KodoRenderer {
         if let Some(soc_frac) = soc_frac_opt
             && let Some(fill_y0) = ieloop_batt_fill_top_y(soc_frac)
         {
-            let fill_a = if is_charging_12v || is_bypass_regen {
+            let fill_a = if is_charging_12v {
                 0.24
             } else if is_engine_off {
                 0.10
@@ -224,7 +212,7 @@ impl KodoRenderer {
         }
 
         // Crisp outer cell border stroke.
-        let (stroke_w, stroke_a) = if is_charging_12v || is_bypass_regen {
+        let (stroke_w, stroke_a) = if is_charging_12v {
             (2.2, 0.95)
         } else if is_engine_off {
             (1.5, 0.40)

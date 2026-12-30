@@ -496,9 +496,27 @@ fn assert_ieloop_regen_and_bus_volts(
 ) {
     use mzd_protocol::{DCDC_FLAG_CTL_START, EEM_VALID_IELOOP_FLOW, EnergyEconomyEvent};
 
-    // 5. Regenerating (regen_power_iel_raw > 0), stale 0x0147 bar guard, & EngineOff (rpm == 0)
+    // 5. DC-DC standby (!ctl_start) fails closed even with non-zero 0x0149/0x0147,
+    //    Stage 2 open-bypass Regenerating (ctl_start=1, dir_rly=0, regen_power_iel_raw > 0),
+    //    stale 0x0147 bar guard, & EngineOff (rpm == 0)
     eng.handle_input(
         KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            regen_power_iel_raw: 1800,
+            regen_bar_lvl: 6,
+            regen_ctl_stat: 2,
+            ..eco_shadow
+        }),
+        1.48,
+    );
+    assert_eq!(
+        eng.vehicle_telemetry().electrical_state(),
+        IeloopElectricalState::Direct12V(Direct12vSub::DcDcStandby),
+        "DC-DC standby (!ctl_start) must never report Regenerating"
+    );
+
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            dcdc_flags: DCDC_FLAG_CTL_START,
             regen_power_iel_raw: 1800,
             regen_bar_lvl: 6,
             regen_ctl_stat: 2,
@@ -2060,11 +2078,11 @@ fn economy_live_and_telemetry_transitions_reconcile_focus() {
 }
 
 #[test]
-fn ieloop_drive2_charging_12v_moving_coast_regen_and_fail_closed_guards() {
+fn ieloop_stage1_dir_rly_stays_direct12v_across_accel_cruise_and_decel() {
     use mzd_protocol::{
-        DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, DCDC_FLAG_FORCED_TERM, EEM_VALID_DCDC,
-        EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_TOTALS, EEM_VALID_REGEN_EQUIP, EnergyEconomyEvent,
-        IgnitionState, VehicleGear,
+        DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, DCDC_FLAG_FORCED_TERM, EEM_VALID_BATT_SOC,
+        EEM_VALID_DCDC, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_TOTALS, EEM_VALID_ISTOP_READINESS,
+        EEM_VALID_REGEN_EQUIP, EnergyEconomyEvent, ISTOP_FLAG_DENY_DPF, IgnitionState, VehicleGear,
     };
 
     let mut eng = wake_engine();
@@ -2077,21 +2095,6 @@ fn ieloop_drive2_charging_12v_moving_coast_regen_and_fail_closed_guards() {
         }),
         1.0,
     );
-    let drive2_base = EnergyEconomyEvent {
-        valid_mask: EEM_VALID_REGEN_EQUIP
-            | EEM_VALID_DCDC
-            | EEM_VALID_IELOOP_BARS
-            | EEM_VALID_IELOOP_TOTALS,
-        regen_type: 2,
-        dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
-        dcdc_soc_chrg_over_u_rq: 17,
-        cap_soc_pct_warn: 36,
-        elec_load_iel_raw: 380,
-        ..EnergyEconomyEvent::default()
-    };
-
-    // 1. Moving forward at 42.3 km/h in Drive with corroborated Drive-2 coast (369 W + bars=6):
-    //    rejects 50 ms blip, enters Regenerating within ~117 ms, accumulates Wh, reports 400 W!
     eng.handle_input(
         KodoInput::VehicleMotionUpdated {
             speed_kph_x10: 423,
@@ -2100,19 +2103,175 @@ fn ieloop_drive2_charging_12v_moving_coast_regen_and_fail_closed_guards() {
         },
         1.0,
     );
-    eng.handle_input(KodoInput::EnergyEconomyUpdated(drive2_base), 1.0);
+    let stage1_base = EnergyEconomyEvent {
+        valid_mask: EEM_VALID_REGEN_EQUIP
+            | EEM_VALID_DCDC
+            | EEM_VALID_BATT_SOC
+            | EEM_VALID_IELOOP_BARS
+            | EEM_VALID_IELOOP_TOTALS,
+        regen_type: 2,
+        dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+        dcdc_soc_chrg_over_u_rq: 17,
+        battery_soc_pct_x10: 590,
+        cap_soc_pct_warn: 36,
+        elec_load_iel_raw: 380,
+        ..EnergyEconomyEvent::default()
+    };
+
+    // Stage 1 (dir_rly == 1) across accel, cruise, AND real-car moving DFCO decel (369..803 W +
+    // bars) MUST stay strictly in Direct12V with 0.0 Wh integrated across every bypass sub-state.
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage1_base), 1.0);
     let mut t = step_frames(&mut eng, 5, 1.0 / 60.0, 1.0);
     assert_eq!(
         eng.vehicle_telemetry().display_electrical_state(),
         IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
     );
 
-    let coast_369 = EnergyEconomyEvent {
-        regen_bar_lvl: 6,
-        regen_power_iel_raw: 369,
-        ..drive2_base
+    for &(watts, bars) in &[(369u16, 6u8), (687, 8), (803, 9)] {
+        let decel_ev = EnergyEconomyEvent {
+            regen_bar_lvl: bars,
+            regen_power_iel_raw: watts,
+            regen_ctl_stat: 2,
+            ..stage1_base
+        };
+        eng.handle_input(KodoInput::EnergyEconomyUpdated(decel_ev), t);
+        t = step_frames(&mut eng, 30, 1.0 / 60.0, t);
+        assert_eq!(
+            eng.vehicle_telemetry().electrical_state(),
+            IeloopElectricalState::Direct12V(Direct12vSub::Charging12V),
+            "Stage 1 dir_rly == 1 moving DFCO ({watts} W, {bars} bars) must stay Direct12V"
+        );
+        assert_eq!(
+            eng.vehicle_telemetry().display_electrical_state(),
+            IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+        );
+        assert_eq!(eng.vehicle_telemetry().stability.display_regen_w(), Some(0));
+        assert_eq!(eng.vehicle_telemetry().regen_wh_accum, 0.0);
+        assert_eq!(eng.vehicle_telemetry().skyline.bucket_regen_wh, 0.0);
+    }
+
+    let stage1_cases = [
+        (
+            EnergyEconomyEvent {
+                dcdc_soc_chrg_over_u_rq: 31,
+                battery_soc_pct_x10: 760,
+                elec_load_iel_raw: 320,
+                regen_bar_lvl: 6,
+                regen_power_iel_raw: 520,
+                ..stage1_base
+            },
+            Direct12vSub::Normal,
+        ),
+        (
+            EnergyEconomyEvent {
+                dcdc_soc_chrg_over_u_rq: 31,
+                battery_soc_pct_x10: 760,
+                elec_load_iel_raw: 740,
+                regen_bar_lvl: 6,
+                regen_power_iel_raw: 520,
+                ..stage1_base
+            },
+            Direct12vSub::HighLoad,
+        ),
+        (
+            EnergyEconomyEvent {
+                valid_mask: stage1_base.valid_mask | EEM_VALID_ISTOP_READINESS,
+                istop_flags: ISTOP_FLAG_DENY_DPF,
+                regen_bar_lvl: 6,
+                regen_power_iel_raw: 520,
+                ..stage1_base
+            },
+            Direct12vSub::DpfRegen,
+        ),
+        (
+            EnergyEconomyEvent {
+                dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY | DCDC_FLAG_FORCED_TERM,
+                regen_bar_lvl: 6,
+                regen_power_iel_raw: 520,
+                ..stage1_base
+            },
+            Direct12vSub::DcDcStandby,
+        ),
+        (
+            EnergyEconomyEvent {
+                dcdc_flags: 0,
+                regen_bar_lvl: 6,
+                regen_power_iel_raw: 520,
+                ..stage1_base
+            },
+            Direct12vSub::DcDcStandby,
+        ),
+    ];
+    for (ev, expected_sub) in stage1_cases {
+        eng.handle_input(KodoInput::EnergyEconomyUpdated(ev), t);
+        t = step_frames(&mut eng, 5, 1.0 / 60.0, t);
+        assert_eq!(
+            eng.vehicle_telemetry().electrical_state(),
+            IeloopElectricalState::Direct12V(expected_sub)
+        );
+        assert_eq!(eng.vehicle_telemetry().regen_wh_accum, 0.0);
+        assert_eq!(eng.vehicle_telemetry().skyline.bucket_regen_wh, 0.0);
+    }
+}
+
+#[test]
+fn ieloop_stage2_open_bypass_captures_regen_wh_and_holds_calm_exit() {
+    use mzd_protocol::{
+        DCDC_FLAG_CTL_START, EEM_VALID_BATT_SOC, EEM_VALID_DCDC, EEM_VALID_IELOOP_BARS,
+        EEM_VALID_IELOOP_TOTALS, EEM_VALID_REGEN_EQUIP, EnergyEconomyEvent, IgnitionState,
+        VehicleGear,
     };
-    eng.handle_input(KodoInput::EnergyEconomyUpdated(coast_369), t);
+
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.0);
+    eng.handle_input(
+        KodoInput::PowertrainUpdated(PowertrainTelemetry {
+            engine_rpm: Some(1_750),
+            coolant_temp_c: Some(86),
+            ..PowertrainTelemetry::default()
+        }),
+        1.0,
+    );
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 423,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        1.0,
+    );
+
+    let stage2_supply = EnergyEconomyEvent {
+        valid_mask: EEM_VALID_REGEN_EQUIP
+            | EEM_VALID_DCDC
+            | EEM_VALID_BATT_SOC
+            | EEM_VALID_IELOOP_BARS
+            | EEM_VALID_IELOOP_TOTALS,
+        regen_type: 2,
+        dcdc_flags: DCDC_FLAG_CTL_START,
+        dcdc_soc_chrg_over_u_rq: 31,
+        battery_soc_pct_x10: 740,
+        cap_soc_pct_warn: 68,
+        regen_bar_lvl: 0,
+        regen_power_iel_raw: 0,
+        elec_load_iel_raw: 380,
+        ..EnergyEconomyEvent::default()
+    };
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage2_supply), 1.0);
+    let mut t = step_frames(&mut eng, 5, 1.0 / 60.0, 1.0);
+    assert_eq!(
+        eng.vehicle_telemetry().display_electrical_state(),
+        IeloopElectricalState::CapacitorSupply
+    );
+
+    // Stage 2 open bypass (dir_rly == 0) rejects a 50 ms blip, commits within ~117 ms,
+    // integrates Drive Regen Wh + skyline bucket Wh, and holds 400 ms on exit.
+    let stage2_regen = EnergyEconomyEvent {
+        regen_bar_lvl: 8,
+        regen_power_iel_raw: 1_200,
+        ..stage2_supply
+    };
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage2_regen), t);
     assert_eq!(
         eng.vehicle_telemetry().electrical_state(),
         IeloopElectricalState::Regenerating
@@ -2120,7 +2279,7 @@ fn ieloop_drive2_charging_12v_moving_coast_regen_and_fail_closed_guards() {
     t = step_frames(&mut eng, 3, 1.0 / 60.0, t); // 50 ms < 100 ms -> still held
     assert_eq!(
         eng.vehicle_telemetry().display_electrical_state(),
-        IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+        IeloopElectricalState::CapacitorSupply
     );
     t = step_frames(&mut eng, 4, 1.0 / 60.0, t); // ~117 ms >= 100 ms -> committed!
     assert_eq!(
@@ -2129,100 +2288,22 @@ fn ieloop_drive2_charging_12v_moving_coast_regen_and_fail_closed_guards() {
     );
     assert_eq!(
         eng.vehicle_telemetry().stability.display_regen_w(),
-        Some(400)
+        Some(1_200)
     );
     assert!(eng.vehicle_telemetry().regen_wh_accum > 0.0);
+    assert!(eng.vehicle_telemetry().skyline.bucket_regen_wh > 0.0);
 
-    // Ramp coast to 803 W -> tracks cleanly to 800 W (+0.8 kW)
-    eng.handle_input(
-        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
-            regen_power_iel_raw: 803,
-            ..coast_369
-        }),
-        t,
-    );
-    t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
-    assert_eq!(
-        eng.vehicle_telemetry().stability.display_regen_w(),
-        Some(800)
-    );
-
-    // Coast ends -> regen_w snaps to 0 immediately while display_electrical_state holds calm 400 ms
-    eng.handle_input(KodoInput::EnergyEconomyUpdated(drive2_base), t);
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage2_supply), t);
     t = step_frames(&mut eng, 12, 1.0 / 60.0, t);
     assert_eq!(eng.vehicle_telemetry().stability.display_regen_w(), Some(0));
     assert_eq!(
         eng.vehicle_telemetry().display_electrical_state(),
         IeloopElectricalState::Regenerating
     );
-    t = step_frames(&mut eng, 18, 1.0 / 60.0, t);
+    let _ = step_frames(&mut eng, 18, 1.0 / 60.0, t);
     assert_eq!(
         eng.vehicle_telemetry().display_electrical_state(),
-        IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
-    );
-
-    // 2. Fail-closed guards during Charging12V bypass: uncorroborated watts-only, bars-only,
-    //    SNA watts, Reverse gear, stationary speed=0, and forced termination must NEVER trigger!
-    for bad_ev in [
-        EnergyEconomyEvent {
-            regen_bar_lvl: 0,
-            regen_power_iel_raw: 420,
-            ..drive2_base
-        },
-        EnergyEconomyEvent {
-            regen_bar_lvl: 6,
-            regen_power_iel_raw: 0,
-            ..drive2_base
-        },
-        EnergyEconomyEvent {
-            regen_bar_lvl: 6,
-            regen_power_iel_raw: 0xFFFF,
-            ..drive2_base
-        },
-    ] {
-        eng.handle_input(KodoInput::EnergyEconomyUpdated(bad_ev), t);
-        assert_eq!(
-            eng.vehicle_telemetry().electrical_state(),
-            IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
-        );
-    }
-
-    eng.handle_input(
-        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
-            dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY | DCDC_FLAG_FORCED_TERM,
-            ..coast_369
-        }),
-        t,
-    );
-    assert_eq!(
-        eng.vehicle_telemetry().electrical_state(),
-        IeloopElectricalState::Direct12V(Direct12vSub::DcDcStandby)
-    );
-
-    eng.handle_input(KodoInput::EnergyEconomyUpdated(coast_369), t);
-    eng.handle_input(
-        KodoInput::VehicleMotionUpdated {
-            speed_kph_x10: 120,
-            gear: VehicleGear::Reverse,
-            parking_brake: false,
-        },
-        t,
-    );
-    assert_eq!(
-        eng.vehicle_telemetry().electrical_state(),
-        IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
-    );
-    eng.handle_input(
-        KodoInput::VehicleMotionUpdated {
-            speed_kph_x10: 0,
-            gear: VehicleGear::Park,
-            parking_brake: true,
-        },
-        t,
-    );
-    assert_eq!(
-        eng.vehicle_telemetry().electrical_state(),
-        IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+        IeloopElectricalState::CapacitorSupply
     );
 }
 
@@ -2625,7 +2706,7 @@ fn battery_soc_pct_x10_ingestion_sna_gating_and_charging_12v_bypass() {
 }
 
 #[test]
-fn battery_soc_low_bypass_regen_composition_and_stability_feed() {
+fn battery_soc_low_stays_charging12v_across_motion_and_feeds_stability() {
     use mzd_protocol::{
         DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, EEM_VALID_BATT_SOC, EEM_VALID_DCDC,
         EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_TOTALS, EnergyEconomyEvent, IgnitionState,
@@ -2647,9 +2728,9 @@ fn battery_soc_low_bypass_regen_composition_and_stability_feed() {
         ..EnergyEconomyEvent::default()
     };
 
-    // Low live 12 V SOC (58.5%, <= 650) with closed bypass + o31 feeds step_batt_soc(),
-    // fails closed on stationary alternator surges into Charging12V, and allows
-    // corroborated forward-moving coasts to enter Regenerating cleanly.
+    // Low live 12 V SOC (58.5%, <= 650) with closed bypass + o31 feeds step_batt_soc() and
+    // stays strictly in Direct12V(Charging12V) at both stationary and moving DFCO speeds,
+    // integrating 0.0 Wh while dir_rly == 1.
     eng.handle_input(
         KodoInput::VehicleMotionUpdated {
             speed_kph_x10: 0,
@@ -2659,7 +2740,7 @@ fn battery_soc_low_bypass_regen_composition_and_stability_feed() {
         1.1,
     );
     eng.handle_input(KodoInput::EnergyEconomyUpdated(low_soc_coast), 1.1);
-    let t = step_frames(&mut eng, 5, 1.0 / 60.0, 1.1);
+    let mut t = step_frames(&mut eng, 5, 1.0 / 60.0, 1.1);
     assert_eq!(
         eng.vehicle_telemetry().stability.display_batt_soc_pct(),
         Some(59)
@@ -2677,10 +2758,16 @@ fn battery_soc_low_bypass_regen_composition_and_stability_feed() {
         },
         t,
     );
+    t = step_frames(&mut eng, 30, 1.0 / 60.0, t);
     assert_eq!(
         eng.vehicle_telemetry().electrical_state(),
-        IeloopElectricalState::Regenerating
+        IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
     );
+    assert_eq!(
+        eng.vehicle_telemetry().display_electrical_state(),
+        IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+    );
+    assert_eq!(eng.vehicle_telemetry().regen_wh_accum, 0.0);
 
     // Clearing EEM_VALID_BATT_SOC clears DisplayStabilityFilter::display_batt_soc_pct().
     eng.vehicle_telemetry_mut().eco.valid_mask &= !EEM_VALID_BATT_SOC;
@@ -2692,7 +2779,7 @@ fn battery_soc_low_bypass_regen_composition_and_stability_feed() {
 }
 
 #[test]
-fn ieloop_stage1_bypass_regen_routing_winddown_freeze_and_glitch_absorption() {
+fn ieloop_stage2_to_stage1_transition_freezes_wh_and_legacy_fallback_works() {
     use mzd_protocol::{
         DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, EEM_VALID_BATT_SOC, EEM_VALID_DCDC,
         EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_TOTALS, EnergyEconomyEvent, IgnitionState,
@@ -2710,113 +2797,60 @@ fn ieloop_stage1_bypass_regen_routing_winddown_freeze_and_glitch_absorption() {
         1.0,
     );
 
-    // 1. Start in Stage 1 Charging12V (dir_rly == 1, o17, 0 W regen).
-    let stage1_idle = EnergyEconomyEvent {
+    // 1. True Stage 2 open-bypass supercapacitor regen (dir_rly == 0) commits Regenerating
+    //    and integrates real Drive Regen Wh.
+    let stage2_regen = EnergyEconomyEvent {
         valid_mask: EEM_VALID_DCDC
             | EEM_VALID_BATT_SOC
             | EEM_VALID_IELOOP_BARS
             | EEM_VALID_IELOOP_TOTALS,
-        dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
-        dcdc_soc_chrg_over_u_rq: 17,
-        battery_soc_pct_x10: 590,
-        regen_bar_lvl: 0,
-        regen_power_iel_raw: 0,
+        dcdc_flags: DCDC_FLAG_CTL_START,
+        dcdc_soc_chrg_over_u_rq: 31,
+        battery_soc_pct_x10: 740,
+        regen_bar_lvl: 8,
+        regen_power_iel_raw: 1_100,
         elec_load_iel_raw: 320,
         ..EnergyEconomyEvent::default()
     };
-    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage1_idle), 1.0);
-    let mut t = step_frames(&mut eng, 5, 1.0 / 60.0, 1.0);
-    assert!(eng.vehicle_telemetry().is_bypass_relay_closed());
-    assert!(!eng.vehicle_telemetry().is_bypass_regen());
-    assert!(!eng.vehicle_telemetry().display_is_bypass_regen());
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage2_regen), 1.0);
+    let mut t = step_frames(&mut eng, 12, 1.0 / 60.0, 1.0);
+    assert_eq!(
+        eng.vehicle_telemetry().display_electrical_state(),
+        IeloopElectricalState::Regenerating
+    );
+    let wh_after_stage2 = eng.vehicle_telemetry().regen_wh_accum;
+    assert!(wh_after_stage2 > 0.0);
 
-    // 2. Real forward coast under Stage 1 (dir_rly == 1, 480 W, 6 bars) enters bypass regen after 100 ms.
-    let stage1_regen = EnergyEconomyEvent {
+    // 2. When PCM closes the bypass relay (dir_rly == 1) even while 0x0149 still reports 480 W
+    //    DFCO alternator load, electrical_state() immediately drops to Direct12V, regen_wh_accum
+    //    freezes immediately (0 additional Wh), regen_w snaps to 0, and display settles cleanly.
+    let stage1_dfco = EnergyEconomyEvent {
+        dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+        dcdc_soc_chrg_over_u_rq: 17,
+        battery_soc_pct_x10: 620,
         regen_bar_lvl: 6,
         regen_power_iel_raw: 480,
-        ..stage1_idle
+        ..stage2_regen
     };
-    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage1_regen), t);
-    assert!(eng.vehicle_telemetry().is_bypass_regen());
-    t = step_frames(&mut eng, 8, 1.0 / 60.0, t); // ~133 ms
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage1_dfco), t);
     assert_eq!(
-        eng.vehicle_telemetry().display_electrical_state(),
-        IeloopElectricalState::Regenerating
+        eng.vehicle_telemetry().electrical_state(),
+        IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
     );
-    assert!(eng.vehicle_telemetry().display_is_bypass_regen());
-    assert!(eng.vehicle_telemetry().display_last_regen_was_bypass());
-
-    // 3. Single 50 ms dir_rly open glitch mid-regen is absorbed without flapping bypass_regen.
-    let stage2_regen = EnergyEconomyEvent {
-        dcdc_flags: DCDC_FLAG_CTL_START,
-        dcdc_soc_chrg_over_u_rq: 0,
-        battery_soc_pct_x10: 740,
-        regen_bar_lvl: 8,
-        regen_power_iel_raw: 1100,
-        ..stage1_idle
-    };
-    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage2_regen), t);
-    t = step_frames(&mut eng, 3, 1.0 / 60.0, t); // 50 ms < 100 ms
-    assert!(
-        eng.vehicle_telemetry().display_is_bypass_regen(),
-        "<= 50 ms dir_rly glitch mid-regen must not flap bypass_regen"
-    );
-    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage1_regen), t);
-    t = step_frames(&mut eng, 2, 1.0 / 60.0, t);
-
-    // 4. Ending Stage 1 regen holds bypass_regen true across the 400 ms exit wind-down,
-    //    then clears cleanly once Charging12V commits (preserving display_last_regen_was_bypass).
-    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage1_idle), t);
-    t = step_frames(&mut eng, 12, 1.0 / 60.0, t); // 200 ms mid-hold
+    t = step_frames(&mut eng, 30, 1.0 / 60.0, t);
     assert_eq!(
-        eng.vehicle_telemetry().display_electrical_state(),
-        IeloopElectricalState::Regenerating
+        eng.vehicle_telemetry().regen_wh_accum,
+        wh_after_stage2,
+        "closing dir_rly == 1 must immediately stop integrating Drive Regen Wh"
     );
-    assert!(eng.vehicle_telemetry().display_is_bypass_regen());
-    t = step_frames(&mut eng, 16, 1.0 / 60.0, t); // > 400 ms total
+    assert_eq!(eng.vehicle_telemetry().stability.display_regen_w(), Some(0));
     assert_eq!(
         eng.vehicle_telemetry().display_electrical_state(),
         IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
     );
-    assert!(!eng.vehicle_telemetry().display_is_bypass_regen());
-    assert!(eng.vehicle_telemetry().display_last_regen_was_bypass());
 
-    // 5. Stage 2 open-bypass regen (dir_rly == 0) keeps bypass_regen false; when coast ends
-    //    and PCM simultaneously closes dir_rly == 1 (Direct12V Normal), display_is_bypass_regen
-    //    MUST stay false throughout the 400 ms regen exit hold (zero false cyan bypass flash!).
-    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage2_regen), t);
-    t = step_frames(&mut eng, 8, 1.0 / 60.0, t);
-    assert_eq!(
-        eng.vehicle_telemetry().display_electrical_state(),
-        IeloopElectricalState::Regenerating
-    );
-    assert!(!eng.vehicle_telemetry().display_is_bypass_regen());
-    assert!(!eng.vehicle_telemetry().display_last_regen_was_bypass());
-
-    let direct_normal = EnergyEconomyEvent {
-        dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
-        dcdc_soc_chrg_over_u_rq: 0,
-        battery_soc_pct_x10: 740,
-        regen_bar_lvl: 0,
-        regen_power_iel_raw: 0,
-        ..stage1_idle
-    };
-    eng.handle_input(KodoInput::EnergyEconomyUpdated(direct_normal), t);
-    for _ in 0..20 {
-        t = step_frames(&mut eng, 1, 1.0 / 60.0, t);
-        assert!(
-            !eng.vehicle_telemetry().display_is_bypass_regen(),
-            "Stage 2 regen wind-down into Direct12V must never flash Stage 1 cyan bypass arch"
-        );
-    }
-    t = step_frames(&mut eng, 10, 1.0 / 60.0, t);
-    assert_eq!(
-        eng.vehicle_telemetry().display_electrical_state(),
-        IeloopElectricalState::Direct12V(Direct12vSub::Normal)
-    );
-    assert!(!eng.vehicle_telemetry().display_is_bypass_regen());
-
-    // 6. Legacy frame without EEM_VALID_DCDC fails closed to non-bypass regen.
+    // 3. Legacy fallback without EEM_VALID_DCDC ignores unvalidated dcdc_flags bits and classifies
+    //    Regenerating from live 0x0149 Watts and CapacitorSupply from cap_to_elec_active.
     let legacy_regen = EnergyEconomyEvent {
         valid_mask: EEM_VALID_IELOOP_BARS | EEM_VALID_IELOOP_TOTALS,
         dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
@@ -2825,8 +2859,23 @@ fn ieloop_stage1_bypass_regen_routing_winddown_freeze_and_glitch_absorption() {
         ..EnergyEconomyEvent::default()
     };
     eng.handle_input(KodoInput::EnergyEconomyUpdated(legacy_regen), t);
-    assert!(!eng.vehicle_telemetry().is_bypass_relay_closed());
-    assert!(!eng.vehicle_telemetry().is_bypass_regen());
+    assert_eq!(
+        eng.vehicle_telemetry().electrical_state(),
+        IeloopElectricalState::Regenerating
+    );
+
+    let legacy_supply = EnergyEconomyEvent {
+        valid_mask: EEM_VALID_IELOOP_BARS | EEM_VALID_IELOOP_TOTALS,
+        cap_to_elec_active: 1,
+        regen_bar_lvl: 0,
+        regen_power_iel_raw: 0,
+        ..EnergyEconomyEvent::default()
+    };
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(legacy_supply), t + 0.1);
+    assert_eq!(
+        eng.vehicle_telemetry().electrical_state(),
+        IeloopElectricalState::CapacitorSupply
+    );
 }
 
 #[test]

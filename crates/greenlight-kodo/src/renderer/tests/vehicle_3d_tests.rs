@@ -26,7 +26,10 @@ use crate::renderer::vehicle::ieloop_nodes::{
     IELOOP_CAP_R, IELOOP_CAP_RING_THICK, IELOOP_LOAD_CX, IELOOP_LOAD_R, IELOOP_SPINE_Y,
     ieloop_cap_pct_font_px,
 };
-use crate::renderer::vehicle::{RGB_MINT_SOFT, RGB_SKY_CYAN, eval_quad};
+use crate::renderer::vehicle::{
+    RGB_AMBER_RIB, RGB_AMBER_WARM, RGB_EMERALD, RGB_MINT_SOFT, RGB_SILVER_COOL, RGB_SKY_CYAN,
+    eval_quad,
+};
 use crate::renderer::vehicle_3d::shaders::{
     CAR_FRAG, CAR_GHOST_FRAG, CAR_SSAA_BLIT_FRAG, CAR_SSAA_BLIT_VERT,
 };
@@ -325,43 +328,34 @@ fn ieloop_concept_b_battery_fill_65pct_ticks_fallback_and_resistor_geometry() {
         Some(620)
     ));
 
-    // 3. Bypass arch active for Direct12V modes and Stage 1 closed-bypass Regenerating (dir_rly==1);
-    //    Stage 2 open-bypass Regenerating (dir_rly==0) keeps bypass arch OFF & battery mint-soft.
-    assert!(ieloop_bypass_arch_active(chg, false));
-    assert!(ieloop_bypass_arch_active(
-        IeloopElectricalState::Direct12V(Direct12vSub::Normal),
-        false
-    ));
-    assert!(ieloop_bypass_arch_active(
-        IeloopElectricalState::Regenerating,
-        true
+    // 3. Bypass arch active strictly for Direct12V modes; Stage 2 Regenerating and CapacitorSupply
+    //    keep bypass arch OFF and 12 V battery cell mint-soft.
+    assert!(ieloop_bypass_arch_active(chg));
+    assert!(ieloop_bypass_arch_active(IeloopElectricalState::Direct12V(
+        Direct12vSub::Normal
+    )));
+    assert!(ieloop_bypass_arch_active(IeloopElectricalState::Direct12V(
+        Direct12vSub::DcDcStandby
+    )));
+    assert!(!ieloop_bypass_arch_active(
+        IeloopElectricalState::Regenerating
     ));
     assert!(!ieloop_bypass_arch_active(
-        IeloopElectricalState::Regenerating,
-        false
+        IeloopElectricalState::CapacitorSupply
     ));
-    assert!(!ieloop_bypass_arch_active(
-        IeloopElectricalState::CapacitorSupply,
-        false
-    ));
-    assert!(!ieloop_bypass_arch_active(
-        IeloopElectricalState::EngineOff,
-        false
-    ));
+    assert!(!ieloop_bypass_arch_active(IeloopElectricalState::EngineOff));
     assert_eq!(
-        ieloop_batt_accent_rgb(IeloopElectricalState::Regenerating, true),
-        RGB_SKY_CYAN
-    );
-    assert_eq!(
-        ieloop_batt_accent_rgb(IeloopElectricalState::Regenerating, false),
+        ieloop_batt_accent_rgb(IeloopElectricalState::Regenerating),
         RGB_MINT_SOFT
     );
+    assert_eq!(
+        ieloop_batt_accent_rgb(IeloopElectricalState::CapacitorSupply),
+        RGB_MINT_SOFT
+    );
+    assert_eq!(ieloop_batt_accent_rgb(chg), RGB_AMBER_WARM);
     assert_ne!(
-        ieloop_batt_accent_rgb(chg, false),
-        ieloop_batt_accent_rgb(
-            IeloopElectricalState::Direct12V(Direct12vSub::HighLoad),
-            false
-        )
+        ieloop_batt_accent_rgb(chg),
+        ieloop_batt_accent_rgb(IeloopElectricalState::Direct12V(Direct12vSub::HighLoad))
     );
 
     let mut buf = StackStr::<128>::new();
@@ -2294,12 +2288,46 @@ fn ieloop_enlarged_cap_geometry_bypass_clearance_and_msdf_fit() {
     }
 }
 
-#[test]
-fn ieloop_stage1_bypass_cyan_flow_and_stage2_cap_regen_routing() {
+fn push_ieloop_two_stage_event(
+    h: &mut Gc2000TestHarness,
+    dcdc_flags: u8,
+    o_rq: u8,
+    batt_soc_x10: u16,
+    cap_raw: u8,
+    regen_bars: u8,
+    regen_w: u16,
+) {
     use mzd_protocol::{EEM_VALID_BATT_SOC, EEM_VALID_IELOOP_WARN};
 
-    // Live Stage 1 bypass regen (dir_rly == 1) vs Stage 2 cap regen (dir_rly == 0) visual routing,
-    // residual regen_glow suppression on exit, and GC2000 budget + 0 VBO growth.
+    h.engine.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_REGEN_EQUIP
+                | EEM_VALID_DCDC
+                | EEM_VALID_BATT_SOC
+                | EEM_VALID_IELOOP_WARN
+                | EEM_VALID_IELOOP_BARS
+                | EEM_VALID_IELOOP_TOTALS,
+            regen_type: 2,
+            dcdc_flags,
+            dcdc_soc_chrg_over_u_rq: o_rq,
+            battery_soc_pct_x10: batt_soc_x10,
+            cap_soc_pct_warn: cap_raw,
+            regen_bar_lvl: regen_bars,
+            regen_power_iel_raw: regen_w,
+            elec_load_iel_raw: 350,
+            ..EnergyEconomyEvent::default()
+        }),
+        h.now,
+    );
+}
+
+#[test]
+fn ieloop_stage1_calm_amber_silver_and_stage2_cyan_green_routing() {
+    // Two-stage i-ELOOP visual contract:
+    // - Stage 1 (dir_rly == 1) stays rock-steady amber (Charging12V) or calm silver (Normal)
+    //   across moving DFCO decel with regen_i == 0.0 and 0.0 Wh added.
+    // - Stage 2 (dir_rly == 0) reserves cyan for ALT -> CAP Regenerating (integrating Wh) and
+    //   green for CAP -> 12V -> Load CapacitorSupply, with 0 VBO growth and GC2000 budget OK.
     let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = Gc2000TestHarness::new();
     seed_ieloop_3d_engine(&mut h, Some(590));
@@ -2314,109 +2342,93 @@ fn ieloop_stage1_bypass_cyan_flow_and_stage2_cap_regen_routing() {
         },
         h.now,
     );
-    h.engine.handle_input(
-        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
-            valid_mask: EEM_VALID_REGEN_EQUIP
-                | EEM_VALID_DCDC
-                | EEM_VALID_BATT_SOC
-                | EEM_VALID_IELOOP_WARN
-                | EEM_VALID_IELOOP_BARS
-                | EEM_VALID_IELOOP_TOTALS,
-            regen_type: 2,
-            dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
-            dcdc_soc_chrg_over_u_rq: 17,
-            battery_soc_pct_x10: 590,
-            cap_soc_pct_warn: 37,
-            regen_bar_lvl: 6,
-            regen_power_iel_raw: 520,
-            elec_load_iel_raw: 350,
-            ..EnergyEconomyEvent::default()
-        }),
-        h.now,
-    );
+
+    let stage1 = DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY;
+    let stage2 = DCDC_FLAG_CTL_START;
+
+    // 1. Stage 1 Charging12V during moving DFCO decel (520 W, 6 bars, raw 0x0112 = 37).
+    push_ieloop_two_stage_event(&mut h, stage1, 17, 590, 37, 6, 520);
     h.step_only(40);
-    let v_stage1 = IeloopVisual::from_frame(h.engine.frame());
-    assert_eq!(v_stage1.elec_state, IeloopElectricalState::Regenerating);
-    assert!(v_stage1.bypass_regen);
-    assert_eq!(v_stage1.bypass_i, 1.0);
-    assert_eq!(v_stage1.bypass_rgb, RGB_SKY_CYAN);
-    assert_eq!(v_stage1.cap_regen_i, 0.0);
-    assert_eq!(v_stage1.supply_i, 0.0);
+    let wh_baseline = h.engine.vehicle_telemetry().regen_wh_accum;
+    h.step_only(30);
+    let v_chg = IeloopVisual::from_frame(h.engine.frame());
+    assert_eq!(
+        v_chg.elec_state,
+        IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+    );
+    assert_eq!(
+        (v_chg.bypass_i, v_chg.regen_i, v_chg.supply_i),
+        (1.0, 0.0, 0.0)
+    );
+    assert_eq!(
+        (v_chg.bypass_rgb, v_chg.mood_rgb),
+        (RGB_AMBER_WARM, RGB_AMBER_RIB)
+    );
+    assert_eq!(h.engine.vehicle_telemetry().regen_wh_accum, wh_baseline);
     assert_eq!(
         h.engine.vehicle_telemetry().stability.display_cap_pct(),
-        Some(0),
-        "raw 0x0112=37 (1.72%) must initialize & hold cleanly at 0%"
+        Some(0)
     );
 
     h.renderer.render_frame(&h.engine, 0);
-    assert_gc2000_frame_budget("i-ELOOP Stage 1 bypass regen", h.renderer.last_stats());
+    assert_gc2000_frame_budget("i-ELOOP Stage 1 Charging12V calm", h.renderer.last_stats());
     let buf_data_after_stage1 = mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst);
 
-    // Direct exit from Stage 1 bypass regen into CapacitorSupply must never flash ALT -> CAP.
-    h.engine.handle_input(
-        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
-            valid_mask: EEM_VALID_REGEN_EQUIP
-                | EEM_VALID_DCDC
-                | EEM_VALID_BATT_SOC
-                | EEM_VALID_IELOOP_WARN
-                | EEM_VALID_IELOOP_BARS
-                | EEM_VALID_IELOOP_TOTALS,
-            regen_type: 2,
-            dcdc_flags: DCDC_FLAG_CTL_START,
-            dcdc_soc_chrg_over_u_rq: 0,
-            battery_soc_pct_x10: 660,
-            cap_soc_pct_warn: 60,
-            regen_bar_lvl: 0,
-            regen_power_iel_raw: 0,
-            elec_load_iel_raw: 320,
-            ..EnergyEconomyEvent::default()
-        }),
-        h.now,
-    );
-    h.step_only(30);
-    let v_after_bypass = IeloopVisual::from_frame(h.engine.frame());
+    // 2. Stage 1 Normal during moving DFCO decel (480 W, 5 bars): calm silver bypass arch.
+    push_ieloop_two_stage_event(&mut h, stage1, 31, 760, 36, 5, 480);
+    h.step_only(35);
+    let v_norm = IeloopVisual::from_frame(h.engine.frame());
     assert_eq!(
-        v_after_bypass.elec_state,
-        IeloopElectricalState::CapacitorSupply
+        v_norm.elec_state,
+        IeloopElectricalState::Direct12V(Direct12vSub::Normal)
     );
     assert_eq!(
-        v_after_bypass.cap_regen_i, 0.0,
-        "residual regen_glow from Stage 1 bypass regen must not flash ALT -> CAP"
+        (v_norm.bypass_i, v_norm.regen_i, v_norm.supply_i),
+        (1.0, 0.0, 0.0)
     );
+    assert_eq!(
+        (v_norm.bypass_rgb, v_norm.mood_rgb),
+        (RGB_SILVER_COOL, RGB_SILVER_COOL)
+    );
+    assert_eq!(h.engine.vehicle_telemetry().regen_wh_accum, wh_baseline);
 
-    // Stage 2 open-bypass capacitor regen (dir_rly == 0) routes cyan ALT -> CAP with arch OFF.
-    h.engine.handle_input(
-        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
-            valid_mask: EEM_VALID_REGEN_EQUIP
-                | EEM_VALID_DCDC
-                | EEM_VALID_BATT_SOC
-                | EEM_VALID_IELOOP_WARN
-                | EEM_VALID_IELOOP_BARS
-                | EEM_VALID_IELOOP_TOTALS,
-            regen_type: 2,
-            dcdc_flags: DCDC_FLAG_CTL_START,
-            dcdc_soc_chrg_over_u_rq: 0,
-            battery_soc_pct_x10: 740,
-            cap_soc_pct_warn: 78,
-            regen_bar_lvl: 8,
-            regen_power_iel_raw: 1100,
-            elec_load_iel_raw: 320,
-            ..EnergyEconomyEvent::default()
-        }),
-        h.now,
-    );
+    // 3. Stage 2 open-bypass capacitor regen (dir_rly == 0): cyan ALT -> CAP, arch OFF, Wh grows.
+    push_ieloop_two_stage_event(&mut h, stage2, 31, 740, 78, 8, 1_100);
     h.step_only(20);
-    let v_stage2 = IeloopVisual::from_frame(h.engine.frame());
-    assert_eq!(v_stage2.elec_state, IeloopElectricalState::Regenerating);
-    assert!(!v_stage2.bypass_regen);
-    assert_eq!(v_stage2.bypass_i, 0.0);
-    assert_eq!(v_stage2.cap_regen_i, 1.0);
-
+    let v_regen = IeloopVisual::from_frame(h.engine.frame());
+    assert_eq!(v_regen.elec_state, IeloopElectricalState::Regenerating);
+    assert_eq!((v_regen.bypass_i, v_regen.regen_i), (0.0, 1.0));
+    assert_eq!(v_regen.mood_rgb, RGB_SKY_CYAN);
+    assert!(h.engine.vehicle_telemetry().regen_wh_accum > wh_baseline);
     h.renderer.render_frame(&h.engine, 0);
     assert_gc2000_frame_budget("i-ELOOP Stage 2 cap regen", h.renderer.last_stats());
+
+    // 4. Stage 2 CapacitorSupply (dir_rly == 0, 0 W): emerald CAP -> 12V -> Load, arch OFF.
+    push_ieloop_two_stage_event(&mut h, stage2, 31, 740, 76, 0, 0);
+    h.step_only(35);
+    let v_sup = IeloopVisual::from_frame(h.engine.frame());
+    assert_eq!(v_sup.elec_state, IeloopElectricalState::CapacitorSupply);
+    assert_eq!((v_sup.bypass_i, v_sup.supply_i), (0.0, 1.0));
+    assert_eq!(v_sup.mood_rgb, RGB_EMERALD);
+
+    // 5. Return to Stage 1 Direct12V clears regen_i immediately with 0 VBO reallocations.
+    push_ieloop_two_stage_event(&mut h, stage1, 31, 740, 36, 4, 420);
+    h.step_only(35);
+    let v_back = IeloopVisual::from_frame(h.engine.frame());
+    assert_eq!(
+        v_back.elec_state,
+        IeloopElectricalState::Direct12V(Direct12vSub::Normal)
+    );
+    assert_eq!(
+        (v_back.bypass_i, v_back.regen_i, v_back.supply_i),
+        (1.0, 0.0, 0.0)
+    );
+    assert_eq!(v_back.bypass_rgb, RGB_SILVER_COOL);
+    h.renderer.render_frame(&h.engine, 0);
+    assert_gc2000_frame_budget("i-ELOOP Stage 1 return", h.renderer.last_stats());
     assert_eq!(
         mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst),
         buf_data_after_stage1,
-        "steady-state i-ELOOP Stage 1 -> Stage 2 transitions must cause 0 VBO reallocations"
+        "steady-state i-ELOOP Stage 1 <-> Stage 2 transitions must cause 0 VBO reallocations"
     );
 }
