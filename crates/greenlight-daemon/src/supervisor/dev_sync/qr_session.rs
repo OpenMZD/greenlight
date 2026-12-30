@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Parked Quiet Kodo Companion QR server lifecycle (`StartDevWifiSetup`, `StopDevWifiSetup`,
-//! `CompanionEvent` dispatch, legacy `POST /save` handling, and 300 s auto-timeout cleanup).
+//! `CompanionEvent` dispatch, legacy `POST /save` handling, and 300 s auto-timeout cleanup)
+//! owned exclusively by [`Wlan0RadioState::ApCompanion`].
 
 use super::env::{
     format_host_port, format_upload_age, push_qr_failed, read_live_ap_ssid, short_err,
 };
-use super::{
-    DevSyncController, DevSyncOutputs, DevSyncVehicleCtx, PostDriveHoldState, QrSetupTrack,
-};
+use super::radio_fsm::{PostDriveHoldState, QrSetupTrack, Wlan0RadioState};
+use super::{DevSyncController, DevSyncOutputs, DevSyncVehicleCtx};
 use greenlight_kodo::state::{DevQrPhase, DevWifiSetupUi, KodoInput, StackStr};
 use greenlight_sync::{
     CompanionEvent, CompanionStatusSnapshot, DEFAULT_SETUP_SERVER_TIMEOUT_SECS, SetupServerConfig,
@@ -28,35 +28,34 @@ impl DevSyncController {
             push_qr_failed(out, &ap_ssid, "Shift to Park to set up Internet Wi-Fi");
             return;
         }
-        if self
-            .upload
-            .as_ref()
-            .is_some_and(|u| u.uses_ap_iface(&self.env.ap_iface))
-        {
-            push_qr_failed(out, &ap_ssid, "Diagnostics upload in progress");
-            return;
-        }
-        if self
-            .live_ssh
-            .as_ref()
-            .is_some_and(|s| s.handle.uses_ap_iface(&self.env.ap_iface))
-        {
-            push_qr_failed(out, &ap_ssid, "Disable Live SSH first");
-            return;
-        }
-        if self.is_sta_draining() {
-            push_qr_failed(out, &ap_ssid, "Wi-Fi restoring, try again");
-            return;
-        }
-        if let Some(ref old) = self.qr_setup {
-            if !old.handle.is_finished() {
+        match &self.wlan0 {
+            Wlan0RadioState::ApIdle => {}
+            Wlan0RadioState::ApCompanion(old) => {
+                if !old.handle.is_finished() {
+                    return;
+                }
+                if let Wlan0RadioState::ApCompanion(done) =
+                    std::mem::replace(&mut self.wlan0, Wlan0RadioState::ApIdle)
+                {
+                    done.handle.shutdown();
+                }
+            }
+            Wlan0RadioState::StaManualUpload(_) | Wlan0RadioState::StaPowerHoldUpload(_) => {
+                push_qr_failed(out, &ap_ssid, "Diagnostics upload in progress");
                 return;
             }
-            if let Some(done) = self.qr_setup.take() {
-                done.handle.shutdown();
+            Wlan0RadioState::StaLiveSsh(_) => {
+                push_qr_failed(out, &ap_ssid, "Disable Live SSH first");
+                return;
+            }
+            Wlan0RadioState::Draining(_)
+            | Wlan0RadioState::PausedForSleep
+            | Wlan0RadioState::RestoringAp(_) => {
+                push_qr_failed(out, &ap_ssid, "Wi-Fi restoring, try again");
+                return;
             }
         }
-        if self.draining.has_qr() {
+        if !self.draining_qr.is_empty() {
             push_qr_failed(out, &ap_ssid, "Previous setup closing, try again");
             return;
         }
@@ -112,7 +111,7 @@ impl DevSyncController {
                         error: StackStr::new(),
                         remaining_s: Some(DEFAULT_SETUP_SERVER_TIMEOUT_SECS as u16),
                     }));
-                self.qr_setup = Some(QrSetupTrack {
+                self.wlan0 = Wlan0RadioState::ApCompanion(QrSetupTrack {
                     handle,
                     started_at: now,
                     host_port,
@@ -128,11 +127,16 @@ impl DevSyncController {
     }
 
     pub(super) fn stop_qr_setup(&mut self, notify_kodo: bool, out: &mut DevSyncOutputs) {
-        if let Some(qr) = self.qr_setup.take() {
+        if !matches!(self.wlan0, Wlan0RadioState::ApCompanion(_)) {
+            return;
+        }
+        if let Wlan0RadioState::ApCompanion(qr) =
+            std::mem::replace(&mut self.wlan0, Wlan0RadioState::ApIdle)
+        {
             // Non-blocking cancel: move into `draining_qr` so an active `/api/logs/latest` or
             // slow HTTP write never stalls the 60 Hz FMVSS-111 Reverse / compositor loop.
             qr.handle.cancel();
-            self.draining.push_qr(qr.handle);
+            self.draining_qr.push(qr.handle);
             gl_log!("DEV_SYNC_QR_STOP_REQUESTED");
             if notify_kodo {
                 out.kodo_inputs
@@ -156,7 +160,7 @@ impl DevSyncController {
         let mut finished = false;
         let mut meta = None;
 
-        if let Some(ref qr) = self.qr_setup {
+        if let Wlan0RadioState::ApCompanion(ref qr) = self.wlan0 {
             while let Ok(ev) = qr.handle.try_recv_event() {
                 events.push(ev);
             }
@@ -225,16 +229,13 @@ impl DevSyncController {
                     ..DevWifiSetupUi::default()
                 }));
             self.stop_qr_setup(false, out);
-        } else if finished && self.qr_setup.is_some() {
+        } else if finished && matches!(self.wlan0, Wlan0RadioState::ApCompanion(_)) {
             self.stop_qr_setup(true, out);
         }
 
         if upload_requested && vctx.is_parked_awake() {
-            let ifaces = self.env.available_wlan_ifaces();
-            let target_iface = select_sta_iface(&self.env.ap_iface, &ifaces, false);
-            if target_iface == self.env.ap_iface {
-                self.stop_qr_setup(true, out);
-            }
+            // `start_manual_upload` automatically stops `ApCompanion` on single-radio `wlan0`
+            // while leaving `ApCompanion` untouched on dual-radio `wlan1`.
             self.start_manual_upload(vctx, out);
         }
     }

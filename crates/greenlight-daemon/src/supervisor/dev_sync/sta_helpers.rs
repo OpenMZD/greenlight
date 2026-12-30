@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Shared STA candidate selection, `DiagQueue` drain/enqueue helpers, non-blocking `ApRestoreHandle`
-//! (ACC-ON `wlan0` AP recovery after sleep teardown), and bounded [`DrainingPool`] thread reaper.
+//! Shared STA candidate selection, `DiagQueue` drain/enqueue helpers, and non-blocking
+//! `ApRestoreHandle` (ACC-ON `wlan0` AP recovery after sleep teardown).
 
 use super::env::DevSyncEnv;
 use greenlight_sync::{
     DevSyncConfig, DiagQueue, DiagQueueGate, MAX_UPLOAD_TOTAL_TIMEOUT_SECS, SavedWifiNetwork,
-    SetupServerHandle,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,10 +48,6 @@ impl ApRestoreHandle {
         self.cancel.store(true, Ordering::Release);
     }
 
-    pub(super) fn is_cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Acquire)
-    }
-
     pub(super) fn try_recv(&self) -> Result<Result<(), String>, TryRecvError> {
         self.rx.try_recv()
     }
@@ -65,119 +60,17 @@ impl ApRestoreHandle {
         self.thread.take()
     }
 
-    pub(super) fn join_and_recv(mut self) -> (Option<Result<(), String>>, bool) {
-        let cancelled = self.is_cancelled();
+    pub(super) fn join_and_recv(mut self) -> Option<Result<(), String>> {
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
-        (self.rx.try_recv().ok(), cancelled)
+        self.rx.try_recv().ok()
     }
 
     pub(super) fn join_blocking(mut self) {
         self.cancel();
         if let Some(h) = self.thread.take() {
             let _ = h.join();
-        }
-    }
-}
-
-struct DrainingWorker {
-    handle: JoinHandle<()>,
-    ap_left_paused: Option<Arc<AtomicBool>>,
-}
-
-/// Non-blocking reaper tracking cancelled STA workers and Companion QR servers so the 60 Hz
-/// compositor loop never blocks on slow sockets or teardown commands.
-#[derive(Default)]
-pub(super) struct DrainingPool {
-    workers: Vec<DrainingWorker>,
-    qr_servers: Vec<SetupServerHandle>,
-}
-
-impl DrainingPool {
-    pub(super) fn push_worker(
-        &mut self,
-        handle: Option<JoinHandle<()>>,
-        ap_left_paused: Option<Arc<AtomicBool>>,
-    ) -> bool {
-        if let Some(h) = handle {
-            self.workers.push(DrainingWorker {
-                handle: h,
-                ap_left_paused,
-            });
-            false
-        } else {
-            ap_left_paused
-                .as_ref()
-                .is_some_and(|f| f.load(Ordering::Acquire))
-        }
-    }
-
-    pub(super) fn push_qr(&mut self, handle: SetupServerHandle) {
-        self.qr_servers.push(handle);
-    }
-
-    pub(super) fn has_workers(&self) -> bool {
-        !self.workers.is_empty()
-    }
-
-    pub(super) fn has_qr(&self) -> bool {
-        !self.qr_servers.is_empty()
-    }
-
-    /// Reap all finished worker threads and QR handles without blocking.
-    /// Returns `true` if any reaped STA worker left `ap_iface` paused (`teardown_for_sleep()`).
-    pub(super) fn reap(&mut self) -> bool {
-        let mut ap_left_paused = false;
-        let mut idx = 0;
-        while idx < self.workers.len() {
-            if self.workers[idx].handle.is_finished() {
-                let w = self.workers.swap_remove(idx);
-                let _ = w.handle.join();
-                if w.ap_left_paused
-                    .as_ref()
-                    .is_some_and(|f| f.load(Ordering::Acquire))
-                {
-                    ap_left_paused = true;
-                }
-            } else {
-                idx += 1;
-            }
-        }
-        let mut q_idx = 0;
-        while q_idx < self.qr_servers.len() {
-            if self.qr_servers[q_idx].is_finished() {
-                let qr = self.qr_servers.swap_remove(q_idx);
-                qr.shutdown();
-            } else {
-                q_idx += 1;
-            }
-        }
-        ap_left_paused
-    }
-
-    /// Bounded reap wait used on `ShutdownRequested` and `PowerHold` entry.
-    /// Returns `true` if any reaped STA worker left `ap_iface` paused.
-    pub(super) fn wait_bounded(&mut self, budget: Duration) -> bool {
-        let deadline = Instant::now() + budget;
-        let mut ap_left_paused = false;
-        loop {
-            ap_left_paused |= self.reap();
-            if (self.workers.is_empty() && self.qr_servers.is_empty()) || Instant::now() >= deadline
-            {
-                return ap_left_paused;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    /// Blocking teardown invoked only on daemon exit (`DevSyncController::shutdown_all`).
-    pub(super) fn shutdown_all(&mut self) {
-        for qr in self.qr_servers.drain(..) {
-            qr.shutdown();
-        }
-        for w in self.workers.drain(..) {
-            let _ = w.handle.join();
         }
     }
 }

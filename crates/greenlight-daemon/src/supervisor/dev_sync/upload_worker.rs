@@ -13,7 +13,7 @@ use super::sta_helpers::{
 use greenlight_sync::{
     DevSyncConfig, DiagQueue, DiagQueueGate, LogBundleError, MAX_UPLOAD_TOTAL_TIMEOUT_SECS,
     SavedWifiNetwork, StaFirewallPolicy, WifiStaController, build_ram_log_bundle_cancelable,
-    cleanup_shutdown_tail_after_upload, select_sta_iface,
+    cleanup_shutdown_tail_after_upload,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,15 +64,16 @@ pub(super) struct UploadFinishReport {
 /// Inputs required to launch one non-blocking [`UploadWorkerHandle`].
 pub(super) struct UploadJobSpec {
     pub(super) trigger: UploadTrigger,
+    pub(super) sta_iface: String,
     pub(super) env: DevSyncEnv,
     pub(super) config: DevSyncConfig,
     pub(super) live_usb: bool,
+    /// True if `wlan0` entered this job already in `PausedForSleep` (preserved if STA never runs).
+    pub(super) initial_ap_paused: bool,
 }
 
 /// Non-blocking handle to an in-flight diagnostics upload thread.
 pub(super) struct UploadWorkerHandle {
-    trigger: UploadTrigger,
-    sta_iface: String,
     cancel: Arc<AtomicBool>,
     restore_ap_on_cancel: Arc<AtomicBool>,
     ap_left_paused: Arc<AtomicBool>,
@@ -83,44 +84,32 @@ pub(super) struct UploadWorkerHandle {
 impl UploadWorkerHandle {
     pub(super) fn spawn(spec: UploadJobSpec) -> Result<Self, String> {
         let acc_off = spec.trigger == UploadTrigger::PostDrivePowerHold;
-        let ifaces = spec.env.available_wlan_ifaces();
-        let sta_iface = select_sta_iface(&spec.env.ap_iface, &ifaces, acc_off);
+        let sta_iface = spec.sta_iface.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let restore_ap_on_cancel = Arc::new(AtomicBool::new(!acc_off));
-        let ap_left_paused = Arc::new(AtomicBool::new(false));
+        let ap_left_paused = Arc::new(AtomicBool::new(spec.initial_ap_paused));
         let (tx, rx) = mpsc::channel();
 
         let ctx = UploadRunCtx {
             spec,
-            sta_iface: sta_iface.clone(),
+            sta_iface,
             cancel: Arc::clone(&cancel),
             restore_ap: Arc::clone(&restore_ap_on_cancel),
             ap_left_paused: Arc::clone(&ap_left_paused),
             tx,
         };
-        let trigger = ctx.spec.trigger;
         let thread = thread::Builder::new()
             .name("gl-dev-upload".to_string())
             .spawn(move || ctx.run())
             .map_err(|e| format!("spawn upload worker: {e}"))?;
 
         Ok(Self {
-            trigger,
-            sta_iface,
             cancel,
             restore_ap_on_cancel,
             ap_left_paused,
             rx,
             thread: Some(thread),
         })
-    }
-
-    pub(super) fn trigger(&self) -> UploadTrigger {
-        self.trigger
-    }
-
-    pub(super) fn uses_ap_iface(&self, ap_iface: &str) -> bool {
-        self.sta_iface == ap_iface
     }
 
     pub(super) fn cancel(&self, restore_ap: bool) {
@@ -141,7 +130,7 @@ impl UploadWorkerHandle {
         (self.thread.take(), self.ap_left_paused)
     }
 
-    pub(super) fn join_and_drain_final(mut self) -> (Option<UploadFinishReport>, bool) {
+    pub(super) fn join_and_drain_final(mut self) -> Option<UploadFinishReport> {
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
@@ -151,7 +140,7 @@ impl UploadWorkerHandle {
                 final_report = Some(rep);
             }
         }
-        (final_report, self.ap_left_paused.load(Ordering::Acquire))
+        final_report
     }
 
     pub(super) fn join_blocking(mut self) {
@@ -179,6 +168,10 @@ impl UploadRunCtx {
         self.cancel.load(Ordering::Acquire)
     }
 
+    fn current_ap_paused(&self) -> bool {
+        self.ap_left_paused.load(Ordering::Acquire)
+    }
+
     fn run(self) {
         let budget = if self.acc_off() {
             self.spec.env.post_drive_budget
@@ -193,7 +186,7 @@ impl UploadRunCtx {
         };
 
         if self.acc_off() && !sleep_cancelable(self.spec.env.pre_pause_ap_delay, &self.cancel) {
-            self.emit_cancelled(&queue, false);
+            self.emit_cancelled(&queue, self.current_ap_paused());
             return;
         }
 
@@ -221,11 +214,16 @@ impl UploadRunCtx {
             &self.cancel,
         );
         if self.is_cancelled() {
-            self.emit_cancelled(&queue, false);
+            self.emit_cancelled(&queue, self.current_ap_paused());
             return;
         }
         if candidates.is_empty() {
-            self.handle_away_from_home(&queue, gate, "Saved Wi-Fi not in range", false);
+            self.handle_away_from_home(
+                &queue,
+                gate,
+                "Saved Wi-Fi not in range",
+                self.current_ap_paused(),
+            );
             return;
         }
 
@@ -256,7 +254,7 @@ impl UploadRunCtx {
             let ap_left_paused = if attempted_sta {
                 self.finish_teardown(&mut controller)
             } else {
-                false
+                self.current_ap_paused()
             };
             self.emit_cancelled(&queue, ap_left_paused);
             return;
@@ -266,7 +264,7 @@ impl UploadRunCtx {
             let ap_left_paused = if attempted_sta {
                 self.finish_teardown(&mut controller)
             } else {
-                false
+                self.current_ap_paused()
             };
             let reason = connect_err.unwrap_or_else(|| "Wi-Fi connection failed".to_string());
             self.handle_away_from_home(&queue, gate, &reason, ap_left_paused);
@@ -499,9 +497,7 @@ impl UploadRunCtx {
             gl_warn!("DEV_SYNC_STA_TEARDOWN_ERR: restore_ap={restore_ap} err={e}");
         }
         let left_paused = uses_ap && !restore_ap;
-        if left_paused {
-            self.ap_left_paused.store(true, Ordering::Release);
-        }
+        self.ap_left_paused.store(left_paused, Ordering::Release);
         left_paused
     }
 
@@ -518,7 +514,7 @@ impl UploadRunCtx {
             self.spec.trigger,
             queue,
             reason.to_string(),
-            false,
+            self.current_ap_paused(),
         )));
     }
 }

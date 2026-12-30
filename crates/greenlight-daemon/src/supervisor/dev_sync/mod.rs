@@ -5,6 +5,7 @@
 pub(super) mod env;
 mod platform;
 mod qr_session;
+mod radio_fsm;
 mod ssh_session;
 mod ssh_worker;
 mod sta_helpers;
@@ -17,14 +18,14 @@ use env::{
 use greenlight_kodo::state::{DevSyncConfigUi, KodoInput, SshAuthDecision as KodoSshAuthDecision};
 use greenlight_sync::{DevSyncConfig, SetupServerHandle};
 use mzd_protocol::{HalCommand, PowerPhase, ShutdownReason};
-use ssh_worker::LiveSshHandle;
-use sta_helpers::{ApRestoreHandle, DrainingPool};
+#[cfg(not(test))]
+use radio_fsm::PostDriveHoldState;
+use radio_fsm::{AuxWlan1Job, Wlan0RadioState};
+#[cfg(test)]
+pub(super) use radio_fsm::{AuxWlan1Tag, PostDriveHoldState, Wlan0RadioTag};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::thread::JoinHandle;
+use std::thread;
 use std::time::{Duration, Instant};
-use upload_worker::{UploadTrigger, UploadWorkerHandle};
 
 const DIAG_MARKER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const SHUTDOWN_CANCEL_WAIT_BUDGET: Duration = Duration::from_millis(80);
@@ -70,6 +71,16 @@ impl DevSyncVehicleCtx {
     pub(super) fn is_live_usb(self) -> bool {
         self.storage == StorageTarget::LiveUsbTry
     }
+
+    /// True when cancelling an active STA lease should restore CarPlay AP rather than sleeping.
+    #[inline]
+    pub(super) fn should_restore_ap_on_cancel(self) -> bool {
+        self.awake
+            && !matches!(
+                self.power_phase,
+                PowerPhase::PowerHold | PowerPhase::Quiescing | PowerPhase::PoweringDown
+            )
+    }
 }
 
 /// Exhaustive subset of `KodoAction` variants routed into [`DevSyncController`].
@@ -108,44 +119,19 @@ pub(super) struct DevSyncOutputs {
     pub(super) disconnect_carplay: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PostDriveHoldState {
-    Idle,
-    WaitingDrain,
-    Active,
-    PendingReleaseAfterReverse,
-    ReleasedAwaitingShutdown,
-}
-
-struct QrSetupTrack {
-    handle: SetupServerHandle,
-    started_at: Instant,
-    host_port: String,
-    short_code: String,
-    ap_ssid: String,
-}
-
-struct LiveSshTrack {
-    handle: LiveSshHandle,
-    active_ip: Option<String>,
-    auth_window_s: u16,
-    pending_prompt: Option<(u64, bool)>,
-}
-
 /// Cohesive Layer-2 controller uniting `greenlight-sync` with `greenlight-kodo` and `mzdd`.
+///
+/// Radio hardware ownership is enforced statically via [`Wlan0RadioState`] (exclusive lease over
+/// internal WL1285Q `wlan0`) and [`AuxWlan1Job`] (independent optional USB dongle `wlan1`).
 pub(super) struct DevSyncController {
     env: DevSyncEnv,
     state_dir: PathBuf,
     config: DevSyncConfig,
-    qr_setup: Option<QrSetupTrack>,
-    upload: Option<UploadWorkerHandle>,
-    live_ssh: Option<LiveSshTrack>,
-    ap_restore: Option<ApRestoreHandle>,
-    draining: DrainingPool,
+    wlan0: Wlan0RadioState,
+    aux_wlan1: AuxWlan1Job,
+    draining_qr: Vec<SetupServerHandle>,
     hold_state: PostDriveHoldState,
-    hold_drain_started_at: Option<Instant>,
     last_sent_power_hold: Option<bool>,
-    ap_needs_restore_on_wake: bool,
     last_upload_at: Option<Instant>,
     diag_marker_dirty: bool,
     last_diag_marker_attempt: Option<Instant>,
@@ -164,15 +150,11 @@ impl DevSyncController {
             env,
             state_dir,
             config,
-            qr_setup: None,
-            upload: None,
-            live_ssh: None,
-            ap_restore: None,
-            draining: DrainingPool::default(),
+            wlan0: Wlan0RadioState::ApIdle,
+            aux_wlan1: AuxWlan1Job::Idle,
+            draining_qr: Vec::new(),
             hold_state: PostDriveHoldState::Idle,
-            hold_drain_started_at: None,
             last_sent_power_hold: None,
-            ap_needs_restore_on_wake: false,
             last_upload_at: None,
             diag_marker_dirty: true,
             last_diag_marker_attempt: None,
@@ -244,12 +226,12 @@ impl DevSyncController {
         now: Instant,
     ) -> DevSyncOutputs {
         let mut out = DevSyncOutputs::default();
-        self.reap_draining_threads();
+        self.reap_draining();
         match action {
             DevSyncAction::SetDeveloperMode { enabled } => {
                 self.config.developer_mode_enabled = enabled;
-                if !enabled && self.live_ssh.is_some() {
-                    self.stop_live_ssh_async(vctx.awake, &mut out);
+                if !enabled {
+                    self.stop_live_ssh_async(vctx.should_restore_ap_on_cancel(), &mut out);
                 }
                 self.persist_config_and_sync_markers(vctx, &mut out);
             }
@@ -269,7 +251,7 @@ impl DevSyncController {
                 if enabled {
                     self.start_live_ssh(vctx, &mut out);
                 } else {
-                    self.stop_live_ssh_async(vctx.awake, &mut out);
+                    self.stop_live_ssh_async(vctx.should_restore_ap_on_cancel(), &mut out);
                 }
             }
             DevSyncAction::OpenDevSshAuthWindow { duration_secs } => {
@@ -290,29 +272,12 @@ impl DevSyncController {
     /// upload/SSH worker updates, deferred `dev-diag-ram` sync, and `PowerPhase::PowerHold`.
     pub(super) fn poll(&mut self, vctx: DevSyncVehicleCtx, now: Instant) -> DevSyncOutputs {
         let mut out = DevSyncOutputs::default();
-        self.reap_draining_threads();
-        self.poll_ap_restore();
+        self.reap_draining();
+        self.poll_wlan0_ap_restore();
         self.maybe_sync_diag_marker(vctx, now);
 
         if !vctx.is_parked_awake() {
-            let restore_ap = vctx.awake
-                && !matches!(
-                    vctx.power_phase,
-                    PowerPhase::PowerHold | PowerPhase::Quiescing | PowerPhase::PoweringDown
-                );
-            if self.qr_setup.is_some() {
-                self.stop_qr_setup(true, &mut out);
-            }
-            if self.live_ssh.is_some() {
-                self.stop_live_ssh_async(restore_ap, &mut out);
-            }
-            if self
-                .upload
-                .as_ref()
-                .is_some_and(|u| u.trigger() == UploadTrigger::ManualOnDemand)
-            {
-                self.cancel_active_upload(restore_ap, &mut out);
-            }
+            self.enforce_unparked_or_sleep_interlock(vctx.should_restore_ap_on_cancel(), &mut out);
         }
 
         self.poll_qr_setup(vctx, now, &mut out);
@@ -322,27 +287,64 @@ impl DevSyncController {
         out
     }
 
+    fn enforce_unparked_or_sleep_interlock(&mut self, restore_ap: bool, out: &mut DevSyncOutputs) {
+        match &self.wlan0 {
+            Wlan0RadioState::ApCompanion(_) => self.stop_qr_setup(true, out),
+            Wlan0RadioState::StaLiveSsh(_) => self.stop_live_ssh_async(restore_ap, out),
+            Wlan0RadioState::StaManualUpload(_) => self.cancel_active_upload(restore_ap, out),
+            Wlan0RadioState::ApIdle
+            | Wlan0RadioState::StaPowerHoldUpload(_)
+            | Wlan0RadioState::Draining(_)
+            | Wlan0RadioState::PausedForSleep
+            | Wlan0RadioState::RestoringAp(_) => {}
+        }
+        match &self.aux_wlan1 {
+            AuxWlan1Job::LiveSsh(_) => self.stop_live_ssh_async(restore_ap, out),
+            AuxWlan1Job::ManualUpload(_) => self.cancel_active_upload(restore_ap, out),
+            AuxWlan1Job::Idle | AuxWlan1Job::Draining(_) => {}
+        }
+    }
+
+    /// Exhaustively preempt every active interactive or AP-restore radio lease for sleep/PowerHold
+    /// (`restore_ap = false`), preserving `Draining` and `PausedForSleep` cleanly.
+    pub(super) fn preempt_radios_for_sleep(&mut self, out: &mut DevSyncOutputs) {
+        match &self.wlan0 {
+            Wlan0RadioState::ApCompanion(_) => self.stop_qr_setup(true, out),
+            Wlan0RadioState::StaManualUpload(_) | Wlan0RadioState::StaPowerHoldUpload(_) => {
+                self.cancel_active_upload(false, out);
+            }
+            Wlan0RadioState::StaLiveSsh(_) => self.stop_live_ssh_async(false, out),
+            Wlan0RadioState::RestoringAp(_) => {
+                if let Wlan0RadioState::RestoringAp(ap_r) =
+                    std::mem::replace(&mut self.wlan0, Wlan0RadioState::PausedForSleep)
+                {
+                    ap_r.cancel();
+                    self.wlan0 =
+                        Wlan0RadioState::from_draining_worker(ap_r.into_join_handle(), None, true);
+                }
+            }
+            Wlan0RadioState::ApIdle
+            | Wlan0RadioState::Draining(_)
+            | Wlan0RadioState::PausedForSleep => {}
+        }
+        match &self.aux_wlan1 {
+            AuxWlan1Job::ManualUpload(_) => self.cancel_active_upload(false, out),
+            AuxWlan1Job::LiveSsh(_) => self.stop_live_ssh_async(false, out),
+            AuxWlan1Job::Idle | AuxWlan1Job::Draining(_) => {}
+        }
+    }
+
     /// Fail-closed immediate cancellation on `HalEvent::ShutdownRequested` (`AccOff`, `LowVoltage`,
     /// `Thermal`, `Reboot`), strictly bounded so `CmdPowerdownReady` stays inside Mazda's 250 ms
     /// budget, while returning UI reset inputs so cancelled shutdowns never leave Kodo stuck.
     pub(super) fn on_shutdown_requested(&mut self, reason: ShutdownReason) -> DevSyncOutputs {
         gl_log!("DEV_SYNC_SHUTDOWN_CANCEL: reason={reason:?}");
         let mut out = DevSyncOutputs::default();
-        self.stop_qr_setup(true, &mut out);
-        self.stop_live_ssh_async(false, &mut out);
-        if self.upload.is_some() {
-            self.cancel_active_upload(false, &mut out);
-        }
-        if let Some(ap_r) = self.ap_restore.take() {
-            ap_r.cancel();
-            self.ap_needs_restore_on_wake = true;
-            self.push_draining_worker(ap_r.into_join_handle(), None);
-        }
+        self.preempt_radios_for_sleep(&mut out);
         if matches!(
             self.hold_state,
-            PostDriveHoldState::Active | PostDriveHoldState::WaitingDrain
+            PostDriveHoldState::Active | PostDriveHoldState::WaitingDrain { .. }
         ) {
-            self.hold_drain_started_at = None;
             self.hold_state = PostDriveHoldState::ReleasedAwaitingShutdown;
         }
         self.wait_draining_bounded(SHUTDOWN_CANCEL_WAIT_BUDGET);
@@ -352,21 +354,11 @@ impl DevSyncController {
     /// Blocking teardown invoked on daemon exit (`SupervisorCtx::shutdown_cleanup`) so zero
     /// worker threads or temporary runtime sockets/configs leak.
     pub(super) fn shutdown_all(&mut self) {
-        if let Some(qr) = self.qr_setup.take() {
-            qr.handle.shutdown();
+        self.wlan0.shutdown_blocking();
+        self.aux_wlan1.shutdown_blocking();
+        for qr in self.draining_qr.drain(..) {
+            qr.shutdown();
         }
-        if let Some(ssh) = self.live_ssh.take() {
-            ssh.handle.join_blocking(true);
-        }
-        if let Some(up) = self.upload.take() {
-            let restore = up.trigger() == UploadTrigger::ManualOnDemand;
-            up.cancel(restore);
-            up.join_blocking();
-        }
-        if let Some(ap_r) = self.ap_restore.take() {
-            ap_r.join_blocking();
-        }
-        self.draining.shutdown_all();
     }
 
     #[cfg(test)]
@@ -376,27 +368,49 @@ impl DevSyncController {
 
     #[cfg(test)]
     pub(super) fn setup_url(&self) -> Option<String> {
-        self.qr_setup.as_ref().map(|q| q.handle.setup_url())
+        match &self.wlan0 {
+            Wlan0RadioState::ApCompanion(qr) => Some(qr.handle.setup_url()),
+            _ => None,
+        }
     }
 
     #[cfg(test)]
     pub(super) fn is_qr_running(&self) -> bool {
-        self.qr_setup.is_some()
+        matches!(self.wlan0, Wlan0RadioState::ApCompanion(_))
     }
 
     #[cfg(test)]
     pub(super) fn is_upload_running(&self) -> bool {
-        self.upload.is_some()
+        matches!(
+            self.wlan0,
+            Wlan0RadioState::StaManualUpload(_) | Wlan0RadioState::StaPowerHoldUpload(_)
+        ) || matches!(self.aux_wlan1, AuxWlan1Job::ManualUpload(_))
     }
 
     #[cfg(test)]
     pub(super) fn is_live_ssh_running(&self) -> bool {
-        self.live_ssh.is_some()
+        matches!(self.wlan0, Wlan0RadioState::StaLiveSsh(_))
+            || matches!(self.aux_wlan1, AuxWlan1Job::LiveSsh(_))
     }
 
     #[cfg(test)]
     pub(super) fn last_sent_power_hold(&self) -> Option<bool> {
         self.last_sent_power_hold
+    }
+
+    #[cfg(test)]
+    pub(super) fn wlan0_state(&self) -> Wlan0RadioTag {
+        self.wlan0.tag()
+    }
+
+    #[cfg(test)]
+    pub(super) fn aux_wlan1_state(&self) -> AuxWlan1Tag {
+        self.aux_wlan1.tag()
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_state(&self) -> PostDriveHoldState {
+        self.hold_state
     }
 
     pub(super) fn persist_config_and_sync_markers(
@@ -476,11 +490,10 @@ impl DevSyncController {
     }
 
     fn forget_wifi_and_ssh(&mut self, vctx: DevSyncVehicleCtx, out: &mut DevSyncOutputs) {
+        let restore_ap = vctx.should_restore_ap_on_cancel();
         self.stop_qr_setup(true, out);
-        self.stop_live_ssh_async(vctx.awake, out);
-        if self.upload.is_some() {
-            self.cancel_active_upload(vctx.awake, out);
-        }
+        self.stop_live_ssh_async(restore_ap, out);
+        self.cancel_active_upload(restore_ap, out);
         if vctx.is_live_usb() {
             self.config.forget_wifi_and_ssh();
         } else if let Err(e) = self.config.forget_wifi_and_ssh_in_dir(&self.state_dir) {
@@ -488,8 +501,15 @@ impl DevSyncController {
             self.config.forget_wifi_and_ssh();
         }
         self.sync_diag_marker_now(vctx);
-        if self.hold_state == PostDriveHoldState::Idle {
-            self.sync_power_hold_arming(vctx.hal_connected, vctx.is_reverse(), out);
+        match self.hold_state {
+            PostDriveHoldState::Idle => {
+                self.sync_power_hold_arming(vctx.hal_connected, vctx.is_reverse(), out);
+            }
+            PostDriveHoldState::Active | PostDriveHoldState::WaitingDrain { .. } => {
+                self.release_power_hold(vctx, out);
+            }
+            PostDriveHoldState::PendingReleaseAfterReverse
+            | PostDriveHoldState::ReleasedAwaitingShutdown => {}
         }
         out.kodo_inputs
             .push(KodoInput::DevSyncConfigSnapshot(self.config_snapshot()));
@@ -534,29 +554,40 @@ impl DevSyncController {
         (items.len(), bytes)
     }
 
-    pub(super) fn push_draining_worker(
-        &mut self,
-        handle: Option<JoinHandle<()>>,
-        ap_left_paused: Option<Arc<AtomicBool>>,
-    ) {
-        if self.draining.push_worker(handle, ap_left_paused) {
-            self.ap_needs_restore_on_wake = true;
-        }
-    }
-
+    #[cfg(test)]
     pub(super) fn is_sta_draining(&self) -> bool {
-        self.draining.has_workers() || self.ap_restore.is_some()
+        matches!(
+            self.wlan0,
+            Wlan0RadioState::Draining(_) | Wlan0RadioState::RestoringAp(_)
+        ) || self.aux_wlan1.is_draining()
     }
 
-    pub(super) fn reap_draining_threads(&mut self) {
-        if self.draining.reap() {
-            self.ap_needs_restore_on_wake = true;
+    pub(super) fn reap_draining(&mut self) {
+        self.wlan0.reap_if_finished();
+        self.aux_wlan1.reap_if_finished();
+        let mut idx = 0;
+        while idx < self.draining_qr.len() {
+            if self.draining_qr[idx].is_finished() {
+                let qr = self.draining_qr.swap_remove(idx);
+                qr.shutdown();
+            } else {
+                idx += 1;
+            }
         }
     }
 
-    pub(super) fn wait_draining_bounded(&mut self, budget: Duration) {
-        if self.draining.wait_bounded(budget) {
-            self.ap_needs_restore_on_wake = true;
+    fn wait_draining_bounded(&mut self, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        loop {
+            self.reap_draining();
+            if (!self.wlan0.is_draining()
+                && !self.aux_wlan1.is_draining()
+                && self.draining_qr.is_empty())
+                || Instant::now() >= deadline
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
         }
     }
 }

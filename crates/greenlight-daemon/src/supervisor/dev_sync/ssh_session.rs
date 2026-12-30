@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Parked-only Live SSH Debug session orchestration and ADB-style OpenSSH key/CA prompt routing.
+//! Parked-only Live SSH Debug session orchestration and ADB-style OpenSSH key/CA prompt routing
+//! backed by [`Wlan0RadioState::StaLiveSsh`] (single-radio) or [`AuxWlan1Job::LiveSsh`] (USB STA).
 
 use super::env::push_ssh_failed;
+use super::radio_fsm::{
+    AuxWlan1Job, InteractiveStaKind, LiveSshTrack, StaLeaseCheck, Wlan0RadioState,
+    check_interactive_sta_lease,
+};
 use super::ssh_worker::{LiveSshHandle, LiveSshSpec, SshWorkerCmd, SshWorkerEvent};
-use super::{DevSyncController, DevSyncOutputs, DevSyncVehicleCtx, LiveSshTrack};
+use super::{DevSyncController, DevSyncOutputs, DevSyncVehicleCtx};
 use greenlight_kodo::state::{
     DevLiveSshState, DevLiveSshUi, KodoInput, SshAuthDecision as KodoSshAuthDecision, StackStr,
 };
@@ -11,46 +16,70 @@ use greenlight_sync::{SshAuthDecision, SshAuthPrompt, select_sta_iface};
 use std::time::Duration;
 
 impl DevSyncController {
+    fn active_live_ssh(&self) -> Option<&LiveSshTrack> {
+        match (&self.wlan0, &self.aux_wlan1) {
+            (Wlan0RadioState::StaLiveSsh(ssh), _) | (_, AuxWlan1Job::LiveSsh(ssh)) => Some(ssh),
+            _ => None,
+        }
+    }
+
+    fn active_live_ssh_mut(&mut self) -> Option<&mut LiveSshTrack> {
+        match (&mut self.wlan0, &mut self.aux_wlan1) {
+            (Wlan0RadioState::StaLiveSsh(ssh), _) | (_, AuxWlan1Job::LiveSsh(ssh)) => Some(ssh),
+            _ => None,
+        }
+    }
+
     pub(super) fn start_live_ssh(&mut self, vctx: DevSyncVehicleCtx, out: &mut DevSyncOutputs) {
         if !vctx.is_parked_awake() {
             push_ssh_failed(out, "Shift to Park for SSH Debug");
             return;
         }
-        if self.live_ssh.is_some() {
-            return;
+        let ifaces = self.env.available_wlan_ifaces();
+        let target_iface = select_sta_iface(&self.env.ap_iface, &ifaces, false);
+        let on_wlan0 = target_iface == self.env.ap_iface;
+
+        match check_interactive_sta_lease(
+            &self.wlan0,
+            &self.aux_wlan1,
+            on_wlan0,
+            InteractiveStaKind::LiveSsh,
+        ) {
+            StaLeaseCheck::Ready => {}
+            StaLeaseCheck::AlreadyActive => return,
+            StaLeaseCheck::Blocked(msg) => {
+                push_ssh_failed(out, msg);
+                return;
+            }
         }
-        if self.upload.is_some() {
-            push_ssh_failed(out, "Upload in progress");
-            return;
-        }
-        if self.is_sta_draining() {
-            push_ssh_failed(out, "Wi-Fi restoring, try again");
-            return;
-        }
+
         if self.config.networks_for_park_auto().is_empty() {
             push_ssh_failed(out, "Add an Auto on Park Wi-Fi slot first");
             return;
         }
-
-        let ifaces = self.env.available_wlan_ifaces();
-        let target_iface = select_sta_iface(&self.env.ap_iface, &ifaces, false);
-        if target_iface == self.env.ap_iface && self.qr_setup.is_some() {
+        if on_wlan0 && matches!(self.wlan0, Wlan0RadioState::ApCompanion(_)) {
             self.stop_qr_setup(true, out);
         }
 
         match LiveSshHandle::spawn(LiveSshSpec {
+            sta_iface: target_iface,
             env: self.env.clone(),
             state_dir: self.state_dir.clone(),
             config: self.config.clone(),
             live_usb: vctx.is_live_usb(),
         }) {
             Ok(handle) => {
-                self.live_ssh = Some(LiveSshTrack {
+                let track = Box::new(LiveSshTrack {
                     handle,
                     active_ip: None,
                     auth_window_s: 0,
                     pending_prompt: None,
                 });
+                if on_wlan0 {
+                    self.wlan0 = Wlan0RadioState::StaLiveSsh(track);
+                } else {
+                    self.aux_wlan1 = AuxWlan1Job::LiveSsh(track);
+                }
                 out.kodo_inputs
                     .push(KodoInput::DevLiveSshUpdate(DevLiveSshUi {
                         state: DevLiveSshState::Connecting,
@@ -66,21 +95,44 @@ impl DevSyncController {
     }
 
     pub(super) fn stop_live_ssh_async(&mut self, restore_ap: bool, out: &mut DevSyncOutputs) {
-        if let Some(ssh) = self.live_ssh.take() {
+        if matches!(self.wlan0, Wlan0RadioState::StaLiveSsh(_))
+            && let Wlan0RadioState::StaLiveSsh(ssh) =
+                std::mem::replace(&mut self.wlan0, Wlan0RadioState::ApIdle)
+        {
             if let Some((req_id, _)) = ssh.pending_prompt {
                 out.kodo_inputs
                     .push(KodoInput::DevSshAuthPromptDismissed { request_id: req_id });
             }
             ssh.handle.stop_async(restore_ap);
             let (handle, ap_paused) = ssh.handle.into_draining_parts();
-            self.push_draining_worker(handle, Some(ap_paused));
+            self.wlan0 = Wlan0RadioState::from_draining_worker(handle, Some(ap_paused), false);
             out.kodo_inputs
                 .push(KodoInput::DevLiveSshUpdate(DevLiveSshUi {
                     state: DevLiveSshState::Off,
                     trusted_ssh_count: Some(self.trusted_ssh_count()),
                     ..DevLiveSshUi::default()
                 }));
-            gl_log!("DEV_SYNC_LIVE_SSH_STOP_REQUESTED: restore_ap={restore_ap}");
+            gl_log!("DEV_SYNC_LIVE_SSH_STOP_REQUESTED: radio=wlan0 restore_ap={restore_ap}");
+            return;
+        }
+        if matches!(self.aux_wlan1, AuxWlan1Job::LiveSsh(_))
+            && let AuxWlan1Job::LiveSsh(ssh) =
+                std::mem::replace(&mut self.aux_wlan1, AuxWlan1Job::Idle)
+        {
+            if let Some((req_id, _)) = ssh.pending_prompt {
+                out.kodo_inputs
+                    .push(KodoInput::DevSshAuthPromptDismissed { request_id: req_id });
+            }
+            ssh.handle.stop_async(false);
+            let (handle, _) = ssh.handle.into_draining_parts();
+            self.aux_wlan1 = AuxWlan1Job::from_draining(handle);
+            out.kodo_inputs
+                .push(KodoInput::DevLiveSshUpdate(DevLiveSshUi {
+                    state: DevLiveSshState::Off,
+                    trusted_ssh_count: Some(self.trusted_ssh_count()),
+                    ..DevLiveSshUi::default()
+                }));
+            gl_log!("DEV_SYNC_LIVE_SSH_STOP_REQUESTED: radio=aux_wlan1");
         }
     }
 
@@ -91,8 +143,9 @@ impl DevSyncController {
         out: &mut DevSyncOutputs,
     ) {
         let clamped = duration_secs.clamp(10, 120);
+        let trusted = self.trusted_ssh_count();
         if !vctx.is_parked_awake() {
-            if let Some(ref ssh) = self.live_ssh {
+            if let Some(ssh) = self.active_live_ssh() {
                 out.kodo_inputs
                     .push(KodoInput::DevLiveSshUpdate(DevLiveSshUi {
                         state: if ssh.active_ip.is_some() {
@@ -102,24 +155,24 @@ impl DevSyncController {
                         },
                         ip_addr: StackStr::from_str_trunc(ssh.active_ip.as_deref().unwrap_or("")),
                         auth_window_remaining_s: 0,
-                        trusted_ssh_count: Some(self.trusted_ssh_count()),
+                        trusted_ssh_count: Some(trusted),
                         ..DevLiveSshUi::default()
                     }));
             }
             return;
         }
-        let Some(ref mut ssh) = self.live_ssh else {
+        let Some(ssh) = self.active_live_ssh_mut() else {
             out.kodo_inputs
                 .push(KodoInput::DevLiveSshUpdate(DevLiveSshUi {
                     state: DevLiveSshState::Off,
-                    trusted_ssh_count: Some(self.trusted_ssh_count()),
+                    trusted_ssh_count: Some(trusted),
                     ..DevLiveSshUi::default()
                 }));
             return;
         };
-        if ssh.active_ip.is_none() {
+        let Some(ip) = ssh.active_ip.clone() else {
             return;
-        }
+        };
         ssh.auth_window_s = clamped;
         ssh.handle
             .send_cmd(SshWorkerCmd::OpenAuthWindow(Duration::from_secs(
@@ -128,15 +181,15 @@ impl DevSyncController {
         out.kodo_inputs
             .push(KodoInput::DevLiveSshUpdate(DevLiveSshUi {
                 state: DevLiveSshState::Active,
-                ip_addr: StackStr::from_str_trunc(ssh.active_ip.as_deref().unwrap_or("")),
+                ip_addr: StackStr::from_str_trunc(&ip),
                 auth_window_remaining_s: clamped,
-                trusted_ssh_count: Some(self.trusted_ssh_count()),
+                trusted_ssh_count: Some(trusted),
                 ..DevLiveSshUi::default()
             }));
     }
 
     pub(super) fn respond_ssh_auth(&mut self, request_id: u64, kodo_decision: KodoSshAuthDecision) {
-        let Some(ref mut ssh) = self.live_ssh else {
+        let Some(ssh) = self.active_live_ssh_mut() else {
             return;
         };
         let is_ca_cert = ssh
@@ -164,7 +217,7 @@ impl DevSyncController {
     pub(super) fn poll_live_ssh(&mut self, vctx: DevSyncVehicleCtx, out: &mut DevSyncOutputs) {
         let mut events = Vec::new();
         let mut finished = false;
-        if let Some(ref ssh) = self.live_ssh {
+        if let Some(ssh) = self.active_live_ssh() {
             while let Ok(ev) = ssh.handle.try_recv() {
                 events.push(ev);
             }
@@ -178,29 +231,51 @@ impl DevSyncController {
             }
         }
 
-        if (ended || finished)
-            && let Some(ssh) = self.live_ssh.take()
-        {
-            if let Some((req_id, _)) = ssh.pending_prompt {
-                out.kodo_inputs
-                    .push(KodoInput::DevSshAuthPromptDismissed { request_id: req_id });
-            }
-            let (late_events, ap_left_paused) = ssh.handle.join_and_drain(vctx.awake);
-            if ap_left_paused {
-                self.ap_needs_restore_on_wake = true;
-            }
-            for ev in late_events {
-                if self.apply_ssh_worker_event(ev, vctx, out) {
-                    ended = true;
+        if ended || finished {
+            let taken = if matches!(self.wlan0, Wlan0RadioState::StaLiveSsh(_)) {
+                if let Wlan0RadioState::StaLiveSsh(ssh) =
+                    std::mem::replace(&mut self.wlan0, Wlan0RadioState::ApIdle)
+                {
+                    Some((ssh, true))
+                } else {
+                    None
                 }
-            }
-            if !ended {
-                out.kodo_inputs
-                    .push(KodoInput::DevLiveSshUpdate(DevLiveSshUi {
-                        state: DevLiveSshState::Off,
-                        trusted_ssh_count: Some(self.trusted_ssh_count()),
-                        ..DevLiveSshUi::default()
-                    }));
+            } else if matches!(self.aux_wlan1, AuxWlan1Job::LiveSsh(_)) {
+                if let AuxWlan1Job::LiveSsh(ssh) =
+                    std::mem::replace(&mut self.aux_wlan1, AuxWlan1Job::Idle)
+                {
+                    Some((ssh, false))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((ssh, was_wlan0)) = taken {
+                if let Some((req_id, _)) = ssh.pending_prompt {
+                    out.kodo_inputs
+                        .push(KodoInput::DevSshAuthPromptDismissed { request_id: req_id });
+                }
+                let (late_events, ap_left_paused) = ssh
+                    .handle
+                    .join_and_drain(was_wlan0 && vctx.should_restore_ap_on_cancel());
+                if was_wlan0 && ap_left_paused {
+                    self.wlan0 = Wlan0RadioState::PausedForSleep;
+                }
+                for ev in late_events {
+                    if self.apply_ssh_worker_event(ev, vctx, out) {
+                        ended = true;
+                    }
+                }
+                if !ended {
+                    out.kodo_inputs
+                        .push(KodoInput::DevLiveSshUpdate(DevLiveSshUi {
+                            state: DevLiveSshState::Off,
+                            trusted_ssh_count: Some(self.trusted_ssh_count()),
+                            ..DevLiveSshUi::default()
+                        }));
+                }
             }
         }
     }
@@ -216,7 +291,7 @@ impl DevSyncController {
                 ip_addr,
                 trusted_ssh_count,
             } => {
-                if let Some(ref mut ssh) = self.live_ssh {
+                if let Some(ssh) = self.active_live_ssh_mut() {
                     ssh.active_ip = Some(ip_addr.clone());
                 }
                 out.kodo_inputs
@@ -231,7 +306,7 @@ impl DevSyncController {
             }
             SshWorkerEvent::AuthWindowChanged(rem_s) => {
                 let trusted = self.trusted_ssh_count();
-                if let Some(ref mut ssh) = self.live_ssh {
+                if let Some(ssh) = self.active_live_ssh_mut() {
                     ssh.auth_window_s = rem_s;
                     if let Some(ref ip) = ssh.active_ip {
                         out.kodo_inputs
@@ -247,14 +322,14 @@ impl DevSyncController {
                 false
             }
             SshWorkerEvent::AuthPrompt(prompt) => {
-                if let Some(ref mut ssh) = self.live_ssh {
+                if let Some(ssh) = self.active_live_ssh_mut() {
                     ssh.pending_prompt = Some((prompt.request_id, prompt.is_certificate));
                 }
                 out.kodo_inputs.push(ssh_prompt_to_kodo_input(&prompt));
                 false
             }
             SshWorkerEvent::AuthPromptDismissed { request_id } => {
-                if let Some(ref mut ssh) = self.live_ssh
+                if let Some(ssh) = self.active_live_ssh_mut()
                     && ssh.pending_prompt.is_some_and(|(id, _)| id == request_id)
                 {
                     ssh.pending_prompt = None;

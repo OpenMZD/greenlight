@@ -9,7 +9,7 @@ use super::sta_helpers::select_sta_candidates;
 use greenlight_sync::{
     DEFAULT_HELPER_READ_TIMEOUT_SECS, DevSyncConfig, SavedWifiNetwork, SshAuthBroker,
     SshAuthBrokerConfig, SshAuthDecision, SshAuthLookupMode, SshAuthPrompt, SshDebugConfig,
-    SshDebugManager, StaFirewallPolicy, WifiStaController, select_sta_iface,
+    SshDebugManager, StaFirewallPolicy, WifiStaController,
 };
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -51,6 +51,7 @@ pub(super) enum SshWorkerEvent {
 
 /// Inputs required to start one parked-only [`LiveSshHandle`].
 pub(super) struct LiveSshSpec {
+    pub(super) sta_iface: String,
     pub(super) env: DevSyncEnv,
     pub(super) state_dir: PathBuf,
     pub(super) config: DevSyncConfig,
@@ -59,7 +60,6 @@ pub(super) struct LiveSshSpec {
 
 /// Non-blocking handle to an active or connecting parked Live SSH Debug session.
 pub(super) struct LiveSshHandle {
-    sta_iface: String,
     cancel: Arc<AtomicBool>,
     restore_ap: Arc<AtomicBool>,
     ap_left_paused: Arc<AtomicBool>,
@@ -71,8 +71,7 @@ pub(super) struct LiveSshHandle {
 impl LiveSshHandle {
     /// Spawn the background `gl-live-ssh` thread for parked `AutoOnPark` Home Wi-Fi SSH debug.
     pub(super) fn spawn(spec: LiveSshSpec) -> Result<Self, String> {
-        let ifaces = spec.env.available_wlan_ifaces();
-        let sta_iface = select_sta_iface(&spec.env.ap_iface, &ifaces, false);
+        let sta_iface = spec.sta_iface.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let restore_ap = Arc::new(AtomicBool::new(true));
         let ap_left_paused = Arc::new(AtomicBool::new(false));
@@ -82,18 +81,16 @@ impl LiveSshHandle {
         let cancel_bg = Arc::clone(&cancel);
         let restore_bg = Arc::clone(&restore_ap);
         let paused_bg = Arc::clone(&ap_left_paused);
-        let iface_bg = sta_iface.clone();
         let thread = thread::Builder::new()
             .name("gl-live-ssh".to_string())
             .spawn(move || {
                 run_ssh_worker(
-                    spec, iface_bg, cancel_bg, restore_bg, paused_bg, cmd_rx, &evt_tx,
+                    spec, sta_iface, cancel_bg, restore_bg, paused_bg, cmd_rx, &evt_tx,
                 );
             })
             .map_err(|e| format!("spawn live ssh worker: {e}"))?;
 
         Ok(Self {
-            sta_iface,
             cancel,
             restore_ap,
             ap_left_paused,
@@ -101,10 +98,6 @@ impl LiveSshHandle {
             evt_rx,
             thread: Some(thread),
         })
-    }
-
-    pub(super) fn uses_ap_iface(&self, ap_iface: &str) -> bool {
-        self.sta_iface == ap_iface
     }
 
     pub(super) fn send_cmd(&self, cmd: SshWorkerCmd) {

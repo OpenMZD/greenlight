@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Manual parked `Upload Diagnostics Now` orchestration, Layer-1 `CmdPowerHold` /
 //! `PowerPhase::PowerHold` post-drive upload state machine (with Reverse `InhibitedByReverse`
-//! deferral), and async ACC-ON CarPlay AP recovery after sleep teardown.
+//! deferral), and async ACC-ON CarPlay AP recovery via [`Wlan0RadioState::RestoringAp`].
 
 use super::env::{format_upload_age, push_upload_failed};
+use super::radio_fsm::{
+    AuxWlan1Job, InteractiveStaKind, PostDriveHoldState, StaLeaseCheck, Wlan0RadioState,
+    check_interactive_sta_lease,
+};
 use super::sta_helpers::ApRestoreHandle;
 use super::upload_worker::{
     UploadDisposition, UploadFinishReport, UploadJobSpec, UploadTrigger, UploadWorkerEvent,
@@ -11,7 +15,7 @@ use super::upload_worker::{
 };
 use super::{
     DevSyncController, DevSyncOutputs, DevSyncVehicleCtx, POWER_HOLD_DRAIN_TIMEOUT,
-    PostDriveHoldState, VehicleInterlock,
+    VehicleInterlock,
 };
 use greenlight_kodo::state::{DevUploadState, DevUploadStatusUi, KodoInput, StackStr};
 use greenlight_sync::select_sta_iface;
@@ -19,7 +23,24 @@ use mzd_protocol::{HalCommand, PowerPhase};
 use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
 
+enum ActiveUploadSlot {
+    Wlan0Manual,
+    Wlan0PowerHold,
+    AuxWlan1Manual,
+}
+
 impl DevSyncController {
+    fn active_upload(&self) -> Option<(ActiveUploadSlot, &UploadWorkerHandle)> {
+        match (&self.wlan0, &self.aux_wlan1) {
+            (Wlan0RadioState::StaManualUpload(up), _) => Some((ActiveUploadSlot::Wlan0Manual, up)),
+            (Wlan0RadioState::StaPowerHoldUpload(up), _) => {
+                Some((ActiveUploadSlot::Wlan0PowerHold, up))
+            }
+            (_, AuxWlan1Job::ManualUpload(up)) => Some((ActiveUploadSlot::AuxWlan1Manual, up)),
+            _ => None,
+        }
+    }
+
     pub(super) fn start_manual_upload(
         &mut self,
         vctx: DevSyncVehicleCtx,
@@ -30,37 +51,48 @@ impl DevSyncController {
             push_upload_failed(out, queued, "Shift to Park to upload diagnostics");
             return;
         }
-        if self.upload.is_some() {
-            return;
+        let ifaces = self.env.available_wlan_ifaces();
+        let target_iface = select_sta_iface(&self.env.ap_iface, &ifaces, false);
+        let on_wlan0 = target_iface == self.env.ap_iface;
+
+        match check_interactive_sta_lease(
+            &self.wlan0,
+            &self.aux_wlan1,
+            on_wlan0,
+            InteractiveStaKind::ManualUpload,
+        ) {
+            StaLeaseCheck::Ready => {}
+            StaLeaseCheck::AlreadyActive => return,
+            StaLeaseCheck::Blocked(msg) => {
+                push_upload_failed(out, queued, msg);
+                return;
+            }
         }
-        if self.live_ssh.is_some() {
-            push_upload_failed(out, queued, "Disable Live SSH before uploading");
-            return;
-        }
-        if self.is_sta_draining() {
-            push_upload_failed(out, queued, "Wi-Fi restoring, try again");
-            return;
-        }
+
         if self.config.networks_for_on_demand().is_empty() {
             push_upload_failed(out, queued, "Set up Internet Wi-Fi first");
             return;
         }
 
         self.ensure_persisted_device_id(vctx);
-        let ifaces = self.env.available_wlan_ifaces();
-        let target_iface = select_sta_iface(&self.env.ap_iface, &ifaces, false);
-        if target_iface == self.env.ap_iface && self.qr_setup.is_some() {
+        if on_wlan0 && matches!(self.wlan0, Wlan0RadioState::ApCompanion(_)) {
             self.stop_qr_setup(true, out);
         }
 
         match UploadWorkerHandle::spawn(UploadJobSpec {
             trigger: UploadTrigger::ManualOnDemand,
+            sta_iface: target_iface,
             env: self.env.clone(),
             config: self.config.clone(),
             live_usb: vctx.is_live_usb(),
+            initial_ap_paused: false,
         }) {
             Ok(handle) => {
-                self.upload = Some(handle);
+                if on_wlan0 {
+                    self.wlan0 = Wlan0RadioState::StaManualUpload(handle);
+                } else {
+                    self.aux_wlan1 = AuxWlan1Job::ManualUpload(handle);
+                }
                 out.kodo_inputs
                     .push(KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
                         state: DevUploadState::Connecting,
@@ -77,11 +109,22 @@ impl DevSyncController {
     }
 
     pub(super) fn cancel_active_upload(&mut self, restore_ap: bool, out: &mut DevSyncOutputs) {
-        if let Some(up) = self.upload.take() {
-            let was_manual = up.trigger() == UploadTrigger::ManualOnDemand;
+        if matches!(
+            self.wlan0,
+            Wlan0RadioState::StaManualUpload(_) | Wlan0RadioState::StaPowerHoldUpload(_)
+        ) {
+            let (up, was_manual) = match std::mem::replace(&mut self.wlan0, Wlan0RadioState::ApIdle)
+            {
+                Wlan0RadioState::StaManualUpload(up) => (up, true),
+                Wlan0RadioState::StaPowerHoldUpload(up) => (up, false),
+                other => {
+                    self.wlan0 = other;
+                    return;
+                }
+            };
             up.cancel(restore_ap);
             let (handle, ap_paused) = up.into_draining_parts();
-            self.push_draining_worker(handle, Some(ap_paused));
+            self.wlan0 = Wlan0RadioState::from_draining_worker(handle, Some(ap_paused), false);
             if was_manual {
                 out.kodo_inputs
                     .push(KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
@@ -91,6 +134,22 @@ impl DevSyncController {
                         detail: StackStr::new(),
                     }));
             }
+            return;
+        }
+        if matches!(self.aux_wlan1, AuxWlan1Job::ManualUpload(_))
+            && let AuxWlan1Job::ManualUpload(up) =
+                std::mem::replace(&mut self.aux_wlan1, AuxWlan1Job::Idle)
+        {
+            up.cancel(false);
+            let (handle, _) = up.into_draining_parts();
+            self.aux_wlan1 = AuxWlan1Job::from_draining(handle);
+            out.kodo_inputs
+                .push(KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
+                    state: DevUploadState::Idle,
+                    queued_drives: self.queued_drives_count(),
+                    last_upload_age: StackStr::new(),
+                    detail: StackStr::new(),
+                }));
         }
     }
 
@@ -102,17 +161,23 @@ impl DevSyncController {
     ) {
         let mut events = Vec::new();
         let mut finished_without_report = false;
-        if let Some(ref up) = self.upload {
+        let slot = if let Some((slot, up)) = self.active_upload() {
             while let Ok(ev) = up.try_recv() {
                 events.push(ev);
             }
             finished_without_report = up.is_finished();
-        }
+            Some(slot)
+        } else {
+            None
+        };
+        let Some(slot) = slot else {
+            return;
+        };
 
-        let is_manual = self
-            .upload
-            .as_ref()
-            .is_some_and(|u| u.trigger() == UploadTrigger::ManualOnDemand);
+        let is_manual = matches!(
+            slot,
+            ActiveUploadSlot::Wlan0Manual | ActiveUploadSlot::AuxWlan1Manual
+        );
         let mut terminal: Option<UploadFinishReport> = None;
         for ev in events {
             match ev {
@@ -141,24 +206,61 @@ impl DevSyncController {
             }
         }
 
-        if let Some(report) = terminal {
-            if let Some(up) = self.upload.take() {
-                up.join_blocking();
-            }
-            self.apply_upload_finish(report, vctx, now, out);
-        } else if finished_without_report && let Some(up) = self.upload.take() {
-            let was_hold = up.trigger() == UploadTrigger::PostDrivePowerHold;
-            let uses_ap = up.uses_ap_iface(&self.env.ap_iface);
-            let (late_report, ap_left_paused) = up.join_and_drain_final();
-            if let Some(report) = late_report {
-                self.apply_upload_finish(report, vctx, now, out);
-            } else {
-                if ap_left_paused || (was_hold && uses_ap) {
-                    self.ap_needs_restore_on_wake = true;
+        if terminal.is_none() && !finished_without_report {
+            return;
+        }
+
+        let (up, was_wlan0, was_hold) = match slot {
+            ActiveUploadSlot::Wlan0Manual => {
+                match std::mem::replace(&mut self.wlan0, Wlan0RadioState::ApIdle) {
+                    Wlan0RadioState::StaManualUpload(up) => (up, true, false),
+                    other => {
+                        self.wlan0 = other;
+                        return;
+                    }
                 }
-                if was_hold && self.hold_state == PostDriveHoldState::Active {
+            }
+            ActiveUploadSlot::Wlan0PowerHold => {
+                match std::mem::replace(&mut self.wlan0, Wlan0RadioState::ApIdle) {
+                    Wlan0RadioState::StaPowerHoldUpload(up) => (up, true, true),
+                    other => {
+                        self.wlan0 = other;
+                        return;
+                    }
+                }
+            }
+            ActiveUploadSlot::AuxWlan1Manual => {
+                match std::mem::replace(&mut self.aux_wlan1, AuxWlan1Job::Idle) {
+                    AuxWlan1Job::ManualUpload(up) => (up, false, false),
+                    other => {
+                        self.aux_wlan1 = other;
+                        return;
+                    }
+                }
+            }
+        };
+
+        if let Some(report) = terminal {
+            up.join_blocking();
+            self.apply_upload_finish(report, was_wlan0, vctx, now, out);
+        } else if let Some(report) = up.join_and_drain_final() {
+            self.apply_upload_finish(report, was_wlan0, vctx, now, out);
+        } else {
+            // Abnormal worker exit without a final report: conservatively treat `wlan0` as
+            // needing AP restore on wake and release any active PowerHold or manual UI spinner.
+            if was_wlan0 {
+                self.wlan0 = Wlan0RadioState::PausedForSleep;
+            }
+            if was_hold {
+                if self.hold_state == PostDriveHoldState::Active {
                     self.release_power_hold(vctx, out);
                 }
+            } else {
+                push_upload_failed(
+                    out,
+                    self.queued_drives_count(),
+                    "Diagnostics upload stopped unexpectedly",
+                );
             }
         }
     }
@@ -166,6 +268,7 @@ impl DevSyncController {
     fn apply_upload_finish(
         &mut self,
         report: UploadFinishReport,
+        was_wlan0: bool,
         vctx: DevSyncVehicleCtx,
         now: Instant,
         out: &mut DevSyncOutputs,
@@ -179,8 +282,8 @@ impl DevSyncController {
             report.ap_left_paused,
             report.error
         );
-        if report.ap_left_paused {
-            self.ap_needs_restore_on_wake = true;
+        if was_wlan0 && report.ap_left_paused {
+            self.wlan0 = Wlan0RadioState::PausedForSleep;
         }
         if report.disposition == UploadDisposition::Uploaded {
             self.last_upload_at = Some(now);
@@ -222,8 +325,8 @@ impl DevSyncController {
         }
     }
 
-    pub(super) fn poll_ap_restore(&mut self) {
-        let ready = if let Some(ref handle) = self.ap_restore {
+    pub(super) fn poll_wlan0_ap_restore(&mut self) {
+        let ready = if let Wlan0RadioState::RestoringAp(ref handle) = self.wlan0 {
             match handle.try_recv() {
                 Ok(res) => Some(Some(res)),
                 Err(TryRecvError::Disconnected) => Some(None),
@@ -234,22 +337,16 @@ impl DevSyncController {
             None
         };
         if let Some(first_res) = ready
-            && let Some(handle) = self.ap_restore.take()
+            && let Wlan0RadioState::RestoringAp(handle) =
+                std::mem::replace(&mut self.wlan0, Wlan0RadioState::ApIdle)
         {
-            let (late_res, cancelled) = handle.join_and_recv();
+            let late_res = handle.join_and_recv();
             match first_res.or(late_res) {
                 Some(Ok(())) => {
-                    self.ap_needs_restore_on_wake = false;
                     gl_log!("DEV_SYNC_WAKE_AP_RESTORED: iface={}", self.env.ap_iface);
                 }
                 Some(Err(e)) => {
                     gl_warn!("DEV_SYNC_WAKE_AP_RESTORE_ERR: {e}");
-                    if !cancelled {
-                        self.ap_needs_restore_on_wake = false;
-                    }
-                }
-                None if !cancelled => {
-                    self.ap_needs_restore_on_wake = false;
                 }
                 None => {}
             }
@@ -265,16 +362,17 @@ impl DevSyncController {
         match vctx.power_phase {
             PowerPhase::PowerHold => self.handle_power_hold_phase(vctx, now, out),
             PowerPhase::Running => {
-                if self.hold_state == PostDriveHoldState::Active {
+                if matches!(self.wlan0, Wlan0RadioState::StaPowerHoldUpload(_)) {
                     gl_log!("DEV_SYNC_POWER_HOLD_CANCEL_ACC_ON: restoring CarPlay AP");
                     self.cancel_active_upload(true, out);
                 }
                 if self.hold_state != PostDriveHoldState::Idle {
-                    self.hold_drain_started_at = None;
                     self.hold_state = PostDriveHoldState::Idle;
                     self.last_sent_power_hold = None;
                 }
-                self.maybe_spawn_wake_ap_restore();
+                if matches!(self.wlan0, Wlan0RadioState::PausedForSleep) {
+                    self.spawn_wlan0_ap_restore();
+                }
                 self.sync_power_hold_arming(vctx.hal_connected, vctx.is_reverse(), out);
             }
             PowerPhase::PreWake | PowerPhase::AccOffDebounce => {
@@ -283,12 +381,11 @@ impl DevSyncController {
                 }
             }
             PowerPhase::Quiescing | PowerPhase::PoweringDown => {
+                self.preempt_radios_for_sleep(out);
                 if matches!(
                     self.hold_state,
-                    PostDriveHoldState::Active | PostDriveHoldState::WaitingDrain
+                    PostDriveHoldState::Active | PostDriveHoldState::WaitingDrain { .. }
                 ) {
-                    self.cancel_active_upload(false, out);
-                    self.hold_drain_started_at = None;
                     self.hold_state = PostDriveHoldState::ReleasedAwaitingShutdown;
                 } else if self.hold_state == PostDriveHoldState::PendingReleaseAfterReverse
                     && !vctx.is_reverse()
@@ -299,26 +396,18 @@ impl DevSyncController {
         }
     }
 
-    fn maybe_spawn_wake_ap_restore(&mut self) {
-        if !self.ap_needs_restore_on_wake
-            || self.ap_restore.is_some()
-            || self.upload.is_some()
-            || self.live_ssh.is_some()
-            || self.draining.has_workers()
-        {
-            return;
-        }
+    fn spawn_wlan0_ap_restore(&mut self) {
         match ApRestoreHandle::spawn(self.env.clone()) {
             Ok(h) => {
                 gl_log!(
                     "DEV_SYNC_WAKE_AP_RESTORE_START: iface={}",
                     self.env.ap_iface
                 );
-                self.ap_restore = Some(h);
+                self.wlan0 = Wlan0RadioState::RestoringAp(h);
             }
             Err(e) => {
                 gl_warn!("DEV_SYNC_WAKE_AP_RESTORE_SPAWN_ERR: {e}");
-                self.ap_needs_restore_on_wake = false;
+                self.wlan0 = Wlan0RadioState::ApIdle;
             }
         }
     }
@@ -335,44 +424,32 @@ impl DevSyncController {
                     self.release_power_hold(vctx, out);
                     return;
                 }
-                self.stop_qr_setup(true, out);
-                self.stop_live_ssh_async(false, out);
-                if self.upload.is_some() {
-                    self.cancel_active_upload(false, out);
-                }
-                if let Some(ap_r) = self.ap_restore.take() {
-                    ap_r.cancel();
-                    self.ap_needs_restore_on_wake = true;
-                    self.push_draining_worker(ap_r.into_join_handle(), None);
-                }
-                self.reap_draining_threads();
-                if self.draining.has_workers() {
+                self.preempt_radios_for_sleep(out);
+                self.reap_draining();
+                if self.wlan0.is_ready_for_power_hold()
+                    && matches!(self.aux_wlan1, AuxWlan1Job::Idle)
+                {
+                    self.launch_power_hold_upload(vctx, out);
+                } else {
                     // Non-blocking drain: yield back to the 60 Hz loop so FMVSS-111 Reverse /
                     // ACC-ON wake never stalls while Live SSH or a prior upload finishes teardown.
-                    self.hold_state = PostDriveHoldState::WaitingDrain;
-                    self.hold_drain_started_at = Some(now);
+                    self.hold_state = PostDriveHoldState::WaitingDrain { started_at: now };
                     gl_log!("DEV_SYNC_POWER_HOLD_WAIT_DRAIN");
-                    return;
                 }
-                self.launch_power_hold_upload(vctx, out);
             }
-            PostDriveHoldState::WaitingDrain => {
+            PostDriveHoldState::WaitingDrain { started_at } => {
                 if vctx.interlock == VehicleInterlock::Reverse || !self.is_power_hold_eligible() {
-                    self.hold_drain_started_at = None;
                     self.release_power_hold(vctx, out);
                     return;
                 }
-                if !self.draining.has_workers() {
-                    self.hold_drain_started_at = None;
+                if self.wlan0.is_ready_for_power_hold()
+                    && matches!(self.aux_wlan1, AuxWlan1Job::Idle)
+                {
                     self.launch_power_hold_upload(vctx, out);
                     return;
                 }
-                if self
-                    .hold_drain_started_at
-                    .is_some_and(|t| now.saturating_duration_since(t) >= POWER_HOLD_DRAIN_TIMEOUT)
-                {
+                if now.saturating_duration_since(started_at) >= POWER_HOLD_DRAIN_TIMEOUT {
                     gl_warn!("DEV_SYNC_POWER_HOLD_SKIP: prior STA teardown timed out");
-                    self.hold_drain_started_at = None;
                     self.release_power_hold(vctx, out);
                 }
             }
@@ -397,15 +474,20 @@ impl DevSyncController {
     fn launch_power_hold_upload(&mut self, vctx: DevSyncVehicleCtx, out: &mut DevSyncOutputs) {
         self.ensure_persisted_device_id(vctx);
         out.disconnect_carplay = true;
+        // ACC-OFF PowerHold ALWAYS uses internal `ap_iface` (`wlan0`) because USB hub cuts at 0.41 s.
+        let sta_iface = self.env.ap_iface.clone();
+        let initial_ap_paused = matches!(self.wlan0, Wlan0RadioState::PausedForSleep);
         match UploadWorkerHandle::spawn(UploadJobSpec {
             trigger: UploadTrigger::PostDrivePowerHold,
+            sta_iface,
             env: self.env.clone(),
             config: self.config.clone(),
             live_usb: vctx.is_live_usb(),
+            initial_ap_paused,
         }) {
             Ok(handle) => {
                 gl_log!("DEV_SYNC_POWER_HOLD_UPLOAD_START");
-                self.upload = Some(handle);
+                self.wlan0 = Wlan0RadioState::StaPowerHoldUpload(handle);
                 self.hold_state = PostDriveHoldState::Active;
             }
             Err(e) => {

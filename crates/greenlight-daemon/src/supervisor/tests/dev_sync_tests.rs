@@ -6,8 +6,8 @@
 
 use crate::supervisor::dev_sync::env::{DevSyncEnv, sync_dev_diag_ram_marker};
 use crate::supervisor::dev_sync::{
-    DevSyncAction, DevSyncController, DevSyncOutputs, DevSyncVehicleCtx, StorageTarget,
-    VehicleInterlock,
+    AuxWlan1Tag, DevSyncAction, DevSyncController, DevSyncOutputs, DevSyncVehicleCtx,
+    StorageTarget, VehicleInterlock, Wlan0RadioTag,
 };
 use greenlight_kodo::state::{
     DevLiveSshState, DevQrPhase, DevUploadState, HardKey, KodoAction, KodoEngine, KodoInput,
@@ -71,6 +71,7 @@ struct MockWifiBehavior {
     block_assoc_until_cancel: bool,
     block_dhcp_until_cancel: bool,
     stop_sta_delay_ms: u64,
+    restore_ap_delay_ms: u64,
 }
 
 struct SharedWifiPlatform {
@@ -217,6 +218,9 @@ impl WifiPlatform for SharedWifiPlatform {
     }
 
     fn restore_ap_mode(&mut self, iface: &str) -> Result<(), WifiError> {
+        if self.behavior.restore_ap_delay_ms > 0 {
+            thread::sleep(Duration::from_millis(self.behavior.restore_ap_delay_ms));
+        }
         let r = self.inner.restore_ap_mode(iface);
         self.flush_ops();
         r
@@ -2056,4 +2060,299 @@ fn sta_wifi_scanner_filters_away_and_aborts_on_cancel() {
         h2.wifi_ops.lock().unwrap().is_empty(),
         "cancel during SSID scan must abort before pausing AP or attempting STA connect"
     );
+}
+
+#[test]
+fn radio_fsm_exclusive_wlan0_transitions_and_draining_invariants() {
+    let h = TestHarness::new("fsm-wlan0-excl", vec!["wlan0".into()], false, true);
+    let mut cfg = DevSyncConfig::default();
+    cfg.developer_mode_enabled = true;
+    cfg.upsert_network(slot_wpa("slot-1", "HomeLab", WifiConnectMode::AutoOnPark))
+        .unwrap();
+    h.save_config(&cfg);
+
+    let mut ctrl = h.build_controller();
+    let vctx = parked_running();
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApIdle);
+    assert_eq!(ctrl.aux_wlan1_state(), AuxWlan1Tag::Idle);
+
+    // ApIdle -> ApCompanion
+    let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApCompanion);
+
+    // Single-radio manual upload preempts ApCompanion -> StaManualUpload
+    let _ = ctrl.handle_action(DevSyncAction::TriggerDevUploadNow, vctx, Instant::now());
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::StaManualUpload);
+    assert!(!ctrl.is_qr_running());
+
+    // While StaManualUpload owns wlan0, Companion QR and Live SSH are rejected cleanly.
+    let qr_rej = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+    assert!(qr_rej.kodo_inputs.iter().any(|k| matches!(
+        k,
+        KodoInput::DevWifiSetupUpdate(u)
+            if u.phase == DevQrPhase::Failed && u.error.as_str().contains("upload")
+    )));
+    let ssh_rej = ctrl.handle_action(
+        DevSyncAction::SetDevLiveSshDebug { enabled: true },
+        vctx,
+        Instant::now(),
+    );
+    assert!(ssh_rej.kodo_inputs.iter().any(|k| matches!(
+        k,
+        KodoInput::DevLiveSshUpdate(u)
+            if u.state == DevLiveSshState::Failed && u.error.as_str().contains("Upload")
+    )));
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::StaManualUpload);
+
+    // Unpark cancels StaManualUpload -> Draining -> ApIdle (restoring AP).
+    let mut unparked = vctx;
+    unparked.interlock = VehicleInterlock::Unparked;
+    let _ = ctrl.poll(unparked, Instant::now());
+    assert!(matches!(
+        ctrl.wlan0_state(),
+        Wlan0RadioTag::Draining | Wlan0RadioTag::ApIdle
+    ));
+    let _ = poll_until(&mut ctrl, unparked, Duration::from_secs(2), |c, _| {
+        c.wlan0_state() == Wlan0RadioTag::ApIdle
+    });
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApIdle);
+
+    // ApIdle -> StaLiveSsh; QR & upload rejected while StaLiveSsh owns wlan0.
+    let _ = ctrl.handle_action(
+        DevSyncAction::SetDevLiveSshDebug { enabled: true },
+        vctx,
+        Instant::now(),
+    );
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::StaLiveSsh);
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |_, o| {
+        o.kodo_inputs.iter().any(|k| {
+            matches!(
+                k,
+                KodoInput::DevLiveSshUpdate(u) if u.state == DevLiveSshState::Active
+            )
+        })
+    });
+    let up_rej = ctrl.handle_action(DevSyncAction::TriggerDevUploadNow, vctx, Instant::now());
+    assert!(up_rej.kodo_inputs.iter().any(|k| matches!(
+        k,
+        KodoInput::DevUploadStatusUpdate(u)
+            if u.state == DevUploadState::Failed && u.detail.as_str().contains("Live SSH")
+    )));
+
+    // Sleep/Quiescing teardown moves StaLiveSsh -> Draining -> PausedForSleep (NO bool flag!).
+    let quiescing = DevSyncVehicleCtx {
+        awake: false,
+        power_phase: PowerPhase::Quiescing,
+        ..vctx
+    };
+    let _ = ctrl.poll(quiescing, Instant::now());
+    let _ = poll_until(&mut ctrl, quiescing, Duration::from_secs(2), |c, _| {
+        c.wlan0_state() == Wlan0RadioTag::PausedForSleep
+    });
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::PausedForSleep);
+
+    // Wake to PowerPhase::Running moves PausedForSleep -> RestoringAp -> ApIdle.
+    let _ = ctrl.poll(vctx, Instant::now());
+    assert!(matches!(
+        ctrl.wlan0_state(),
+        Wlan0RadioTag::RestoringAp | Wlan0RadioTag::ApIdle
+    ));
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(2), |c, _| {
+        c.wlan0_state() == Wlan0RadioTag::ApIdle
+    });
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApIdle);
+    ctrl.shutdown_all();
+}
+
+#[test]
+fn radio_fsm_interrupted_ap_restore_and_paused_reentry_preserve_paused_for_sleep() {
+    let mut h = TestHarness::with_wifi_behavior(
+        "fsm-paused-reentry",
+        vec!["wlan0".into()],
+        MockWifiBehavior {
+            restore_ap_delay_ms: 160,
+            ..MockWifiBehavior::default()
+        },
+        false,
+    );
+    let force_away = Arc::new(AtomicBool::new(false));
+    let force_away_c = Arc::clone(&force_away);
+    h.env.sta_wifi_scanner = Some(Arc::new(move |_iface, _cancel| {
+        if force_away_c.load(Ordering::Acquire) {
+            vec!["CoffeeShop".to_string()]
+        } else {
+            vec!["HomeNet".to_string()]
+        }
+    }));
+    let mut cfg = DevSyncConfig::default();
+    cfg.upsert_network(slot_wpa("slot-1", "HomeNet", WifiConnectMode::AutoOnPark))
+        .unwrap();
+    h.save_config(&cfg);
+
+    let mut ctrl = h.build_controller();
+    let running = parked_running();
+    let _ = ctrl.poll(running, Instant::now());
+
+    // 1. Complete PowerHold #1 at home -> wlan0 lands in PausedForSleep.
+    let hold_ctx = DevSyncVehicleCtx {
+        interlock: VehicleInterlock::Parked,
+        awake: false,
+        storage: StorageTarget::Installed,
+        hal_connected: true,
+        power_phase: PowerPhase::PowerHold,
+    };
+    let _ = poll_until(&mut ctrl, hold_ctx, Duration::from_secs(3), |c, _| {
+        c.wlan0_state() == Wlan0RadioTag::PausedForSleep
+    });
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::PausedForSleep);
+
+    // 2. Wake to Running -> enters RestoringAp (160 ms slow restore), then interrupt with
+    // ShutdownRequested before it completes -> Draining (was_interrupted_restore=true) -> MUST
+    // land back in PausedForSleep (NEVER ApIdle)!
+    let _ = ctrl.poll(running, Instant::now());
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::RestoringAp);
+    thread::sleep(Duration::from_millis(20));
+    let _ = ctrl.on_shutdown_requested(ShutdownReason::AccOff);
+    let quiescing = DevSyncVehicleCtx {
+        awake: false,
+        power_phase: PowerPhase::Quiescing,
+        ..running
+    };
+    let _ = poll_until(&mut ctrl, quiescing, Duration::from_secs(2), |c, _| {
+        !c.is_sta_draining()
+    });
+    assert_eq!(
+        ctrl.wlan0_state(),
+        Wlan0RadioTag::PausedForSleep,
+        "interrupted RestoringAp must land back in PausedForSleep"
+    );
+
+    // 3. Re-enter PowerHold #2 directly from PausedForSleep, but now away-from-home scan miss
+    // exits without touching STA -> MUST preserve initial_ap_paused and stay PausedForSleep!
+    force_away.store(true, Ordering::Release);
+    let (_, cmds2, _) = poll_until(&mut ctrl, hold_ctx, Duration::from_secs(3), |_, o| {
+        o.hal_cmds.contains(&HalCommand::PowerHold { hold: false })
+    });
+    assert!(cmds2.contains(&HalCommand::PowerHold { hold: false }));
+    assert_eq!(
+        ctrl.wlan0_state(),
+        Wlan0RadioTag::PausedForSleep,
+        "fast scan-miss PowerHold launched from PausedForSleep must remain PausedForSleep"
+    );
+
+    // 4. Final Running wake restores wlan0 AP cleanly to ApIdle!
+    let _ = ctrl.poll(running, Instant::now());
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::RestoringAp);
+    let _ = poll_until(&mut ctrl, running, Duration::from_secs(2), |c, _| {
+        c.wlan0_state() == Wlan0RadioTag::ApIdle
+    });
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApIdle);
+    ctrl.shutdown_all();
+}
+
+#[test]
+fn radio_fsm_dual_radio_wlan1_never_mutates_wlan0_ap_companion_or_sleep_state() {
+    let h = TestHarness::with_wifi_behavior(
+        "fsm-dual-radio",
+        vec!["wlan0".into(), "wlan1".into()],
+        MockWifiBehavior {
+            stop_sta_delay_ms: 140,
+            ..MockWifiBehavior::default()
+        },
+        false,
+    );
+    let mut cfg = DevSyncConfig::default();
+    cfg.developer_mode_enabled = true;
+    cfg.upsert_network(slot_wpa("slot-1", "HomeLab", WifiConnectMode::AutoOnPark))
+        .unwrap();
+    h.save_config(&cfg);
+
+    let mut ctrl = h.build_controller();
+    let vctx = parked_running();
+    let _ = ctrl.poll(vctx, Instant::now());
+
+    // Start Companion QR on wlan0, then Live SSH on aux_wlan1: both coexist cleanly!
+    let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApCompanion);
+    assert_eq!(ctrl.aux_wlan1_state(), AuxWlan1Tag::Idle);
+
+    let _ = ctrl.handle_action(
+        DevSyncAction::SetDevLiveSshDebug { enabled: true },
+        vctx,
+        Instant::now(),
+    );
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApCompanion);
+    assert_eq!(ctrl.aux_wlan1_state(), AuxWlan1Tag::LiveSsh);
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |_, o| {
+        o.kodo_inputs.iter().any(|k| {
+            matches!(
+                k,
+                KodoInput::DevLiveSshUpdate(u) if u.state == DevLiveSshState::Active
+            )
+        })
+    });
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApCompanion);
+
+    // Stopping aux_wlan1 Live SSH drains aux_wlan1 -> Idle while wlan0 stays ApCompanion!
+    let _ = ctrl.handle_action(
+        DevSyncAction::SetDevLiveSshDebug { enabled: false },
+        vctx,
+        Instant::now(),
+    );
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApCompanion);
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(2), |c, _| {
+        c.aux_wlan1_state() == AuxWlan1Tag::Idle
+    });
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApCompanion);
+    assert_eq!(ctrl.aux_wlan1_state(), AuxWlan1Tag::Idle);
+    assert!(
+        !h.wifi_ops
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| matches!(op, WifiOp::StopApServices(_) | WifiOp::RestoreApMode(_)))
+    );
+
+    // Re-start Live SSH on aux_wlan1, then enter PowerHold -> preempts ApCompanion & drains
+    // aux_wlan1 via WaitingDrain before launching StaPowerHoldUpload strictly on wlan0!
+    let _ = ctrl.handle_action(
+        DevSyncAction::SetDevLiveSshDebug { enabled: true },
+        vctx,
+        Instant::now(),
+    );
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |_, o| {
+        o.kodo_inputs.iter().any(|k| {
+            matches!(
+                k,
+                KodoInput::DevLiveSshUpdate(u) if u.state == DevLiveSshState::Active
+            )
+        })
+    });
+    let hold_ctx = DevSyncVehicleCtx {
+        interlock: VehicleInterlock::Parked,
+        awake: false,
+        storage: StorageTarget::Installed,
+        hal_connected: true,
+        power_phase: PowerPhase::PowerHold,
+    };
+    let _ = ctrl.poll(hold_ctx, Instant::now());
+    assert!(matches!(
+        ctrl.hold_state(),
+        crate::supervisor::dev_sync::PostDriveHoldState::WaitingDrain { .. }
+    ));
+    assert_eq!(ctrl.aux_wlan1_state(), AuxWlan1Tag::Draining);
+
+    let (_, cmds, _) = poll_until(&mut ctrl, hold_ctx, Duration::from_secs(4), |_, o| {
+        o.hal_cmds.contains(&HalCommand::PowerHold { hold: false })
+    });
+    assert!(cmds.contains(&HalCommand::PowerHold { hold: false }));
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::PausedForSleep);
+    assert_eq!(ctrl.aux_wlan1_state(), AuxWlan1Tag::Idle);
+    assert!(
+        h.wifi_ops
+            .lock()
+            .unwrap()
+            .contains(&WifiOp::StopApServices("wlan0".into()))
+    );
+    ctrl.shutdown_all();
 }
