@@ -151,7 +151,7 @@ if [[ -z "$VERSION" ]]; then
   fi
 fi
 
-if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' <<< "$VERSION"; then
   echo "ERROR: invalid --version '${VERSION}' (expected X.Y.Z[-prerelease])" >&2
   exit 2
 fi
@@ -350,7 +350,7 @@ if [[ "$ELF_ONLY" -eq 0 ]]; then
   # Optional host-side mzd-kit prebuild helper if present
   if [[ -n "$LOCAL_MZD_KIT" && -x "${LOCAL_MZD_KIT}/scripts/build-armhf-bins.sh" ]]; then
     echo "=== Building local mzd-kit ARMv7 bins via ${LOCAL_MZD_KIT}/scripts/build-armhf-bins.sh ==="
-    MZD_KIT_BUILD_ARGS=(--targets mzdd,mzdctl --out-dir "${LOCAL_STAGE_DIR}")
+    MZD_KIT_BUILD_ARGS=(--targets "mzdd,mzdctl" --out-dir "${LOCAL_STAGE_DIR}")
     [[ "$CLEAN_TARGET" -eq 1 ]] && MZD_KIT_BUILD_ARGS+=(--clean)
     "${LOCAL_MZD_KIT}/scripts/build-armhf-bins.sh" "${MZD_KIT_BUILD_ARGS[@]}"
     if [[ -s "${LOCAL_STAGE_DIR}/mzdd" && -s "${LOCAL_STAGE_DIR}/mzdctl" ]]; then

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# In-container ARMv7 Cortex-A9 cross-build, mzd-check 4/4, hardlink-preserving rootfs.tar,
-# mzd-pack Live-USB, and double-build reproducibility runner (invoked by scripts/build-live-usb.sh).
+# In-container ARMv7 Cortex-A9 cross-build, mzd-check 4/4, unified multi-frame initramfs
+# (with legacy rootfs.tar fallback for mzd-kit <= 0.4.5), mzd-pack Live-USB, and
+# double-build reproducibility runner (invoked by scripts/build-live-usb.sh).
 
 set -euo pipefail
 
@@ -92,14 +93,16 @@ check_elf_abi_and_gates() {
   local bin_path="$4"
 
   echo "=== Enforcing ARMv7 ELF ABI + mzd-check 4/4 Gates ==="
-  arm-linux-gnueabihf-readelf -h "$bin_path" | grep -Eq 'Machine:[[:space:]]+ARM$'
+  local readelf_h
+  readelf_h="$(arm-linux-gnueabihf-readelf -h "$bin_path")"
+  grep -Eq 'Machine:[[:space:]]+ARM$' <<< "$readelf_h"
 
   # Ban hypotf@GLIBC_2.35 and 64-bit libatomic imports explicitly
   local nm_undef
   nm_undef="$(arm-linux-gnueabihf-nm -D -u "$bin_path")"
-  if printf '%s\n' "$nm_undef" | grep -Eq 'hypotf|__atomic_.*_8'; then
+  if grep -Eq 'hypotf|__atomic_.*_8' <<< "$nm_undef"; then
     echo "ERROR: forbidden hypotf or 64-bit libatomic symbol imported in ${bin_path}!" >&2
-    printf '%s\n' "$nm_undef" | grep -E 'hypotf|__atomic_.*_8' >&2
+    grep -E 'hypotf|__atomic_.*_8' <<< "$nm_undef" >&2
     exit 1
   fi
 
@@ -115,7 +118,7 @@ check_elf_abi_and_gates() {
     exit 1
   }
   printf '%s\n' "$pkg_out"
-  if printf '%s\n' "$pkg_out" | grep -q 'MZD_COMPAT_WARN'; then
+  if grep -Fq 'MZD_COMPAT_WARN' <<< "$pkg_out"; then
     echo "ERROR: unexpected MZD_COMPAT_WARN from mzd-check package" >&2
     exit 1
   fi
@@ -302,52 +305,83 @@ run_pack_pass() {
       check_elf_abi_and_gates "$src_dir" "$eff_guest_toml" "$EFF_LOCK_PATH" "${dist_dir}/greenlightd-armhf"
     fi
 
-    # Pass A: stage merged 3-stream guest-initramfs so rootfs.tar contains exact base+cprxd+guest files
-    local stage_ir="${dist_dir}/stage-ir"
-    local staged_rootfs_tar="${dist_dir}/staged-rootfs.tar"
-    rm -rf "$stage_ir" "$staged_rootfs_tar"
-    local stage_extra=()
-    if (mzd-pack --help 2>&1 || true) | grep -Fq -- '--live-only-no-rootfs'; then
-      stage_extra+=(--live-only-no-rootfs)
+    local bundle_mode="legacy"
+    local base_probe
+    base_probe="$(python3 -B /src/scripts/lib/cpio_rootfs.py probe-base "$EFF_BASE_PATH")"
+    echo "=== Base Bundle Capability Probe: ${base_probe} ==="
+
+    local pack_out=""
+    if grep -Fq 'unified_capable=1' <<< "$base_probe"; then
+      # Single-pass unified Two-Stage pack (zero-gap multi-frame .cpio.zst, no rootfs.tar).
+      # Falls back to legacy 2-pass rootfs.tar only if the installed mzd-pack predates unified support.
+      if pack_out="$(mzd-pack pack \
+        --format live-usb \
+        --guest "$eff_guest_toml" \
+        --lock "$EFF_LOCK_PATH" \
+        --base "$EFF_BASE_PATH" \
+        --layer "cprxd=${EFF_CPRXD_PATH}" \
+        --binary "${dist_dir}/greenlightd-armhf" \
+        --out "${dist_dir}/live-usb" 2>&1)"; then
+        bundle_mode="unified"
+      elif grep -Fq 'Two-Stage bundle requires --rootfs-dir or --rootfs-tar' <<< "$pack_out"; then
+        echo "=== Installed mzd-pack requires legacy rootfs.tar; falling back to 2-pass rootfs.tar ==="
+        rm -rf "${dist_dir}/live-usb"
+      else
+        printf '%s\n' "$pack_out" >&2
+        exit 1
+      fi
     fi
-    local stage_out
-    stage_out="$(mzd-pack pack \
-      --format live-usb \
-      --guest "$eff_guest_toml" \
-      --lock "$EFF_LOCK_PATH" \
-      --base "$EFF_BASE_PATH" \
-      --layer "cprxd=${EFF_CPRXD_PATH}" \
-      --binary "${dist_dir}/greenlightd-armhf" \
-      ${stage_extra[@]+"${stage_extra[@]}"} \
-      --out "$stage_ir" 2>&1)" || {
-      printf '%s\n' "$stage_out" >&2
-      exit 1
-    }
 
-    # Build deterministic hardlink-preserving rootfs.tar directly from merged CPIO streams
-    python3 -B /src/scripts/lib/cpio_rootfs.py build-rootfs-tar \
-      "$EFF_BASE_PATH" \
-      "${stage_ir}/guest-initramfs-hw11-fastboot.cpio.zst" \
-      "$staged_rootfs_tar"
-    rm -rf "$stage_ir"
+    if [ "$bundle_mode" = "legacy" ]; then
+      # Pass A: stage merged guest-initramfs so rootfs.tar contains exact base+cprxd+guest files
+      local stage_ir="${dist_dir}/stage-ir"
+      local staged_rootfs_tar="${dist_dir}/staged-rootfs.tar"
+      rm -rf "$stage_ir" "$staged_rootfs_tar"
+      local stage_extra=()
+      local pack_help=""
+      pack_help="$(mzd-pack --help 2>&1 || true)"
+      if grep -Fq -- '--live-only-no-rootfs' <<< "$pack_help"; then
+        stage_extra+=(--live-only-no-rootfs)
+      fi
+      local stage_out
+      stage_out="$(mzd-pack pack \
+        --format live-usb \
+        --guest "$eff_guest_toml" \
+        --lock "$EFF_LOCK_PATH" \
+        --base "$EFF_BASE_PATH" \
+        --layer "cprxd=${EFF_CPRXD_PATH}" \
+        --binary "${dist_dir}/greenlightd-armhf" \
+        ${stage_extra[@]+"${stage_extra[@]}"} \
+        --out "$stage_ir" 2>&1)" || {
+        printf '%s\n' "$stage_out" >&2
+        exit 1
+      }
 
-    # Pass B: canonical mzd-pack with --rootfs-tar (embeds [sha256].rootfs_tar + SHA256SUMS + preserves DRI hardlinks)
-    local pack_out
-    pack_out="$(mzd-pack pack \
-      --format live-usb \
-      --guest "$eff_guest_toml" \
-      --lock "$EFF_LOCK_PATH" \
-      --base "$EFF_BASE_PATH" \
-      --layer "cprxd=${EFF_CPRXD_PATH}" \
-      --binary "${dist_dir}/greenlightd-armhf" \
-      --rootfs-tar "$staged_rootfs_tar" \
-      --out "${dist_dir}/live-usb" 2>&1)" || {
-      printf '%s\n' "$pack_out" >&2
-      exit 1
-    }
-    rm -rf "$staged_rootfs_tar" "${dist_dir}/guest-stage"
+      # Build deterministic hardlink-preserving rootfs.tar directly from merged CPIO streams
+      python3 -B /src/scripts/lib/cpio_rootfs.py build-rootfs-tar \
+        "$EFF_BASE_PATH" \
+        "${stage_ir}/guest-initramfs-hw11-fastboot.cpio.zst" \
+        "$staged_rootfs_tar"
+      rm -rf "$stage_ir"
+
+      # Pass B: canonical mzd-pack with --rootfs-tar (embeds [sha256].rootfs_tar + SHA256SUMS + preserves DRI hardlinks)
+      pack_out="$(mzd-pack pack \
+        --format live-usb \
+        --guest "$eff_guest_toml" \
+        --lock "$EFF_LOCK_PATH" \
+        --base "$EFF_BASE_PATH" \
+        --layer "cprxd=${EFF_CPRXD_PATH}" \
+        --binary "${dist_dir}/greenlightd-armhf" \
+        --rootfs-tar "$staged_rootfs_tar" \
+        --out "${dist_dir}/live-usb" 2>&1)" || {
+        printf '%s\n' "$pack_out" >&2
+        exit 1
+      }
+      rm -rf "$staged_rootfs_tar"
+    fi
+    rm -rf "${dist_dir}/guest-stage"
     printf '%s\n' "$pack_out"
-    if printf '%s\n' "$pack_out" | grep -q 'MZD_COMPAT_WARN'; then
+    if grep -Fq 'MZD_COMPAT_WARN' <<< "$pack_out"; then
       echo "ERROR: unexpected MZD_COMPAT_WARN from mzd-pack pack" >&2
       exit 1
     fi
@@ -369,13 +403,33 @@ run_pack_pass() {
 
     if [ "$run_checks" = "1" ]; then
       (cd "${dist_dir}/live-usb" && sha256sum -c SHA256SUMS)
-      for req in cmu-boot.toml zImage mzd-stage1.bin stage2-overlay.cpio.gz slot-initramfs-hw11.cpio.lz4 guest-initramfs-hw11-fastboot.cpio.zst rootfs.tar SHA256SUMS; do
+      local req_files=(
+        cmu-boot.toml
+        zImage
+        mzd-stage1.bin
+        stage2-overlay.cpio.gz
+        slot-initramfs-hw11.cpio.lz4
+        guest-initramfs-hw11-fastboot.cpio.zst
+        SHA256SUMS
+      )
+      if [ "$bundle_mode" = "legacy" ]; then
+        req_files+=(rootfs.tar)
+      else
+        local stray_rf
+        for stray_rf in "${dist_dir}/live-usb/rootfs.tar" "${dist_dir}/live-usb/boot/rootfs.tar"; do
+          if [ -e "$stray_rf" ] || [ -L "$stray_rf" ]; then
+            echo "ERROR: unified Live-USB bundle must not contain legacy ${stray_rf#"${dist_dir}/live-usb/"}" >&2
+            exit 1
+          fi
+        done
+      fi
+      for req in "${req_files[@]}"; do
         [ -s "${dist_dir}/live-usb/${req}" ] || {
           echo "ERROR: missing required Live-USB/Two-Stage payload: ${req}" >&2
           exit 1
         }
       done
-      local verify_extra=()
+      local verify_extra=(--expect-mode "$bundle_mode")
       if [ "${DIAG_MODE:-0}" = "1" ]; then
         verify_extra+=(--expect-diag)
       fi
@@ -385,7 +439,7 @@ run_pack_pass() {
         "${dist_dir}/greenlightd-armhf" \
         "${dist_dir}/live-usb" \
         "${dist_dir}/embedded-sha256.json" \
-        ${verify_extra[@]+"${verify_extra[@]}"}
+        "${verify_extra[@]}"
     fi
 
     # Deterministic USTAR + single-threaded zstd archive (bit-identical across local & CI)

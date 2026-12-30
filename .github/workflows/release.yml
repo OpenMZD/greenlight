@@ -214,6 +214,12 @@ jobs:
           ZIP_BYTES="$(wc -c < "$ZIP_NAME" | tr -d '[:space:]')"
           USB_BYTES="$(wc -c < "$USB_NAME" | tr -d '[:space:]')"
 
+          if python3 -B -c 'import sys, zipfile; sys.exit(0 if "rootfs.tar" in zipfile.ZipFile(sys.argv[1]).namelist() else 1)' "$ZIP_NAME"; then
+            ROOTFS_ATTEST="across both \`guest-initramfs-hw11-fastboot.cpio.zst\` and Two-Stage \`rootfs.tar\` (\`[sha256].rootfs_tar\` in \`cmu-boot.toml\`, DRI hardlink preserved, zero duplicate entries)"
+          else
+            ROOTFS_ATTEST="across the unified zero-gap multi-frame \`guest-initramfs-hw11-fastboot.cpio.zst\` (single payload for both Live-USB Try and Two-Stage Install, DRI hardlink preserved, zero duplicate entries)"
+          fi
+
           cat > ../release-notes.md <<EOF
           Reproducible, GPL-3.0-or-later **Greenlight OS ${RELEASE_TAG}** release for **Gen-1 Mazda Connect** (i.MX6Q, Vivante GC2000).
 
@@ -225,7 +231,7 @@ jobs:
 
           ### Reproducibility & Conformance Attestation
           - Built twice from independent clean directory paths via \`scripts/build-live-usb.sh --ci --repro --zip\` inside pinned \`scripts/Dockerfile.armhf\` (\`mirror.gcr.io/library/rust:${RUST_TOOLCHAIN_VERSION}-slim-bookworm\`, \`--locked --offline\`, commit \`SOURCE_DATE_EPOCH\`, \`--remap-path-prefix\`, deterministic USTAR + \`zstd -19 -T1\`, and deterministic deflated ZIP) and verified byte-for-byte identical via \`cmp\`.
-          - Passed \`mzd-check ${MZD_TOOLS_VERSION}\` \`elf --max-glibc 2.34\`, \`glsl\`, \`manifest\`, and \`package\` gates (zero \`MZD_COMPAT_WARN\`), \`mzd-pack ${MZD_TOOLS_VERSION} verify\`, and 6/6 component SHA-256 verification across both \`guest-initramfs-hw11-fastboot.cpio.zst\` and Two-Stage \`rootfs.tar\` (\`[sha256].rootfs_tar\` in \`cmu-boot.toml\`, DRI hardlink preserved, zero duplicate entries).
+          - Passed \`mzd-check ${MZD_TOOLS_VERSION}\` \`elf --max-glibc 2.34\`, \`glsl\`, \`manifest\`, and \`package\` gates (zero \`MZD_COMPAT_WARN\`), \`mzd-pack ${MZD_TOOLS_VERSION} verify\`, and 6/6 component SHA-256 verification ${ROOTFS_ATTEST}.
 
           \`\`\`text
           $(cat greenlight-SHA256SUMS.txt)

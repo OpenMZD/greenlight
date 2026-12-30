@@ -91,6 +91,9 @@ def cmd_render_index(argv: list[str]) -> int:
     e_zip_sha = html.escape(zip_sha, quote=True)
     e_zst_sha = html.escape(zst_sha, quote=True)
 
+    rootfs_label = (
+        "initramfs + rootfs.tar" if "rootfs.tar" in embedded else "unified multi-frame initramfs"
+    )
     diag_armed = "MZD_DRIVE_DIAG" in embedded
     diag_banner = (
         '  <div class="diag-banner"><strong>MZD_DRIVE_DIAG armed</strong> &mdash; '
@@ -129,7 +132,7 @@ def cmd_render_index(argv: list[str]) -> int:
 </head>
 <body>
   <h1>Greenlight OS {e_ver} &mdash; Verified Live-USB Bundle</h1>
-  <p>mzd-check 4/4 PASS &middot; mzd-pack verify PASS &middot; 6/6 embedded SHA-256 verified (initramfs + rootfs.tar) &middot; DRI hardlink preserved</p>
+  <p>mzd-check 4/4 PASS &middot; mzd-pack verify PASS &middot; 6/6 embedded SHA-256 verified ({rootfs_label}) &middot; DRI hardlink preserved</p>
 {diag_banner}  <div class="card">
     <h2 style="margin-top:0">Direct Downloads</h2>
     <a class="btn" href="{e_zip}" download>Download ZIP ({zip_mb:.1f} MiB)</a>

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Deterministic SVR4 newc CPIO patcher and hardlink-preserving rootfs.tar builder."""
+"""Deterministic SVR4 newc CPIO patcher, multi-frame Zstd reader, and rootfs.tar builder."""
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
@@ -17,9 +18,18 @@ import tarfile
 from typing import Iterator
 
 CPIO_MAGICS = (b"070701", b"070702")
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+GZIP_MAGIC = b"\x1f\x8b"
 SPECIAL_FTYPES = (stat.S_IFCHR, stat.S_IFBLK, stat.S_IFIFO, stat.S_IFSOCK)
 USTAR_MAX_MTIME = 0o77777777777  # Max 11-octal-digit POSIX USTAR mtime
 _EPOCH_RE = re.compile(r"-?[0-9]+")
+_SEMVER_RE = re.compile(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)")
+_UNIFIED_STAGE2_REQ = b"zstd initramfs frame"
+_UNIFIED_STAGE2_ALT = (
+    b"unified initramfs archive",
+    b"extractable zstd or SVR4 newc CPIO",
+)
+_UNIFIED_MIN_KIT_VER = (0, 4, 6)
 
 
 def resolve_source_date_epoch(raw_epoch: str | None = None) -> int:
@@ -35,6 +45,206 @@ def resolve_source_date_epoch(raw_epoch: str | None = None) -> int:
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def parse_semver_triple(raw: str) -> tuple[int, int, int] | None:
+    """Extract leading (major, minor, patch) integers from a semver string."""
+    match = _SEMVER_RE.match(raw.strip())
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def _stage2_overlay_supports_unified(stage2_bytes: bytes) -> bool:
+    """Return True if stage2-overlay's mzd-boot binary embeds the unified cpio.zst extractor."""
+    cpio_raw = gzip.decompress(stage2_bytes) if stage2_bytes.startswith(GZIP_MAGIC) else stage2_bytes
+    for _s_idx, _ino, _mode, _nlink, _dmaj, _dmin, name, data in iter_cpio_entries(cpio_raw):
+        if normalize_rel_path(name) == "mzd-boot":
+            return _UNIFIED_STAGE2_REQ in data and any(tok in data for tok in _UNIFIED_STAGE2_ALT)
+    return False
+
+
+def inspect_base_bundle(base_tar: str) -> dict[str, object]:
+    """Inspect a mzd-kit-base tarball to decide whether unified rootfs.tar-less packing is safe."""
+    base_raw = subprocess.check_output(["zstd", "-dc", base_tar])
+    manifest_bytes: bytes | None = None
+    initramfs_candidates: dict[str, bytes] = {}
+    stage2_bytes: bytes | None = None
+
+    with tarfile.open(fileobj=io.BytesIO(base_raw), mode="r:") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            norm = normalize_rel_path(member.name)
+            rel = norm.split("/", 1)[1] if "/" in norm else norm
+            if rel == "manifest.json":
+                fobj = tf.extractfile(member)
+                if fobj is not None:
+                    manifest_bytes = fobj.read()
+            elif rel.startswith("initramfs/"):
+                fobj = tf.extractfile(member)
+                if fobj is not None:
+                    initramfs_candidates[rel] = fobj.read()
+            elif rel.startswith("stage2/") and (
+                rel.endswith("stage2-overlay.cpio.gz") or rel.endswith("stage2-overlay.cpio")
+            ):
+                fobj = tf.extractfile(member)
+                if fobj is not None:
+                    stage2_bytes = fobj.read()
+
+    manifest: dict[str, object] = {}
+    if manifest_bytes:
+        loaded = json.loads(manifest_bytes.decode("utf-8"))
+        if isinstance(loaded, dict):
+            manifest = loaded
+
+    ir_path = "initramfs/initramfs-hw11-fastboot.cpio.zst"
+    comps = manifest.get("components")
+    if isinstance(comps, dict):
+        ir_comp = comps.get("initramfs")
+        if isinstance(ir_comp, dict) and isinstance(ir_comp.get("path"), str):
+            ir_path = normalize_rel_path(ir_comp["path"])
+
+    base_ir = initramfs_candidates.get(ir_path)
+    if base_ir is None and initramfs_candidates:
+        ir_path = sorted(initramfs_candidates.keys())[0]
+        base_ir = initramfs_candidates[ir_path]
+    if base_ir is None:
+        raise RuntimeError(f"initramfs payload missing from base bundle {base_tar}")
+
+    kit_version = str(manifest.get("kit_version", "") or "")
+    raw_schema = manifest.get("schema_version", 0)
+    schema_version = (
+        int(raw_schema) if isinstance(raw_schema, int) and not isinstance(raw_schema, bool) else 0
+    )
+    ir_extractable = base_ir.startswith(ZSTD_MAGIC) or base_ir[:6] in CPIO_MAGICS
+    has_stage2 = stage2_bytes is not None
+
+    stage2_unified = False
+    reason = "legacy-base"
+    if not ir_extractable:
+        reason = "non-extractable-initramfs"
+    elif not has_stage2:
+        reason = "no-stage2-overlay"
+    elif manifest.get("unified_initramfs_rootfs") is True:
+        stage2_unified = True
+        reason = "manifest-unified-flag"
+    elif manifest.get("unified_initramfs_rootfs") is False:
+        stage2_unified = False
+        reason = "manifest-unified-disabled"
+    elif schema_version >= 2:
+        stage2_unified = True
+        reason = f"manifest-schema-{schema_version}"
+    else:
+        ver_tuple = parse_semver_triple(kit_version)
+        if ver_tuple is not None and ver_tuple >= _UNIFIED_MIN_KIT_VER:
+            stage2_unified = True
+            reason = f"kit-version-{kit_version}"
+        elif stage2_bytes is not None and _stage2_overlay_supports_unified(stage2_bytes):
+            stage2_unified = True
+            reason = "stage2-cpio-zst-probe"
+        else:
+            reason = f"legacy-stage2-{kit_version or 'unknown'}"
+
+    return {
+        "kit_version": kit_version,
+        "schema_version": schema_version,
+        "initramfs_path": ir_path,
+        "initramfs_len": len(base_ir),
+        "initramfs_extractable": ir_extractable,
+        "has_stage2": has_stage2,
+        "stage2_unified": stage2_unified,
+        "unified_capable": bool(ir_extractable and has_stage2 and stage2_unified),
+        "reason": reason,
+    }
+
+
+def load_base_initramfs(base_tar: str) -> tuple[str, bytes]:
+    """Extract (relative_path, raw_bytes) for the initramfs member inside a mzd-kit-base tarball."""
+    base_raw = subprocess.check_output(["zstd", "-dc", base_tar])
+    manifest_bytes: bytes | None = None
+    initramfs_candidates: dict[str, bytes] = {}
+    with tarfile.open(fileobj=io.BytesIO(base_raw), mode="r:") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            norm = normalize_rel_path(member.name)
+            rel = norm.split("/", 1)[1] if "/" in norm else norm
+            if rel == "manifest.json":
+                fobj = tf.extractfile(member)
+                if fobj is not None:
+                    manifest_bytes = fobj.read()
+            elif rel.startswith("initramfs/"):
+                fobj = tf.extractfile(member)
+                if fobj is not None:
+                    initramfs_candidates[rel] = fobj.read()
+
+    ir_path = "initramfs/initramfs-hw11-fastboot.cpio.zst"
+    if manifest_bytes:
+        loaded = json.loads(manifest_bytes.decode("utf-8"))
+        if isinstance(loaded, dict):
+            comps = loaded.get("components")
+            if isinstance(comps, dict):
+                ir_comp = comps.get("initramfs")
+                if isinstance(ir_comp, dict) and isinstance(ir_comp.get("path"), str):
+                    ir_path = normalize_rel_path(ir_comp["path"])
+
+    base_ir = initramfs_candidates.get(ir_path)
+    if base_ir is None and initramfs_candidates:
+        ir_path = sorted(initramfs_candidates.keys())[0]
+        base_ir = initramfs_candidates[ir_path]
+    if base_ir is None:
+        raise RuntimeError(f"initramfs payload missing from {base_tar}")
+    return (ir_path, base_ir)
+
+
+def decompress_initramfs_streams(
+    blob: bytes,
+    base_ir_bytes: bytes,
+) -> tuple[str, list[bytes]]:
+    """Decode base + overlay CPIO streams from zero-gap multi-frame Zstd or legacy padded CPIO."""
+    base_len = len(base_ir_bytes)
+    if base_len == 0:
+        raise RuntimeError("Base initramfs is empty")
+    if len(blob) < base_len or blob[:base_len] != base_ir_bytes:
+        raise RuntimeError("Guest initramfs does not begin with exact base initramfs bytes")
+
+    if base_ir_bytes.startswith(ZSTD_MAGIC):
+        if len(blob) == base_len:
+            subprocess.run(["zstd", "-t", "-q"], input=blob, check=True)
+            lead_cpio = subprocess.check_output(["zstd", "-dc"], input=blob)
+            return ("zstd-single", [lead_cpio])
+
+        if blob[base_len : base_len + 4] == ZSTD_MAGIC:
+            # RFC 8878 zero-gap multi-frame Zstd (mzd-pack >= 0.4.6): validate full stream + both halves.
+            subprocess.run(["zstd", "-t", "-q"], input=blob, check=True)
+            lead_cpio = subprocess.check_output(["zstd", "-dc"], input=blob[:base_len])
+            overlay_cpio = subprocess.check_output(["zstd", "-dc"], input=blob[base_len:])
+            return ("zstd-multiframe", [lead_cpio, overlay_cpio])
+
+        # Legacy mzd-pack <= 0.4.5 layout: base Zstd frame + 0..3 NUL pad bytes + raw newc CPIO overlay.
+        ov_start = (base_len + 3) & ~3
+        if any(b != 0 for b in blob[base_len:ov_start]):
+            raise RuntimeError(
+                f"Non-zero bytes in alignment gap [{base_len}:{ov_start}] after base Zstd frame"
+            )
+        if ov_start >= len(blob):
+            raise RuntimeError("Trailing alignment padding with no overlay stream after base Zstd frame")
+        if blob[ov_start : ov_start + 4] == ZSTD_MAGIC:
+            raise RuntimeError(
+                "Invalid zero-byte padding before secondary Zstd frame (multi-frame Zstd must be zero-gap)"
+            )
+        if blob[ov_start : ov_start + 6] not in CPIO_MAGICS:
+            raise RuntimeError(
+                f"Unexpected overlay magic at offset {ov_start}: {blob[ov_start : ov_start + 6]!r}"
+            )
+        lead_cpio = subprocess.check_output(["zstd", "-dc"], input=blob[:base_len])
+        return ("zstd-plus-raw-cpio", [lead_cpio, blob[ov_start:]])
+
+    if base_ir_bytes[:6] in CPIO_MAGICS:
+        return ("raw-cpio", [blob])
+
+    raise RuntimeError(f"Unsupported base initramfs magic: {base_ir_bytes[:6]!r}")
 
 
 def normalize_rel_path(raw_name: str) -> str:
@@ -245,7 +455,7 @@ def cmd_patch_base(argv: list[str]) -> int:
     orig_ir_cpio = subprocess.check_output(["zstd", "-dc"], input=files[ir_key][1])
     patched_ir_cpio = patch_newc_cpio(orig_ir_cpio, repl)
     patched_ir_zst = subprocess.check_output(
-        ["zstd", "-19", "-T1", "-q", "-c"],
+        ["zstd", "-19", "-T1", "--zstd=wlog=21", "-q", "-c"],
         input=patched_ir_cpio,
     )
     files[ir_key] = (0o644, patched_ir_zst)
@@ -323,18 +533,8 @@ def cmd_build_rootfs_tar(argv: list[str]) -> int:
         raise SystemExit("Usage: cpio_rootfs.py build-rootfs-tar <base_tar> <final_ir> <out_rootfs_tar>")
     base_tar, final_ir, out_rootfs_tar = argv
 
-    # Resolve exact leading zstd stream byte length from base tarball
-    base_raw = subprocess.check_output(["zstd", "-dc", base_tar])
-    base_ir_zst_len: int | None = None
-    with tarfile.open(fileobj=io.BytesIO(base_raw), mode="r:") as tf:
-        for member in tf.getmembers():
-            if member.isfile() and normalize_rel_path(member.name).endswith(
-                "initramfs/initramfs-hw11-fastboot.cpio.zst"
-            ):
-                base_ir_zst_len = member.size
-                break
-    if base_ir_zst_len is None:
-        raise RuntimeError(f"initramfs-hw11-fastboot.cpio.zst missing from {base_tar}")
+    # Resolve exact leading base initramfs bytes from base tarball
+    _base_ir_rel, base_ir_bytes = load_base_initramfs(base_tar)
 
     entries: dict[str, dict[str, object]] = {}
     group_data: dict[int, bytes] = {}
@@ -401,11 +601,10 @@ def cmd_build_rootfs_tar(argv: list[str]) -> int:
         return max_stream_idx
 
     blob = pathlib.Path(final_ir).read_bytes()
-    lead_cpio = subprocess.check_output(["zstd", "-dc"], input=blob[:base_ir_zst_len])
-    next_stream = replay_streams(lead_cpio, 0)
-    ov_start = (base_ir_zst_len + 3) & ~3
-    if ov_start < len(blob):
-        replay_streams(blob[ov_start:], next_stream)
+    _layout, cpio_chunks = decompress_initramfs_streams(blob, base_ir_bytes)
+    next_stream = 0
+    for chunk in cpio_chunks:
+        next_stream = replay_streams(chunk, next_stream)
 
     sorted_paths = sorted(entries.keys())
     if not any(entries[p]["kind"] == "reg" for p in sorted_paths):
@@ -514,12 +713,34 @@ def cmd_extract_cprxd_svc(argv: list[str]) -> int:
     return 0
 
 
+def cmd_probe_base(argv: list[str]) -> int:
+    """Print deterministic KEY=VALUE capability summary for a mzd-kit-base tarball."""
+    if len(argv) != 1:
+        raise SystemExit("Usage: cpio_rootfs.py probe-base <base_tar>")
+    info = inspect_base_bundle(argv[0])
+    print(
+        "unified_capable={u} kit_version={kv} schema_version={sv} "
+        "initramfs_extractable={ie} has_stage2={hs} stage2_unified={su} reason={rs}".format(
+            u=1 if info["unified_capable"] else 0,
+            kv=info["kit_version"] or "unknown",
+            sv=info["schema_version"],
+            ie=1 if info["initramfs_extractable"] else 0,
+            hs=1 if info["has_stage2"] else 0,
+            su=1 if info["stage2_unified"] else 0,
+            rs=info["reason"],
+        )
+    )
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
         raise SystemExit(
-            "Usage: cpio_rootfs.py <patch-base|build-rootfs-tar|extract-cprxd-svc> ..."
+            "Usage: cpio_rootfs.py <probe-base|patch-base|build-rootfs-tar|extract-cprxd-svc> ..."
         )
     sub = argv[1]
+    if sub == "probe-base":
+        return cmd_probe_base(argv[2:])
     if sub == "patch-base":
         return cmd_patch_base(argv[2:])
     if sub == "build-rootfs-tar":
