@@ -6,10 +6,11 @@
 use flate2::read::GzDecoder;
 use greenlight_sync::{
     CONCURRENT_24GHZ_SCAN_FREQS_MHZ, CONCURRENT_CHANNEL_SCAN_TIMEOUT, CONCURRENT_SCAN_TIMEOUT,
-    CompanionStatusSnapshot, DEFAULT_CONCURRENT_SCAN_VIF, ScannedWifiNetwork, SetupServerConfig,
-    SetupServerHandle, WifiScanBackend, WifiScanMode, WifiScanOutcome, WifiScanSecurity,
-    build_iw_scan_args, is_wl128x_multi_role_available_at, parse_iw_scan_networks_excluding,
-    parse_iw_scan_ssids, scan_nearby_networks_with_backend,
+    CompanionStatusSnapshot, DEFAULT_CONCURRENT_SCAN_VIF, IW_EXIT_EBUSY, IW_EXIT_ENOENT,
+    SCAN_ABORT_TIMEOUT, ScannedWifiNetwork, SetupServerConfig, SetupServerHandle, WifiScanBackend,
+    WifiScanMode, WifiScanOutcome, WifiScanSecurity, build_iw_scan_abort_args, build_iw_scan_args,
+    classify_iw_scan_abort_exit, is_wl128x_multi_role_available_at,
+    parse_iw_scan_networks_excluding, parse_iw_scan_ssids, scan_nearby_networks_with_backend,
 };
 use std::fs;
 use std::io::{Read, Write};
@@ -50,6 +51,7 @@ enum ScanOp {
     AddManagedVif(String, String),
     LinkUp(String),
     LinkDown(String),
+    AbortScan(String),
     IwScan {
         iface: String,
         freqs_mhz: Vec<u16>,
@@ -125,6 +127,14 @@ impl WifiScanBackend for MockScanBackend {
             .lock()
             .unwrap()
             .push(ScanOp::LinkDown(scan_vif.to_string()));
+        Ok(())
+    }
+
+    fn abort_scan(&self, iface: &str) -> Result<(), String> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(ScanOp::AbortScan(iface.to_string()));
         Ok(())
     }
 
@@ -531,6 +541,11 @@ fn scan0_raii_teardown_runs_unconditionally_on_success_errors_cancel_and_panic()
         scan_fail_be.ops().last(),
         Some(&ScanOp::DelVif("scan0".into()))
     );
+    assert!(
+        scan_fail_be
+            .ops()
+            .contains(&ScanOp::AbortScan("scan0".into()))
+    );
 
     // 4. Panic mid-scan STILL tears down scan0 during stack unwinding
     let panic_be = MockScanBackend {
@@ -597,7 +612,7 @@ fn scan0_per_channel_loop_merges_dedups_tolerates_partial_error_and_aborts_on_ca
                 flag.store(true, Ordering::Release);
             }
             if self.fail_ch == Some(f) {
-                return Err("transient channel EBUSY".to_string());
+                return Err("transient channel error (EIO)".to_string());
             }
             // Deliberately omit trailing newline on 2412 to prove channel join inserts '\n'.
             let out = match f {
@@ -905,4 +920,485 @@ fn scan0_live_carplay_timeout_chain_agrees_across_server_and_ui() {
     );
     assert!(ui_html.contains("clearTimeout("));
     assert!(ui_html.contains("Wi-Fi scan timed out."));
+}
+
+type ScriptedScanFn =
+    Box<dyn Fn(&str, &[u16], usize, &AtomicBool) -> Result<String, String> + Send + Sync>;
+
+struct ScriptedScanBackend {
+    ops: Mutex<Vec<ScanOp>>,
+    scan_calls: Mutex<usize>,
+    fail_abort: Option<String>,
+    on_scan: ScriptedScanFn,
+}
+
+impl ScriptedScanBackend {
+    fn new<F>(fail_abort: Option<String>, f: F) -> Self
+    where
+        F: Fn(&str, &[u16], usize, &AtomicBool) -> Result<String, String> + Send + Sync + 'static,
+    {
+        Self {
+            ops: Mutex::new(Vec::new()),
+            scan_calls: Mutex::new(0),
+            fail_abort,
+            on_scan: Box::new(f),
+        }
+    }
+
+    fn ops(&self) -> Vec<ScanOp> {
+        self.ops.lock().unwrap().clone()
+    }
+}
+
+impl WifiScanBackend for ScriptedScanBackend {
+    fn del_vif(&self, scan_vif: &str) -> Result<(), String> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(ScanOp::DelVif(scan_vif.to_string()));
+        Ok(())
+    }
+    fn add_managed_vif(&self, ap_iface: &str, scan_vif: &str) -> Result<(), String> {
+        self.ops.lock().unwrap().push(ScanOp::AddManagedVif(
+            ap_iface.to_string(),
+            scan_vif.to_string(),
+        ));
+        Ok(())
+    }
+    fn link_up(&self, scan_vif: &str) -> Result<(), String> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(ScanOp::LinkUp(scan_vif.to_string()));
+        Ok(())
+    }
+    fn link_down(&self, scan_vif: &str) -> Result<(), String> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(ScanOp::LinkDown(scan_vif.to_string()));
+        Ok(())
+    }
+    fn abort_scan(&self, iface: &str) -> Result<(), String> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(ScanOp::AbortScan(iface.to_string()));
+        if let Some(ref e) = self.fail_abort {
+            return Err(e.clone());
+        }
+        Ok(())
+    }
+    fn run_iw_scan(
+        &self,
+        iface: &str,
+        freqs_mhz: &[u16],
+        flush: bool,
+        _timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        self.ops.lock().unwrap().push(ScanOp::IwScan {
+            iface: iface.to_string(),
+            freqs_mhz: freqs_mhz.to_vec(),
+            flush,
+        });
+        let call_idx = {
+            let mut n = self.scan_calls.lock().unwrap();
+            let cur = *n;
+            *n += 1;
+            cur
+        };
+        (self.on_scan)(iface, freqs_mhz, call_idx, cancel)
+    }
+}
+
+fn scan0_mode() -> WifiScanMode {
+    WifiScanMode::ConcurrentMultiRoleVif {
+        ap_iface: "wlan0".to_string(),
+        scan_vif: DEFAULT_CONCURRENT_SCAN_VIF.to_string(),
+    }
+}
+
+fn single_bss(ssid: &str, signal_dbm: i32) -> String {
+    format!(
+        "BSS aa:00:00:00:00:01(on scan0)\n\tcapability: ESS Privacy\n\tsignal: {signal_dbm}.00 dBm\n\tSSID: {ssid}\n\tRSN:\t * Version: 1\n\t\t * Authentication suites: PSK\n"
+    )
+}
+
+#[test]
+fn scan0_timeout_aborts_kernel_and_surfaces_error_on_empty_ch1_plus_ebusy() {
+    assert_eq!(
+        build_iw_scan_abort_args("scan0"),
+        vec!["dev", "scan0", "scan", "abort"]
+    );
+    assert_eq!(SCAN_ABORT_TIMEOUT, Duration::from_millis(500));
+
+    let cancel = AtomicBool::new(false);
+    let lock = Mutex::new(());
+
+    // 1. Live-bench failure sequence: Ch 1 empty Ok(""), Ch 2 stalls -> timeout -> abort_scan,
+    //    Ch 3 returns exit status 240 (-EBUSY). Must bail early without burning Ch 4..11, tear
+    //    down scan0, and return Failed("Wi-Fi scan timed out") instead of silent Ok([]).
+    let be_stuck = ScriptedScanBackend::new(None, |_iface, freqs, _idx, _c| match freqs[0] {
+        2412 => Ok(String::new()),
+        2417 => Err("Wi-Fi scan timed out".to_string()),
+        _ => Err("Wi-Fi scan busy (exit status: 240)".to_string()),
+    });
+    let res = scan_nearby_networks_with_backend(&be_stuck, &scan0_mode(), &[], &cancel, &lock);
+    assert_eq!(res, WifiScanOutcome::Failed("Wi-Fi scan timed out".into()));
+    let ops = be_stuck.ops();
+    let scanned_freqs: Vec<u16> = ops
+        .iter()
+        .filter_map(|op| match op {
+            ScanOp::IwScan { freqs_mhz, .. } => Some(freqs_mhz[0]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(scanned_freqs, vec![2412, 2417, 2422]);
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(op, ScanOp::AbortScan(s) if s == "scan0"))
+            .count(),
+        1
+    );
+    assert_eq!(ops.last(), Some(&ScanOp::DelVif("scan0".into())));
+
+    // 2. If abort_scan itself fails after Ch 2 timeout, bail immediately (never call Ch 3..11)
+    //    and return Failed rather than silent Ok([]).
+    let be_abort_fail = ScriptedScanBackend::new(
+        Some("iw timed out".to_string()),
+        |_iface, freqs, _idx, _c| {
+            if freqs[0] == 2417 {
+                Err("Wi-Fi scan timed out".to_string())
+            } else {
+                Ok(String::new())
+            }
+        },
+    );
+    let res_af =
+        scan_nearby_networks_with_backend(&be_abort_fail, &scan0_mode(), &[], &cancel, &lock);
+    assert_eq!(
+        res_af,
+        WifiScanOutcome::Failed("Wi-Fi scan timed out".into())
+    );
+    let freqs_af: Vec<u16> = be_abort_fail
+        .ops()
+        .iter()
+        .filter_map(|op| match op {
+            ScanOp::IwScan { freqs_mhz, .. } => Some(freqs_mhz[0]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(freqs_af, vec![2412, 2417]);
+    assert_eq!(
+        be_abort_fail.ops().last(),
+        Some(&ScanOp::DelVif("scan0".into()))
+    );
+}
+
+#[test]
+fn scan0_timeout_abort_recovery_partial_results_and_genuine_empty_sweep() {
+    let cancel = AtomicBool::new(false);
+    let lock = Mutex::new(());
+
+    // 1. Ch 1 empty, Ch 2 times out -> abort_scan clears kernel scan -> Ch 6 discovers Plebeian.
+    let be_recover = ScriptedScanBackend::new(None, |_iface, freqs, _idx, _c| match freqs[0] {
+        2417 => Err("Wi-Fi scan timed out".to_string()),
+        2437 => Ok(single_bss("Plebeian", -51)),
+        _ => Ok(String::new()),
+    });
+    let res_rec =
+        scan_nearby_networks_with_backend(&be_recover, &scan0_mode(), &[], &cancel, &lock);
+    assert_eq!(
+        res_rec,
+        WifiScanOutcome::Ok(vec![ScannedWifiNetwork {
+            ssid: "Plebeian".into(),
+            rssi_dbm: -51,
+            security: WifiScanSecurity::Wpa2,
+        }])
+    );
+    assert!(
+        be_recover
+            .ops()
+            .contains(&ScanOp::AbortScan("scan0".into()))
+    );
+
+    // 2. Ch 1 discovers HomeFiber BEFORE Ch 2 times out and Ch 3 hits -EBUSY: preserves
+    //    real partial SSIDs while still bailing early and tearing down scan0.
+    let be_partial = ScriptedScanBackend::new(None, |_iface, freqs, _idx, _c| match freqs[0] {
+        2412 => Ok(single_bss("HomeFiber", -44)),
+        2417 => Err("Wi-Fi scan timed out".to_string()),
+        _ => Err("Wi-Fi scan failed (exit status: 240)".to_string()),
+    });
+    let res_part =
+        scan_nearby_networks_with_backend(&be_partial, &scan0_mode(), &[], &cancel, &lock);
+    assert_eq!(
+        res_part,
+        WifiScanOutcome::Ok(vec![ScannedWifiNetwork {
+            ssid: "HomeFiber".into(),
+            rssi_dbm: -44,
+            security: WifiScanSecurity::Wpa2,
+        }])
+    );
+    let part_freqs: Vec<u16> = be_partial
+        .ops()
+        .iter()
+        .filter_map(|op| match op {
+            ScanOp::IwScan { freqs_mhz, .. } => Some(freqs_mhz[0]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(part_freqs, vec![2412, 2417, 2422]);
+
+    // 3. Genuine empty RF (11/11 clean channels, only excluded live AP visible) returns Ok([]).
+    let be_empty = ScriptedScanBackend::new(None, |_iface, freqs, _idx, _c| {
+        if freqs[0] == 2437 {
+            Ok(single_bss("Mazda3-Live-AP", -30))
+        } else {
+            Ok(String::new())
+        }
+    });
+    let res_empty = scan_nearby_networks_with_backend(
+        &be_empty,
+        &scan0_mode(),
+        &["Mazda3-Live-AP"],
+        &cancel,
+        &lock,
+    );
+    assert_eq!(res_empty, WifiScanOutcome::Ok(Vec::new()));
+}
+
+#[test]
+fn scan0_ebusy_exit_240_aborts_and_retries_once_or_fails_loudly() {
+    let cancel = AtomicBool::new(false);
+    let lock = Mutex::new(());
+
+    // 1. Transient single -EBUSY on Ch 6 (2437) triggers abort_scan + single retry that succeeds.
+    let seen_2437 = Arc::new(AtomicBool::new(false));
+    let seen_c = Arc::clone(&seen_2437);
+    let be_retry_ok = ScriptedScanBackend::new(None, move |_iface, freqs, _idx, _c| {
+        if freqs[0] == 2437 {
+            if !seen_c.swap(true, Ordering::AcqRel) {
+                return Err("Wi-Fi scan busy (exit status: 240)".to_string());
+            }
+            return Ok(single_bss("GarageNet", -62));
+        }
+        Ok(String::new())
+    });
+    let res_ok =
+        scan_nearby_networks_with_backend(&be_retry_ok, &scan0_mode(), &[], &cancel, &lock);
+    assert_eq!(
+        res_ok,
+        WifiScanOutcome::Ok(vec![ScannedWifiNetwork {
+            ssid: "GarageNet".into(),
+            rssi_dbm: -62,
+            security: WifiScanSecurity::Wpa2,
+        }])
+    );
+    assert_eq!(
+        be_retry_ok
+            .ops()
+            .iter()
+            .filter(|op| matches!(op, ScanOp::AbortScan(s) if s == "scan0"))
+            .count(),
+        1
+    );
+
+    // 2. Persistent -EBUSY after empty Ch 1: aborts once, retries Ch 2 once, bails early without
+    //    burning Ch 3..11, tears down scan0, and returns Failed (never silent Ok([])).
+    let be_retry_fail = ScriptedScanBackend::new(None, |_iface, freqs, _idx, _c| match freqs[0] {
+        2412 => Ok(String::new()),
+        _ => Err("Wi-Fi scan busy (exit status: 240)".to_string()),
+    });
+    let res_fail =
+        scan_nearby_networks_with_backend(&be_retry_fail, &scan0_mode(), &[], &cancel, &lock);
+    assert_eq!(
+        res_fail,
+        WifiScanOutcome::Failed("Wi-Fi scan busy (exit status: 240)".into())
+    );
+    let freqs: Vec<u16> = be_retry_fail
+        .ops()
+        .iter()
+        .filter_map(|op| match op {
+            ScanOp::IwScan { freqs_mhz, .. } => Some(freqs_mhz[0]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(freqs, vec![2412, 2417, 2417]);
+    assert_eq!(
+        be_retry_fail.ops().last(),
+        Some(&ScanOp::DelVif("scan0".into()))
+    );
+}
+
+#[test]
+fn scan_abort_runs_on_mid_scan_cancel_and_dedicated_wlan1_ebusy_recovery() {
+    let lock = Mutex::new(());
+
+    // 1. Mid-scan cancel on scan0 invokes abort_scan("scan0") and tears down scan0.
+    let cancel = AtomicBool::new(false);
+    let be_cancel = ScriptedScanBackend::new(None, |_iface, _freqs, _idx, c| {
+        c.store(true, Ordering::Release);
+        Err("Scan cancelled".to_string())
+    });
+    let res_c = scan_nearby_networks_with_backend(&be_cancel, &scan0_mode(), &[], &cancel, &lock);
+    assert_eq!(res_c, WifiScanOutcome::Cancelled);
+    let ops_c = be_cancel.ops();
+    assert!(ops_c.contains(&ScanOp::AbortScan("scan0".into())));
+    assert_eq!(ops_c.last(), Some(&ScanOp::DelVif("scan0".into())));
+
+    // 2. Dedicated wlan1 -EBUSY triggers abort_scan("wlan1") + single retry and succeeds.
+    let no_cancel = AtomicBool::new(false);
+    let wlan1_mode = WifiScanMode::DedicatedStaIface("wlan1".into());
+    let be_w1 = ScriptedScanBackend::new(None, |_iface, _freqs, idx, _c| {
+        if idx == 0 {
+            Err("Wi-Fi scan busy (exit status: 240)".to_string())
+        } else {
+            Ok(single_bss("UsbStaNet", -55))
+        }
+    });
+    let res_w1 = scan_nearby_networks_with_backend(&be_w1, &wlan1_mode, &[], &no_cancel, &lock);
+    assert_eq!(
+        res_w1,
+        WifiScanOutcome::Ok(vec![ScannedWifiNetwork {
+            ssid: "UsbStaNet".into(),
+            rssi_dbm: -55,
+            security: WifiScanSecurity::Wpa2,
+        }])
+    );
+    assert!(be_w1.ops().contains(&ScanOp::AbortScan("wlan1".into())));
+
+    // 3. Dedicated wlan1 timeout invokes abort_scan("wlan1") and returns Failed.
+    let be_w1_to = ScriptedScanBackend::new(None, |_iface, _freqs, _idx, _c| {
+        Err("Wi-Fi scan timed out".into())
+    });
+    let res_w1_to =
+        scan_nearby_networks_with_backend(&be_w1_to, &wlan1_mode, &[], &no_cancel, &lock);
+    assert_eq!(
+        res_w1_to,
+        WifiScanOutcome::Failed("Wi-Fi scan timed out".into())
+    );
+    assert!(be_w1_to.ops().contains(&ScanOp::AbortScan("wlan1".into())));
+}
+
+#[test]
+fn iw_scan_abort_exit_enoent_254_recovers_timeout_and_ebusy_races() {
+    assert_eq!(IW_EXIT_EBUSY, 240);
+    assert_eq!(IW_EXIT_ENOENT, 254);
+    assert_eq!(classify_iw_scan_abort_exit(Some(0)), Ok(()));
+    assert_eq!(classify_iw_scan_abort_exit(Some(IW_EXIT_ENOENT)), Ok(()));
+    assert!(classify_iw_scan_abort_exit(Some(161)).is_err());
+    assert!(classify_iw_scan_abort_exit(Some(255)).is_err());
+    assert!(classify_iw_scan_abort_exit(Some(1)).is_err());
+    assert!(classify_iw_scan_abort_exit(None).is_err());
+
+    let cancel = AtomicBool::new(false);
+    let lock = Mutex::new(());
+    let enoent_abort = classify_iw_scan_abort_exit(Some(IW_EXIT_ENOENT)).err();
+
+    // 1. Timeout completion race: channel finished right after iw kill -> abort exits 254 (-ENOENT)
+    //    -> treated as Ok(()) so sweep continues and discovers RaceRecovered on Ch 6.
+    let be_to_race =
+        ScriptedScanBackend::new(
+            enoent_abort.clone(),
+            |_iface, freqs, _idx, _c| match freqs[0] {
+                2417 => Err("Wi-Fi scan timed out".to_string()),
+                2437 => Ok(single_bss("RaceRecovered", -54)),
+                _ => Ok(String::new()),
+            },
+        );
+    let res_to = scan_nearby_networks_with_backend(&be_to_race, &scan0_mode(), &[], &cancel, &lock);
+    assert_eq!(
+        res_to,
+        WifiScanOutcome::Ok(vec![ScannedWifiNetwork {
+            ssid: "RaceRecovered".into(),
+            rssi_dbm: -54,
+            security: WifiScanSecurity::Wpa2,
+        }])
+    );
+
+    // 2. Fail-closed safety when another VIF owns the active scan: abort exits 254 (-ENOENT) on
+    //    scan0, next probe immediately hits -EBUSY (240) -> bails early without burning Ch 4..11.
+    let be_other_vif =
+        ScriptedScanBackend::new(
+            enoent_abort.clone(),
+            |_iface, freqs, _idx, _c| match freqs[0] {
+                2412 => Ok(String::new()),
+                2417 => Err("Wi-Fi scan timed out".to_string()),
+                _ => Err("Wi-Fi scan busy (exit status: 240)".to_string()),
+            },
+        );
+    let res_other =
+        scan_nearby_networks_with_backend(&be_other_vif, &scan0_mode(), &[], &cancel, &lock);
+    assert_eq!(
+        res_other,
+        WifiScanOutcome::Failed("Wi-Fi scan timed out".into())
+    );
+    let other_freqs: Vec<u16> = be_other_vif
+        .ops()
+        .iter()
+        .filter_map(|op| match op {
+            ScanOp::IwScan { freqs_mhz, .. } => Some(freqs_mhz[0]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(other_freqs, vec![2412, 2417, 2422]);
+
+    // 3. Transient -EBUSY completion race on scan0 and dedicated wlan1: competing scan finishes
+    //    right before abort_scan -> exits 254 (-ENOENT) -> single retry runs and succeeds.
+    let seen_ch = Arc::new(AtomicBool::new(false));
+    let seen_c = Arc::clone(&seen_ch);
+    let be_busy_race = ScriptedScanBackend::new(enoent_abort.clone(), move |_, freqs, _, _| {
+        if freqs[0] == 2437 && !seen_c.swap(true, Ordering::AcqRel) {
+            Err("Wi-Fi scan busy (exit status: 240)".to_string())
+        } else if freqs[0] == 2437 {
+            Ok(single_bss("EbusyRaceNet", -58))
+        } else {
+            Ok(String::new())
+        }
+    });
+    let res_br =
+        scan_nearby_networks_with_backend(&be_busy_race, &scan0_mode(), &[], &cancel, &lock);
+    assert_eq!(
+        res_br,
+        WifiScanOutcome::Ok(vec![ScannedWifiNetwork {
+            ssid: "EbusyRaceNet".into(),
+            rssi_dbm: -58,
+            security: WifiScanSecurity::Wpa2,
+        }])
+    );
+
+    let wlan1_mode = WifiScanMode::DedicatedStaIface("wlan1".into());
+    let be_w1_race = ScriptedScanBackend::new(enoent_abort, |_iface, _freqs, idx, _c| {
+        if idx == 0 {
+            Err("Wi-Fi scan busy (exit status: 240)".to_string())
+        } else {
+            Ok(single_bss("Wlan1RaceNet", -56))
+        }
+    });
+    let res_w1 = scan_nearby_networks_with_backend(&be_w1_race, &wlan1_mode, &[], &cancel, &lock);
+    assert_eq!(
+        res_w1,
+        WifiScanOutcome::Ok(vec![ScannedWifiNetwork {
+            ssid: "Wlan1RaceNet".into(),
+            rssi_dbm: -56,
+            security: WifiScanSecurity::Wpa2,
+        }])
+    );
+
+    // 4. Genuine unsupported abort (-EOPNOTSUPP / exit 161) remains Err and bails immediately.
+    let eopnotsupp = classify_iw_scan_abort_exit(Some(161)).err();
+    let be_unsup = ScriptedScanBackend::new(eopnotsupp, |_iface, freqs, _idx, _c| {
+        if freqs[0] == 2417 {
+            Err("Wi-Fi scan timed out".to_string())
+        } else {
+            Ok(String::new())
+        }
+    });
+    let res_unsup =
+        scan_nearby_networks_with_backend(&be_unsup, &scan0_mode(), &[], &cancel, &lock);
+    assert_eq!(
+        res_unsup,
+        WifiScanOutcome::Failed("Wi-Fi scan timed out".into())
+    );
 }

@@ -5,6 +5,12 @@
 //! fail-closed concurrent scanning on WL1285Q Multi-Role (`wl128x-fw-5-mr.bin` + `prefer_mr=Y/1`)
 //! via a transient managed VIF (`scan0`) with unconditional RAII teardown and serialized access.
 
+#[cfg(target_os = "linux")]
+pub use super::wifi_scan_linux::LinuxWifiScanBackend;
+pub use super::wifi_scan_linux::{
+    IW_EXIT_EBUSY, IW_EXIT_ENOENT, build_iw_scan_abort_args, build_iw_scan_args,
+    classify_iw_scan_abort_exit, scan_nearby_ssids, scan_nearby_ssids_cancelable,
+};
 pub use super::wifi_scan_parse::{
     ScannedWifiNetwork, WifiScanSecurity, parse_iw_scan_networks, parse_iw_scan_networks_excluding,
     parse_iw_scan_ssids, unescape_iw_ssid,
@@ -52,6 +58,10 @@ pub const CONCURRENT_CHANNEL_SCAN_TIMEOUT: Duration = Duration::from_secs(4);
 /// Bounded timeout for Companion scans on a dedicated non-AP STA interface such as `wlan1` (10 s).
 pub const DEDICATED_SCAN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Bounded cap for `iw dev <iface> scan abort` when cancelling a timed-out, cancelled, or
+/// `-EBUSY` in-kernel nl80211 scan (500 ms).
+pub const SCAN_ABORT_TIMEOUT: Duration = Duration::from_millis(500);
+
 const LOCK_WAIT_BUDGET: Duration = Duration::from_millis(150);
 const LOCK_POLL_SLICE: Duration = Duration::from_millis(15);
 
@@ -85,6 +95,11 @@ pub trait WifiScanBackend: Send + Sync {
     fn add_managed_vif(&self, ap_iface: &str, scan_vif: &str) -> Result<(), String>;
     fn link_up(&self, scan_vif: &str) -> Result<(), String>;
     fn link_down(&self, scan_vif: &str) -> Result<(), String>;
+    /// Best-effort bounded abort (`iw dev <iface> scan abort`, `<= 500 ms`) to cancel an active
+    /// in-kernel nl80211 scan after killing a timed-out/cancelled `iw` child or seeing `-EBUSY`.
+    fn abort_scan(&self, _iface: &str) -> Result<(), String> {
+        Ok(())
+    }
     fn run_iw_scan(
         &self,
         iface: &str,
@@ -124,6 +139,18 @@ pub fn is_wl128x_multi_role_available() -> bool {
     {
         false
     }
+}
+
+pub(super) fn is_scan_timeout_err(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("timed out")
+}
+
+fn is_scan_ebusy_err(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("exit status: 240")
+        || lower.contains("exit status 240")
+        || lower.contains("ebusy")
+        || lower.contains("device or resource busy")
 }
 
 /// RAII teardown guard ensuring a transient managed `scan0` VIF is ALWAYS brought down and
@@ -215,19 +242,7 @@ pub fn scan_nearby_networks_with_backend(
 
     match mode {
         WifiScanMode::DedicatedStaIface(iface) => {
-            if let Err(e) = validate_iface_name(iface) {
-                return WifiScanOutcome::Failed(format!("Invalid scan interface: {e}"));
-            }
-            let raw_res = backend.run_iw_scan(iface, &[], false, DEDICATED_SCAN_TIMEOUT, cancel);
-            if cancel.load(Ordering::Acquire) {
-                return WifiScanOutcome::Cancelled;
-            }
-            match raw_res {
-                Ok(raw) => {
-                    WifiScanOutcome::Ok(parse_iw_scan_networks_excluding(&raw, exclude_ssids))
-                }
-                Err(e) => WifiScanOutcome::Failed(e),
-            }
+            scan_dedicated_sta_iface(backend, iface, exclude_ssids, cancel)
         }
         WifiScanMode::ConcurrentMultiRoleVif { ap_iface, scan_vif } => {
             let _vif_guard = match ScanVifGuard::create(backend, ap_iface, scan_vif) {
@@ -239,9 +254,209 @@ pub fn scan_nearby_networks_with_backend(
     }
 }
 
+fn scan_dedicated_sta_iface(
+    backend: &dyn WifiScanBackend,
+    iface: &str,
+    exclude_ssids: &[&str],
+    cancel: &AtomicBool,
+) -> WifiScanOutcome {
+    if let Err(e) = validate_iface_name(iface) {
+        return WifiScanOutcome::Failed(format!("Invalid scan interface: {e}"));
+    }
+    let deadline = Instant::now() + DEDICATED_SCAN_TIMEOUT;
+    match backend.run_iw_scan(iface, &[], false, DEDICATED_SCAN_TIMEOUT, cancel) {
+        Ok(_) if cancel.load(Ordering::Acquire) => WifiScanOutcome::Cancelled,
+        Ok(raw) => WifiScanOutcome::Ok(parse_iw_scan_networks_excluding(&raw, exclude_ssids)),
+        Err(_) if cancel.load(Ordering::Acquire) => {
+            let _ = backend.abort_scan(iface);
+            WifiScanOutcome::Cancelled
+        }
+        Err(e) if is_scan_timeout_err(&e) => {
+            let _ = backend.abort_scan(iface);
+            WifiScanOutcome::Failed(e)
+        }
+        Err(e) if is_scan_ebusy_err(&e) => {
+            retry_dedicated_after_ebusy(backend, iface, exclude_ssids, deadline, cancel, e)
+        }
+        Err(e) => WifiScanOutcome::Failed(e),
+    }
+}
+
+fn retry_dedicated_after_ebusy(
+    backend: &dyn WifiScanBackend,
+    iface: &str,
+    exclude_ssids: &[&str],
+    deadline: Instant,
+    cancel: &AtomicBool,
+    first_err: String,
+) -> WifiScanOutcome {
+    if backend.abort_scan(iface).is_err() {
+        return if cancel.load(Ordering::Acquire) {
+            WifiScanOutcome::Cancelled
+        } else {
+            WifiScanOutcome::Failed(first_err)
+        };
+    }
+    if cancel.load(Ordering::Acquire) {
+        return WifiScanOutcome::Cancelled;
+    }
+    let Some(rem) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return WifiScanOutcome::Failed(first_err);
+    };
+    match backend.run_iw_scan(iface, &[], false, rem, cancel) {
+        Ok(_) if cancel.load(Ordering::Acquire) => WifiScanOutcome::Cancelled,
+        Ok(raw) => WifiScanOutcome::Ok(parse_iw_scan_networks_excluding(&raw, exclude_ssids)),
+        Err(_) if cancel.load(Ordering::Acquire) => {
+            let _ = backend.abort_scan(iface);
+            WifiScanOutcome::Cancelled
+        }
+        Err(retry_err) => {
+            if is_scan_timeout_err(&retry_err) {
+                let _ = backend.abort_scan(iface);
+            }
+            WifiScanOutcome::Failed(retry_err)
+        }
+    }
+}
+
+enum ChannelStep {
+    Ok(String),
+    Cancelled,
+    /// Single-channel failure where subsequent channels may still succeed.
+    Continue(String),
+    /// In-kernel scan stayed wedged (abort failed or `-EBUSY` persisted) or sweep budget expired;
+    /// stop early so `ScanVifGuard` tears down `scan0` instead of burning remaining channels.
+    AbortSweep(String),
+}
+
+#[derive(Default)]
+struct SweepRecoveryState {
+    after_timeout_abort: bool,
+    ebusy_recoveries: usize,
+}
+
+fn scan_single_concurrent_channel(
+    backend: &dyn WifiScanBackend,
+    scan_vif: &str,
+    freq_mhz: u16,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    state: &mut SweepRecoveryState,
+) -> ChannelStep {
+    let Some(remaining) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return ChannelStep::AbortSweep("Wi-Fi scan timed out".to_string());
+    };
+    let ch_timeout = CONCURRENT_CHANNEL_SCAN_TIMEOUT.min(remaining);
+    match backend.run_iw_scan(scan_vif, &[freq_mhz], true, ch_timeout, cancel) {
+        Ok(_) if cancel.load(Ordering::Acquire) => ChannelStep::Cancelled,
+        Ok(raw) => {
+            state.after_timeout_abort = false;
+            ChannelStep::Ok(raw)
+        }
+        Err(_) if cancel.load(Ordering::Acquire) => {
+            let _ = backend.abort_scan(scan_vif);
+            ChannelStep::Cancelled
+        }
+        Err(e) if is_scan_timeout_err(&e) => {
+            let abort_ok = backend.abort_scan(scan_vif).is_ok();
+            if cancel.load(Ordering::Acquire) {
+                return ChannelStep::Cancelled;
+            }
+            if abort_ok {
+                state.after_timeout_abort = true;
+                ChannelStep::Continue(e)
+            } else {
+                ChannelStep::AbortSweep(e)
+            }
+        }
+        Err(e) if is_scan_ebusy_err(&e) => {
+            recover_concurrent_ebusy(backend, scan_vif, freq_mhz, deadline, cancel, state, e)
+        }
+        Err(e) => {
+            state.after_timeout_abort = false;
+            ChannelStep::Continue(e)
+        }
+    }
+}
+
+fn recover_concurrent_ebusy(
+    backend: &dyn WifiScanBackend,
+    scan_vif: &str,
+    freq_mhz: u16,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    state: &mut SweepRecoveryState,
+    first_err: String,
+) -> ChannelStep {
+    if state.after_timeout_abort {
+        // An immediate `-EBUSY` right after a timeout + `abort_scan` proves the in-kernel scan
+        // stayed wedged; stop immediately so `ScanVifGuard` tears down `scan0`.
+        return ChannelStep::AbortSweep(first_err);
+    }
+    if state.ebusy_recoveries >= 1 {
+        let _ = backend.abort_scan(scan_vif);
+        return if cancel.load(Ordering::Acquire) {
+            ChannelStep::Cancelled
+        } else {
+            ChannelStep::AbortSweep(first_err)
+        };
+    }
+    state.ebusy_recoveries += 1;
+    if backend.abort_scan(scan_vif).is_err() {
+        return if cancel.load(Ordering::Acquire) {
+            ChannelStep::Cancelled
+        } else {
+            ChannelStep::AbortSweep(first_err)
+        };
+    }
+    if cancel.load(Ordering::Acquire) {
+        return ChannelStep::Cancelled;
+    }
+    let Some(rem_retry) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return ChannelStep::AbortSweep(first_err);
+    };
+    let retry_timeout = CONCURRENT_CHANNEL_SCAN_TIMEOUT.min(rem_retry);
+    match backend.run_iw_scan(scan_vif, &[freq_mhz], true, retry_timeout, cancel) {
+        Ok(_) if cancel.load(Ordering::Acquire) => ChannelStep::Cancelled,
+        Ok(raw) => ChannelStep::Ok(raw),
+        Err(_) if cancel.load(Ordering::Acquire) => {
+            let _ = backend.abort_scan(scan_vif);
+            ChannelStep::Cancelled
+        }
+        Err(retry_err) => {
+            if is_scan_timeout_err(&retry_err) {
+                let _ = backend.abort_scan(scan_vif);
+                return if cancel.load(Ordering::Acquire) {
+                    ChannelStep::Cancelled
+                } else {
+                    ChannelStep::AbortSweep(retry_err)
+                };
+            }
+            if is_scan_ebusy_err(&retry_err) {
+                ChannelStep::AbortSweep(retry_err)
+            } else {
+                ChannelStep::Continue(retry_err)
+            }
+        }
+    }
+}
+
 /// Scan all 11 active 2.4 GHz channels sequentially (`1 channel per CMD_SCAN`) on `scan_vif`,
 /// parsing and merging each channel incrementally into a deduplicated network map within a bounded
 /// per-channel timeout and total scan deadline.
+///
+/// Preserves partial discovered networks if non-empty, returns `Ok([])` only when all 11 channels
+/// complete cleanly with zero errors, and surfaces failures loudly whenever an empty sweep
+/// encountered timeouts, `-EBUSY`, or early deadline cutoff.
 fn scan_concurrent_24ghz_channels(
     backend: &dyn WifiScanBackend,
     scan_vif: &str,
@@ -251,29 +466,39 @@ fn scan_concurrent_24ghz_channels(
     let deadline = Instant::now() + CONCURRENT_SCAN_TIMEOUT;
     let mut best: BTreeMap<String, (i32, WifiScanSecurity)> = BTreeMap::new();
     let mut succeeded = 0usize;
-    let mut last_err: Option<String> = None;
+    let mut failed = 0usize;
+    let mut first_err: Option<String> = None;
+    let mut recovery = SweepRecoveryState::default();
 
     for &freq_mhz in CONCURRENT_24GHZ_SCAN_FREQS_MHZ {
         if cancel.load(Ordering::Acquire) {
             return WifiScanOutcome::Cancelled;
         }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            break;
-        };
-        if remaining.is_zero() {
-            break;
-        }
-        let ch_timeout = CONCURRENT_CHANNEL_SCAN_TIMEOUT.min(remaining);
-        match backend.run_iw_scan(scan_vif, &[freq_mhz], true, ch_timeout, cancel) {
-            Ok(raw) => {
+        match scan_single_concurrent_channel(
+            backend,
+            scan_vif,
+            freq_mhz,
+            deadline,
+            cancel,
+            &mut recovery,
+        ) {
+            ChannelStep::Ok(raw) => {
                 succeeded += 1;
                 merge_iw_scan_networks_excluding(&mut best, &raw, exclude_ssids);
             }
-            Err(e) => {
-                if cancel.load(Ordering::Acquire) {
-                    return WifiScanOutcome::Cancelled;
+            ChannelStep::Cancelled => return WifiScanOutcome::Cancelled,
+            ChannelStep::Continue(e) => {
+                failed += 1;
+                if first_err.is_none() {
+                    first_err = Some(e);
                 }
-                last_err = Some(e);
+            }
+            ChannelStep::AbortSweep(e) => {
+                failed += 1;
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                break;
             }
         }
     }
@@ -281,65 +506,12 @@ fn scan_concurrent_24ghz_channels(
     if cancel.load(Ordering::Acquire) {
         return WifiScanOutcome::Cancelled;
     }
-    if succeeded > 0 {
+    if !best.is_empty() {
         WifiScanOutcome::Ok(finalize_scanned_networks(best))
+    } else if failed == 0 && succeeded == CONCURRENT_24GHZ_SCAN_FREQS_MHZ.len() {
+        WifiScanOutcome::Ok(Vec::new())
     } else {
-        WifiScanOutcome::Failed(last_err.unwrap_or_else(|| "Wi-Fi scan timed out".to_string()))
-    }
-}
-
-/// Production Linux [`WifiScanBackend`] invoking `iw` and `ip` with bounded timeouts and zero
-/// leaked child processes.
-#[cfg(target_os = "linux")]
-pub struct LinuxWifiScanBackend;
-
-#[cfg(target_os = "linux")]
-impl WifiScanBackend for LinuxWifiScanBackend {
-    fn del_vif(&self, scan_vif: &str) -> Result<(), String> {
-        run_short_cmd_bounded("iw", &["dev", scan_vif, "del"], Duration::from_secs(2))
-    }
-
-    fn add_managed_vif(&self, ap_iface: &str, scan_vif: &str) -> Result<(), String> {
-        run_short_cmd_bounded(
-            "iw",
-            &[
-                "dev",
-                ap_iface,
-                "interface",
-                "add",
-                scan_vif,
-                "type",
-                "managed",
-            ],
-            Duration::from_secs(3),
-        )
-    }
-
-    fn link_up(&self, scan_vif: &str) -> Result<(), String> {
-        run_short_cmd_bounded(
-            "ip",
-            &["link", "set", "dev", scan_vif, "up"],
-            Duration::from_secs(3),
-        )
-    }
-
-    fn link_down(&self, scan_vif: &str) -> Result<(), String> {
-        run_short_cmd_bounded(
-            "ip",
-            &["link", "set", "dev", scan_vif, "down"],
-            Duration::from_secs(2),
-        )
-    }
-
-    fn run_iw_scan(
-        &self,
-        iface: &str,
-        freqs_mhz: &[u16],
-        flush: bool,
-        timeout: Duration,
-        cancel: &AtomicBool,
-    ) -> Result<String, String> {
-        run_iw_scan_linux(iface, freqs_mhz, flush, timeout, cancel)
+        WifiScanOutcome::Failed(first_err.unwrap_or_else(|| "Wi-Fi scan timed out".to_string()))
     }
 }
 
@@ -364,136 +536,4 @@ pub fn scan_nearby_networks(
         let _ = (mode, exclude_ssids, cancel, &LINUX_SCAN_LOCK);
         WifiScanOutcome::Failed("Wi-Fi scanning requires Linux".to_string())
     }
-}
-
-/// Scan nearby visible Wi-Fi SSIDs on `iface` using bounded `iw dev <iface> scan` (Linux only;
-/// returns an empty list gracefully when `iw` is absent or scanning is unavailable).
-pub fn scan_nearby_ssids(iface: &str) -> Vec<String> {
-    let never = AtomicBool::new(false);
-    scan_nearby_ssids_cancelable(iface, &never)
-}
-
-/// Cancel-aware nearby Wi-Fi SSID scanner aborting `iw dev <iface> scan` within `<= 25 ms` when
-/// `cancel` is asserted (used by STA away-from-home pre-filtering with a 4 s cap).
-#[cfg(target_os = "linux")]
-pub fn scan_nearby_ssids_cancelable(iface: &str, cancel: &AtomicBool) -> Vec<String> {
-    if cancel.load(Ordering::Acquire) || validate_iface_name(iface).is_err() {
-        return Vec::new();
-    }
-    match run_iw_scan_linux(iface, &[], false, Duration::from_secs(4), cancel) {
-        Ok(raw) => parse_iw_scan_ssids(&raw),
-        Err(_) => Vec::new(),
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn scan_nearby_ssids_cancelable(_iface: &str, _cancel: &AtomicBool) -> Vec<String> {
-    Vec::new()
-}
-
-#[cfg(target_os = "linux")]
-fn run_short_cmd_bounded(bin: &str, args: &[&str], timeout: Duration) -> Result<(), String> {
-    use std::process::{Command, Stdio};
-
-    let mut child = Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn {bin}: {e}"))?;
-
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) if st.success() => return Ok(()),
-            Ok(Some(st)) => return Err(format!("{bin} failed ({st})")),
-            Ok(None) if start.elapsed() < timeout => {
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{bin} timed out"));
-            }
-        }
-    }
-}
-
-/// Construct exact `iw` CLI arguments for `iw dev <iface> scan [freq <mhz>...] [flush]`.
-pub fn build_iw_scan_args(iface: &str, freqs_mhz: &[u16], flush: bool) -> Vec<String> {
-    let mut args = Vec::with_capacity(3 + usize::from(!freqs_mhz.is_empty()) + freqs_mhz.len() + 1);
-    args.push("dev".to_string());
-    args.push(iface.to_string());
-    args.push("scan".to_string());
-    if !freqs_mhz.is_empty() {
-        args.push("freq".to_string());
-        for &mhz in freqs_mhz {
-            args.push(mhz.to_string());
-        }
-    }
-    if flush {
-        args.push("flush".to_string());
-    }
-    args
-}
-
-#[cfg(target_os = "linux")]
-fn run_iw_scan_linux(
-    iface: &str,
-    freqs_mhz: &[u16],
-    flush: bool,
-    timeout: Duration,
-    cancel: &AtomicBool,
-) -> Result<String, String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-
-    if cancel.load(Ordering::Acquire) {
-        return Err("Scan cancelled".to_string());
-    }
-    validate_iface_name(iface).map_err(|e| format!("Invalid scan interface: {e}"))?;
-
-    let mut cmd = Command::new("iw");
-    cmd.args(build_iw_scan_args(iface, freqs_mhz, flush));
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Unable to run Wi-Fi scan: {e}"))?;
-
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("Unable to read scan output".to_string());
-    };
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.take(512 * 1024).read_to_end(&mut buf);
-        buf
-    });
-    let start = Instant::now();
-    let res = loop {
-        if cancel.load(Ordering::Acquire) {
-            let _ = child.kill();
-            let _ = child.wait();
-            break Err("Scan cancelled".to_string());
-        }
-        match child.try_wait() {
-            Ok(Some(st)) if st.success() => break Ok(()),
-            Ok(Some(st)) => break Err(format!("Wi-Fi scan failed ({st})")),
-            Ok(None) if start.elapsed() < timeout => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err("Wi-Fi scan timed out".to_string());
-            }
-        }
-    };
-    let raw = reader.join().unwrap_or_default();
-    res?;
-    Ok(String::from_utf8_lossy(&raw).into_owned())
 }
