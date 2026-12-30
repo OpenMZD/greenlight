@@ -20,6 +20,7 @@ pub mod crypto;
 pub mod logs;
 pub mod ota;
 pub mod setup_server;
+pub mod sntp;
 pub mod ssh;
 pub mod ssh_auth;
 pub mod wifi;
@@ -74,6 +75,13 @@ pub use setup_server::{
     CompanionEvent, CompanionStatusSnapshot, DEFAULT_SETUP_SERVER_PORT, SetupServerConfig,
     SetupServerError, SetupServerHandle, WifiScannerFn, default_setup_bind_addr,
     parse_iw_scan_ssids, scan_nearby_ssids, scan_nearby_ssids_cancelable, unescape_iw_ssid,
+};
+pub use sntp::{
+    DEFAULT_SNTP_SERVERS, DEFAULT_SNTP_TOTAL_TIMEOUT, MAX_VALID_UTC_SECS, MIN_VALID_UTC_SECS,
+    NTP_TO_UNIX_EPOCH_SECS, SNTP_PACKET_LEN, SntpError, SntpSyncOutcome, SntpTime,
+    build_sntp_request, current_wall_clock_unix_secs, is_clock_unsynced, parse_sntp_response,
+    query_sntp_addrs, query_sntp_hosts, sync_clock_if_unsynced, sync_clock_if_unsynced_with,
+    unix_secs_to_ntp_u32,
 };
 pub use ssh::{
     DEFAULT_SSH_AUTH_CMD_BIN, DEFAULT_SSH_PORT, DEFAULT_SSH_RUNTIME_DIR, DEFAULT_SSHD_BIN,

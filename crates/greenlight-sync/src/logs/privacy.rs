@@ -5,22 +5,20 @@
 //! `enabled` is true (default for public HTTPS telemetry uploads) additionally scrubs:
 //! - GPS NMEA-0183 sentences and numeric `lat`/`lon`/`latitude`/`longitude` coordinates
 //! - Phone friendly names (`phone_name`, `device_name`, `bt_name`, `<Name>'s iPhone`)
-//! - Home / saved Wi-Fi SSIDs (explicit known SSIDs + `ssid`/`wifi_ssid`/`sta_ssid` fields)
+//! - Home / saved & SoftAP Wi-Fi SSIDs (multi-word known SSIDs, `iw dev` `ssid` lines, and KV fields)
 //! - Bluetooth / Wi-Fi MAC addresses (replaced by deterministic salted hash `bt#<8-hex>`)
+//! - Temporary home/lab private RFC1918 IPv4 addresses outside the `192.168.100.x` CarPlay AP subnet
 //! - 17-character vehicle VIN fields (`vin=...` / `"vin": ...`)
 
-use super::LogBundleError;
 use super::redact::redact_log_bytes;
 use crate::crypto::Sha256;
-use serde::Serialize;
-
-/// Strict upper bound on `summary.json` embedded in every RAM log bundle (2 KiB).
-pub const MAX_SUMMARY_JSON_BYTES: usize = 2048;
+use std::net::Ipv4Addr;
 
 const GPS_REDACTED: &str = "<gps-redacted>";
 const NAME_REDACTED: &str = "<name-redacted>";
 const SSID_REDACTED: &str = "<ssid-redacted>";
 const VIN_REDACTED: &str = "<vin-redacted>";
+const IP_REDACTED: &str = "<ip-redacted>";
 
 const GPS_KEYS: &[&str] = &[
     "latitude",
@@ -128,11 +126,13 @@ pub fn scrub_public_log_bytes(input: &[u8], cfg: &PrivacyScrubConfig) -> Vec<u8>
         let mut cur = scrub_nmea_sentences(line);
         cur = scrub_kv_group(&cur, GPS_KEYS, GPS_REDACTED, false);
         cur = scrub_kv_group(&cur, NAME_KEYS, NAME_REDACTED, false);
-        cur = scrub_kv_group(&cur, SSID_KEYS, SSID_REDACTED, true);
         cur = scrub_kv_group(&cur, VIN_KEYS, VIN_REDACTED, false);
+        cur = scrub_iw_ssid_line(&cur);
+        cur = scrub_known_ssids(&cur, &known_ssids);
+        cur = scrub_kv_group(&cur, SSID_KEYS, SSID_REDACTED, true);
         cur = scrub_iphone_possessive_names(&cur);
         cur = hash_mac_addresses(&cur, &cfg.mac_hash_salt);
-        cur = scrub_known_ssids(&cur, &known_ssids);
+        cur = scrub_private_ipv4s(&cur);
         out.push_str(&cur);
         out.push_str(nl);
     }
@@ -213,7 +213,11 @@ fn replace_ssid_safe(line: &str, ssid: &str, require_boundaries: bool) -> String
         if line[i..].starts_with(ssid) {
             let end = i + ssid.len();
             let left_ok = !require_boundaries || i == 0 || !is_ident(bytes[i - 1]);
-            let right_ok = !require_boundaries || end == bytes.len() || !is_ident(bytes[end]);
+            let right_ok = !require_boundaries
+                || end == bytes.len()
+                || (!is_ident(bytes[end])
+                    && !matches!(bytes[end], b'=' | b':')
+                    && !(bytes[end] == b'"' && bytes.get(end + 1) == Some(&b':')));
             if left_ok && right_ok {
                 out.push_str(SSID_REDACTED);
                 i = end;
@@ -227,7 +231,31 @@ fn replace_ssid_safe(line: &str, ssid: &str, require_boundaries: bool) -> String
     out
 }
 
-fn scrub_kv_group(line: &str, keys: &[&str], replacement: &str, allow_mzd_ap: bool) -> String {
+/// Scrub tab/space-indented `iw dev` lines of the form `\tssid <multi-word SSID>`.
+fn scrub_iw_ssid_line(line: &str) -> String {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let lead = line.len() - trimmed.len();
+    if lead > 0
+        && trimmed.len() > 5
+        && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"ssid")
+        && matches!(trimmed.as_bytes()[4], b' ' | b'\t')
+    {
+        let val = trimmed[4..].trim_start_matches([' ', '\t']);
+        let val_trimmed = val.trim_end_matches(['\r', ' ', '\t']);
+        if !val_trimmed.is_empty()
+            && val_trimmed != "MZD-AP"
+            && val_trimmed != SSID_REDACTED
+            && !val_trimmed.starts_with(['=', ':'])
+        {
+            let sep_end = line.len() - val.len();
+            let cr = if line.ends_with('\r') { "\r" } else { "" };
+            return format!("{}{SSID_REDACTED}{cr}", &line[..sep_end]);
+        }
+    }
+    line.to_string()
+}
+
+fn scrub_kv_group(line: &str, keys: &[&str], replacement: &str, is_ssid: bool) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
     let lower = line.to_ascii_lowercase();
@@ -236,10 +264,10 @@ fn scrub_kv_group(line: &str, keys: &[&str], replacement: &str, allow_mzd_ap: bo
 
     while i < bytes.len() {
         if let Some(klen) = match_key_at(lb, i, keys)
-            && let Some((vstart, vend, quote)) = find_val_span(bytes, i + klen)
+            && let Some((vstart, vend, quote)) = find_val_span(bytes, i + klen, is_ssid)
         {
             let val = &line[vstart..vend];
-            if allow_mzd_ap && val == "MZD-AP" {
+            if is_ssid && val == "MZD-AP" {
                 out.push_str(&line[i..vend]);
                 i = vend;
                 continue;
@@ -403,19 +431,79 @@ fn match_key_at(lower: &[u8], pos: usize, keys: &[&str]) -> Option<usize> {
     None
 }
 
-fn find_val_span(bytes: &[u8], mut pos: usize) -> Option<(usize, usize, Option<u8>)> {
+/// Redact private RFC1918 home/lab STA IPv4s (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)
+/// while preserving the `192.168.100.0/24` CarPlay SoftAP subnet, loopback, and link-local IPs.
+fn scrub_private_ipv4s(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit()
+            && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'.'))
+            && let Some((end, ip)) = parse_ipv4_at(bytes, i)
+            && (end == bytes.len() || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'.'))
+            && is_home_lan_private_ipv4(ip)
+        {
+            out.push_str(IP_REDACTED);
+            i = end;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_ipv4_at(b: &[u8], start: usize) -> Option<(usize, Ipv4Addr)> {
+    let mut pos = start;
+    let mut octets = [0u8; 4];
+    for (idx, slot) in octets.iter_mut().enumerate() {
+        let seg_start = pos;
+        let mut val: u16 = 0;
+        while pos < b.len() && b[pos].is_ascii_digit() && pos - seg_start < 3 {
+            val = val * 10 + u16::from(b[pos] - b'0');
+            pos += 1;
+        }
+        let len = pos - seg_start;
+        if len == 0 || (len > 1 && b[seg_start] == b'0') || val > 255 {
+            return None;
+        }
+        *slot = val as u8;
+        if idx < 3 {
+            if pos >= b.len() || b[pos] != b'.' {
+                return None;
+            }
+            pos += 1;
+        }
+    }
+    Some((pos, Ipv4Addr::from(octets)))
+}
+
+#[inline]
+fn is_home_lan_private_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168 && c != 100)
+}
+
+fn find_val_span(
+    bytes: &[u8],
+    mut pos: usize,
+    multi_word: bool,
+) -> Option<(usize, usize, Option<u8>)> {
     if pos < bytes.len() && (bytes[pos] == b'"' || bytes[pos] == b'\'') {
         pos += 1;
     }
     while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
         pos += 1;
     }
-    if pos >= bytes.len() || !matches!(bytes[pos], b'=' | b':') {
-        return None;
-    }
-    pos += 1;
-    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+    if pos < bytes.len() && matches!(bytes[pos], b'=' | b':') {
         pos += 1;
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+    } else if !(multi_word && pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'')) {
+        return None;
     }
     if pos >= bytes.len() {
         return None;
@@ -441,74 +529,64 @@ fn find_val_span(bytes: &[u8], mut pos: usize) -> Option<(usize, usize, Option<u
     }
     let start = pos;
     let mut cur = start;
-    while cur < bytes.len() && !is_delim(bytes[cur]) {
+    while cur < bytes.len() {
+        if is_hard_delim(bytes[cur]) {
+            // Preserve internal apostrophes in unquoted multi-word SSIDs (e.g. `ssid=Bob's Cafe`).
+            let is_inner_apostrophe = multi_word
+                && bytes[cur] == b'\''
+                && cur > start
+                && cur + 1 < bytes.len()
+                && bytes[cur - 1].is_ascii_alphanumeric()
+                && bytes[cur + 1].is_ascii_alphanumeric();
+            if !is_inner_apostrophe {
+                break;
+            }
+        }
+        if matches!(bytes[cur], b' ' | b'\t') {
+            if !multi_word {
+                break;
+            }
+            let mut next = cur;
+            while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
+                next += 1;
+            }
+            if next >= bytes.len() || is_hard_delim(bytes[next]) || starts_kv_token(&bytes[next..])
+            {
+                break;
+            }
+            cur = next;
+            continue;
+        }
         cur += 1;
     }
     (cur > start).then_some((start, cur, None))
+}
+
+fn starts_kv_token(slice: &[u8]) -> bool {
+    let Some(&first) = slice.first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < slice.len() && i < 32 && (slice[i].is_ascii_alphanumeric() || slice[i] == b'_') {
+        i += 1;
+    }
+    slice.get(i) == Some(&b'=')
 }
 
 fn is_ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn is_delim(b: u8) -> bool {
+fn is_hard_delim(b: u8) -> bool {
     matches!(
         b,
-        b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'"' | b'\'' | b'}' | b']' | b')'
+        b'\r' | b'\n' | b',' | b';' | b'"' | b'\'' | b'}' | b']' | b')'
     )
 }
 
-pub(super) struct SummaryParams<'a> {
-    pub(super) created_epoch_s: u64,
-    pub(super) device_id: Option<&'a str>,
-    pub(super) os_version: &'a str,
-    pub(super) privacy_scrubbed: bool,
-    pub(super) crash_files: &'a [String],
-    pub(super) has_shutdown_tail: bool,
-    pub(super) log_file_count: usize,
-    pub(super) raw_bytes: usize,
-}
-
-#[derive(Debug, Serialize)]
-struct BundleSummary<'a> {
-    schema: u32,
-    created_epoch_s: u64,
-    device_id: Option<&'a str>,
-    os_version: &'a str,
-    privacy_scrubbed: bool,
-    crash_count: usize,
-    crash_files: Vec<String>,
-    has_shutdown_tail: bool,
-    log_file_count: usize,
-    raw_bytes: usize,
-}
-
-pub(super) fn build_bounded_summary_json(
-    params: &SummaryParams<'_>,
-) -> Result<Vec<u8>, LogBundleError> {
-    let mut summary = BundleSummary {
-        schema: 1,
-        created_epoch_s: params.created_epoch_s,
-        device_id: params.device_id,
-        os_version: params.os_version,
-        privacy_scrubbed: params.privacy_scrubbed,
-        crash_count: params.crash_files.len(),
-        crash_files: params.crash_files.to_vec(),
-        has_shutdown_tail: params.has_shutdown_tail,
-        log_file_count: params.log_file_count,
-        raw_bytes: params.raw_bytes,
-    };
-    loop {
-        let mut bytes = serde_json::to_vec(&summary)
-            .map_err(|e| LogBundleError::Bundle(format!("serialize summary.json: {e}")))?;
-        bytes.push(b'\n');
-        if bytes.len() <= MAX_SUMMARY_JSON_BYTES {
-            return Ok(bytes);
-        }
-        if summary.crash_files.pop().is_none() {
-            return Err(LogBundleError::Bundle(format!(
-                "summary.json exceeds {MAX_SUMMARY_JSON_BYTES} byte cap"
-            )));
-        }
-    }
+fn is_delim(b: u8) -> bool {
+    matches!(b, b' ' | b'\t') || is_hard_delim(b)
 }

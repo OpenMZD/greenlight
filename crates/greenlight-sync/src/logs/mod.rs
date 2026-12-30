@@ -7,6 +7,7 @@ mod cmd;
 mod privacy;
 mod queue;
 mod redact;
+mod summary;
 mod tar_gz;
 mod upload;
 
@@ -16,15 +17,14 @@ pub use bundler::{
     RAM_LOG_ALLOWLIST_STEMS, SHUTDOWN_TAIL_ALLOWLIST, build_ram_log_bundle,
     build_ram_log_bundle_cancelable, cleanup_shutdown_tail_after_upload,
 };
-pub use privacy::{
-    MAX_SUMMARY_JSON_BYTES, PrivacyScrubConfig, hash_mac_address, scrub_public_log_bytes,
-};
+pub use privacy::{PrivacyScrubConfig, hash_mac_address, scrub_public_log_bytes};
 pub use queue::{
     DEFAULT_DIAG_QUEUE_DIR, DEFAULT_MAX_QUEUE_TOTAL_BYTES, DEFAULT_MAX_QUEUED_BUNDLES,
     DEFAULT_MIN_QUEUE_FREE_BYTES, DiagQueue, DiagQueueConfig, DiagQueueGate, QueueEnqueueResult,
     QueuedBundle, validate_bundle_filename,
 };
 pub use redact::redact_log_bytes;
+pub use summary::MAX_SUMMARY_JSON_BYTES;
 pub use tar_gz::{
     ArchiveEntry, DEFAULT_MAX_BUNDLE_COMPRESSED_BYTES, build_bounded_tar_gz, encode_ustar_gz,
 };

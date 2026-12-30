@@ -11,9 +11,10 @@ use super::sta_helpers::{
     short_upload_error, short_wifi_error, sleep_cancelable,
 };
 use greenlight_sync::{
-    DevSyncConfig, DiagQueue, DiagQueueGate, LogBundleError, MAX_UPLOAD_TOTAL_TIMEOUT_SECS,
-    SavedWifiNetwork, StaFirewallPolicy, WifiStaController, build_ram_log_bundle_cancelable,
-    cleanup_shutdown_tail_after_upload,
+    DEFAULT_SNTP_TOTAL_TIMEOUT, DevSyncConfig, DiagQueue, DiagQueueGate, LogBundleError,
+    MAX_UPLOAD_TOTAL_TIMEOUT_SECS, SavedWifiNetwork, SntpSyncOutcome, StaFirewallPolicy,
+    WifiStaController, build_ram_log_bundle_cancelable, cleanup_shutdown_tail_after_upload,
+    sync_clock_if_unsynced,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -271,9 +272,41 @@ impl UploadRunCtx {
             return;
         }
 
+        self.maybe_sync_unsynced_clock(deadline);
+        if self.is_cancelled() {
+            let ap_left_paused = self.finish_teardown(&mut controller);
+            self.emit_cancelled(&queue, ap_left_paused);
+            return;
+        }
+
         let _ = self.tx.send(UploadWorkerEvent::Uploading);
         let report = self.upload_and_drain(&queue, gate, deadline, &mut controller);
         let _ = self.tx.send(UploadWorkerEvent::Finished(report));
+    }
+
+    /// Cold-boot 1970 RTC fallback: strictly when wall clock `< 2025-01-01`, attempt a bounded
+    /// `<= 2 s` UDP SNTP sync over the active STA link before TLS verification; non-fatal on error.
+    fn maybe_sync_unsynced_clock(&self, deadline: Instant) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        // Preserve at least 3 s for bundle + TLS upload so SNTP never starves the hold budget.
+        let available = rem.saturating_sub(Duration::from_secs(3));
+        if available < Duration::from_millis(500) {
+            return;
+        }
+        let budget = DEFAULT_SNTP_TOTAL_TIMEOUT.min(available);
+        match sync_clock_if_unsynced(budget, &self.cancel) {
+            Ok(SntpSyncOutcome::AlreadyValid) => {}
+            Ok(SntpSyncOutcome::Stepped(t)) => {
+                gl_log!(
+                    "DEV_SYNC_SNTP_SYNCED: unix_secs={} stratum={}",
+                    t.unix_secs,
+                    t.stratum
+                );
+            }
+            Err(e) => {
+                gl_warn!("DEV_SYNC_SNTP_SKIP: {e}");
+            }
+        }
     }
 
     fn connect_first_candidate(

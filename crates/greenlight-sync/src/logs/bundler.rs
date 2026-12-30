@@ -5,9 +5,8 @@
 
 use super::LogBundleError;
 use super::cmd::collect_live_snapshots;
-use super::privacy::{
-    PrivacyScrubConfig, SummaryParams, build_bounded_summary_json, scrub_public_log_bytes,
-};
+use super::privacy::{PrivacyScrubConfig, scrub_public_log_bytes};
+use super::summary::{SummaryParams, build_bounded_summary_json};
 use super::tar_gz::{ArchiveEntry, DEFAULT_MAX_BUNDLE_COMPRESSED_BYTES, build_bounded_tar_gz};
 use super::upload::format_s3_bundle_filename;
 use crate::config::DevSyncConfig;

@@ -175,8 +175,20 @@ fn linux_firewall_rule_builders_and_erofs_udhcpc_script_enforce_hardening() {
     );
     assert!(build_sta_in_rules(Some(0)).is_err());
 
-    // GREENLIGHT_STA_OUT: TCP 443 always allowed; LAN target added strictly for validated RFC1918
+    // GREENLIGHT_STA_OUT: UDP 123 (NTP) and TCP 443 (HTTPS) always allowed; LAN target added strictly for validated RFC1918
     let out_https = build_sta_out_rules(None).unwrap();
+    assert!(out_https.iter().any(|r| {
+        r == &vec![
+            "-A",
+            "GREENLIGHT_STA_OUT",
+            "-p",
+            "udp",
+            "--dport",
+            "123",
+            "-j",
+            "ACCEPT",
+        ]
+    }));
     assert!(out_https.iter().any(|r| r.contains(&"443".to_string())));
     assert!(!out_https.iter().any(|r| r.contains(&"-d".to_string())));
 

@@ -72,8 +72,9 @@ pub fn build_sta_in_rules(ssh_inbound_port: Option<u16>) -> Result<Vec<Vec<Strin
 
 /// Build `GREENLIGHT_STA_OUT` append rules (applied AFTER `ESTABLISHED,RELATED`).
 ///
-/// Permits DHCPv4 (UDP 68 -> 67), DNS (UDP/TCP 53), HTTPS (TCP 443), and optionally strictly
-/// ONE validated RFC1918 LAN upload target `(ip, port)`, terminating with unconditional `DROP`.
+/// Permits DHCPv4 (UDP 68 -> 67), DNS (UDP/TCP 53), NTP/SNTP (UDP 123), HTTPS (TCP 443), and
+/// optionally strictly ONE validated RFC1918 LAN upload target `(ip, port)`, terminating with
+/// unconditional `DROP`.
 pub fn build_sta_out_rules(
     lan_upload_target: Option<(Ipv4Addr, u16)>,
 ) -> Result<Vec<Vec<String>>, WifiError> {
@@ -107,6 +108,16 @@ pub fn build_sta_out_rules(
             "tcp",
             "--dport",
             "53",
+            "-j",
+            "ACCEPT",
+        ],
+        vec![
+            "-A",
+            CHAIN_STA_OUT,
+            "-p",
+            "udp",
+            "--dport",
+            "123",
             "-j",
             "ACCEPT",
         ],
