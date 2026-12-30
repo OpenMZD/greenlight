@@ -368,13 +368,13 @@ if [[ "$ELF_ONLY" -eq 0 ]]; then
 
   fetch_verified_bundle \
     "$BASE_BUNDLE" \
-    "https://github.com/aeharding/mzd-kit/releases/download/v${KIT_VERSION}/${BASE_BUNDLE}" \
+    "https://github.com/OpenMZD/mzd-kit/releases/download/v${KIT_VERSION}/${BASE_BUNDLE}" \
     "$BASE_SHA256"
 
   # Always verify & cache locked cprxd bundle (also supplies canonical etc/mzd/services.d/cprxd.sh for --local-cprxd)
   fetch_verified_bundle \
     "$CPRXD_BUNDLE" \
-    "https://github.com/aeharding/cprxd/releases/download/v${CPRXD_VERSION}/${CPRXD_BUNDLE}" \
+    "https://github.com/OpenMZD/cprxd/releases/download/v${CPRXD_VERSION}/${CPRXD_BUNDLE}" \
     "$CPRXD_SHA256"
 
   if [[ -n "$LOCAL_MZD_KIT" || -n "$LOCAL_CPRXD" ]]; then

@@ -1,7 +1,7 @@
 # Greenlight OS: Silicon Experiments, Dead Ends & Hardware Traps
 
 > **Historical Archive Notice (Pre-Split v1.0 / Phase 1-2B Log):**
-> The measurements below were captured on real Mazda Connect Gen-1 silicon prior to the 3-repo split. Most Layer-1 kernel, DTS, boot, Bluetooth, Wi-Fi, and Mesa fixes documented here now live permanently in [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit), and Wireless CarPlay RFCOMM/coexistence fixes live in [`aeharding/cprxd`](https://github.com/aeharding/cprxd).
+> The measurements below were captured on real Mazda Connect Gen-1 silicon prior to the 3-repo split. Most Layer-1 kernel, DTS, boot, Bluetooth, Wi-Fi, and Mesa fixes documented here now live permanently in [`OpenMZD/mzd-kit`](https://github.com/OpenMZD/mzd-kit), and Wireless CarPlay RFCOMM/coexistence fixes live in [`OpenMZD/cprxd`](https://github.com/OpenMZD/cprxd).
 > In addition, the old Single-Stage Split-TOOB `17.808 MiB` `/dev/ffx00` payload ceiling referenced in several historical entries below is **retired**: under Two-Stage `mzd-boot`, `/dev/ffx00` holds only the tiny `~82 KiB` `mzd-stage1.bin` loader, `mmcblk0p3` (`16 MiB`) holds `~1.1 MiB` `stage2-overlay.cpio.gz`, and Greenlight OS lives on `~700+ MiB` eMMC `p4` (Live-USB caps: `zImage+DTB <= 16 MiB`, `initramfs <= 64 MiB`). Kept here as an empirical silicon reference so proven hardware traps are never re-discovered.
 
 *Empirical hardware/software log verified on real Mazda Connect Gen-1 silicon (i.MX6Q rev 1.2 Dual Cortex-A9 @ 996 MHz, 1 GiB DDR3, Vivante GC2000 rev 5108, CODA960 VPU, TI WL1285Q).*
@@ -33,7 +33,7 @@
   - IBC `1.68.21` checks `mtd1[0] != 0xff` (factory recovery flag) to decide `mtd7` vs `/dev/ffx00`. It has **no CRC/boot-failure auto-fallback** from a bad `/dev/ffx00` image to `mtd7`.
   - `/dev/ffx00` (`TOOB` header, zero CRC, supports native `type=3` FDT `.dtb`) has **`18.05 MiB` of unused empty space** (`sectors 7,784..44,743`) after Stock `3.0.35`.
 - **Consequence & Working Path (Superseded by Two-Stage `mzd-boot`):**
-  - Never flash `/dev/ffx00` without verified recovery protections (Two-Stage `mzd-boot` in `aeharding/mzd-kit` keeps factory Stock `3.0.35` sectors untouched and writes only a tiny `~82 KiB` `mzd-stage1.bin` into unused `/dev/ffx00` tail sectors with atomic Sector-0 flip + 3-strike Stage-2 Recovery).
+  - Never flash `/dev/ffx00` without verified recovery protections (Two-Stage `mzd-boot` in `OpenMZD/mzd-kit` keeps factory Stock `3.0.35` sectors untouched and writes only a tiny `~82 KiB` `mzd-stage1.bin` into unused `/dev/ffx00` tail sectors with atomic Sector-0 flip + 3-strike Stage-2 Recovery).
   - Historical Split-TOOB required fitting the entire OS inside `/dev/ffx00`; that ceiling is **retired**. Under Two-Stage, Greenlight OS (`zImage` + `guest-initramfs`) lives on `~700+ MiB` eMMC `p4`, so never artificially trim features for the old Split-TOOB space budget.
 
 ---

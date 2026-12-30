@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [2.0.0] (Unreleased / Pre-Release, Layer-2 Guest Architecture)
 
-Greenlight OS v2.0 separates Layer-1 Mazda Gen-1 board/kernel/boot/HAL/persistence plumbing into [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit) and Wireless CarPlay reception into [`aeharding/cprxd`](https://github.com/aeharding/cprxd), turning `aeharding/greenlight` into a pure, hardware-agnostic Layer-2 Guest built and verified reproducibly atop `mzd-kit` Two-Stage (`p3`/`p4`).
+Greenlight OS v2.0 separates Layer-1 Mazda Gen-1 board/kernel/boot/HAL/persistence plumbing into [`OpenMZD/mzd-kit`](https://github.com/OpenMZD/mzd-kit) and Wireless CarPlay reception into [`OpenMZD/cprxd`](https://github.com/OpenMZD/cprxd), turning `OpenMZD/greenlight` into a pure, hardware-agnostic Layer-2 Guest built and verified reproducibly atop `mzd-kit` Two-Stage (`p3`/`p4`).
 
 ### Architecture, Safety & Packaging
 - **Pure Layer-2 Guest Split (`mzd-protocol`, `mzd-dmabuf-egl`, `mzd-display`):** Removed embedded board/kernel/DTS/HAL/boot/persist paths from this repository; `greenlightd` communicates exclusively over L1-bound `/run/mzd/*` and `cprxd`-bound `/run/cprxd/*` Unix IPC, pinned via `mzd-guest.toml` and `mzd-kit.lock`.
@@ -31,10 +31,10 @@ Greenlight OS v2.0 separates Layer-1 Mazda Gen-1 board/kernel/boot/HAL/persisten
 
 ## [1.0.0 - 1.0.2] (Historical Pre-Split Monolith Archive)
 
-> **Archive Note:** Entries below document the pre-split v1.0.x monolith prior to extracting Layer 1 (`board/mazda-gen1/*`, `greenlight-boot`, `greenlight-hal*`, `greenlight-persist`) into [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit) and Wireless CarPlay reception into [`aeharding/cprxd`](https://github.com/aeharding/cprxd). Wireless Android Auto (`greenlight-aa`) was archived at `v1.0.2`.
+> **Archive Note:** Entries below document the pre-split v1.0.x monolith prior to extracting Layer 1 (`board/mazda-gen1/*`, `greenlight-boot`, `greenlight-hal*`, `greenlight-persist`) into [`OpenMZD/mzd-kit`](https://github.com/OpenMZD/mzd-kit) and Wireless CarPlay reception into [`OpenMZD/cprxd`](https://github.com/OpenMZD/cprxd). Wireless Android Auto (`greenlight-aa`) was archived at `v1.0.2`.
 
 ### Safety, Zero-Brick & FMVSS 111
-- **Zero-Brick Hardware Partitioning:** Locked internal boot flash (`ecspi1` NOR), stock rootfs (`gpmi` NAND), internal eMMC (`usdhc3` in v1.0 RAM-only mode), and eFuses (`ocotp`) off in `board/mazda-gen1/imx6q-mazda-cmu.dts` and enforced all 13 mandatory Kconfig symbols in `board/mazda-gen1/kernel.fragment` (now maintained in `aeharding/mzd-kit`).
+- **Zero-Brick Hardware Partitioning:** Locked internal boot flash (`ecspi1` NOR), stock rootfs (`gpmi` NAND), internal eMMC (`usdhc3` in v1.0 RAM-only mode), and eFuses (`ocotp`) off in `board/mazda-gen1/imx6q-mazda-cmu.dts` and enforced all 13 mandatory Kconfig symbols in `board/mazda-gen1/kernel.fragment` (now maintained in `OpenMZD/mzd-kit`).
 - **Direct `GPIO43` Dual-Source FMVSS 111 Reverse (`#30`):** Wired `GPIO43` (`DI_VIP_SHIFTR`) OR-ed with Renesas VIP SPI via lock-free `AtomicU8` dual-source preemption, synchronous `T=0` boot sampling, `< 5 ms` CarPlay HID release, full-width `800x480` camera scaling, and safety backlight floor.
 - **Static Safety Gate & Offline Ship-Gate Harness (`#17`, `#30`, `#35`):** Introduced `scripts/check-safety-invariants.sh --strict` and cross-crate simulation/offline verification harnesses.
 

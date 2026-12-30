@@ -1,8 +1,8 @@
 # CarPlay Continuity & Sidecar Bridge (`greenlight-carplay`)
 
-Implements the clean-room, hardware-agnostic Layer-2 CarPlay continuity and mode-arbitration layer bridging [`aeharding/cprxd`](https://github.com/aeharding/cprxd) with `greenlight-daemon`, `greenlight-kodo`, and `mzd-protocol`. Zero proprietary or unlicensed CarPlay code is vendored in this repository (see [`docs/architecture.md`](architecture.md#4-wireless-carplay-continuity---16-ms-hot-screen-switching)).
+Implements the clean-room, hardware-agnostic Layer-2 CarPlay continuity and mode-arbitration layer bridging [`OpenMZD/cprxd`](https://github.com/OpenMZD/cprxd) with `greenlight-daemon`, `greenlight-kodo`, and `mzd-protocol`. Zero proprietary or unlicensed CarPlay code is vendored in this repository (see [`docs/architecture.md`](architecture.md#4-wireless-carplay-continuity---16-ms-hot-screen-switching)).
 
-For the authoritative sidecar wire ABI, command/event schemas, and `cprxd --sim` contract, see [`aeharding/cprxd` `docs/IPC_V1.md`](https://github.com/aeharding/cprxd/blob/main/docs/IPC_V1.md).
+For the authoritative sidecar wire ABI, command/event schemas, and `cprxd --sim` contract, see [`OpenMZD/cprxd` `docs/IPC_V1.md`](https://github.com/OpenMZD/cprxd/blob/main/docs/IPC_V1.md).
 
 ---
 
@@ -80,4 +80,4 @@ CarPlay Continuity state is coordinated by `GuestSubsystems` (`crates/greenlight
 5. **Low-Latency HID Forwarding (`crates/greenlight-daemon/src/carplay_hid.rs` & `realtime_input/`):**
    - `CarPlayHidSender` validates `/run/cprxd/hid.sock` with `symlink_metadata()` (`S_ISSOCK`) once per connection and uses a connected `UnixDatagram` shared between the 60 Hz compositor thread (Commander keys) and the `gl-input-rt` real-time touch/rotary worker thread (zero per-event `lstat(2)`).
    - Strictly gated on `!reverse && screen == Screen::CarPlay && !sleeping`; neutral release reports are emitted on Reverse preemption, screen switch, or session disconnect so no key or touch contact ever sticks.
-   - Input descriptor geometry, `primaryInputDevice = Knob`, Wi-Fi iAP2 session lifecycle, and WL1285Q BT disconnect timing are owned and tested in [`aeharding/cprxd`](https://github.com/aeharding/cprxd) (see [`cprxd/docs/IPC_V1.md`](https://github.com/aeharding/cprxd/blob/main/docs/IPC_V1.md)).
+   - Input descriptor geometry, `primaryInputDevice = Knob`, Wi-Fi iAP2 session lifecycle, and WL1285Q BT disconnect timing are owned and tested in [`OpenMZD/cprxd`](https://github.com/OpenMZD/cprxd) (see [`cprxd/docs/IPC_V1.md`](https://github.com/OpenMZD/cprxd/blob/main/docs/IPC_V1.md)).

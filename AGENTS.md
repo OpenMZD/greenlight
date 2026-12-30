@@ -1,6 +1,6 @@
 # Greenlight OS: Agent & Team Operating Guide
 
-Read [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/architecture.md](docs/architecture.md), [docs/developing.md](docs/developing.md), and [docs/experiments.md](docs/experiments.md) for system architecture and empirical silicon findings. Layer-1 Mazda Gen-1 hardware/boot/HAL/persistence specs and Zero-Brick flash locks live in `aeharding/mzd-kit`; the Wireless CarPlay receiver ABI lives in `aeharding/cprxd`. Use GitHub Issues (`aeharding/greenlight`) as the live work queue and decision record.
+Read [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/architecture.md](docs/architecture.md), [docs/developing.md](docs/developing.md), and [docs/experiments.md](docs/experiments.md) for system architecture and empirical silicon findings. Layer-1 Mazda Gen-1 hardware/boot/HAL/persistence specs and Zero-Brick flash locks live in `OpenMZD/mzd-kit`; the Wireless CarPlay receiver ABI lives in `OpenMZD/cprxd`. Use GitHub Issues (`OpenMZD/greenlight`) as the live work queue and decision record.
 
 ## Team Culture: Colleagues, Trust & Real Ownership
 
@@ -23,8 +23,8 @@ Read [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/architect
    - **Never code-golf around a soft limit** (such as a self-imposed CI binary size cap like `MAX_BINARY_BYTES = 6 MiB`, a line-count budget, or a heuristic guardrail). Never distort idiomatic, maintainable code (hand-rolling boilerplate deserializers, stripping diagnostics, or obfuscating logic) just to squeeze under a soft threshold.
    - When legitimate functionality approaches or exceeds a soft limit: inspect what grew, verify zero unintended bloat or performance/boot-time regression, justify the delta clearly, and raise the soft limit cleanly. Only hard physical, flash-partition, protocol, or ABI boundaries are rigid ceilings.
    - **Two-Stage Storage Budget (No Retired `17.808 MiB` Ceiling):** Under `mzd-kit` Two-Stage, `/dev/ffx00` holds only tiny `~82 KiB` `mzd-stage1.bin`, `p3` (`16 MiB`) holds only `~1.1 MiB` `stage2-overlay.cpio.gz`, and Greenlight OS lives on `~700+ MiB` eMMC `p4` (Live-USB caps: `zImage+DTB <= 16 MiB`, `initramfs <= 64 MiB`). Never cut useful features over the retired Single-Stage Split-TOOB cap.
-3. **Strict Layer-1 / Layer-2 Boundary (`aeharding/mzd-kit` `PROTOCOL_V1`):**
-   - Zero-Brick flash locks (SPI-NOR `mtd0..mtd8`, eFuse `ocotp`, kernel read-only locks on `mmcblk0p1`/`p2`/`p3`/MBR), Renesas VIP SPI heartbeats, ADV7182/IPU2 capture, ALSA/TAU audio routing, BlueZ D-Bus, and Two-Stage `mzd-boot` live strictly in `aeharding/mzd-kit`.
+3. **Strict Layer-1 / Layer-2 Boundary (`OpenMZD/mzd-kit` `PROTOCOL_V1`):**
+   - Zero-Brick flash locks (SPI-NOR `mtd0..mtd8`, eFuse `ocotp`, kernel read-only locks on `mmcblk0p1`/`p2`/`p3`/MBR), Renesas VIP SPI heartbeats, ADV7182/IPU2 capture, ALSA/TAU audio routing, BlueZ D-Bus, and Two-Stage `mzd-boot` live strictly in `OpenMZD/mzd-kit`.
    - Greenlight is a pure Layer-2 Guest talking exclusively to `/run/mzd/*` (`mzd-protocol`, `mzd-dmabuf-egl`, `mzd-display`) and `/run/cprxd/*` (`cprxd` `IPC_V1`). Never duplicate Mazda hardware decoding, bus filtering, or bootloader confirm flows in Guest crates.
 4. **FMVSS 111 Unconditional Reverse (`0 ms`):**
    - Rearview backup camera preemption always wins over every UI, overlay, modal, and projection layer (`0 ms` snap, zero animation delay).
@@ -44,15 +44,20 @@ Read [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/architect
 7. **Greenfield Dependencies, Modularity Ratchet & Single-Path Deletion:**
    - Choose modern, minimal, actively maintained crates and protocols, and **delete superseded legacy paths and dead modules with prejudice** in the same PR.
    - Desktop preview/simulator tooling targets modern native platforms only: **Linux Wayland-only (zero X11 / XWayland deps or backends)**, native macOS (Cocoa), and native Windows (Win32).
-   - Never duplicate Layer-1/SDK plumbing already published by `aeharding/mzd-kit` (`mzd-protocol`, `mzd-dmabuf-egl`, `mzd-display`) or `aeharding/cprxd`.
+   - Never duplicate Layer-1/SDK plumbing already published by `OpenMZD/mzd-kit` (`mzd-protocol`, `mzd-dmabuf-egl`, `mzd-display`) or `OpenMZD/cprxd`.
    - Enforce `./scripts/check-structure.sh` cleanly: every production Rust file `<= 600` LOC (`0` ratcheted legacy monoliths), inline `#[cfg(test)]` blocks `<= 150` LOC (larger suites live in sibling `tests/`), `0/0` tracked Clippy suppressions, and `0` `.hypot()` calls in production Rust. Verify every safety interlock against live Layer-1 `mzd-protocol` fields (`StateSnapshot` / `EvtVehicle` / `EvtLifecycle`), never mock-only events.
 8. **Empirical Silicon & Log Discipline:**
    - UI, shader, input, and CarPlay continuity changes require real 7" TN-LVDS glass verification and deterministic regression tests covering cross-interrupts (Reverse `0 ms`, sleep, Confirm, multi-detent Commander spins, `mzd-vm` loopback).
    - Log empirical silicon findings and dead ends in [docs/experiments.md](docs/experiments.md) with exact measurements and root causes so the team never repeats them.
+9. **Event-Driven State Machines & Immutable Identity (No Heuristic Timers, P1 Blocking):**
+   - **No arbitrary wall-clock debounce, freshness, or correlation timers:** Do not use wall-clock debounce windows, polling delays, ordering sleeps, or freshness/correlation timers in connection, device-identity, Bluetooth/CarPlay handoff, or switching logic when an actual protocol or lifecycle event exists. Reserve `CLOCK_MONOTONIC` timers strictly for hard upper-bound safety watchdogs (for genuinely unresponsive peers or hardware) and real hardware pacing budgets.
+   - **Explicit event-driven enum state machines & monotonic epoch guards:** Model multi-step connection, pairing, and switching lifecycles as explicit Rust enums paired with monotonic session/epoch counters so stale asynchronous callbacks, delayed ACKs, and teardown notifications are guaranteed no-ops.
+   - **Immutable provenance-typed identity:** Carry explicit provenance on device and session identities (such as `bt_mac` / `controller_id` bindings and verified hardware capabilities); never infer or overwrite peer identity from ambient mutable "last seen" global state.
+   - **Zero silent protocol or state drops:** Every suppressed, debounced, or rejected protocol frame or state transition must emit a bounded structured diagnostic recording the exact causal state (never a silent early return). Violations of this invariant are **P1 blocking review findings**.
 
 ## Layer-1 / Layer-2 Design Principles
 
-Greenlight is a Layer-2 Guest running on `aeharding/mzd-kit` and follows its shared architecture principles (`aeharding/mzd-kit` `docs/NORTH_STAR.md`):
+Greenlight is a Layer-2 Guest running on `OpenMZD/mzd-kit` and follows its shared architecture principles (`OpenMZD/mzd-kit` `docs/NORTH_STAR.md`):
 
 - **Consume normalized observations; own Guest policy:** `mzd-kit` absorbs Mazda hardware quirks below `/run/mzd/*` and reports normalized facts (with validity and freshness); Greenlight owns UI presentation, source arbitration, and user-facing policy.
 - **Opt in / override explicitly, never by omission:** `mzd-kit` keeps baseline car safety on by default (cooperative Reverse takeover, hosted USB boot prompt, clean power-down, backlight floors). On live display surfaces (`DrmKms` and `mzd-vm` `SimShm`), Greenlight explicitly opts in via `GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI | GUEST_CAP_EXTENDED_TELEMETRY | GUEST_CAP_BT_PAIRING_EVENTS` to draw its own 0 ms Kodo Reverse camera view, native Kodo USB popup, extended vehicle/economy/maintenance/warning telemetry, and Bluetooth pairing events, while headless runs (`--mzd-smoke`) send `caps = 0` so safe-by-default failover remains active.
@@ -63,7 +68,7 @@ Greenlight is a Layer-2 Guest running on `aeharding/mzd-kit` and follows its sha
 ## Repo, Worktrees, Issues & Review Workflow
 
 - **Isolated worktrees:** Keep the primary `main` checkout clean. Do feature work in a dedicated git worktree (`../greenlight-wt-<slug>`, branch `feat/...` or `fix/...`).
-- **GitHub Issues (`aeharding/greenlight`):** Track active tracks, bench bugs, and review findings in issues; reference `#<id>` in commits and PRs.
+- **GitHub Issues (`OpenMZD/greenlight`):** Track active tracks, bench bugs, and review findings in issues; reference `#<id>` in commits and PRs.
 - **Independent Review Gate & Autonomous Merge:** Every non-trivial branch gets an independent unguided read-only cold review (`0` P0/P1/P2 findings) before merging to `main`. Once reviewed and aligned with the Orchestrator, fast-forward push onto `main` and clean up the temporary worktree.
 
 ## Build, Verification & Preview Quickstart

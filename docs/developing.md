@@ -1,8 +1,8 @@
 # Developer & Bench Guide
 
-Everything you need to build, test on your laptop, cross-compile `greenlightd` for ARMv7, pack unified Live-USB + Two-Stage bundles onto [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit), and run the HIL bench smoke suite.
+Everything you need to build, test on your laptop, cross-compile `greenlightd` for ARMv7, pack unified Live-USB + Two-Stage bundles onto [`OpenMZD/mzd-kit`](https://github.com/OpenMZD/mzd-kit), and run the HIL bench smoke suite.
 
-> **Looking for Layer-1 kernel, DTS, Two-Stage `mzd-boot` (`p3`/`p4`), `mzdd` HAL, or `mzd-persist` build instructions?** Those live in **[`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)** (see [`mzd-kit/docs/FACTORY_RECOVERY.md`](https://github.com/aeharding/mzd-kit/blob/main/docs/FACTORY_RECOVERY.md) for power-cut safety and recovery). Wireless CarPlay receiver build & ABI docs live in **[`aeharding/cprxd`](https://github.com/aeharding/cprxd)**.
+> **Looking for Layer-1 kernel, DTS, Two-Stage `mzd-boot` (`p3`/`p4`), `mzdd` HAL, or `mzd-persist` build instructions?** Those live in **[`OpenMZD/mzd-kit`](https://github.com/OpenMZD/mzd-kit)** (see [`mzd-kit/docs/FACTORY_RECOVERY.md`](https://github.com/OpenMZD/mzd-kit/blob/main/docs/FACTORY_RECOVERY.md) for power-cut safety and recovery). Wireless CarPlay receiver build & ABI docs live in **[`OpenMZD/cprxd`](https://github.com/OpenMZD/cprxd)**.
 
 ---
 
@@ -50,7 +50,7 @@ cargo run --locked -p greenlight-daemon --bin greenlightd -- --mzd-smoke /tmp/mz
 
 Local non-CI repacks default to multi-threaded `zstd -3 -T0` (`--fast`) for rapid iteration while `--ci`, `--repro`, `--strict-zstd`, `GITHUB_ACTIONS=true`, and explicit `SOURCE_DATE_EPOCH` enforce strict deterministic `zstd -19 -T1`. Optional local-iteration flags for bench development: `--local-mzd-kit <dir>`, `--local-cprxd <dir>`, `--diag` (arms empty `MZD_DRIVE_DIAG` sentinel; forbidden with `--ci`), and `--serve [dir]`.
 
-All Layer-1 board payloads (Linux 7.3.7 `zImage`, DTS, sysroot, `mzdd`, `mzd-cam`, `mzd-vpu`, `mzd-persist`, Two-Stage `mzd-boot`) are assembled and locked by [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit) and pinned via [`mzd-kit.lock`](../mzd-kit.lock).
+All Layer-1 board payloads (Linux 7.3.7 `zImage`, DTS, sysroot, `mzdd`, `mzd-cam`, `mzd-vpu`, `mzd-persist`, Two-Stage `mzd-boot`) are assembled and locked by [`OpenMZD/mzd-kit`](https://github.com/OpenMZD/mzd-kit) and pinned via [`mzd-kit.lock`](../mzd-kit.lock).
 
 ---
 
@@ -101,9 +101,9 @@ Use `--dry-run` to render the gate script without opening UART, and repeatable `
 
 ## 5. Safety, Modularity & KISS Contributor Rules
 
-- **Strict Layer-2 Isolation:** Zero direct `/dev/spidev*`, `/sys/class/gpio*`, `/dev/ttymxc*`, `/dev/mem`, `/dev/mtd*`, `mmcblk0boot1`, or hardcoded `/dev/dri/card0` calls inside this repo. All Mazda Gen-1 silicon access belongs in [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit).
+- **Strict Layer-2 Isolation:** Zero direct `/dev/spidev*`, `/sys/class/gpio*`, `/dev/ttymxc*`, `/dev/mem`, `/dev/mtd*`, `mmcblk0boot1`, or hardcoded `/dev/dri/card0` calls inside this repo. All Mazda Gen-1 silicon access belongs in [`OpenMZD/mzd-kit`](https://github.com/OpenMZD/mzd-kit).
 - **0 ms FMVSS 111 Reverse:** Backup camera preemption always wins over every UI, projection, and sleep state (backed by `mzdd`'s crash-only Layer-1 DRM failover).
 - **Zero Cold-Boot `Instant` Panics:** Never write `Instant::now() - Duration` in production Rust code (`CLOCK_MONOTONIC < Duration` panics on `< 60 s` cold boots; use `Option<Instant>` or `checked_sub()`, enforced by `scripts/check-safety-invariants.sh --strict`).
 - **Modular Structure (`./scripts/check-structure.sh`):** Production `.rs` files stay `<= 600` LOC, inline `#[cfg(test)]` blocks stay `<= 150` LOC (place larger suites in sibling `tests/`), `0/0` tracked Clippy suppressions, and `0` `.hypot()` calls in production Rust (prevents `hypotf@GLIBC_2.35`).
 - **Delete Before Adding (KISS):** Remove superseded legacy paths in the same PR, keep draw coordinates and touch `HitRect`s unified in `crates/greenlight-kodo/src/layout/`, and log empirical silicon findings in [`docs/experiments.md`](experiments.md) so dead ends are never repeated.
-- **Strict Clean-Room Licensing:** GNU `GPL-3.0-or-later`; never commit proprietary firmware blobs, unlicensed third-party code, personal paths, or private LAN IPs/hostnames. CarPlay receiver work lives cleanly in [`aeharding/cprxd`](https://github.com/aeharding/cprxd).
+- **Strict Clean-Room Licensing:** GNU `GPL-3.0-or-later`; never commit proprietary firmware blobs, unlicensed third-party code, personal paths, or private LAN IPs/hostnames. CarPlay receiver work lives cleanly in [`OpenMZD/cprxd`](https://github.com/OpenMZD/cprxd).

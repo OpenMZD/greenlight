@@ -1,8 +1,8 @@
 # Greenlight OS Architecture (Layer-2 Guest)
 
 > For the 1-page diagram & crate map, see root [`ARCHITECTURE.md`](../ARCHITECTURE.md).
-> For Layer-1 hardware drivers, Renesas VIP SPI, zero-brick kernel/DTS, Two-Stage `mzd-boot` (`p3`/`p4`), `mzdd`, `mzd-cam`, `mzd-vpu`, and `mzd-persist`, see **[`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)**.
-> For the pluggable wireless CarPlay receiver ABI & daemon, see **[`aeharding/cprxd`](https://github.com/aeharding/cprxd)** ([`IPC_V1.md`](https://github.com/aeharding/cprxd/blob/main/docs/IPC_V1.md)).
+> For Layer-1 hardware drivers, Renesas VIP SPI, zero-brick kernel/DTS, Two-Stage `mzd-boot` (`p3`/`p4`), `mzdd`, `mzd-cam`, `mzd-vpu`, and `mzd-persist`, see **[`OpenMZD/mzd-kit`](https://github.com/OpenMZD/mzd-kit)**.
+> For the pluggable wireless CarPlay receiver ABI & daemon, see **[`OpenMZD/cprxd`](https://github.com/OpenMZD/cprxd)** ([`IPC_V1.md`](https://github.com/OpenMZD/cprxd/blob/main/docs/IPC_V1.md)).
 
 ---
 
@@ -10,8 +10,8 @@
 
 Greenlight OS enforces a strict **Layer-1 / Layer-2 repository & ABI boundary** verified on every commit by `./scripts/check-safety-invariants.sh --strict` (`10/10`) and `./scripts/check-structure.sh` (`<= 600` prod LOC, `<= 150` inline test LOC, `0/0` tracked Clippy allows, `0` `.hypot()`):
 
-- **Layer 1 ([`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)):** Owns all Mazda Connect Gen-1 silicon and OEM buses (Renesas VIP SPI, `DO_WDI` watchdog, GPIO43 Reverse, LVDS UART1 touch/backlight, UART5 RDS, ADV7182/IPU2 60p VDIC camera capture, CODA960 H.264 decode, TI WL1285Q Wi-Fi/BT, Apple MFi 2.0C, TAU/Bose audio routing, crash-safe persistence, and Two-Stage zero-brick boot on `p3`/`p4`).
-- **Layer 2 (`aeharding/greenlight`):** Hardware-agnostic pure-Rust infotainment Guest connecting strictly as a client to L1-bound `/run/mzd/*` (`mzd-protocol`, pinned by [`mzd-kit.lock`](../mzd-kit.lock)), `cprxd`-bound `/run/cprxd/{control,hid}.sock`, standard Linux DRM/KMS + GBM/EGL (`mzd-display` / `$MZD_DRM_DEVICE`), and ALSA. Guests never bind sockets or write files inside `/run/mzd/` (`mzdd` owns `/run/mzd/healthy` and `mzd-cam` owns `/run/mzd/camera.shm`). Every crate builds and passes its full unit/simulation test suite on macOS and Linux with zero hardware access.
+- **Layer 1 ([`OpenMZD/mzd-kit`](https://github.com/OpenMZD/mzd-kit)):** Owns all Mazda Connect Gen-1 silicon and OEM buses (Renesas VIP SPI, `DO_WDI` watchdog, GPIO43 Reverse, LVDS UART1 touch/backlight, UART5 RDS, ADV7182/IPU2 60p VDIC camera capture, CODA960 H.264 decode, TI WL1285Q Wi-Fi/BT, Apple MFi 2.0C, TAU/Bose audio routing, crash-safe persistence, and Two-Stage zero-brick boot on `p3`/`p4`).
+- **Layer 2 (`OpenMZD/greenlight`):** Hardware-agnostic pure-Rust infotainment Guest connecting strictly as a client to L1-bound `/run/mzd/*` (`mzd-protocol`, pinned by [`mzd-kit.lock`](../mzd-kit.lock)), `cprxd`-bound `/run/cprxd/{control,hid}.sock`, standard Linux DRM/KMS + GBM/EGL (`mzd-display` / `$MZD_DRM_DEVICE`), and ALSA. Guests never bind sockets or write files inside `/run/mzd/` (`mzdd` owns `/run/mzd/healthy` and `mzd-cam` owns `/run/mzd/camera.shm`). Every crate builds and passes its full unit/simulation test suite on macOS and Linux with zero hardware access.
 
 ---
 
@@ -43,7 +43,7 @@ Federal Motor Vehicle Safety Standard **FMVSS 111** (49 CFR § 571.111) mandates
 
 ## 4. Wireless CarPlay Continuity & `< 16 ms` Hot-Screen Switching
 
-Greenlight OS keeps a strict clean-room receiver boundary: **no proprietary or unlicensed CarPlay stack is vendored into this repository**. Any compatible receiver (such as [`aeharding/cprxd`](https://github.com/aeharding/cprxd)) attaches over local IPC:
+Greenlight OS keeps a strict clean-room receiver boundary: **no proprietary or unlicensed CarPlay stack is vendored into this repository**. Any compatible receiver (such as [`OpenMZD/cprxd`](https://github.com/OpenMZD/cprxd)) attaches over local IPC:
 
 - **Continuity & Mode Arbitration (`crates/greenlight-carplay`, `subsystems/continuity_session.rs`):** Non-blocking NDJSON Unix IPC ([`docs/carplay-continuity.md`](carplay-continuity.md)) for session state & wired/wireless transport identity, `NightModeSync`, `CallTimerTracker`, `CarPlayHudNavController` turn-by-turn HUD guidance, `AltAudioState` / nav gain, `RadioPriority` -> `SetRadioCoex`, `TimeObservation`, and non-screen mode domains (`mainAudio`, `turnByTurn`, `phoneCall`, `speech`).
 - **Low-Latency Input (`crates/greenlight-daemon/src/carplay_hid.rs`, `realtime_input/`):** Connected symlink-safe `UnixDatagram` sender shared between the 60 Hz compositor thread and `gl-input-rt` real-time worker, forwarding multi-touch and coalesced rotary/media HID reports strictly when `!reverse && screen == Screen::CarPlay && !sleeping`.

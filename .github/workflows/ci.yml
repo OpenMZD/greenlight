@@ -110,7 +110,7 @@ jobs:
           SIM_DIR="${RUNNER_TEMP}/cprxd-sim"
           mkdir -p "$SIM_DIR"
           CPRXD_BIN="${SIM_DIR}/cprxd-sim-linux-x86_64"
-          CPRXD_URL="https://github.com/aeharding/cprxd/releases/download/v${CPRXD_SIM_VERSION}/cprxd-sim-linux-x86_64"
+          CPRXD_URL="https://github.com/OpenMZD/cprxd/releases/download/v${CPRXD_SIM_VERSION}/cprxd-sim-linux-x86_64"
           curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -o "$CPRXD_BIN" "$CPRXD_URL"
           ACTUAL_SHA="$(sha256sum "$CPRXD_BIN" | awk '{print $1}')"
           if [ "$ACTUAL_SHA" != "${CPRXD_SIM_LINUX_X86_64_SHA256}" ]; then

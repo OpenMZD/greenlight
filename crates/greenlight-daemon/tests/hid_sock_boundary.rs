@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Real bound Unix `SOCK_DGRAM` (`hid.sock`) boundary integration tests (`aeharding/mzd-kit#33` Pillar 3).
+//! Real bound Unix `SOCK_DGRAM` (`hid.sock`) boundary integration tests (`OpenMZD/mzd-kit#33` Pillar 3).
 //!
 //! Exercises the real `/run/mzd/input.sock` -> `RealtimeInputBridge` / `CarPlayHidState` /
 //! `MultiTouchRouter` -> `CarPlayHidSender` -> real bound `UnixDatagram` (`hid.sock`) path with

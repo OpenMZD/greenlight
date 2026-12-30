@@ -1,6 +1,6 @@
 <div align="center">
   <br />
-  <a href="https://aeharding.github.io/greenlight/">
+  <a href="https://openmzd.github.io/greenlight/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/greenlight-logo-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset="docs/assets/greenlight-logo-light.svg" />
@@ -13,11 +13,11 @@
   <p><strong>Instant wireless CarPlay for Mazda, zero retrofit hardware required.</strong></p>
 
   <p>
-    A pure-Rust infotainment OS for 2014+ Mazda Connect Gen-1, the flagship OS of <a href="https://github.com/aeharding/mzd-kit">mzd-kit</a>.
+    A pure-Rust infotainment OS for 2014+ Mazda Connect Gen-1, the flagship OS of <a href="https://github.com/OpenMZD/mzd-kit">mzd-kit</a>.
   </p>
 
   <p>
-    <a href="https://aeharding.github.io/greenlight/"><strong>Explore Greenlight →</strong></a>
+    <a href="https://openmzd.github.io/greenlight/"><strong>Explore Greenlight →</strong></a>
     &nbsp;&nbsp;·&nbsp;&nbsp;
     <a href="docs/quickstart.md">Quickstart</a>
     &nbsp;&nbsp;·&nbsp;&nbsp;
@@ -27,7 +27,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/aeharding/greenlight/actions/workflows/ci.yml"><img src="https://github.com/aeharding/greenlight/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI & Safety Gate" /></a>
+    <a href="https://github.com/OpenMZD/greenlight/actions/workflows/ci.yml"><img src="https://github.com/OpenMZD/greenlight/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI & Safety Gate" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later" /></a>
   </p>
   <br />
@@ -39,9 +39,9 @@
 <br />
 
 - **A ground-up rebuild:** mainline Linux and pure-Rust 60 fps GLES2 with zero factory webviews or legacy Mazda Connect code.
-- **Instant wireless CarPlay, zero hardware mods:** runs on your stock factory unit with no USB hub retrofit or dongles via [`cprxd`](https://github.com/aeharding/cprxd).
+- **Instant wireless CarPlay, zero hardware mods:** runs on your stock factory unit with no USB hub retrofit or dongles via [`cprxd`](https://github.com/OpenMZD/cprxd).
 - **Native cabin audio & controls:** FM/RDS radio, lossless USB audio (FLAC / MP3 / WAV), factory Bose DSP, and physical Commander knob.
-- **Dual-boot & byte-perfect factory restore:** try from USB with zero internal writes, dual-boot alongside stock Mazda Connect, or restore a byte-for-byte exact factory system anytime via [`mzd-kit`](https://github.com/aeharding/mzd-kit).
+- **Dual-boot & byte-perfect factory restore:** try from USB with zero internal writes, dual-boot alongside stock Mazda Connect, or restore a byte-for-byte exact factory system anytime via [`mzd-kit`](https://github.com/OpenMZD/mzd-kit).
 
 <br />
 
@@ -49,7 +49,7 @@
 
 | | |
 |---|---|
-| **[Website](https://aeharding.github.io/greenlight/)** | Feature showcase & downloads *(coming soon)* |
+| **[Website](https://openmzd.github.io/greenlight/)** | Feature showcase & downloads *(coming soon)* |
 | **[Quickstart](docs/quickstart.md)** | Live USB, internal install & factory restore |
 | **[Architecture](ARCHITECTURE.md)** | 3-repo architecture (`mzd-kit` · `greenlight` · `cprxd`) & repository map |
 | **[Developing](docs/developing.md)** | Virtual CMU simulator (`mzd-vm`), ARMv7 cross-builds & bench tests |

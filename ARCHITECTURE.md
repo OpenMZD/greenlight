@@ -1,6 +1,6 @@
 # Greenlight OS Architecture
 
-Greenlight OS is a pure-Rust **Layer-2 automotive infotainment Guest** running on **[`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)** (`PROTOCOL_V1`, Two-Stage `mzd-boot` on eMMC `p3`/`p4`) for 2014+ Mazda Connect Gen-1 CMUs (`800x480 @ 60 Hz`, i.MX6Q / Vivante GC2000). For subsystem details, see [`docs/architecture.md`](docs/architecture.md).
+Greenlight OS is a pure-Rust **Layer-2 automotive infotainment Guest** running on **[`OpenMZD/mzd-kit`](https://github.com/OpenMZD/mzd-kit)** (`PROTOCOL_V1`, Two-Stage `mzd-boot` on eMMC `p3`/`p4`) for 2014+ Mazda Connect Gen-1 CMUs (`800x480 @ 60 Hz`, i.MX6Q / Vivante GC2000). For subsystem details, see [`docs/architecture.md`](docs/architecture.md).
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
@@ -15,7 +15,7 @@ Greenlight OS is a pure-Rust **Layer-2 automotive infotainment Guest** running o
                    │  • video.sock (NV12 DMABUF)      │
                    │  • camera.shm (RO RGB565 SHM)    │
 ┌──────────────────┴───────────────────────┐  ┌───────┴───────────────────┐
-│  aeharding/mzd-kit (Layer-1 OS & HAL)    │  │  aeharding/cprxd (Sidecar)│
+│  OpenMZD/mzd-kit (Layer-1 OS & HAL)      │  │  OpenMZD/cprxd (Sidecar)  │
 │  Linux 7.3.7 · mzdd · mzd-cam · mzd-vpu  │  │  Pluggable wireless       │
 │  mzd-persist · Two-Stage mzd-boot        │  │  CarPlay receiver daemon  │
 └──────────────────────────────────────────┘  └───────────────────────────┘
@@ -25,11 +25,11 @@ Greenlight OS is a pure-Rust **Layer-2 automotive infotainment Guest** running o
 
 | Repository | Responsibility |
 |---|---|
-| **[`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)** | Layer-1 OS & hardware platform: Mainline Linux 7.3.7 + zero-brick DTS, Two-Stage `mzd-boot` (`~82 KiB` Stage 1 in `/dev/ffx00`, Stage 2 recovery on `p3`, OS & journaling persistence on `~700+ MiB` `p4`), `mzdd` (VIP SPI, `DO_WDI` watchdog, LVDS touch/backlight, GPIO43 Reverse, TAU/Bose audio, BlueZ D-Bus, crash-only `drm_failover`), `mzd-cam` (ADV7182/IPU2 `RG16` DMABUF), `mzd-vpu` (CODA960 `NV12` DMABUF), `mzd-persist`, and `mzd-pack`/`mzd-check`/`mzd-vm`. |
-| **[`aeharding/cprxd`](https://github.com/aeharding/cprxd)** | Optional clean-room wireless CarPlay receiver sidecar streaming H.264 into `mzd-vpu` and Continuity/HID events to the Guest over `/run/cprxd/*`. Zero proprietary blobs are vendored in `greenlight`. |
-| **`aeharding/greenlight`** *(this repo)* | Pure Layer-2 Guest: locked **60.0 fps** Vivante GC2000 GLES2 UI & 3D Vehicle stage (`greenlight-kodo` on `mzd-display::GlDisplay`), CarPlay Continuity & ModeArbitrator (`greenlight-carplay`), offline vector maps (`greenlight-maps`), native USB FLAC/MP3/WAV playback (`greenlight-media`), Quiet Kodo Companion & standing Developer Mode SSH (`greenlight-sync`), flight recorder (`greenlight-recorder`), and optional telemetry collector (`services/greenlight-telemetry`), tested live on macOS & Linux via `mzd-vm`. Zero direct hardware paths (enforced by `scripts/check-safety-invariants.sh --strict` 10/10 and `scripts/check-structure.sh`). |
+| **[`OpenMZD/mzd-kit`](https://github.com/OpenMZD/mzd-kit)** | Layer-1 OS & hardware platform: Mainline Linux 7.3.7 + zero-brick DTS, Two-Stage `mzd-boot` (`~82 KiB` Stage 1 in `/dev/ffx00`, Stage 2 recovery on `p3`, OS & journaling persistence on `~700+ MiB` `p4`), `mzdd` (VIP SPI, `DO_WDI` watchdog, LVDS touch/backlight, GPIO43 Reverse, TAU/Bose audio, BlueZ D-Bus, crash-only `drm_failover`), `mzd-cam` (ADV7182/IPU2 `RG16` DMABUF), `mzd-vpu` (CODA960 `NV12` DMABUF), `mzd-persist`, and `mzd-pack`/`mzd-check`/`mzd-vm`. |
+| **[`OpenMZD/cprxd`](https://github.com/OpenMZD/cprxd)** | Optional clean-room wireless CarPlay receiver sidecar streaming H.264 into `mzd-vpu` and Continuity/HID events to the Guest over `/run/cprxd/*`. Zero proprietary blobs are vendored in `greenlight`. |
+| **`OpenMZD/greenlight`** *(this repo)* | Pure Layer-2 Guest: locked **60.0 fps** Vivante GC2000 GLES2 UI & 3D Vehicle stage (`greenlight-kodo` on `mzd-display::GlDisplay`), CarPlay Continuity & ModeArbitrator (`greenlight-carplay`), offline vector maps (`greenlight-maps`), native USB FLAC/MP3/WAV playback (`greenlight-media`), Quiet Kodo Companion & standing Developer Mode SSH (`greenlight-sync`), flight recorder (`greenlight-recorder`), and optional telemetry collector (`services/greenlight-telemetry`), tested live on macOS & Linux via `mzd-vm`. Zero direct hardware paths (enforced by `scripts/check-safety-invariants.sh --strict` 10/10 and `scripts/check-structure.sh`). |
 
-**Design Principle Boundary:** Per [`mzd-kit`'s Design Principles](https://github.com/aeharding/mzd-kit/blob/main/docs/NORTH_STAR.md#design-principles), Layer 1 absorbs Mazda hardware quirks below `/run/mzd/*`, reports normalized observations without encoding UX taste, leaves standard Linux subsystems (DRM, ALSA, system clock) plain Linux, and keeps baseline car safety on by default (explicit opt-out). Greenlight owns Guest policy and presentation: explicitly opting into `GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI | GUEST_CAP_EXTENDED_TELEMETRY | GUEST_CAP_BT_PAIRING_EVENTS` on live display surfaces (`DrmKms` and `mzd-vm` `SimShm`, while keeping `caps = 0` safe-by-default when headless), gating UI controls on verified capabilities, and testing strictly against the normalized API (`mzd-vm`).
+**Design Principle Boundary:** Per [`mzd-kit`'s Design Principles](https://github.com/OpenMZD/mzd-kit/blob/main/docs/NORTH_STAR.md#design-principles), Layer 1 absorbs Mazda hardware quirks below `/run/mzd/*`, reports normalized observations without encoding UX taste, leaves standard Linux subsystems (DRM, ALSA, system clock) plain Linux, and keeps baseline car safety on by default (explicit opt-out). Greenlight owns Guest policy and presentation: explicitly opting into `GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI | GUEST_CAP_EXTENDED_TELEMETRY | GUEST_CAP_BT_PAIRING_EVENTS` on live display surfaces (`DrmKms` and `mzd-vm` `SimShm`, while keeping `caps = 0` safe-by-default when headless), gating UI controls on verified capabilities, and testing strictly against the normalized API (`mzd-vm`).
 
 ## 2. Key Layer-2 Subsystems
 
@@ -55,5 +55,5 @@ Greenlight OS is a pure-Rust **Layer-2 automotive infotainment Guest** running o
 ## 4. Technical Documentation
 
 - **Layer-2 Guest Guides:** [`docs/architecture.md`](docs/architecture.md) · [`docs/developing.md`](docs/developing.md) · [`docs/quickstart.md`](docs/quickstart.md) · [`docs/carplay-continuity.md`](docs/carplay-continuity.md) · [`docs/CUSTOM_CAR_MODELS.md`](docs/CUSTOM_CAR_MODELS.md) · [`docs/offline-maps.md`](docs/offline-maps.md) · [`docs/usb-media.md`](docs/usb-media.md) · [`docs/experiments.md`](docs/experiments.md)
-- **Layer-1 Platform & SDK:** [`aeharding.github.io/mzd-kit`](https://aeharding.github.io/mzd-kit/) · [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit) · [`FACTORY_RECOVERY.md`](https://github.com/aeharding/mzd-kit/blob/main/docs/FACTORY_RECOVERY.md) · crates.io: [`mzd-protocol`](https://crates.io/crates/mzd-protocol), [`mzd-dmabuf-egl`](https://crates.io/crates/mzd-dmabuf-egl), [`mzd-display`](https://crates.io/crates/mzd-display)
-- **Wireless CarPlay Receiver:** [`aeharding/cprxd`](https://github.com/aeharding/cprxd) · [`IPC_V1.md`](https://github.com/aeharding/cprxd/blob/main/docs/IPC_V1.md)
+- **Layer-1 Platform & SDK:** [`openmzd.github.io/mzd-kit`](https://openmzd.github.io/mzd-kit/) · [`OpenMZD/mzd-kit`](https://github.com/OpenMZD/mzd-kit) · [`FACTORY_RECOVERY.md`](https://github.com/OpenMZD/mzd-kit/blob/main/docs/FACTORY_RECOVERY.md) · crates.io: [`mzd-protocol`](https://crates.io/crates/mzd-protocol), [`mzd-dmabuf-egl`](https://crates.io/crates/mzd-dmabuf-egl), [`mzd-display`](https://crates.io/crates/mzd-display)
+- **Wireless CarPlay Receiver:** [`OpenMZD/cprxd`](https://github.com/OpenMZD/cprxd) · [`IPC_V1.md`](https://github.com/OpenMZD/cprxd/blob/main/docs/IPC_V1.md)

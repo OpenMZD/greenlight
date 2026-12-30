@@ -3,7 +3,7 @@
 //! OpenSSH CA Manager, Parked iPhone QR Setup Server, and Ed25519-Signed OTA Staging.
 //!
 //! Post-drive power-hold and 12 V battery voltage protection live canonically in Layer 1
-//! (`mzdd-core::power` in `aeharding/mzd-kit`); this crate owns Guest-level developer sync,
+//! (`mzdd-core::power` in `OpenMZD/mzd-kit`); this crate owns Guest-level developer sync,
 //! Wi-Fi STA orchestration, OpenSSH debug supervision, FIPS 180-4 / RFC 8032 crypto, and OTA:
 //! - [`config`]: Typed `DevSyncConfig`, strict URL/SSH/CA validation, atomic `0600` persistence
 //! - [`crypto`]: Pure-Rust FIPS 180-4 SHA-256/SHA-512, RFC 8032 Ed25519, Base64, OpenSSH keygen
