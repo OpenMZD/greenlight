@@ -25,13 +25,11 @@ pub(super) struct QrSetupTrack {
     pub(super) ap_ssid: String,
 }
 
-/// Active parked Live SSH Debug session state owned by either [`Wlan0RadioState::StaLiveSsh`]
+/// Active parked Home Wi-Fi STA lease owned by either [`Wlan0RadioState::StaLiveSsh`]
 /// or [`AuxWlan1Job::LiveSsh`].
 pub(super) struct LiveSshTrack {
     pub(super) handle: LiveSshHandle,
     pub(super) active_ip: Option<String>,
-    pub(super) auth_window_s: u16,
-    pub(super) pending_prompt: Option<(u64, bool)>,
 }
 
 /// Cancelled `wlan0` STA worker or interrupted `ApRestoreHandle` finishing teardown in the background.

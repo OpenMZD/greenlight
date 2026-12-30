@@ -373,6 +373,71 @@ fn dev_options_hidden_by_default_and_7_tap_unlock_with_rolling_window() {
 }
 
 #[test]
+fn dev_options_authorize_ssh_direct_without_home_wifi() {
+    let mut eng = wake_engine();
+    let t = unlock_and_open_dev_options(&mut eng, 2.0);
+
+    // Row 1 (Authorize New SSH Key) is directly available while parked in Dev Mode (no Home Wi-Fi required)
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::DevAuthorizeSsh),
+        None
+    );
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02);
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::OpenDevSshAuthWindow {
+            duration_secs: DEV_SSH_AUTH_WINDOW_DEFAULT_SECS
+        }]
+    );
+    if let SettingKind::Action { hint, .. } = eng.active_settings_rows()[1].kind {
+        assert_eq!(hint.as_str(), "Open · 60s");
+    } else {
+        panic!("DevAuthorizeSsh must be SettingKind::Action");
+    }
+
+    // Standing SSH update with Home Wi-Fi Off preserves the 60 s window and shows reachable IPs
+    eng.handle_input(
+        KodoInput::DevLiveSshUpdate(DevLiveSshUi {
+            state: DevLiveSshState::Off,
+            ip_addr: StackStr::new(),
+            reachable_ips: StackStr::from_str_trunc("10.20.30.40 · 192.168.100.1"),
+            error: StackStr::new(),
+            ssh_auth_error: StackStr::new(),
+            auth_window_remaining_s: 59,
+            trusted_ssh_count: Some(0),
+        }),
+        t + 0.03,
+    );
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("ssh root@ 10.20.30.40 · 192.168.100.1 · 0 trusted")
+    );
+
+    // Standing SSH start failure surfaces directly on Row 1 while Row 0 stays calmly Off
+    eng.handle_input(
+        KodoInput::DevLiveSshUpdate(DevLiveSshUi {
+            state: DevLiveSshState::Off,
+            ip_addr: StackStr::new(),
+            reachable_ips: StackStr::new(),
+            error: StackStr::new(),
+            ssh_auth_error: StackStr::from_str_trunc("SSH start: sshd binary missing"),
+            auth_window_remaining_s: 0,
+            trusted_ssh_count: Some(0),
+        }),
+        t + 0.05,
+    );
+    assert_eq!(eng.dev_state().live_ssh_state, DevLiveSshState::Off);
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("SSH start: sshd binary missing")
+    );
+    // Re-tapping Authorize New SSH Key clears the stale Row 1 error immediately
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
+    assert!(eng.dev_state().ssh_auth_error.is_empty());
+}
+
+#[test]
 fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
     let mut eng = wake_engine();
     let mut t = unlock_and_open_dev_options(&mut eng, 2.0);
@@ -384,16 +449,6 @@ fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
     assert_eq!(rows[0].id, SettingRowId::DevLiveSshDebug);
     assert_eq!(rows[1].id, SettingRowId::DevAuthorizeSsh);
     assert_eq!(rows[2].id, SettingRowId::DevUploadLogsNow);
-
-    // Row 1 (Authorize New SSH Key) is dimmed with "Enable SSH first" while SSH Debug is off
-    assert_eq!(
-        eng.setting_row_disabled_badge(SettingRowId::DevAuthorizeSsh),
-        Some("Enable SSH first")
-    );
-    eng.handle_input(KodoInput::CommanderRotate(1), t);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02);
-    assert!(eng.drain_actions().next().is_none());
-    assert_eq!(notice_str(&eng), "Enable Home Wi-Fi SSH Debug first");
 
     // Hydrate configured Wi-Fi + 3 queued drives
     eng.handle_input(
@@ -413,7 +468,6 @@ fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
     assert_eq!(eng.active_settings_rows().len(), 3);
 
     // Row 0: Enable Home Wi-Fi SSH Debug
-    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.08);
     assert_eq!(eng.frame().set_row_idx, 0);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
     assert_eq!(
@@ -424,7 +478,9 @@ fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
         KodoInput::DevLiveSshUpdate(DevLiveSshUi {
             state: DevLiveSshState::Active,
             ip_addr: StackStr::from_str_trunc("198.51.100.42"),
+            reachable_ips: StackStr::new(),
             error: StackStr::new(),
+            ssh_auth_error: StackStr::new(),
             auth_window_remaining_s: 0,
             trusted_ssh_count: Some(2),
         }),
@@ -444,7 +500,7 @@ fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
     assert_eq!(eng.frame().set_row_idx, 1);
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("60 s ADB key-approval window · 2 trusted keys/CAs")
+        Some("SSH on 198.51.100.42 · 2 trusted keys/CAs")
     );
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.18);
     assert_eq!(
@@ -529,7 +585,9 @@ fn dev_adb_ssh_approval_modal_decisions_ca_cert_and_fail_closed_interlocks() {
         KodoInput::DevLiveSshUpdate(DevLiveSshUi {
             state: DevLiveSshState::Active,
             ip_addr: StackStr::from_str_trunc("198.51.100.55"),
+            reachable_ips: StackStr::new(),
             error: StackStr::new(),
+            ssh_auth_error: StackStr::new(),
             auth_window_remaining_s: 60,
             trusted_ssh_count: Some(0),
         }),
@@ -794,7 +852,9 @@ fn wifi_qr_and_ssh_fail_closed_on_driving_reverse_sleep_and_departure() {
         KodoInput::DevLiveSshUpdate(DevLiveSshUi {
             state: DevLiveSshState::Active,
             ip_addr: StackStr::from_str_trunc("198.51.100.10"),
+            reachable_ips: StackStr::new(),
             error: StackStr::new(),
+            ssh_auth_error: StackStr::new(),
             auth_window_remaining_s: 30,
             trusted_ssh_count: Some(1),
         }),
@@ -861,7 +921,9 @@ fn wifi_qr_and_ssh_fail_closed_on_driving_reverse_sleep_and_departure() {
         KodoInput::DevLiveSshUpdate(DevLiveSshUi {
             state: DevLiveSshState::Active,
             ip_addr: StackStr::from_str_trunc("198.51.100.11"),
+            reachable_ips: StackStr::new(),
             error: StackStr::new(),
+            ssh_auth_error: StackStr::new(),
             auth_window_remaining_s: 0,
             trusted_ssh_count: Some(1),
         }),
@@ -921,7 +983,9 @@ fn dev_sync_snapshot_disabling_dev_mode_closes_dev_only_but_preserves_wifi_and_u
         KodoInput::DevLiveSshUpdate(DevLiveSshUi {
             state: DevLiveSshState::Active,
             ip_addr: StackStr::from_str_trunc("198.51.100.42"),
+            reachable_ips: StackStr::new(),
             error: StackStr::new(),
+            ssh_auth_error: StackStr::new(),
             auth_window_remaining_s: 60,
             trusted_ssh_count: Some(1),
         }),

@@ -2,11 +2,12 @@
 //! Runtime environment abstraction, `dev-diag-ram` marker hygiene, live SoftAP SSID discovery,
 //! and UI snapshot builders for the Layer-2 Developer Sync controller.
 
+use super::net_ifaces::{default_eth0_dhcp_enabled, list_active_ipv4_addrs};
 #[cfg(not(target_os = "linux"))]
 use super::platform::UnsupportedWifiPlatform;
 use greenlight_kodo::state::{
-    DEV_DEFAULT_AP_SSID, DevLiveSshState, DevLiveSshUi, DevQrPhase, DevSyncConfigUi,
-    DevUploadState, DevUploadStatusUi, DevWifiSetupUi, KodoInput, StackStr,
+    DEV_DEFAULT_AP_SSID, DevQrPhase, DevSyncConfigUi, DevUploadState, DevUploadStatusUi,
+    DevWifiSetupUi, KodoInput, StackStr,
 };
 #[cfg(target_os = "linux")]
 use greenlight_sync::LinuxWifiPlatform;
@@ -21,7 +22,7 @@ use greenlight_sync::{
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -54,6 +55,10 @@ pub(in crate::supervisor) type UploaderFactory = Arc<
 
 /// Callback returning available `wlan*` interface names (sorted).
 pub(in crate::supervisor) type IfaceDetector = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+/// Callback returning active non-loopback, non-link-local `(iface, ipv4)` pairs.
+pub(in crate::supervisor) type NetIpv4Detector =
+    Arc<dyn Fn() -> Vec<(String, Ipv4Addr)> + Send + Sync>;
 
 /// Callback checking whether the away-from-home `DiagQueue` directory on `p4` is currently writable.
 pub(in crate::supervisor) type P4WritableCheck = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
@@ -90,6 +95,8 @@ pub(in crate::supervisor) struct DevSyncEnv {
     pub(in crate::supervisor) wifi_platform_factory: WifiPlatformFactory,
     pub(in crate::supervisor) uploader_factory: UploaderFactory,
     pub(in crate::supervisor) iface_detector: IfaceDetector,
+    pub(in crate::supervisor) net_ipv4_detector: NetIpv4Detector,
+    pub(in crate::supervisor) eth0_dhcp_enabled: bool,
     pub(in crate::supervisor) p4_writable_check: P4WritableCheck,
 }
 
@@ -133,6 +140,8 @@ impl DevSyncEnv {
             wifi_platform_factory: default_wifi_platform_factory(),
             uploader_factory: default_uploader_factory(),
             iface_detector: Arc::new(|| detect_wlan_ifaces_at(Path::new("/sys/class/net"))),
+            net_ipv4_detector: Arc::new(list_active_ipv4_addrs),
+            eth0_dhcp_enabled: default_eth0_dhcp_enabled(),
             p4_writable_check: Arc::new(is_dir_writable_unix),
         }
     }
@@ -360,6 +369,7 @@ pub(super) fn build_config_ui(
     cfg: &DevSyncConfig,
     queued_drives: u8,
     ap_ssid: &str,
+    trusted_ssh_override: Option<u16>,
 ) -> DevSyncConfigUi {
     let nets = cfg.effective_networks();
     let primary_ssid = nets
@@ -368,18 +378,23 @@ pub(super) fn build_config_ui(
         .or_else(|| nets.first())
         .map(|n| n.ssid.as_str())
         .unwrap_or("");
-    let trusted_ssh_count = cfg
-        .ssh_authorized_keys
-        .len()
-        .saturating_add(cfg.ssh_trusted_user_ca_keys.len())
-        .min(u16::MAX as usize) as u16;
+    let trusted_ssh_count = trusted_ssh_override.unwrap_or_else(|| {
+        cfg.ssh_authorized_keys
+            .len()
+            .saturating_add(cfg.ssh_trusted_user_ca_keys.len())
+            .min(u16::MAX as usize) as u16
+    });
+    let ssh_configured = match trusted_ssh_override {
+        Some(n) => n > 0,
+        None => cfg.has_ssh_credentials(),
+    };
     DevSyncConfigUi {
         developer_mode: cfg.developer_mode_enabled,
         auto_download_updates: cfg.auto_download_updates,
         auto_upload_logs: cfg.share_diagnostics,
         saved_network_count: nets.len().min(u8::MAX as usize) as u8,
         configured_ssid: StackStr::from_str_trunc(primary_ssid),
-        ssh_configured: cfg.has_ssh_credentials(),
+        ssh_configured,
         trusted_ssh_count,
         queued_drives,
         ap_ssid: StackStr::from_str_trunc(ap_ssid),
@@ -420,15 +435,45 @@ pub(super) fn push_upload_failed(out: &mut super::DevSyncOutputs, queued: u8, ms
         }));
 }
 
-pub(super) fn push_ssh_failed(out: &mut super::DevSyncOutputs, msg: &str) {
-    out.kodo_inputs
-        .push(KodoInput::DevLiveSshUpdate(DevLiveSshUi {
-            state: DevLiveSshState::Failed,
-            error: StackStr::from_str_trunc(msg),
-            ..DevLiveSshUi::default()
-        }));
-}
-
 pub(super) fn short_err(raw: &str) -> String {
     raw.chars().take(48).collect()
+}
+
+impl super::DevSyncController {
+    pub(super) fn sync_diag_marker_now(&mut self, vctx: super::DevSyncVehicleCtx) {
+        if vctx.is_live_usb() {
+            self.diag_marker_dirty = false;
+            return;
+        }
+        let should_exist = self.config.share_diagnostics || self.config.developer_mode_enabled;
+        match sync_dev_diag_ram_marker(&self.env.dev_diag_ram_marker, should_exist) {
+            Ok(mutated) => {
+                self.diag_marker_dirty = false;
+                if mutated {
+                    gl_log!(
+                        "DEV_SYNC_DIAG_MARKER_SYNC: path={} armed={should_exist}",
+                        self.env.dev_diag_ram_marker.display()
+                    );
+                }
+            }
+            Err(e) => {
+                self.diag_marker_dirty = true;
+                gl_warn!("DEV_SYNC_DIAG_MARKER_DEFER: {e}");
+            }
+        }
+    }
+
+    pub(super) fn maybe_sync_diag_marker(&mut self, vctx: super::DevSyncVehicleCtx, now: Instant) {
+        if !self.diag_marker_dirty {
+            return;
+        }
+        if self
+            .last_diag_marker_attempt
+            .is_some_and(|t| now.saturating_duration_since(t) < super::DIAG_MARKER_RETRY_INTERVAL)
+        {
+            return;
+        }
+        self.last_diag_marker_attempt = Some(now);
+        self.sync_diag_marker_now(vctx);
+    }
 }

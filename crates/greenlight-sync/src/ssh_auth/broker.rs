@@ -48,6 +48,8 @@ pub struct SshAuthBrokerConfig {
     /// Single-use grace TTL allowing OpenSSH's signed-auth second `AuthorizedKeysCommand` call to
     /// complete without popping a duplicate modal after `AllowOnce` approves the initial probe.
     pub allow_once_grace: Duration,
+    /// Optional pre-seeded in-memory SSH keys/CAs for ephemeral (`state_dir == None`) restarts.
+    pub initial_ephemeral_cfg: Option<DevSyncConfig>,
 }
 
 impl SshAuthBrokerConfig {
@@ -58,6 +60,7 @@ impl SshAuthBrokerConfig {
             default_window: Duration::from_secs(DEFAULT_AUTHORIZE_WINDOW_SECS),
             max_wait_per_request: Duration::from_secs(DEFAULT_HELPER_READ_TIMEOUT_SECS),
             allow_once_grace: Duration::from_secs(DEFAULT_ALLOW_ONCE_GRACE_SECS),
+            initial_ephemeral_cfg: None,
         }
     }
 
@@ -69,7 +72,15 @@ impl SshAuthBrokerConfig {
             default_window: Duration::from_secs(DEFAULT_AUTHORIZE_WINDOW_SECS),
             max_wait_per_request: Duration::from_secs(DEFAULT_HELPER_READ_TIMEOUT_SECS),
             allow_once_grace: Duration::from_secs(DEFAULT_ALLOW_ONCE_GRACE_SECS),
+            initial_ephemeral_cfg: None,
         }
+    }
+
+    /// Pre-seed the broker's in-memory session store (`state_dir == None`) across standing SSH
+    /// restarts without writing to disk.
+    pub fn with_initial_ephemeral_cfg(mut self, cfg: DevSyncConfig) -> Self {
+        self.initial_ephemeral_cfg = Some(cfg);
+        self
     }
 }
 
@@ -143,7 +154,7 @@ impl SshAuthBroker {
         let inner = Arc::new(Mutex::new(BrokerInner {
             window_deadline: None,
             pending: None,
-            ephemeral_cfg: DevSyncConfig::default(),
+            ephemeral_cfg: config.initial_ephemeral_cfg.unwrap_or_default(),
             allow_once_grace: None,
         }));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -305,10 +316,11 @@ impl SshAuthBroker {
 
         // Update in-memory authorization state BEFORE waking `reply_tx` so OpenSSH's immediate
         // follow-up signed-auth invocation sees the updated state with zero race.
-        {
+        let returned_cfg = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.allow_once_grace = new_grace;
-            if let Some(ref updated) = persisted_cfg {
+            if let Some(updated) = persisted_cfg {
+                guard.window_deadline = None;
                 if self.state_dir.is_none() {
                     for key in &updated.ssh_authorized_keys {
                         if !guard.ephemeral_cfg.ssh_authorized_keys.contains(key) {
@@ -323,12 +335,16 @@ impl SshAuthBroker {
                                 .push(ca.clone());
                         }
                     }
+                    Some(guard.ephemeral_cfg.clone())
+                } else {
+                    Some(updated)
                 }
-                guard.window_deadline = None;
+            } else {
+                None
             }
-        }
+        };
         let _ = pending.reply_tx.try_send(resp);
-        Ok(persisted_cfg)
+        Ok(returned_cfg)
     }
 }
 

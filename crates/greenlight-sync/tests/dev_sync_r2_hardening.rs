@@ -398,7 +398,8 @@ fn ephemeral_broker_retains_always_allow_and_trust_ca_in_session_memory() {
     let ca_updated = broker
         .respond(ca_prompt.request_id, SshAuthDecision::TrustCa)
         .unwrap()
-        .expect("ephemeral TrustCa returns delta config");
+        .expect("ephemeral TrustCa returns merged ephemeral config");
+    assert_eq!(ca_updated.ssh_authorized_keys.len(), 1);
     assert_eq!(ca_updated.ssh_trusted_user_ca_keys.len(), 1);
     let ca_line_1 = h2.join().unwrap().expect("initial CA cert allowed");
     assert!(ca_line_1.starts_with("cert-authority,principals=\"root\" ssh-ed25519 "));
@@ -421,4 +422,61 @@ fn ephemeral_broker_retains_always_allow_and_trust_ca_in_session_memory() {
         Some(ca_line_1),
         "second cert signed by ephemeral trusted CA must succeed after window closes"
     );
+}
+
+#[test]
+fn ephemeral_broker_restart_re_seeds_approved_key_and_ca_without_disk() {
+    let td = TempDir::new("eph-seed");
+    let sock = td.path().join("ssh-auth.sock");
+
+    let key = Ed25519SigningKey::from_seed([0x61; 32]);
+    let mut blob = Vec::new();
+    ssh_wire_str(&mut blob, b"ssh-ed25519");
+    ssh_wire_str(&mut blob, &key.public_key().0);
+    let b64 = base64_encode(&blob);
+    let fp = format_ssh_sha256_fingerprint(&blob);
+
+    let ca_key = Ed25519SigningKey::from_seed([0x62; 32]);
+    let mut ca_blob = Vec::new();
+    ssh_wire_str(&mut ca_blob, b"ssh-ed25519");
+    ssh_wire_str(&mut ca_blob, &ca_key.public_key().0);
+    let ca_b64 = base64_encode(&ca_blob);
+
+    let subj = Ed25519SigningKey::from_seed([0x63; 32]);
+    let (cert, subj_blob) = build_ed25519_user_cert(&ca_key, &subj, "laptop-seed");
+    let cert_b64 = base64_encode(&cert);
+    let cert_fp = format_ssh_sha256_fingerprint(&subj_blob);
+
+    let mut seed = DevSyncConfig::default();
+    seed.ssh_authorized_keys.push(format!("ssh-ed25519 {b64}"));
+    seed.ssh_trusted_user_ca_keys
+        .push(format!("ssh-ed25519 {ca_b64}"));
+    let restarted = SshAuthBroker::start(
+        SshAuthBrokerConfig::ephemeral(&sock).with_initial_ephemeral_cfg(seed),
+    )
+    .unwrap();
+    assert_eq!(
+        evaluate_ssh_auth_opt(
+            "root",
+            "ssh-ed25519",
+            &b64,
+            &fp,
+            None,
+            &sock,
+            Duration::from_secs(2),
+        ),
+        Some(format!("ssh-ed25519 {b64}"))
+    );
+    let ca_line = evaluate_ssh_auth_opt(
+        "root",
+        "ssh-ed25519-cert-v01@openssh.com",
+        &cert_b64,
+        &cert_fp,
+        None,
+        &sock,
+        Duration::from_secs(2),
+    )
+    .expect("seeded ephemeral CA must authorize cert after restart");
+    assert!(ca_line.starts_with("cert-authority,principals=\"root\" ssh-ed25519 "));
+    drop(restarted);
 }

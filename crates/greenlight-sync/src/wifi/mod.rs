@@ -17,7 +17,7 @@ pub use linux::LinuxWifiPlatform;
 pub use linux_rules::{
     CHAIN_STA_FWD, CHAIN_STA_IN, CHAIN_STA_OUT, DEFAULT_EROFS_RESOLV_CONF_PATH,
     DEFAULT_MZD_WIFI_AP_BIN, DEFAULT_MZD_WIFI_AP_SCRIPT, build_sta_in_rules, build_sta_out_rules,
-    render_erofs_udhcpc_script,
+    render_erofs_eth0_udhcpc_script, render_erofs_udhcpc_script,
 };
 pub use mock::{MockWifiPlatform, WifiOp};
 

@@ -130,8 +130,9 @@ impl KodoEngine {
         }
     }
 
-    /// Fail-closed teardown of an active or connecting Home Wi-Fi SSH Debug session.
+    /// Fail-closed teardown of parked-only Home Wi-Fi SSH Debug and any open SSH approval window.
     pub(crate) fn stop_dev_live_ssh_if_active(&mut self) {
+        let had_window = self.dev.ssh_auth_window_s > 0.0;
         self.dev.ssh_auth_window_s = 0.0;
         self.deny_ssh_auth_if_open();
         if matches!(
@@ -142,6 +143,8 @@ impl KodoEngine {
             self.dev.live_ssh_ip.clear();
             self.dev.live_ssh_error.clear();
             self.push_action(KodoAction::SetDevLiveSshDebug { enabled: false });
+            self.rebuild_dev_settings_rows();
+        } else if had_window {
             self.rebuild_dev_settings_rows();
         }
     }
@@ -200,6 +203,8 @@ impl KodoEngine {
         // Disabling Developer Options closes only dev-only screens/SSH; user-facing Wi-Fi &
         // Updates and Internet Wi-Fi QR setup remain available to all owners.
         if !self.dev.enabled {
+            self.dev.ssh_reachable_ips.clear();
+            self.dev.ssh_auth_error.clear();
             self.deny_ssh_auth_if_open();
             self.stop_dev_live_ssh_if_active();
             if self.nav_stack.top() == NavRoute::SettingsDeveloper {
@@ -292,21 +297,22 @@ impl KodoEngine {
         self.rebuild_dev_settings_rows();
     }
 
-    /// Apply live `KodoInput::DevLiveSshUpdate`.
+    /// Apply live `KodoInput::DevLiveSshUpdate` (Home Wi-Fi STA state + standing SSH IPs/window).
     pub(crate) fn handle_dev_live_ssh_update(&mut self, upd: DevLiveSshUi) {
+        let prev_win = self.dev.ssh_auth_window_s;
         self.dev.live_ssh_state = upd.state;
         self.dev.live_ssh_ip = upd.ip_addr;
+        self.dev.ssh_reachable_ips = upd.reachable_ips;
         self.dev.live_ssh_error = upd.error;
+        self.dev.ssh_auth_error = upd.ssh_auth_error;
         if let Some(count) = upd.trusted_ssh_count {
             self.dev.trusted_ssh_count = count;
             if count > 0 {
                 self.dev.ssh_configured = true;
             }
         }
-        if upd.state == DevLiveSshState::Active {
-            self.dev.ssh_auth_window_s = f32::from(upd.auth_window_remaining_s);
-        } else {
-            self.dev.ssh_auth_window_s = 0.0;
+        self.dev.ssh_auth_window_s = f32::from(upd.auth_window_remaining_s);
+        if prev_win > 0.0 && upd.auth_window_remaining_s == 0 {
             self.deny_ssh_auth_if_open();
         }
         self.rebuild_dev_settings_rows();

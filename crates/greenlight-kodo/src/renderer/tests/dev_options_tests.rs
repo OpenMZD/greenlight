@@ -147,7 +147,9 @@ fn dev_options_three_row_subpage_meets_gc2000_budget_with_zero_vbo_growth() {
         KodoInput::DevLiveSshUpdate(DevLiveSshUi {
             state: DevLiveSshState::Active,
             ip_addr: StackStr::from_str_trunc("198.51.100.42"),
+            reachable_ips: StackStr::from_str_trunc("198.51.100.42 · 192.168.100.1"),
             error: StackStr::new(),
+            ssh_auth_error: StackStr::new(),
             auth_window_remaining_s: 48,
             trusted_ssh_count: Some(2),
         }),
@@ -179,7 +181,9 @@ fn dev_adb_ssh_approval_modals_and_home_wifi_hint_meet_gc2000_budget() {
         KodoInput::DevLiveSshUpdate(DevLiveSshUi {
             state: DevLiveSshState::Active,
             ip_addr: StackStr::from_str_trunc("198.51.100.42"),
+            reachable_ips: StackStr::from_str_trunc("198.51.100.42"),
             error: StackStr::new(),
+            ssh_auth_error: StackStr::new(),
             auth_window_remaining_s: 60,
             trusted_ssh_count: Some(1),
         }),
@@ -483,30 +487,32 @@ fn all_wifi_and_developer_footer_whispers_fit_700px_msdf_budget_without_truncati
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
     assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDeveloper);
 
-    // Row 0: Home Wi-Fi SSH Debug (Off unconfigured, Off configured, Connecting, Active no IP, Active 15-char IPv4, Failed)
+    // Row 0: Home Wi-Fi SSH Debug (Off, Connecting, Active, Failed)
     let ssh_cases = [
-        (DevLiveSshState::Off, "", 0u16),
-        (DevLiveSshState::Connecting, "", 0),
-        (DevLiveSshState::Active, "", 0),
-        (DevLiveSshState::Active, "192.168.100.255", 0),
-        (DevLiveSshState::Failed, "", 0),
+        (DevLiveSshState::Off, "", "", 0u16),
+        (DevLiveSshState::Connecting, "", "", 0),
+        (DevLiveSshState::Active, "", "", 0),
+        (DevLiveSshState::Active, "192.168.100.255", "", 0),
+        (DevLiveSshState::Failed, "", "", 0),
     ];
-    for (st, ip, win) in ssh_cases {
+    for (st, ip, ips, win) in ssh_cases {
         eng.handle_input(
             KodoInput::DevLiveSshUpdate(DevLiveSshUi {
                 state: st,
                 ip_addr: StackStr::from_str_trunc(ip),
+                reachable_ips: StackStr::from_str_trunc(ips),
                 error: StackStr::new(),
+                ssh_auth_error: StackStr::new(),
                 auth_window_remaining_s: win,
                 trusted_ssh_count: Some(99),
             }),
             t,
         );
         let w = eng.dev_footer_whisper().expect("DevLiveSshDebug whisper");
-        assert_fits(&format!("SSH {st:?} ip={ip}"), w.as_str());
+        assert_fits(&format!("SSH {st:?} ip={ip} ips={ips}"), w.as_str());
     }
 
-    // Row 1: Authorize New SSH Key (0 keys, 1 key, 99 keys closed, 99 keys open no IP, 99 keys open 15-char IPv4)
+    // Row 1: Authorize New SSH Key (0/1/99 keys, closed/open)
     eng.handle_input(KodoInput::CommanderRotate(1), t);
     let auth_cases = [
         (DevLiveSshState::Off, "", 0u16, 0u16),
@@ -520,7 +526,9 @@ fn all_wifi_and_developer_footer_whispers_fit_700px_msdf_budget_without_truncati
             KodoInput::DevLiveSshUpdate(DevLiveSshUi {
                 state: st,
                 ip_addr: StackStr::from_str_trunc(ip),
+                reachable_ips: StackStr::new(),
                 error: StackStr::new(),
+                ssh_auth_error: StackStr::new(),
                 auth_window_remaining_s: win,
                 trusted_ssh_count: Some(count),
             }),
@@ -570,6 +578,85 @@ fn all_wifi_and_developer_footer_whispers_fit_700px_msdf_budget_without_truncati
     eng.handle_input(KodoInput::CommanderRotate(-2), t);
     let w = eng.dev_footer_whisper().expect("SSH Off unconfigured");
     assert_fits("SSH Off unconfigured", w.as_str());
+}
+
+#[test]
+fn standing_ssh_dual_ip_footer_whispers_fit_700px_msdf_budget() {
+    use crate::msdf::{FontWeight, MsdfAtlas, TextBatcher};
+    use crate::renderer::settings::dev_qr::DEV_FOOTER_MAX_W;
+    use crate::state::KodoEngine;
+    use crate::tokens::FONT_MICRO;
+
+    let text = TextBatcher::new(MsdfAtlas::builtin(), 256);
+    let mut eng = KodoEngine::new();
+    let t = 2.0;
+    eng.handle_input(
+        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+            developer_mode: true,
+            trusted_ssh_count: 99,
+            ssh_configured: true,
+            ..DevSyncConfigUi::default()
+        }),
+        t,
+    );
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+        t,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t);
+    let dev_idx = eng
+        .active_settings_rows()
+        .iter()
+        .position(|r| r.id == SettingRowId::SystemDeveloperOptions)
+        .expect("SystemDeveloperOptions");
+    eng.handle_input(KodoInput::CommanderRotate(dev_idx as i8), t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+
+    let dual = "192.168.100.255 · 192.168.100.255";
+    for (row_delta, win, cnt) in [(0i8, 0u16, 99u16), (1, 0, 0), (0, 0, 99), (0, 60, 99)] {
+        if row_delta != 0 {
+            eng.handle_input(KodoInput::CommanderRotate(row_delta), t);
+        }
+        eng.handle_input(
+            KodoInput::DevLiveSshUpdate(DevLiveSshUi {
+                state: DevLiveSshState::Off,
+                ip_addr: StackStr::new(),
+                reachable_ips: StackStr::from_str_trunc(dual),
+                error: StackStr::new(),
+                ssh_auth_error: StackStr::new(),
+                auth_window_remaining_s: win,
+                trusted_ssh_count: Some(cnt),
+            }),
+            t,
+        );
+        let w = eng.dev_footer_whisper().expect("standing SSH whisper");
+        let px = text.measure_width(w.as_str(), FontWeight::Regular, FONT_MICRO);
+        assert!(
+            px <= DEV_FOOTER_MAX_W,
+            "Standing SSH whisper '{}' width {px:.1} px exceeds {DEV_FOOTER_MAX_W:.1} px",
+            w.as_str()
+        );
+    }
+    // Also verify configured Wi-Fi + dual 15-char IPv4 on Row 0
+    eng.handle_input(
+        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+            developer_mode: true,
+            saved_network_count: 1,
+            trusted_ssh_count: 99,
+            ssh_configured: true,
+            ..DevSyncConfigUi::default()
+        }),
+        t,
+    );
+    eng.handle_input(KodoInput::CommanderRotate(-1), t);
+    let w = eng.dev_footer_whisper().expect("configured standing SSH");
+    let px = text.measure_width(w.as_str(), FontWeight::Regular, FONT_MICRO);
+    assert!(
+        px <= DEV_FOOTER_MAX_W,
+        "Configured standing SSH whisper '{}' width {px:.1} px exceeds {DEV_FOOTER_MAX_W:.1} px",
+        w.as_str()
+    );
 }
 
 #[test]

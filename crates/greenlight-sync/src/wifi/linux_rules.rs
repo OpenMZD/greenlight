@@ -168,6 +168,21 @@ pub fn build_sta_out_rules(
 /// Render an EROFS-compatible BusyBox `udhcpc` hook script writing DNS entries atomically
 /// to `resolv_conf_path` (default `/run/mzd-init/resolv.conf`) instead of read-only `/etc`.
 pub fn render_erofs_udhcpc_script(resolv_conf_path: &str) -> Result<String, WifiError> {
+    render_udhcpc_script_impl(resolv_conf_path, None, false)
+}
+
+/// Render an EROFS-compatible BusyBox `udhcpc` hook script for secondary USB Ethernet (`eth0`):
+/// installs any gateway at metric `200` (so Home Wi-Fi STA's metric-0 default route never collides
+/// with `EEXIST`) and preserves any existing non-empty `resolv.conf` owned by Home Wi-Fi STA.
+pub fn render_erofs_eth0_udhcpc_script(resolv_conf_path: &str) -> Result<String, WifiError> {
+    render_udhcpc_script_impl(resolv_conf_path, Some(200), true)
+}
+
+fn render_udhcpc_script_impl(
+    resolv_conf_path: &str,
+    default_route_metric: Option<u32>,
+    preserve_existing_resolv: bool,
+) -> Result<String, WifiError> {
     if resolv_conf_path.is_empty()
         || !resolv_conf_path.starts_with('/')
         || resolv_conf_path.bytes().any(|b| {
@@ -179,6 +194,15 @@ pub fn render_erofs_udhcpc_script(resolv_conf_path: &str) -> Result<String, Wifi
             "invalid resolv.conf target path {resolv_conf_path:?}"
         )));
     }
+    let route_cmd = match default_route_metric {
+        Some(m) => format!("ip -4 route replace default via \"$r\" dev \"$interface\" metric {m}"),
+        None => "ip -4 route add default via \"$r\" dev \"$interface\"".to_string(),
+    };
+    let dns_guard = if preserve_existing_resolv {
+        "if [ -n \"${dns:-}\" ] && [ ! -s \"$RESOLV_DST\" ]; then"
+    } else {
+        "if [ -n \"${dns:-}\" ]; then"
+    };
     Ok(format!(
         "\
 #!/bin/sh
@@ -238,12 +262,12 @@ case \"$1\" in
         case \"$r\" in
           *[!0-9.]*) continue ;;
         esac
-        if ip -4 route add default via \"$r\" dev \"$interface\" 2>/dev/null; then
+        if {route_cmd} 2>/dev/null; then
           break
         fi
       done
     fi
-    if [ -n \"${{dns:-}}\" ]; then
+    {dns_guard}
       mkdir -p \"$RESOLV_DIR\" 2>/dev/null || true
       tmp_rc=\"${{RESOLV_DST}}.udhcpc.$$\"
       : > \"$tmp_rc\"

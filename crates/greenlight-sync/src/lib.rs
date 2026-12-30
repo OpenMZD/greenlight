@@ -11,7 +11,7 @@
 //!   and pure-Rust `ureq 3` + `rustls` HTTP/HTTPS uploader
 //! - [`ota`]: Ed25519-signed OTA manifest verifier, HTTPS transport, RAM-first A/B staging
 //! - [`setup_server`]: Parked-only Quiet Kodo Companion micro-HTTP server (`192.168.100.1:80`)
-//! - [`ssh`]: Standard OpenSSH `sshd` debug manager bound strictly to `<sta_ip>:22`
+//! - [`ssh`]: Standard OpenSSH `sshd` debug manager (all-interface `0.0.0.0:22` or single-IP bind)
 //! - [`wifi`]: Per-interface AP/STA controller with dual-radio USB STA support, EROFS DNS,
 //!   and strict `INPUT`/`OUTPUT`/`FORWARD` firewall
 
@@ -104,6 +104,6 @@ pub use wifi::{
     HomeWifiProfile, MockWifiPlatform, StaFirewallPolicy, StaLease, WifiError, WifiOp,
     WifiPlatform, WifiStaController, build_sta_in_rules, build_sta_out_rules,
     detect_wlan_ifaces_at, enforce_iface_ipv4_only_at, ensure_secure_dir, remove_wpa_config_secure,
-    render_erofs_udhcpc_script, resolve_trusted_helper_path, select_sta_iface, stop_pidfile,
-    validate_iface_name, write_wpa_config_secure,
+    render_erofs_eth0_udhcpc_script, render_erofs_udhcpc_script, resolve_trusted_helper_path,
+    select_sta_iface, stop_pidfile, validate_iface_name, write_wpa_config_secure,
 };

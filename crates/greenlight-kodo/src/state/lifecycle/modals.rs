@@ -3,9 +3,9 @@
 use mzd_protocol::{MAINT_ACTION_RESET_AVG_FUEL, MaintenanceAction};
 
 use super::super::{
-    ConfirmKind, DevLiveSshState, KodoAction, KodoEngine, LifecycleOpKind, LifecycleOpState,
-    MaintenanceServiceId, ModalOpenOutcome, Screen, SettingCategoryId, SettingsZone,
-    SshAuthDecision, UsbKeyKind, UsbOsBundleUi, UsbUpdateMode,
+    ConfirmKind, KodoAction, KodoEngine, LifecycleOpKind, LifecycleOpState, MaintenanceServiceId,
+    ModalOpenOutcome, Screen, SettingCategoryId, SettingsZone, SshAuthDecision, UsbKeyKind,
+    UsbOsBundleUi, UsbUpdateMode,
 };
 
 impl KodoEngine {
@@ -399,8 +399,7 @@ impl KodoEngine {
                 self.screen == Screen::Settings && self.dev.is_wifi_configured()
             }
             ConfirmKind::ApproveSshKey(_) => {
-                !self.is_dev_parked_interlock_blocked()
-                    && self.dev.live_ssh_state == DevLiveSshState::Active
+                self.dev.enabled && !self.is_dev_parked_interlock_blocked()
             }
             ConfirmKind::CriticalWarning { .. } => false,
         };

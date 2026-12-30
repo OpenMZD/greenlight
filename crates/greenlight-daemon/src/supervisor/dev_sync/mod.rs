@@ -3,18 +3,19 @@
 //! ACC-OFF `PowerHold` Orchestrator, and Parked ADB-Style Live SSH Debug Controller.
 
 pub(super) mod env;
+pub(super) mod net_ifaces;
 mod platform;
 mod qr_session;
 mod radio_fsm;
 mod ssh_session;
+mod ssh_standing_ctrl;
 mod ssh_worker;
 mod sta_helpers;
+mod standing_ssh;
 mod upload_hold;
 mod upload_worker;
 
-use env::{
-    DevSyncEnv, build_config_ui, load_config_logged, read_live_ap_ssid, sync_dev_diag_ram_marker,
-};
+use env::{DevSyncEnv, build_config_ui, load_config_logged, read_live_ap_ssid};
 use greenlight_kodo::state::{DevSyncConfigUi, KodoInput, SshAuthDecision as KodoSshAuthDecision};
 use greenlight_sync::{DevSyncConfig, SetupServerHandle};
 use mzd_protocol::{HalCommand, PowerPhase, ShutdownReason};
@@ -23,11 +24,12 @@ use radio_fsm::PostDriveHoldState;
 use radio_fsm::{AuxWlan1Job, Wlan0RadioState};
 #[cfg(test)]
 pub(super) use radio_fsm::{AuxWlan1Tag, PostDriveHoldState, Wlan0RadioTag};
+use standing_ssh::StandingSshState;
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const DIAG_MARKER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+pub(super) const DIAG_MARKER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const SHUTDOWN_CANCEL_WAIT_BUDGET: Duration = Duration::from_millis(80);
 pub(super) const POWER_HOLD_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -129,6 +131,7 @@ pub(super) struct DevSyncController {
     config: DevSyncConfig,
     wlan0: Wlan0RadioState,
     aux_wlan1: AuxWlan1Job,
+    ssh: StandingSshState,
     draining_qr: Vec<SetupServerHandle>,
     hold_state: PostDriveHoldState,
     last_sent_power_hold: Option<bool>,
@@ -152,6 +155,7 @@ impl DevSyncController {
             config,
             wlan0: Wlan0RadioState::ApIdle,
             aux_wlan1: AuxWlan1Job::Idle,
+            ssh: StandingSshState::new(),
             draining_qr: Vec::new(),
             hold_state: PostDriveHoldState::Idle,
             last_sent_power_hold: None,
@@ -165,21 +169,11 @@ impl DevSyncController {
     pub(super) fn config_snapshot(&self) -> DevSyncConfigUi {
         let queued = self.queued_drives_count();
         let ap_ssid = read_live_ap_ssid(&self.env.hostapd_conf_path);
-        build_config_ui(&self.config, queued, &ap_ssid)
-    }
-
-    /// True when Layer-1 `CmdPowerHold(true)` should be pre-armed so ACC-OFF transitions through
-    /// `PowerPhase::PowerHold` for bounded post-drive diagnostics sync.
-    pub(super) fn is_power_hold_eligible(&self) -> bool {
-        self.config.share_diagnostics && !self.config.networks_for_park_auto().is_empty()
-    }
-
-    /// Emit initial `CmdPowerHold { hold: true }` on cold boot (only when eligible) and record
-    /// `last_sent_power_hold` so Tick 1 sends zero redundant HAL frames.
-    pub(super) fn take_initial_power_hold_cmd(&mut self) -> Option<HalCommand> {
-        let desired = self.is_power_hold_eligible();
-        self.last_sent_power_hold = Some(desired);
-        desired.then_some(HalCommand::PowerHold { hold: true })
+        let ssh_override = self
+            .ssh
+            .last_live_usb
+            .then(|| self.ssh.ephemeral_trusted_count());
+        build_config_ui(&self.config, queued, &ap_ssid, ssh_override)
     }
 
     /// Clear latched PowerHold arm state when `/run/mzd/hal.sock` drops so reconnect re-syncs.
@@ -195,10 +189,15 @@ impl DevSyncController {
         reverse_active: bool,
     ) -> DevSyncOutputs {
         let mut out = DevSyncOutputs::default();
+        let changed_dir = self.state_dir != state_dir;
         self.state_dir = state_dir;
         self.config = load_config_logged(&self.state_dir);
         self.diag_marker_dirty = true;
         self.last_sent_power_hold = None;
+        self.ssh.last_start_failure_at = None;
+        if changed_dir && self.ssh.active.is_some() {
+            self.stop_standing_ssh_async(&mut out);
+        }
         out.kodo_inputs
             .push(KodoInput::DevSyncConfigSnapshot(self.config_snapshot()));
         if self.hold_state == PostDriveHoldState::Idle {
@@ -226,12 +225,22 @@ impl DevSyncController {
         now: Instant,
     ) -> DevSyncOutputs {
         let mut out = DevSyncOutputs::default();
+        self.ssh.last_live_usb = vctx.is_live_usb();
         self.reap_draining();
         match action {
             DevSyncAction::SetDeveloperMode { enabled } => {
                 self.config.developer_mode_enabled = enabled;
                 if !enabled {
+                    self.ssh.last_sta_error = None;
+                    self.ssh.last_auth_error = None;
+                    self.ssh.last_reachable_ips.clear();
+                    self.ssh.last_ip_poll_at = None;
+                    self.ssh.eth0_dhcp.cancel_async();
                     self.stop_live_ssh_async(vctx.should_restore_ap_on_cancel(), &mut out);
+                    self.stop_standing_ssh_async(&mut out);
+                } else {
+                    self.ssh.last_start_failure_at = None;
+                    self.reconcile_standing_ssh(vctx, now, &mut out);
                 }
                 self.persist_config_and_sync_markers(vctx, &mut out);
             }
@@ -249,19 +258,20 @@ impl DevSyncController {
             DevSyncAction::TriggerDevUploadNow => self.start_manual_upload(vctx, &mut out),
             DevSyncAction::SetDevLiveSshDebug { enabled } => {
                 if enabled {
-                    self.start_live_ssh(vctx, &mut out);
+                    self.start_live_ssh(vctx, now, &mut out);
                 } else {
                     self.stop_live_ssh_async(vctx.should_restore_ap_on_cancel(), &mut out);
+                    self.reconcile_standing_ssh(vctx, now, &mut out);
                 }
             }
             DevSyncAction::OpenDevSshAuthWindow { duration_secs } => {
-                self.open_ssh_auth_window(vctx, duration_secs, &mut out);
+                self.open_ssh_auth_window(vctx, duration_secs, now, &mut out);
             }
             DevSyncAction::RespondDevSshAuth {
                 request_id,
                 decision,
             } => {
-                self.respond_ssh_auth(request_id, decision);
+                self.respond_ssh_auth(request_id, decision, now);
             }
             DevSyncAction::ForgetDevHomeWifi => self.forget_wifi_and_ssh(vctx, &mut out),
         }
@@ -272,22 +282,33 @@ impl DevSyncController {
     /// upload/SSH worker updates, deferred `dev-diag-ram` sync, and `PowerPhase::PowerHold`.
     pub(super) fn poll(&mut self, vctx: DevSyncVehicleCtx, now: Instant) -> DevSyncOutputs {
         let mut out = DevSyncOutputs::default();
+        self.ssh.last_live_usb = vctx.is_live_usb();
         self.reap_draining();
         self.poll_wlan0_ap_restore();
         self.maybe_sync_diag_marker(vctx, now);
 
+        if vctx.power_phase == PowerPhase::Running && vctx.awake {
+            self.ssh.shutdown_inhibited = false;
+        }
         if !vctx.is_parked_awake() {
-            self.enforce_unparked_or_sleep_interlock(vctx.should_restore_ap_on_cancel(), &mut out);
+            self.enforce_unparked_or_sleep_interlock(vctx, &mut out);
         }
 
         self.poll_qr_setup(vctx, &mut out);
-        self.poll_live_ssh(vctx, &mut out);
+        self.poll_live_ssh(vctx, now, &mut out);
+        self.poll_standing_ssh(vctx, now, &mut out);
         self.poll_upload(vctx, now, &mut out);
         self.step_power_hold(vctx, now, &mut out);
         out
     }
 
-    fn enforce_unparked_or_sleep_interlock(&mut self, restore_ap: bool, out: &mut DevSyncOutputs) {
+    fn enforce_unparked_or_sleep_interlock(
+        &mut self,
+        vctx: DevSyncVehicleCtx,
+        out: &mut DevSyncOutputs,
+    ) {
+        let restore_ap = vctx.should_restore_ap_on_cancel();
+        self.close_standing_ssh_auth_window(vctx, out);
         match &self.wlan0 {
             Wlan0RadioState::ApCompanion(_) => self.stop_qr_setup(true, out),
             Wlan0RadioState::StaLiveSsh(_) => self.stop_live_ssh_async(restore_ap, out),
@@ -340,7 +361,10 @@ impl DevSyncController {
     pub(super) fn on_shutdown_requested(&mut self, reason: ShutdownReason) -> DevSyncOutputs {
         gl_log!("DEV_SYNC_SHUTDOWN_CANCEL: reason={reason:?}");
         let mut out = DevSyncOutputs::default();
+        self.ssh.shutdown_inhibited = true;
+        self.ssh.eth0_dhcp.cancel_async();
         self.preempt_radios_for_sleep(&mut out);
+        self.stop_standing_ssh_async(&mut out);
         if matches!(
             self.hold_state,
             PostDriveHoldState::Active | PostDriveHoldState::WaitingDrain { .. }
@@ -354,6 +378,7 @@ impl DevSyncController {
     /// Blocking teardown invoked on daemon exit (`SupervisorCtx::shutdown_cleanup`) so zero
     /// worker threads or temporary runtime sockets/configs leak.
     pub(super) fn shutdown_all(&mut self) {
+        self.ssh.shutdown_blocking();
         self.wlan0.shutdown_blocking();
         self.aux_wlan1.shutdown_blocking();
         for qr in self.draining_qr.drain(..) {
@@ -394,6 +419,16 @@ impl DevSyncController {
     }
 
     #[cfg(test)]
+    pub(super) fn is_standing_ssh_running(&self) -> bool {
+        self.ssh.active.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_standing_ssh_ready(&self) -> bool {
+        self.ssh.active.as_ref().is_some_and(|t| t.ready)
+    }
+
+    #[cfg(test)]
     pub(super) fn last_sent_power_hold(&self) -> Option<bool> {
         self.last_sent_power_hold
     }
@@ -431,69 +466,16 @@ impl DevSyncController {
             .push(KodoInput::DevSyncConfigSnapshot(self.config_snapshot()));
     }
 
-    pub(super) fn sync_power_hold_arming(
-        &mut self,
-        hal_connected: bool,
-        reverse_active: bool,
-        out: &mut DevSyncOutputs,
-    ) {
-        if !hal_connected {
-            return;
-        }
-        let desired = self.is_power_hold_eligible();
-        if !desired && reverse_active {
-            // Avoid Layer-1 `AckStatus::InhibitedByReverse`; disarm cleanly once Reverse clears.
-            return;
-        }
-        if self.last_sent_power_hold != Some(desired) {
-            self.last_sent_power_hold = Some(desired);
-            out.hal_cmds.push(HalCommand::PowerHold { hold: desired });
-            gl_log!("DEV_SYNC_POWER_HOLD_ARM: hold={desired}");
-        }
-    }
-
-    pub(super) fn sync_diag_marker_now(&mut self, vctx: DevSyncVehicleCtx) {
-        if vctx.is_live_usb() {
-            self.diag_marker_dirty = false;
-            return;
-        }
-        let should_exist = self.config.share_diagnostics || self.config.developer_mode_enabled;
-        match sync_dev_diag_ram_marker(&self.env.dev_diag_ram_marker, should_exist) {
-            Ok(mutated) => {
-                self.diag_marker_dirty = false;
-                if mutated {
-                    gl_log!(
-                        "DEV_SYNC_DIAG_MARKER_SYNC: path={} armed={should_exist}",
-                        self.env.dev_diag_ram_marker.display()
-                    );
-                }
-            }
-            Err(e) => {
-                self.diag_marker_dirty = true;
-                gl_warn!("DEV_SYNC_DIAG_MARKER_DEFER: {e}");
-            }
-        }
-    }
-
-    fn maybe_sync_diag_marker(&mut self, vctx: DevSyncVehicleCtx, now: Instant) {
-        if !self.diag_marker_dirty {
-            return;
-        }
-        if self
-            .last_diag_marker_attempt
-            .is_some_and(|t| now.saturating_duration_since(t) < DIAG_MARKER_RETRY_INTERVAL)
-        {
-            return;
-        }
-        self.last_diag_marker_attempt = Some(now);
-        self.sync_diag_marker_now(vctx);
-    }
-
     fn forget_wifi_and_ssh(&mut self, vctx: DevSyncVehicleCtx, out: &mut DevSyncOutputs) {
         let restore_ap = vctx.should_restore_ap_on_cancel();
         self.stop_qr_setup(true, out);
         self.stop_live_ssh_async(restore_ap, out);
+        self.stop_standing_ssh_async(out);
         self.cancel_active_upload(restore_ap, out);
+        self.ssh.clear_ephemeral_trust();
+        self.ssh.last_sta_error = None;
+        self.ssh.last_auth_error = None;
+        self.ssh.last_error = None;
         if vctx.is_live_usb() {
             self.config.forget_wifi_and_ssh();
         } else if let Err(e) = self.config.forget_wifi_and_ssh_in_dir(&self.state_dir) {
@@ -513,6 +495,7 @@ impl DevSyncController {
         }
         out.kodo_inputs
             .push(KodoInput::DevSyncConfigSnapshot(self.config_snapshot()));
+        self.emit_ssh_ui_update(vctx, out);
     }
 
     pub(super) fn ensure_persisted_device_id(&mut self, vctx: DevSyncVehicleCtx) {
@@ -565,6 +548,7 @@ impl DevSyncController {
     pub(super) fn reap_draining(&mut self) {
         self.wlan0.reap_if_finished();
         self.aux_wlan1.reap_if_finished();
+        self.ssh.reap_draining();
         let mut idx = 0;
         while idx < self.draining_qr.len() {
             if self.draining_qr[idx].is_finished() {
@@ -582,6 +566,7 @@ impl DevSyncController {
             self.reap_draining();
             if (!self.wlan0.is_draining()
                 && !self.aux_wlan1.is_draining()
+                && !self.ssh.is_draining()
                 && self.draining_qr.is_empty())
                 || Instant::now() >= deadline
             {

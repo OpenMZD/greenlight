@@ -100,12 +100,20 @@ pub struct DevUploadStatusUi {
     pub detail: StackStr<48>,
 }
 
-/// Live parked-only Home Wi-Fi SSH Debug status update pushed from `greenlight-daemon`.
+/// Live Developer SSH status update pushed from `greenlight-daemon`.
+///
+/// `state` / `ip_addr` reflect the optional parked Home Wi-Fi STA join (which may pause CarPlay
+/// AP on single-radio boards), while `reachable_ips`, `auth_window_remaining_s`, and
+/// `trusted_ssh_count` reflect standing all-interface Developer Mode SSH across `eth0`, CarPlay AP
+/// (`192.168.100.1`), Home STA, and `wlan1`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DevLiveSshUi {
     pub state: DevLiveSshState,
     pub ip_addr: StackStr<24>,
+    pub reachable_ips: StackStr<48>,
     pub error: StackStr<48>,
+    /// Standing SSH / Authorize Window failure surfaced directly on Row 1 (`DevAuthorizeSsh`).
+    pub ssh_auth_error: StackStr<48>,
     pub auth_window_remaining_s: u16,
     pub trusted_ssh_count: Option<u16>,
 }
@@ -156,7 +164,10 @@ pub struct DevSettingsState {
     pub upload_detail: StackStr<48>,
     pub live_ssh_state: DevLiveSshState,
     pub live_ssh_ip: StackStr<24>,
+    pub ssh_reachable_ips: StackStr<48>,
     pub live_ssh_error: StackStr<48>,
+    /// Standing SSH / Authorize Window failure surfaced directly on Row 1 (`DevAuthorizeSsh`).
+    pub ssh_auth_error: StackStr<48>,
     pub ssh_auth_window_s: f32,
     pub qr: DevQrSessionState,
 }
@@ -168,11 +179,21 @@ impl DevSettingsState {
         self.saved_network_count > 0 || !self.configured_ssid.is_empty()
     }
 
-    /// True when Home Wi-Fi is configured so parked Live SSH Debug can connect (SSH keys/CAs
-    /// can be approved on-screen via the 60 s ADB-style authorization window once connected).
+    /// True when Home Wi-Fi is configured so parked Home Wi-Fi SSH Debug can connect.
     #[inline]
     pub fn can_enable_live_ssh(&self) -> bool {
         self.is_wifi_configured()
+    }
+
+    /// Best display string for reachable SSH IPv4 address(es), preferring all-interface
+    /// `ssh_reachable_ips` and falling back to Home Wi-Fi STA `live_ssh_ip`.
+    #[inline]
+    pub fn primary_ssh_display_ips(&self) -> &str {
+        if !self.ssh_reachable_ips.is_empty() {
+            self.ssh_reachable_ips.as_str()
+        } else {
+            self.live_ssh_ip.as_str()
+        }
     }
 
     /// Effective count of trusted SSH keys/CAs for contextual Developer footer copy.

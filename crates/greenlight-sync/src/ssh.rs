@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Standard OpenSSH `sshd` debug manager for parked Home Wi-Fi STA sessions.
+//! Standard OpenSSH `sshd` debug manager for Developer Mode standing all-interface access
+//! (`0.0.0.0:22`) and parked Home Wi-Fi STA sessions.
 //!
 //! Security invariants:
-//! - Binds `ListenAddress <sta_ip>:22` strictly (NEVER `0.0.0.0` or CarPlay AP `192.168.100.1`).
+//! - Binds a validated IPv4 `ListenAddress` (`0.0.0.0:22` for all active interfaces in Developer
+//!   Mode, or a specific unicast IPv4; rejects broadcast and multicast addresses).
 //! - Disables passwords, KbdInteractive, and PAM (`PubkeyAuthentication yes`,
 //!   `PermitRootLogin prohibit-password`, optional `TrustedUserCAKeys`).
-//! - Requires at least one validated OpenSSH public key or OpenSSH User CA key before starting.
+//! - Requires at least one validated OpenSSH public key or OpenSSH User CA key before starting
+//!   unless `allow_interactive_auth` (`AuthorizedKeysCommand`) is enabled.
 //! - Generates a pure-Rust Ed25519 OpenSSH private key (`0600`) when no host key exists.
 //! - Cleanly stops `sshd` (`SIGTERM` -> bounded wait -> `SIGKILL` + `wait`) and scrubs runtime
-//!   config/keys on `stop()` and `Drop`.
+//!   config/keys on `stop()` / `stop_standing()` and `Drop`.
 
-use crate::config::{
-    CARPLAY_AP_IP, validate_ssh_authorized_key_line, validate_ssh_trusted_ca_key_line,
-};
+use crate::config::{validate_ssh_authorized_key_line, validate_ssh_trusted_ca_key_line};
 use crate::crypto::{generate_openssh_ed25519_keypair, zeroize_string};
 use crate::wifi::{
     WifiError, WifiPlatform, ensure_secure_dir, remove_wpa_config_secure, write_wpa_config_secure,
@@ -130,7 +131,8 @@ pub struct PreparedSshFiles {
     pub host_key_ephemeral: bool,
 }
 
-/// Manages a parked-only OpenSSH `sshd` debug process bound strictly to the STA IPv4 address.
+/// Manages an OpenSSH `sshd` debug process bound to a validated IPv4 listen address
+/// (`0.0.0.0` for all-interface Developer Mode SSH or a specific STA IPv4).
 pub struct SshDebugManager {
     config: SshDebugConfig,
     child: Option<Child>,
@@ -267,15 +269,13 @@ impl SshDebugManager {
         })
     }
 
-    /// Start OpenSSH `sshd -D -e -f <conf>` bound strictly to `sta_ip` and open TCP 22 in
-    /// `GREENLIGHT_STA_IN` on `sta_iface` (failing closed and closing TCP 22 on spawn error).
-    pub fn start(
+    /// Start OpenSSH `sshd -D -e -f <conf>` bound to `listen_ip` (e.g. `0.0.0.0` for all active
+    /// interfaces in Developer Mode) without coupling to a Wi-Fi STA firewall interface.
+    pub fn start_standing(
         &mut self,
-        sta_iface: &str,
-        sta_ip: Ipv4Addr,
+        listen_ip: Ipv4Addr,
         authorized_keys: &[String],
         trusted_user_ca_keys: &[String],
-        platform: &mut dyn WifiPlatform,
     ) -> Result<&PreparedSshFiles, SshError> {
         if self.is_running() {
             return Err(SshError::InvalidConfig(
@@ -283,7 +283,7 @@ impl SshDebugManager {
             ));
         }
 
-        let files = self.prepare_files(sta_ip, authorized_keys, trusted_user_ca_keys)?;
+        let files = self.prepare_files(listen_ip, authorized_keys, trusted_user_ca_keys)?;
         let child = match Command::new(&self.config.sshd_bin)
             .args(["-D", "-e", "-f"])
             .arg(&files.sshd_config_path)
@@ -304,6 +304,28 @@ impl SshDebugManager {
 
         self.child = Some(child);
         self.prepared = Some(files);
+        self.active_iface = None;
+
+        Ok(self.prepared.as_ref().expect("prepared files stored"))
+    }
+
+    /// Stop a standing `sshd` process (`SIGTERM` -> bounded wait -> `SIGKILL` + reap) and securely
+    /// remove runtime config and ephemeral keys.
+    pub fn stop_standing(&mut self) {
+        self.stop_process_and_cleanup();
+    }
+
+    /// Start OpenSSH `sshd -D -e -f <conf>` bound to `sta_ip` and open TCP `port` in
+    /// `GREENLIGHT_STA_IN` on `sta_iface` (failing closed and closing TCP `port` on spawn error).
+    pub fn start(
+        &mut self,
+        sta_iface: &str,
+        sta_ip: Ipv4Addr,
+        authorized_keys: &[String],
+        trusted_user_ca_keys: &[String],
+        platform: &mut dyn WifiPlatform,
+    ) -> Result<&PreparedSshFiles, SshError> {
+        let _ = self.start_standing(sta_ip, authorized_keys, trusted_user_ca_keys)?;
         self.active_iface = Some(sta_iface.to_string());
 
         if let Err(e) = platform.set_ssh_inbound(sta_iface, Some(self.config.port)) {
@@ -338,10 +360,10 @@ impl SshDebugManager {
     }
 }
 
-/// Validate that the SSH bind address is a concrete non-AP IPv4 address (never `0.0.0.0` or
-/// CarPlay SoftAP `192.168.100.1`).
+/// Validate that the SSH bind address is a valid IPv4 listen address (`0.0.0.0` for all active
+/// interfaces in Developer Mode, or a concrete unicast IPv4; rejects broadcast and multicast).
 pub fn validate_ssh_listen_ip(ip: Ipv4Addr) -> Result<(), SshError> {
-    if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || ip == CARPLAY_AP_IP {
+    if ip.is_broadcast() || ip.is_multicast() {
         return Err(SshError::InvalidConfig(format!(
             "refusing to bind sshd to forbidden address {ip}"
         )));

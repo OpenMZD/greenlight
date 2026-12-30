@@ -7,7 +7,8 @@ use greenlight_sync::{
     SetupServerConfig, SetupServerHandle, SshDebugConfig, SshDebugManager, SshError,
     StaFirewallPolicy, WifiOp, WifiStaController, build_sta_in_rules, build_sta_out_rules,
     detect_wlan_ifaces_at, format_openssh_ed25519_public, generate_openssh_ed25519_keypair,
-    render_erofs_udhcpc_script, render_sshd_config, select_sta_iface,
+    render_erofs_eth0_udhcpc_script, render_erofs_udhcpc_script, render_sshd_config,
+    select_sta_iface,
 };
 use std::fs;
 use std::io::{Read, Write};
@@ -218,7 +219,20 @@ fn linux_firewall_rule_builders_and_erofs_udhcpc_script_enforce_hardening() {
     let script = render_erofs_udhcpc_script("/run/mzd-init/resolv.conf").unwrap();
     assert!(script.contains("RESOLV_DST='/run/mzd-init/resolv.conf'"));
     assert!(!script.contains("/etc/resolv.conf"));
+    assert!(script.contains("ip -4 route add default via \"$r\" dev \"$interface\""));
     assert!(render_erofs_udhcpc_script("/run/mzd-init/resolv.conf;id").is_err());
+
+    // Secondary eth0 udhcpc script uses metric 200 (never collides with Home Wi-Fi STA metric 0)
+    // and preserves any existing non-empty resolv.conf owned by Home Wi-Fi STA
+    let eth0_script = render_erofs_eth0_udhcpc_script("/run/mzd-init/resolv.conf").unwrap();
+    assert!(eth0_script.contains("RESOLV_DST='/run/mzd-init/resolv.conf'"));
+    assert!(!eth0_script.contains("/etc/resolv.conf"));
+    assert!(
+        eth0_script
+            .contains("ip -4 route replace default via \"$r\" dev \"$interface\" metric 200")
+    );
+    assert!(eth0_script.contains("[ ! -s \"$RESOLV_DST\" ]"));
+    assert!(render_erofs_eth0_udhcpc_script("/run/mzd-init/resolv.conf;id").is_err());
 }
 
 #[test]
@@ -249,31 +263,44 @@ fn openssh_ed25519_keygen_sshd_config_and_manager_lifecycle() {
         );
     }
 
-    // sshd_config refuses 0.0.0.0 and CarPlay AP 192.168.100.1
-    assert!(
-        render_sshd_config(
-            Ipv4Addr::UNSPECIFIED,
-            22,
-            Path::new("/run/greenlight/ssh/host"),
-            Path::new("/run/greenlight/ssh/auth"),
-            None,
-            Path::new("/run/greenlight/ssh/sshd.pid"),
-            Some(Path::new("/usr/bin/greenlight-sync")),
-        )
-        .is_err()
-    );
-    assert!(
-        render_sshd_config(
-            CARPLAY_AP_IP,
-            22,
-            Path::new("/run/greenlight/ssh/host"),
-            Path::new("/run/greenlight/ssh/auth"),
-            None,
-            Path::new("/run/greenlight/ssh/sshd.pid"),
-            Some(Path::new("/usr/bin/greenlight-sync")),
-        )
-        .is_err()
-    );
+    // sshd_config accepts 0.0.0.0 (all interfaces) and CarPlay AP 192.168.100.1, while rejecting
+    // broadcast and multicast addresses
+    let all_if_conf = render_sshd_config(
+        Ipv4Addr::UNSPECIFIED,
+        22,
+        Path::new("/run/greenlight/ssh/host"),
+        Path::new("/run/greenlight/ssh/auth"),
+        None,
+        Path::new("/run/greenlight/ssh/sshd.pid"),
+        Some(Path::new("/usr/bin/greenlight-sync")),
+    )
+    .unwrap();
+    assert!(all_if_conf.contains("ListenAddress 0.0.0.0:22\n"));
+    let ap_conf = render_sshd_config(
+        CARPLAY_AP_IP,
+        22,
+        Path::new("/run/greenlight/ssh/host"),
+        Path::new("/run/greenlight/ssh/auth"),
+        None,
+        Path::new("/run/greenlight/ssh/sshd.pid"),
+        Some(Path::new("/usr/bin/greenlight-sync")),
+    )
+    .unwrap();
+    assert!(ap_conf.contains("ListenAddress 192.168.100.1:22\n"));
+    for forbidden in [Ipv4Addr::BROADCAST, Ipv4Addr::new(224, 0, 0, 1)] {
+        assert!(
+            render_sshd_config(
+                forbidden,
+                22,
+                Path::new("/run/greenlight/ssh/host"),
+                Path::new("/run/greenlight/ssh/auth"),
+                None,
+                Path::new("/run/greenlight/ssh/sshd.pid"),
+                Some(Path::new("/usr/bin/greenlight-sync")),
+            )
+            .is_err()
+        );
+    }
 
     // Valid sshd_config with AuthorizedKeysFile, TrustedUserCAKeys, and AuthorizedKeysCommand
     let conf = render_sshd_config(
@@ -417,6 +444,38 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
     let ops_after_fail = fail_plat.ops.len();
     rollback_mgr.stop(&mut fail_plat).unwrap();
     assert_eq!(fail_plat.ops.len(), ops_after_fail);
+
+    // Standing all-interface mode (0.0.0.0:2222) runs without WifiPlatform and preserves a
+    // persisted host key outside runtime_dir while scrubbing ephemeral sshd_config on stop
+    let persisted_host_key = td.path().join("persisted_host_ed25519");
+    let mut standing_mgr = SshDebugManager::new(SshDebugConfig {
+        runtime_dir: runtime_dir.clone(),
+        host_key_path: persisted_host_key.clone(),
+        sshd_bin: td.path().join("fake-sshd.sh"),
+        auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
+        allow_interactive_auth: true,
+        port: 2222,
+        ..SshDebugConfig::default()
+    });
+    let st_files = standing_mgr
+        .start_standing(Ipv4Addr::UNSPECIFIED, &[], &[])
+        .unwrap()
+        .clone();
+    assert!(standing_mgr.is_running());
+    assert_eq!(st_files.listen_addr, Ipv4Addr::UNSPECIFIED);
+    assert!(!st_files.host_key_ephemeral);
+    let st_conf = fs::read_to_string(&st_files.sshd_config_path).unwrap();
+    assert!(st_conf.contains("ListenAddress 0.0.0.0:2222\n"));
+    assert!(st_conf.contains("PasswordAuthentication no\n"));
+    assert!(st_conf.contains("PermitRootLogin prohibit-password\n"));
+    standing_mgr.stop_standing();
+    assert!(!standing_mgr.is_running());
+    assert!(!st_files.sshd_config_path.exists());
+    assert!(!st_files.authorized_keys_path.exists());
+    assert!(
+        persisted_host_key.is_file(),
+        "persisted host key outside runtime_dir must be preserved across restarts"
+    );
 }
 
 #[test]

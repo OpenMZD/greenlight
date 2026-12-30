@@ -181,7 +181,18 @@ impl DevSyncController {
                     }
                 }
                 CompanionEvent::ConfigUpdated(new_cfg) => {
-                    self.config = new_cfg;
+                    // Merge strictly Companion-owned Wi-Fi/settings fields so concurrent ADB SSH
+                    // approvals or Developer Mode toggles in RAM are never clobbered.
+                    self.config.auto_upload_on_park = new_cfg.auto_upload_on_park;
+                    self.config.auto_download_updates = new_cfg.auto_download_updates;
+                    self.config.share_diagnostics = new_cfg.share_diagnostics;
+                    self.config.upload_privacy_mode = new_cfg.upload_privacy_mode;
+                    self.config.device_id = new_cfg.device_id.clone();
+                    self.config.saved_networks = new_cfg.saved_networks.clone();
+                    self.config.wifi_ssid = new_cfg.wifi_ssid.clone();
+                    self.config.wifi_psk = new_cfg.wifi_psk.clone();
+                    self.config.upload_url = new_cfg.upload_url.clone();
+                    self.config.upload_bearer_token = new_cfg.upload_bearer_token.clone();
                     self.sync_diag_marker_now(vctx);
                     if self.hold_state == PostDriveHoldState::Idle {
                         self.sync_power_hold_arming(vctx.hal_connected, vctx.is_reverse(), out);

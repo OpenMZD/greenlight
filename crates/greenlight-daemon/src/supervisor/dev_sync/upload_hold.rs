@@ -516,4 +516,39 @@ impl DevSyncController {
             self.last_sent_power_hold = None;
         }
     }
+
+    /// True when Layer-1 `CmdPowerHold(true)` should be pre-armed so ACC-OFF transitions through
+    /// `PowerPhase::PowerHold` for bounded post-drive diagnostics sync.
+    pub(super) fn is_power_hold_eligible(&self) -> bool {
+        self.config.share_diagnostics && !self.config.networks_for_park_auto().is_empty()
+    }
+
+    /// Emit initial `CmdPowerHold { hold: true }` on cold boot (only when eligible) and record
+    /// `last_sent_power_hold` so Tick 1 sends zero redundant HAL frames.
+    pub(in crate::supervisor) fn take_initial_power_hold_cmd(&mut self) -> Option<HalCommand> {
+        let desired = self.is_power_hold_eligible();
+        self.last_sent_power_hold = Some(desired);
+        desired.then_some(HalCommand::PowerHold { hold: true })
+    }
+
+    pub(super) fn sync_power_hold_arming(
+        &mut self,
+        hal_connected: bool,
+        reverse_active: bool,
+        out: &mut DevSyncOutputs,
+    ) {
+        if !hal_connected {
+            return;
+        }
+        let desired = self.is_power_hold_eligible();
+        if !desired && reverse_active {
+            // Avoid Layer-1 `AckStatus::InhibitedByReverse`; disarm cleanly once Reverse clears.
+            return;
+        }
+        if self.last_sent_power_hold != Some(desired) {
+            self.last_sent_power_hold = Some(desired);
+            out.hal_cmds.push(HalCommand::PowerHold { hold: desired });
+            gl_log!("DEV_SYNC_POWER_HOLD_ARM: hold={desired}");
+        }
+    }
 }

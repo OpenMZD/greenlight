@@ -32,24 +32,16 @@ impl KodoEngine {
     }
 
     /// Right-aligned disabled badge for parked-only Wi-Fi & Developer rows
-    /// (`"Park Required"` when unparked; `"Enable SSH first"` on `DevAuthorizeSsh` when SSH is off).
+    /// (`"Park Required"` when unparked; `DevAuthorizeSsh` is directly tappable while parked).
     pub(crate) fn dev_row_disabled_badge(&self, id: SettingRowId) -> Option<&'static str> {
         match id {
             SettingRowId::DevHomeWifiSetup
             | SettingRowId::DevUploadLogsNow
             | SettingRowId::DevLiveSshDebug
+            | SettingRowId::DevAuthorizeSsh
                 if self.is_dev_parked_interlock_blocked() =>
             {
                 Some("Park Required")
-            }
-            SettingRowId::DevAuthorizeSsh => {
-                if self.is_dev_parked_interlock_blocked() {
-                    Some("Park Required")
-                } else if self.dev.live_ssh_state != DevLiveSshState::Active {
-                    Some("Enable SSH first")
-                } else {
-                    None
-                }
             }
             _ => None,
         }
@@ -105,7 +97,7 @@ impl KodoEngine {
             },
         });
 
-        // Row 1: Authorize New SSH Key (60 s ADB window when SSH active; dimmed "Enable SSH first" when off)
+        // Row 1: Authorize New SSH Key (60 s ADB window directly available while parked in Dev Mode)
         let auth_hint = self.format_dev_ssh_auth_hint();
         self.dev_rows.push(SettingRow {
             id: SettingRowId::DevAuthorizeSsh,
@@ -276,14 +268,12 @@ impl KodoEngine {
     }
 
     /// Toggle parked-only Home Wi-Fi SSH Debug (always permits turning Off; turning On requires
-    /// Parked + Internet Wi-Fi configured; SSH keys/CAs are approved on-screen once connected).
+    /// Parked + Internet Wi-Fi configured; standing SSH continues on other interfaces when keys exist).
     pub(crate) fn toggle_dev_live_ssh_debug(&mut self) {
         if matches!(
             self.dev.live_ssh_state,
             DevLiveSshState::Connecting | DevLiveSshState::Active
         ) {
-            self.dev.ssh_auth_window_s = 0.0;
-            self.deny_ssh_auth_if_open();
             self.push_action(KodoAction::SetDevLiveSshDebug { enabled: false });
             return;
         }
@@ -298,16 +288,17 @@ impl KodoEngine {
         self.push_action(KodoAction::SetDevLiveSshDebug { enabled: true });
     }
 
-    /// Open a bounded 60 s parked-only ADB-style SSH key/CA authorization window while connected.
+    /// Open a bounded 60 s parked-only ADB-style SSH key/CA authorization window directly in
+    /// Developer Mode across all active interfaces (eth0, CarPlay AP, Home STA, wlan1).
     pub(crate) fn open_dev_ssh_auth_window(&mut self) {
+        if !self.dev.enabled {
+            return;
+        }
         if self.is_dev_parked_interlock_blocked() {
             self.set_status_notice_for("Shift to Park to authorize SSH", 3.0);
             return;
         }
-        if self.dev.live_ssh_state != DevLiveSshState::Active {
-            self.set_status_notice_for("Enable Home Wi-Fi SSH Debug first", 3.0);
-            return;
-        }
+        self.dev.ssh_auth_error.clear();
         self.dev.ssh_auth_window_s = f32::from(DEV_SSH_AUTH_WINDOW_DEFAULT_SECS);
         self.push_action(KodoAction::OpenDevSshAuthWindow {
             duration_secs: DEV_SSH_AUTH_WINDOW_DEFAULT_SECS,
@@ -323,7 +314,9 @@ impl KodoEngine {
         self.dev.trusted_ssh_count = 0;
         self.dev.live_ssh_state = DevLiveSshState::Off;
         self.dev.live_ssh_ip.clear();
+        self.dev.ssh_reachable_ips.clear();
         self.dev.live_ssh_error.clear();
+        self.dev.ssh_auth_error.clear();
         self.dev.ssh_auth_window_s = 0.0;
         self.deny_ssh_auth_if_open();
         self.push_action(KodoAction::ForgetDevHomeWifi);
@@ -418,8 +411,24 @@ impl KodoEngine {
                 }
             }
             DevLiveSshState::Off => {
+                let ips = self.dev.ssh_reachable_ips.as_str();
+                let count = self.dev.effective_trusted_ssh_count();
                 if !self.dev.can_enable_live_ssh() {
-                    out.set_trunc("Set up Internet Wi-Fi in Wi-Fi & Updates first");
+                    if count > 0 && !ips.is_empty() {
+                        if ips.contains(" · ") {
+                            let _ = write!(out, "SSH: {ips} · add Wi-Fi");
+                        } else {
+                            let _ = write!(out, "SSH ready: {ips} · add Wi-Fi for Home LAN");
+                        }
+                    } else {
+                        out.set_trunc("Set up Internet Wi-Fi in Wi-Fi & Updates first");
+                    }
+                } else if count > 0 && !ips.is_empty() {
+                    if ips.contains(" · ") {
+                        let _ = write!(out, "SSH: {ips} · tap for Wi-Fi");
+                    } else {
+                        let _ = write!(out, "SSH ready: {ips} · tap for Home Wi-Fi");
+                    }
                 } else {
                     out.set_trunc("Key-only SSH over Auto Wi-Fi while parked (dev debug)");
                 }
@@ -428,24 +437,35 @@ impl KodoEngine {
     }
 
     fn write_ssh_auth_footer_whisper(&self, out: &mut StackStr<96>) {
+        if self.dev.ssh_auth_window_s == 0.0 && !self.dev.ssh_auth_error.is_empty() {
+            let _ = write!(out, "{}", self.dev.ssh_auth_error.as_str());
+            return;
+        }
         let count = self.dev.effective_trusted_ssh_count();
         let noun = if count == 1 {
             "trusted key/CA"
         } else {
             "trusted keys/CAs"
         };
-        if self.dev.live_ssh_state == DevLiveSshState::Active && self.dev.ssh_auth_window_s > 0.0 {
-            if self.dev.live_ssh_ip.is_empty() {
+        let ips = self.dev.primary_ssh_display_ips();
+        if self.dev.ssh_auth_window_s > 0.0 {
+            if ips.is_empty() {
                 let _ = write!(out, "Connect via SSH now to approve · {count} {noun}");
+            } else if ips.contains(" · ") {
+                let _ = write!(out, "ssh root@ {ips} · {count} trusted");
             } else {
-                let _ = write!(
-                    out,
-                    "ssh root@{} now · {count} {noun}",
-                    self.dev.live_ssh_ip.as_str()
-                );
+                let _ = write!(out, "ssh root@{ips} now · {count} {noun}");
+            }
+        } else if count > 0 && !ips.is_empty() {
+            if ips.contains(" · ") {
+                let _ = write!(out, "SSH on {ips} · {count} trusted");
+            } else {
+                let _ = write!(out, "SSH on {ips} · {count} {noun}");
             }
         } else if count > 0 {
             let _ = write!(out, "60 s ADB key-approval window · {count} {noun}");
+        } else if !ips.is_empty() {
+            let _ = write!(out, "60 s SSH window · {ips}");
         } else {
             out.set_trunc("Opens a 60 s ADB key-approval window while parked");
         }

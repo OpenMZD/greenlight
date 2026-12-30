@@ -3,7 +3,10 @@
 //! strict JSON payloads (including base64-encoded `<= 64 KiB` 802.1X certificate/key uploads).
 
 use super::ServerState;
-use super::api::{CompanionEvent, clean_opt, send_json_error, send_state_json};
+use super::api::{
+    CompanionEvent, clean_opt, refresh_non_companion_fields_from_disk, send_json_error,
+    send_state_json,
+};
 use super::http::HttpRequest;
 use crate::config::{
     ConfigError, DevSyncConfig, MAX_SAVED_WIFI_NETWORKS, SavedWifiNetwork, WifiAuth, WifiCertKind,
@@ -193,6 +196,7 @@ pub(super) fn handle_api_post_network(
         mode: input.mode,
         auth: auth.clone(),
     };
+    refresh_non_companion_fields_from_disk(state.state_dir.as_deref(), &mut next_cfg);
     if let Err(e) = next_cfg.upsert_network(net) {
         send_json_error(stream, 400, &e.to_string());
         return;
@@ -236,6 +240,7 @@ pub(super) fn handle_api_delete_network(
 
     let mut guard = state.config.lock().unwrap_or_else(|e| e.into_inner());
     let mut next_cfg = guard.clone();
+    refresh_non_companion_fields_from_disk(state.state_dir.as_deref(), &mut next_cfg);
     // `remove_network_in_dir` persists `dev-sync.json` atomically FIRST, and only removes
     // `<state_dir>/wifi-certs/` files after save succeeds.
     match next_cfg.remove_network_in_dir(slot_id, state.state_dir.as_deref()) {

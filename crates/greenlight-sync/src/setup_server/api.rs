@@ -13,6 +13,7 @@ use crate::crypto::zeroize_string;
 use crate::logs::{LogBundleError, LogBundleSources, build_ram_log_bundle_cancelable};
 use serde::{Deserialize, Serialize};
 use std::net::TcpStream;
+use std::path::Path;
 
 /// Live status metadata surfaced on the Companion UI `System` tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,12 +134,30 @@ impl Drop for SettingsInput {
     }
 }
 
+/// Reload daemon- and broker-owned fields (`developer_mode_enabled`, `ssh_authorized_keys`,
+/// `ssh_trusted_user_ca_keys`) from the latest on-disk `dev-sync.json` so concurrent ADB SSH
+/// approvals or Kodo toggles are never clobbered when Companion saves Wi-Fi slots or settings.
+pub(super) fn refresh_non_companion_fields_from_disk(
+    state_dir: Option<&Path>,
+    cfg: &mut DevSyncConfig,
+) {
+    let Some(dir) = state_dir else {
+        return;
+    };
+    if let Ok(Some(disk)) = DevSyncConfig::load_from_dir(dir) {
+        cfg.developer_mode_enabled = disk.developer_mode_enabled;
+        cfg.ssh_authorized_keys = disk.ssh_authorized_keys.clone();
+        cfg.ssh_trusted_user_ca_keys = disk.ssh_trusted_user_ca_keys.clone();
+    }
+}
+
 pub(super) fn handle_api_get_state(stream: &mut TcpStream, state: &ServerState) {
-    let cfg = state
+    let mut cfg = state
         .config
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    refresh_non_companion_fields_from_disk(state.state_dir.as_deref(), &mut cfg);
     send_state_json(stream, &cfg, &state.status, state.can_scan_wifi());
 }
 
@@ -207,6 +226,7 @@ pub(super) fn handle_api_post_settings(
         return;
     }
 
+    refresh_non_companion_fields_from_disk(state.state_dir.as_deref(), &mut next_cfg);
     if let Err(e) = next_cfg.validate() {
         send_json_error(stream, 400, &e.to_string());
         return;

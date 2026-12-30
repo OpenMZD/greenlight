@@ -5,6 +5,9 @@
 //! `LowVoltage` cancel, `dev-diag-ram` marker hygiene, and ADB-style OpenSSH key/CA approval.
 
 use crate::supervisor::dev_sync::env::{DevSyncEnv, sync_dev_diag_ram_marker};
+use crate::supervisor::dev_sync::net_ifaces::{
+    Eth0DhcpSupervisor, Eth0PollCtx, format_reachable_ssh_ips, has_eth0_ipv4,
+};
 use crate::supervisor::dev_sync::{
     AuxWlan1Tag, DevSyncAction, DevSyncController, DevSyncOutputs, DevSyncVehicleCtx,
     StorageTarget, VehicleInterlock, Wlan0RadioTag,
@@ -331,7 +334,7 @@ impl TestHarness {
         fs::write(&hostapd_conf, "interface=wlan0\nssid=Mazda3-Test-AP\n").unwrap();
 
         let fake_sshd = root.path().join("fake-sshd.sh");
-        fs::write(&fake_sshd, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::write(&fake_sshd, "#!/bin/sh\nexec sleep 30\n").unwrap();
         fs::set_permissions(&fake_sshd, fs::Permissions::from_mode(0o755)).unwrap();
 
         let wifi_ops = Arc::new(Mutex::new(Vec::new()));
@@ -386,6 +389,10 @@ impl TestHarness {
                 })
             }),
             iface_detector: Arc::new(move || ifaces.clone()),
+            net_ipv4_detector: Arc::new(|| {
+                vec![("wlan0".to_string(), Ipv4Addr::new(192, 168, 100, 1))]
+            }),
+            eth0_dhcp_enabled: false,
             p4_writable_check: Arc::new(|_| true),
         };
 
@@ -985,6 +992,7 @@ fn live_ssh_debug_adb_auth_plain_key_ca_trust_and_driving_teardown() {
     }));
     let rendered_sshd_conf = fs::read_to_string(h.env.ssh_runtime_dir.join("sshd_config"))
         .expect("sshd_config written while Live SSH active");
+    assert!(rendered_sshd_conf.contains("ListenAddress 0.0.0.0"));
     assert!(rendered_sshd_conf.contains(&format!("--state-dir {}", h.state_dir.display())));
     assert!(rendered_sshd_conf.contains(&format!("--sock {}", h.env.ssh_auth_sock_path.display())));
 
@@ -994,11 +1002,13 @@ fn live_ssh_debug_adb_auth_plain_key_ca_trust_and_driving_teardown() {
     // 2. OpenSSH User Cert ADB approval -> Kodo AlwaysAllow translates to TrustCa!
     assert_adb_ca_cert_approval(&h, &mut ctrl, vctx);
 
-    // 3. Shifting into Reverse tears down Live SSH immediately and restores AP!
+    // 3. Shifting into Reverse tears down parked Home Wi-Fi STA immediately and restores AP,
+    // while keeping standing all-interface sshd alive because 2 keys/CAs are trusted!
     let mut rev_ctx = vctx;
     rev_ctx.interlock = VehicleInterlock::Reverse;
     let rev_out = ctrl.poll(rev_ctx, Instant::now());
     assert!(!ctrl.is_live_ssh_running());
+    assert!(ctrl.is_standing_ssh_running());
     assert!(rev_out.kodo_inputs.iter().any(|k| matches!(
         k,
         KodoInput::DevLiveSshUpdate(u) if u.state == DevLiveSshState::Off
@@ -2371,5 +2381,730 @@ fn radio_fsm_dual_radio_wlan1_never_mutates_wlan0_ap_companion_or_sleep_state() 
             .unwrap()
             .contains(&WifiOp::StopApServices("wlan0".into()))
     );
+    ctrl.shutdown_all();
+}
+
+#[test]
+fn standing_ssh_auto_starts_on_all_ifaces_survives_driving_and_stops_on_dev_off_or_forget() {
+    let mut h = TestHarness::new("stand-ssh", vec!["wlan0".into()], false, false);
+    h.env.net_ipv4_detector = Arc::new(|| {
+        vec![
+            ("wlan0".to_string(), Ipv4Addr::new(192, 168, 100, 1)),
+            ("eth0".to_string(), Ipv4Addr::new(10, 20, 30, 40)),
+        ]
+    });
+
+    let trusted_key = Ed25519SigningKey::from_seed([0x51; 32]);
+    let mut trusted_blob = Vec::new();
+    ssh_wire_string(&mut trusted_blob, b"ssh-ed25519");
+    ssh_wire_string(&mut trusted_blob, &trusted_key.public_key().0);
+    let trusted_b64 = base64_encode(&trusted_blob);
+    let trusted_fp = format_ssh_sha256_fingerprint(&trusted_blob);
+
+    let mut cfg = DevSyncConfig::default();
+    cfg.developer_mode_enabled = true;
+    cfg.ssh_authorized_keys
+        .push(format!("ssh-ed25519 {trusted_b64} dev@laptop"));
+    h.save_config(&cfg);
+
+    let mut ctrl = h.build_controller();
+    let vctx = parked_running();
+
+    // Auto-starts standing sshd on 0.0.0.0:2222 with ZERO saved Wi-Fi networks & ZERO AP pause.
+    let (evts, _, _) = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |c, _| {
+        c.is_standing_ssh_ready()
+    });
+    assert!(ctrl.is_standing_ssh_ready());
+    assert!(!ctrl.is_live_ssh_running());
+    assert!(h.wifi_ops.lock().unwrap().is_empty());
+    assert!(evts.iter().any(|k| matches!(
+        k,
+        KodoInput::DevLiveSshUpdate(u)
+            if u.state == DevLiveSshState::Off
+                && u.reachable_ips.as_str() == "10.20.30.40 · 192.168.100.1"
+                && u.trusted_ssh_count == Some(1)
+    )));
+
+    let conf = fs::read_to_string(h.env.ssh_runtime_dir.join("sshd_config"))
+        .expect("standing sshd_config");
+    assert!(conf.contains("ListenAddress 0.0.0.0"));
+    assert!(conf.contains("Port 2222"));
+    assert!(conf.contains("PasswordAuthentication no"));
+    assert!(conf.contains("PermitRootLogin prohibit-password"));
+    let static_auth = fs::read_to_string(h.env.ssh_runtime_dir.join("authorized_keys"))
+        .expect("empty static authorized_keys");
+    assert!(static_auth.is_empty());
+
+    // Trusted key authorizes immediately while driving (Unparked & Reverse) without any modal!
+    let mut driving = vctx;
+    driving.interlock = VehicleInterlock::Unparked;
+    let _ = ctrl.poll(driving, Instant::now());
+    assert!(ctrl.is_standing_ssh_running());
+    let authorized = evaluate_ssh_auth(
+        "root",
+        "ssh-ed25519",
+        &trusted_b64,
+        &trusted_fp,
+        &h.state_dir,
+        &h.env.ssh_auth_sock_path,
+        Duration::from_secs(2),
+    )
+    .expect("trusted key authorized while unparked");
+    assert!(authorized.starts_with(&format!("ssh-ed25519 {trusted_b64}")));
+
+    // Open interactive window while parked, start unknown key auth, then shift into Reverse:
+    // modal & window close fail-closed, helper denied, YET standing sshd stays up for trusted key!
+    let _ = ctrl.handle_action(
+        DevSyncAction::OpenDevSshAuthWindow { duration_secs: 60 },
+        vctx,
+        Instant::now(),
+    );
+    thread::sleep(Duration::from_millis(30));
+
+    let unknown_key = Ed25519SigningKey::from_seed([0x62; 32]);
+    let mut unk_blob = Vec::new();
+    ssh_wire_string(&mut unk_blob, b"ssh-ed25519");
+    ssh_wire_string(&mut unk_blob, &unknown_key.public_key().0);
+    let unk_b64 = base64_encode(&unk_blob);
+    let unk_fp = format_ssh_sha256_fingerprint(&unk_blob);
+    let sock_c = h.env.ssh_auth_sock_path.clone();
+    let state_c = h.state_dir.clone();
+    let unk_helper = thread::spawn(move || {
+        evaluate_ssh_auth(
+            "root",
+            "ssh-ed25519",
+            &unk_b64,
+            &unk_fp,
+            &state_c,
+            &sock_c,
+            Duration::from_secs(3),
+        )
+    });
+    let (prompt_evts, _, _) = poll_until(&mut ctrl, vctx, Duration::from_secs(2), |_, o| {
+        o.kodo_inputs
+            .iter()
+            .any(|k| matches!(k, KodoInput::DevSshAuthPrompt { .. }))
+    });
+    assert!(
+        prompt_evts
+            .iter()
+            .any(|k| matches!(k, KodoInput::DevSshAuthPrompt { .. }))
+    );
+
+    let mut rev = vctx;
+    rev.interlock = VehicleInterlock::Reverse;
+    let rev_out = ctrl.poll(rev, Instant::now());
+    assert!(
+        rev_out
+            .kodo_inputs
+            .iter()
+            .any(|k| matches!(k, KodoInput::DevSshAuthPromptDismissed { .. }))
+    );
+    assert!(rev_out.kodo_inputs.iter().any(|k| matches!(
+        k,
+        KodoInput::DevLiveSshUpdate(u) if u.auth_window_remaining_s == 0
+    )));
+    assert!(unk_helper.join().unwrap().is_none());
+    assert!(ctrl.is_standing_ssh_running());
+
+    // Turning Developer Mode OFF stops standing sshd and cleans up runtime socket.
+    let _ = ctrl.handle_action(
+        DevSyncAction::SetDeveloperMode { enabled: false },
+        vctx,
+        Instant::now(),
+    );
+    assert!(!ctrl.is_standing_ssh_running());
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(2), |_, _| {
+        !h.env.ssh_auth_sock_path.exists()
+    });
+    assert!(!h.env.ssh_auth_sock_path.exists());
+
+    // Re-enabling Developer Mode auto-starts standing sshd again; Forget wipes keys & stops it.
+    let _ = ctrl.handle_action(
+        DevSyncAction::SetDeveloperMode { enabled: true },
+        vctx,
+        Instant::now(),
+    );
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |c, _| {
+        c.is_standing_ssh_ready()
+    });
+    assert!(ctrl.is_standing_ssh_ready());
+
+    let _ = ctrl.handle_action(DevSyncAction::ForgetDevHomeWifi, vctx, Instant::now());
+    assert!(!ctrl.is_standing_ssh_running());
+    assert!(ctrl.config().ssh_authorized_keys.is_empty());
+    ctrl.shutdown_all();
+    assert!(!h.env.ssh_auth_sock_path.exists());
+}
+
+#[test]
+fn direct_authorize_window_without_home_wifi_supports_allow_once_and_always_allow() {
+    let h = TestHarness::new("dir-auth", vec!["wlan0".into()], false, false);
+    let mut cfg = DevSyncConfig::default();
+    cfg.developer_mode_enabled = true;
+    h.save_config(&cfg);
+
+    let mut ctrl = h.build_controller();
+    let vctx = parked_running();
+
+    // 0 trusted keys -> standing sshd stays OFF (0 open ports) while previewing reachable AP IP.
+    let p0 = ctrl.poll(vctx, Instant::now());
+    assert!(!ctrl.is_standing_ssh_running());
+    assert!(p0.kodo_inputs.iter().any(|k| matches!(
+        k,
+        KodoInput::DevLiveSshUpdate(u)
+            if u.state == DevLiveSshState::Off
+                && u.reachable_ips.as_str() == "192.168.100.1"
+                && u.trusted_ssh_count == Some(0)
+    )));
+
+    // Part A: Direct Authorize Window with AllowOnce stays alive through phase-2 signed auth,
+    // then stops cleanly on unpark (0 trusted keys).
+    let open_out = ctrl.handle_action(
+        DevSyncAction::OpenDevSshAuthWindow { duration_secs: 60 },
+        vctx,
+        Instant::now(),
+    );
+    assert!(open_out.kodo_inputs.iter().any(|k| matches!(
+        k,
+        KodoInput::DevLiveSshUpdate(u) if u.auth_window_remaining_s == 60
+    )));
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |c, _| {
+        c.is_standing_ssh_ready()
+    });
+    assert!(ctrl.is_standing_ssh_ready());
+    assert!(!ctrl.is_live_ssh_running());
+
+    let once_key = Ed25519SigningKey::from_seed([0x71; 32]);
+    let mut once_blob = Vec::new();
+    ssh_wire_string(&mut once_blob, b"ssh-ed25519");
+    ssh_wire_string(&mut once_blob, &once_key.public_key().0);
+    let once_b64 = base64_encode(&once_blob);
+    let once_fp = format_ssh_sha256_fingerprint(&once_blob);
+
+    let sock_c = h.env.ssh_auth_sock_path.clone();
+    let state_c = h.state_dir.clone();
+    let b64_c = once_b64.clone();
+    let fp_c = once_fp.clone();
+    let phase1 = thread::spawn(move || {
+        evaluate_ssh_auth(
+            "root",
+            "ssh-ed25519",
+            &b64_c,
+            &fp_c,
+            &state_c,
+            &sock_c,
+            Duration::from_secs(3),
+        )
+    });
+    let (evts, _, _) = poll_until(&mut ctrl, vctx, Duration::from_secs(2), |_, o| {
+        o.kodo_inputs
+            .iter()
+            .any(|k| matches!(k, KodoInput::DevSshAuthPrompt { .. }))
+    });
+    let req_id = evts
+        .iter()
+        .find_map(|k| match k {
+            KodoInput::DevSshAuthPrompt { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .expect("AllowOnce prompt");
+    let _ = ctrl.handle_action(
+        DevSyncAction::RespondDevSshAuth {
+            request_id: req_id,
+            decision: KodoSshAuthDecision::AllowOnce,
+        },
+        vctx,
+        Instant::now(),
+    );
+    assert_eq!(
+        phase1.join().unwrap().expect("phase-1 AllowOnce"),
+        format!("ssh-ed25519 {once_b64}")
+    );
+    // Standing sshd + broker must stay alive for OpenSSH phase-2 signed auth!
+    let _ = ctrl.poll(vctx, Instant::now());
+    assert!(ctrl.is_standing_ssh_running());
+    let phase2 = evaluate_ssh_auth(
+        "root",
+        "ssh-ed25519",
+        &once_b64,
+        &once_fp,
+        &h.state_dir,
+        &h.env.ssh_auth_sock_path,
+        Duration::from_secs(2),
+    )
+    .expect("phase-2 AllowOnce grace");
+    assert_eq!(phase2, format!("ssh-ed25519 {once_b64}"));
+
+    // Unparking clears allow-once grace and stops standing sshd cleanly since 0 keys are trusted.
+    let mut unparked = vctx;
+    unparked.interlock = VehicleInterlock::Unparked;
+    let _ = ctrl.poll(unparked, Instant::now());
+    assert!(!ctrl.is_standing_ssh_running());
+    let _ = poll_until(&mut ctrl, unparked, Duration::from_secs(2), |_, _| {
+        !h.env.ssh_auth_sock_path.exists()
+    });
+
+    // Part B: Direct Authorize Window with AlwaysAllow persists key & keeps standing sshd running!
+    let _ = ctrl.handle_action(
+        DevSyncAction::OpenDevSshAuthWindow { duration_secs: 60 },
+        vctx,
+        Instant::now(),
+    );
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |c, _| {
+        c.is_standing_ssh_ready()
+    });
+    assert_adb_plain_key_approval(&h, &mut ctrl, vctx);
+    let _ = ctrl.poll(unparked, Instant::now());
+    assert!(ctrl.is_standing_ssh_running());
+    assert!(h.wifi_ops.lock().unwrap().is_empty());
+    ctrl.shutdown_all();
+}
+
+fn approve_ephemeral_key(
+    h: &TestHarness,
+    ctrl: &mut DevSyncController,
+    live_ctx: DevSyncVehicleCtx,
+    key_b64: &str,
+    key_fp: &str,
+    expected_count: u16,
+) {
+    let sock_c = h.env.ssh_auth_sock_path.clone();
+    let b64_c = key_b64.to_string();
+    let fp_c = key_fp.to_string();
+    let helper = thread::spawn(move || {
+        greenlight_sync::evaluate_ssh_auth_opt(
+            "root",
+            "ssh-ed25519",
+            &b64_c,
+            &fp_c,
+            None,
+            &sock_c,
+            Duration::from_secs(3),
+        )
+    });
+    let (evts, _, _) = poll_until(ctrl, live_ctx, Duration::from_secs(2), |_, o| {
+        o.kodo_inputs
+            .iter()
+            .any(|k| matches!(k, KodoInput::DevSshAuthPrompt { .. }))
+    });
+    let req_id = evts
+        .iter()
+        .find_map(|k| match k {
+            KodoInput::DevSshAuthPrompt { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .expect("Live-USB Try must prompt for ephemeral key");
+    let _ = ctrl.handle_action(
+        DevSyncAction::RespondDevSshAuth {
+            request_id: req_id,
+            decision: KodoSshAuthDecision::AlwaysAllow,
+        },
+        live_ctx,
+        Instant::now(),
+    );
+    assert_eq!(
+        helper.join().unwrap().expect("ephemeral AlwaysAllow"),
+        format!("ssh-ed25519 {key_b64}")
+    );
+    let _ = poll_until(ctrl, live_ctx, Duration::from_secs(2), |_, o| {
+        o.kodo_inputs.iter().any(|k| {
+            matches!(
+                k,
+                KodoInput::DevLiveSshUpdate(u) if u.trusted_ssh_count == Some(expected_count)
+            )
+        })
+    });
+}
+
+#[test]
+fn live_usb_try_never_auto_starts_from_disk_keys_and_uses_ephemeral_mode() {
+    let h = TestHarness::new("live-iso", vec!["wlan0".into()], false, false);
+    let disk_key = Ed25519SigningKey::from_seed([0x88; 32]);
+    let mut disk_blob = Vec::new();
+    ssh_wire_string(&mut disk_blob, b"ssh-ed25519");
+    ssh_wire_string(&mut disk_blob, &disk_key.public_key().0);
+    let disk_b64 = base64_encode(&disk_blob);
+    let disk_fp = format_ssh_sha256_fingerprint(&disk_blob);
+
+    let mut cfg = DevSyncConfig::default();
+    cfg.developer_mode_enabled = true;
+    cfg.ssh_authorized_keys
+        .push(format!("ssh-ed25519 {disk_b64} persisted-disk-key"));
+    h.save_config(&cfg);
+    let disk_before = fs::read_to_string(h.state_dir.join("dev-sync.json")).unwrap();
+
+    let mut ctrl = h.build_controller();
+    let live_ctx = DevSyncVehicleCtx {
+        storage: StorageTarget::LiveUsbTry,
+        ..parked_running()
+    };
+
+    // Even though state_dir holds a persisted key, Live-USB Try MUST NOT auto-start sshd
+    // and config_snapshot() must report 0 trusted keys (not the ignored disk key)!
+    let _ = ctrl.poll(live_ctx, Instant::now());
+    assert!(!ctrl.is_standing_ssh_running());
+    assert_eq!(ctrl.config_snapshot().trusted_ssh_count, 0);
+    assert!(!ctrl.config_snapshot().ssh_configured);
+
+    // Explicitly opening Authorize Window starts ephemeral standing sshd (`--no-state-dir`).
+    let _ = ctrl.handle_action(
+        DevSyncAction::OpenDevSshAuthWindow { duration_secs: 60 },
+        live_ctx,
+        Instant::now(),
+    );
+    let _ = poll_until(&mut ctrl, live_ctx, Duration::from_secs(3), |c, _| {
+        c.is_standing_ssh_ready()
+    });
+    let conf = fs::read_to_string(h.env.ssh_runtime_dir.join("sshd_config")).unwrap();
+    assert!(conf.contains("--no-state-dir"));
+    assert!(conf.contains("ListenAddress 0.0.0.0"));
+    assert!(h.env.ssh_runtime_dir.join("ssh_host_ed25519_key").is_file());
+    assert!(!h.state_dir.join("ssh_host_ed25519_key").exists());
+
+    // Approve key #1 (even though it's on disk, --no-state-dir prompts!) then key #2 -> count == 2!
+    approve_ephemeral_key(&h, &mut ctrl, live_ctx, &disk_b64, &disk_fp, 1);
+
+    let key2 = Ed25519SigningKey::from_seed([0x89; 32]);
+    let mut key2_blob = Vec::new();
+    ssh_wire_string(&mut key2_blob, b"ssh-ed25519");
+    ssh_wire_string(&mut key2_blob, &key2.public_key().0);
+    let key2_b64 = base64_encode(&key2_blob);
+    let key2_fp = format_ssh_sha256_fingerprint(&key2_blob);
+    let _ = ctrl.handle_action(
+        DevSyncAction::OpenDevSshAuthWindow { duration_secs: 60 },
+        live_ctx,
+        Instant::now(),
+    );
+    thread::sleep(Duration::from_millis(30));
+    approve_ephemeral_key(&h, &mut ctrl, live_ctx, &key2_b64, &key2_fp, 2);
+    assert_eq!(ctrl.config_snapshot().trusted_ssh_count, 2);
+
+    // Standing sshd stays running in RAM for the rest of the Live-USB session, even unparked!
+    let mut live_unparked = live_ctx;
+    live_unparked.interlock = VehicleInterlock::Unparked;
+    let _ = ctrl.poll(live_unparked, Instant::now());
+    assert!(ctrl.is_standing_ssh_running());
+
+    // Dev Mode Off -> On AND cancelled ShutdownRequested -> Running wake MUST re-seed the
+    // ephemeral broker with BOTH keys so zero ghost listener ever occurs!
+    let _ = ctrl.handle_action(
+        DevSyncAction::SetDeveloperMode { enabled: false },
+        live_ctx,
+        Instant::now(),
+    );
+    assert!(!ctrl.is_standing_ssh_running());
+    let _ = poll_until(&mut ctrl, live_ctx, Duration::from_secs(2), |_, _| {
+        !h.env.ssh_auth_sock_path.exists()
+    });
+    let _ = ctrl.handle_action(
+        DevSyncAction::SetDeveloperMode { enabled: true },
+        live_ctx,
+        Instant::now(),
+    );
+    let _ = poll_until(&mut ctrl, live_ctx, Duration::from_secs(3), |c, _| {
+        c.is_standing_ssh_ready()
+    });
+    for (b64, fp) in [(&disk_b64, &disk_fp), (&key2_b64, &key2_fp)] {
+        assert_eq!(
+            greenlight_sync::evaluate_ssh_auth_opt(
+                "root",
+                "ssh-ed25519",
+                b64,
+                fp,
+                None,
+                &h.env.ssh_auth_sock_path,
+                Duration::from_secs(2),
+            ),
+            Some(format!("ssh-ed25519 {b64}"))
+        );
+    }
+
+    // Cancelled shutdown -> Running wake also re-seeds cleanly with zero disk writes.
+    let _ = ctrl.on_shutdown_requested(ShutdownReason::AccOff);
+    let _ = poll_until(&mut ctrl, live_ctx, Duration::from_secs(3), |c, _| {
+        c.is_standing_ssh_ready()
+    });
+    assert_eq!(
+        greenlight_sync::evaluate_ssh_auth_opt(
+            "root",
+            "ssh-ed25519",
+            &key2_b64,
+            &key2_fp,
+            None,
+            &h.env.ssh_auth_sock_path,
+            Duration::from_secs(2),
+        ),
+        Some(format!("ssh-ed25519 {key2_b64}"))
+    );
+    assert_eq!(
+        fs::read_to_string(h.state_dir.join("dev-sync.json")).unwrap(),
+        disk_before
+    );
+    ctrl.shutdown_all();
+}
+
+#[test]
+fn standing_ssh_stops_on_shutdown_and_recovers_on_running_wake() {
+    let h = TestHarness::new("stand-shut", vec!["wlan0".into()], false, false);
+    let key = Ed25519SigningKey::from_seed([0x99; 32]);
+    let mut blob = Vec::new();
+    ssh_wire_string(&mut blob, b"ssh-ed25519");
+    ssh_wire_string(&mut blob, &key.public_key().0);
+    let mut cfg = DevSyncConfig::default();
+    cfg.developer_mode_enabled = true;
+    cfg.ssh_authorized_keys
+        .push(format!("ssh-ed25519 {} dev@car", base64_encode(&blob)));
+    h.save_config(&cfg);
+
+    let mut ctrl = h.build_controller();
+    let vctx = parked_running();
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |c, _| {
+        c.is_standing_ssh_ready()
+    });
+    assert!(ctrl.is_standing_ssh_ready());
+
+    let t0 = Instant::now();
+    let _ = ctrl.on_shutdown_requested(ShutdownReason::AccOff);
+    assert!(t0.elapsed() < Duration::from_millis(250));
+    assert!(!ctrl.is_standing_ssh_running());
+    let _ = poll_until(
+        &mut ctrl,
+        DevSyncVehicleCtx {
+            awake: false,
+            power_phase: PowerPhase::Quiescing,
+            ..vctx
+        },
+        Duration::from_secs(2),
+        |_, _| !h.env.ssh_auth_sock_path.exists(),
+    );
+    assert!(!h.env.ssh_auth_sock_path.exists());
+
+    // Cancelled shutdown / ACC-ON wake clears shutdown_inhibited and restores standing sshd.
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |c, _| {
+        c.is_standing_ssh_ready()
+    });
+    assert!(ctrl.is_standing_ssh_ready());
+    ctrl.shutdown_all();
+}
+
+#[test]
+fn format_reachable_ssh_ips_prioritizes_home_sta_eth0_wlan1_then_ap() {
+    let ifaces = vec![
+        ("lo".to_string(), Ipv4Addr::LOCALHOST),
+        ("wlan0".to_string(), Ipv4Addr::new(192, 168, 100, 1)),
+        ("eth0".to_string(), Ipv4Addr::new(10, 20, 30, 40)),
+        ("wlan1".to_string(), Ipv4Addr::new(192, 168, 50, 42)),
+        ("usb0".to_string(), Ipv4Addr::new(169, 254, 1, 2)),
+    ];
+    assert!(has_eth0_ipv4(&ifaces));
+    assert_eq!(
+        format_reachable_ssh_ips(&ifaces, "wlan0", None),
+        "10.20.30.40 · 192.168.50.42"
+    );
+    assert_eq!(
+        format_reachable_ssh_ips(&ifaces, "wlan0", Some("192.168.50.42")),
+        "192.168.50.42 · 10.20.30.40"
+    );
+    let ap_and_eth = vec![
+        ("wlan0".to_string(), Ipv4Addr::new(192, 168, 100, 1)),
+        ("eth0".to_string(), Ipv4Addr::new(10, 20, 30, 40)),
+    ];
+    assert_eq!(
+        format_reachable_ssh_ips(&ap_and_eth, "wlan0", None),
+        "10.20.30.40 · 192.168.100.1"
+    );
+    let ap_only = vec![("wlan0".to_string(), Ipv4Addr::new(192, 168, 100, 1))];
+    assert!(!has_eth0_ipv4(&ap_only));
+    assert_eq!(
+        format_reachable_ssh_ips(&ap_only, "wlan0", None),
+        "192.168.100.1"
+    );
+}
+
+#[test]
+fn companion_qr_save_concurrent_with_standing_ssh_approval_preserves_ssh_keys() {
+    let h = TestHarness::new("qr-ssh-co", vec!["wlan0".into()], false, false);
+    let mut cfg = DevSyncConfig::default();
+    cfg.developer_mode_enabled = true;
+    h.save_config(&cfg);
+
+    let mut ctrl = h.build_controller();
+    let vctx = parked_running();
+
+    // 1. Open Companion QR portal (snapshots config when 0 SSH keys exist).
+    let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+    let setup_url = ctrl.setup_url().expect("QR running");
+    let hp = setup_url.strip_prefix("HTTP://").unwrap().to_string();
+    let addr: SocketAddr = hp.parse().unwrap();
+
+    // 2. While Companion is open, open standing SSH auth window & approve a plain key (persists to disk).
+    let _ = ctrl.handle_action(
+        DevSyncAction::OpenDevSshAuthWindow { duration_secs: 60 },
+        vctx,
+        Instant::now(),
+    );
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |c, _| {
+        c.is_standing_ssh_ready()
+    });
+    assert_adb_plain_key_approval(&h, &mut ctrl, vctx);
+    assert_eq!(ctrl.config().ssh_authorized_keys.len(), 1);
+
+    // 3. Now save a Wi-Fi network AND toggle a setting via the STILL-OPEN Companion portal!
+    let net_body = serde_json::json!({
+        "id": "slot-1",
+        "ssid": "GarageNet",
+        "mode": "auto_on_park",
+        "auth_type": "wpa_psk",
+        "psk": "SuperSecretHomePass123"
+    })
+    .to_string();
+    let post_net = http_raw(
+        addr,
+        &format!(
+            "POST /api/networks HTTP/1.1\r\nHost: {hp}\r\nOrigin: http://{hp}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{net_body}",
+            net_body.len()
+        ),
+    );
+    assert!(post_net.starts_with("HTTP/1.1 200"));
+
+    let set_body = r#"{"auto_download_updates":false}"#;
+    let post_set = http_raw(
+        addr,
+        &format!(
+            "POST /api/settings HTTP/1.1\r\nHost: {hp}\r\nOrigin: http://{hp}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{set_body}",
+            set_body.len()
+        ),
+    );
+    assert!(post_set.starts_with("HTTP/1.1 200"));
+
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(2), |c, _| {
+        c.config().effective_networks().len() == 1 && !c.config().auto_download_updates
+    });
+
+    // Newly approved SSH key & developer_mode MUST survive both in RAM and on disk, and standing sshd stays up!
+    assert!(ctrl.config().developer_mode_enabled);
+    assert_eq!(ctrl.config().ssh_authorized_keys.len(), 1);
+    assert!(ctrl.is_standing_ssh_running());
+    let disk = DevSyncConfig::load_from_dir(&h.state_dir).unwrap().unwrap();
+    assert!(disk.developer_mode_enabled);
+    assert_eq!(disk.ssh_authorized_keys.len(), 1);
+    assert_eq!(disk.effective_networks().len(), 1);
+    ctrl.shutdown_all();
+}
+
+#[test]
+fn eth0_dhcp_supervisor_respects_reverse_carrier_edge_and_exponential_backoff() {
+    let dir = TempDirGuard::new("eth0-fsm");
+    let sys_eth0 = dir.path().join("eth0");
+    let mut sup = Eth0DhcpSupervisor::new();
+    let t0 = Instant::now();
+    let empty: Vec<(String, Ipv4Addr)> = Vec::new();
+    fn mk<'a>(
+        now: Instant,
+        reverse_active: bool,
+        ifaces: &'a [(String, Ipv4Addr)],
+    ) -> Eth0PollCtx<'a> {
+        Eth0PollCtx {
+            enabled_by_env: true,
+            developer_mode: true,
+            shutting_down: false,
+            reverse_active,
+            ifaces,
+            now,
+        }
+    }
+
+    // Absent eth0 -> inert
+    assert!(!sup.evaluate_poll(mk(t0, false, &empty), &sys_eth0));
+
+    // Dongle plugged in DOWN + uncabled: spawns ONCE to bring interface up, then stays 100% inert!
+    fs::create_dir_all(&sys_eth0).unwrap();
+    fs::write(sys_eth0.join("flags"), "0x1002\n").unwrap();
+    assert!(sup.evaluate_poll(mk(t0, false, &empty), &sys_eth0));
+    fs::write(sys_eth0.join("flags"), "0x1003\n").unwrap();
+    fs::write(sys_eth0.join("carrier"), "0\n").unwrap();
+    assert!(!sup.evaluate_poll(mk(t0 + Duration::from_secs(15), false, &empty), &sys_eth0));
+    assert!(!sup.evaluate_poll(mk(t0 + Duration::from_secs(120), false, &empty), &sys_eth0));
+
+    // Reverse suppresses attempts even when carrier rises!
+    fs::write(sys_eth0.join("carrier"), "1\n").unwrap();
+    assert!(!sup.evaluate_poll(mk(t0 + Duration::from_secs(121), true, &empty), &sys_eth0));
+
+    // Leaving Reverse sees carrier 0 -> 1 rising edge and triggers immediately!
+    let t_rise = t0 + Duration::from_secs(122);
+    assert!(sup.evaluate_poll(mk(t_rise, false, &empty), &sys_eth0));
+
+    // DHCP-less link backs off 10 s -> 30 s -> 60 s!
+    assert!(!sup.evaluate_poll(
+        mk(t_rise + Duration::from_secs(9), false, &empty),
+        &sys_eth0
+    ));
+    let t_r2 = t_rise + Duration::from_secs(10);
+    assert!(sup.evaluate_poll(mk(t_r2, false, &empty), &sys_eth0));
+
+    assert!(!sup.evaluate_poll(mk(t_r2 + Duration::from_secs(29), false, &empty), &sys_eth0));
+    let t_r3 = t_r2 + Duration::from_secs(30);
+    assert!(sup.evaluate_poll(mk(t_r3, false, &empty), &sys_eth0));
+
+    assert!(!sup.evaluate_poll(mk(t_r3 + Duration::from_secs(59), false, &empty), &sys_eth0));
+    let t_r4 = t_r3 + Duration::from_secs(60);
+    assert!(sup.evaluate_poll(mk(t_r4, false, &empty), &sys_eth0));
+
+    // Acquiring an IPv4 address stops retries immediately.
+    let bound = vec![("eth0".to_string(), Ipv4Addr::new(10, 20, 30, 40))];
+    assert!(!sup.evaluate_poll(
+        mk(t_r4 + Duration::from_secs(100), false, &bound),
+        &sys_eth0
+    ));
+
+    // Unplugging & replugging dongle resets state cleanly.
+    fs::remove_dir_all(&sys_eth0).unwrap();
+    assert!(!sup.evaluate_poll(
+        mk(t_r4 + Duration::from_secs(101), false, &empty),
+        &sys_eth0
+    ));
+    fs::create_dir_all(&sys_eth0).unwrap();
+    fs::write(sys_eth0.join("flags"), "0x1002\n").unwrap();
+    assert!(sup.evaluate_poll(
+        mk(t_r4 + Duration::from_secs(102), false, &empty),
+        &sys_eth0
+    ));
+}
+
+#[test]
+fn authorize_ssh_window_failure_surfaces_on_row1_without_faking_home_wifi_failure() {
+    let mut h = TestHarness::new("row1-err", vec!["wlan0".into()], false, false);
+    h.env.sshd_bin = PathBuf::from("/nonexistent/missing-sshd-bin");
+    let mut cfg = DevSyncConfig::default();
+    cfg.developer_mode_enabled = true;
+    h.save_config(&cfg);
+
+    let mut ctrl = h.build_controller();
+    let vctx = parked_running();
+    let _ = ctrl.handle_action(
+        DevSyncAction::OpenDevSshAuthWindow { duration_secs: 60 },
+        vctx,
+        Instant::now(),
+    );
+
+    let (evts, _, _) = poll_until(&mut ctrl, vctx, Duration::from_secs(2), |_, o| {
+        o.kodo_inputs.iter().any(|k| {
+            matches!(
+                k,
+                KodoInput::DevLiveSshUpdate(u) if !u.ssh_auth_error.is_empty()
+            )
+        })
+    });
+    let err_upd = evts
+        .iter()
+        .find_map(|k| match k {
+            KodoInput::DevLiveSshUpdate(u) if !u.ssh_auth_error.is_empty() => Some(*u),
+            _ => None,
+        })
+        .expect("Row 1 ssh_auth_error emitted when sshd fails");
+    assert_eq!(err_upd.state, DevLiveSshState::Off);
+    assert!(err_upd.error.is_empty());
+    assert_eq!(err_upd.auth_window_remaining_s, 0);
     ctrl.shutdown_all();
 }
