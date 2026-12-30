@@ -244,6 +244,37 @@ impl KodoVehicleTelemetry {
             .unwrap_or_else(|| self.electrical_state())
     }
 
+    /// True when authoritative `0x0153` telemetry reports the Direct-Connect Bypass Relay closed
+    /// (`dir_rly == 1`), routing alternator current around the bypassed EDLC capacitor.
+    #[inline]
+    pub const fn is_bypass_relay_closed(&self) -> bool {
+        self.eco.dcdc_valid() && matches!(self.eco.dcdc_direct_connect_relay(), Some(true))
+    }
+
+    /// True when active regeneration flows over the closed Stage 1 bypass relay (`ALT -> 12 V -> Load`)
+    /// rather than into the bypassed EDLC capacitor.
+    #[inline]
+    pub fn is_bypass_regen(&self) -> bool {
+        self.electrical_state() == IeloopElectricalState::Regenerating
+            && self.is_bypass_relay_closed()
+    }
+
+    /// Display-held Stage 1 bypass regeneration flag synchronized with [`Self::display_electrical_state`].
+    #[inline]
+    pub fn display_is_bypass_regen(&self) -> bool {
+        self.stability
+            .elec_mode
+            .held_bypass_regen()
+            .unwrap_or_else(|| self.is_bypass_regen())
+    }
+
+    /// True if the most recent committed regeneration used the Stage 1 bypass arch (`dir_rly == 1`),
+    /// preventing residual `regen_glow` decay from flashing `ALT -> CAP` after bypass regen exits.
+    #[inline]
+    pub const fn display_last_regen_was_bypass(&self) -> bool {
+        self.stability.elec_mode.last_regen_was_bypass()
+    }
+
     /// True when `DcDcStandby` should show the subtle frosted Kodo snowflake inside the
     /// capacitor ring (coolant `< 12 °C` or coolant unobserved during cold-soak DC-DC standby).
     #[inline]

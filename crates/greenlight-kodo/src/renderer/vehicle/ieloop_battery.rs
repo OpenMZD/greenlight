@@ -5,8 +5,8 @@ use core::fmt::Write;
 
 use super::ieloop::IeloopVisual;
 use super::{
-    RGB_AMBER_WARM, RGB_ICE_FROST, RGB_MINT_SOFT, RGB_SILVER_COOL, RGB_SLATE_DIM, RGB_SLATE_TEXT,
-    VehicleStyle,
+    RGB_AMBER_WARM, RGB_ICE_FROST, RGB_MINT_SOFT, RGB_SILVER_COOL, RGB_SKY_CYAN, RGB_SLATE_DIM,
+    RGB_SLATE_TEXT, VehicleStyle,
 };
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::KodoRenderer;
@@ -16,24 +16,24 @@ use crate::state::{
 };
 use crate::tokens::{RGB_WHITE, rgba};
 
-/// Outer geometry for the Concept B vertical 12 V battery cell centered at `(483.0, 234.0)`.
-pub(super) const BATT_CX: f32 = 483.0;
-pub(super) const BATT_X0: f32 = 449.0;
-pub(super) const BATT_Y0: f32 = 208.0;
-pub(super) const BATT_X1: f32 = 517.0;
-pub(super) const BATT_Y1: f32 = 260.0;
+/// Outer geometry for the Concept B vertical 12 V battery cell centered at `(495.0, 234.0)`.
+pub(crate) const BATT_CX: f32 = 495.0;
+pub(crate) const BATT_X0: f32 = 461.0;
+pub(crate) const BATT_Y0: f32 = 208.0;
+pub(crate) const BATT_X1: f32 = 529.0;
+pub(crate) const BATT_Y1: f32 = 260.0;
 pub(super) const BATT_RAD: f32 = 5.0;
 
 /// Inner liquid-SOC inset bounds (`64 x 48 px`) inside the 12 V battery cell.
-pub(crate) const BATT_IX0: f32 = 451.0;
-pub(crate) const BATT_IX1: f32 = 515.0;
+pub(crate) const BATT_IX0: f32 = 463.0;
+pub(crate) const BATT_IX1: f32 = 527.0;
 pub(crate) const BATT_IY0: f32 = 210.0;
 pub(crate) const BATT_IY1: f32 = 258.0;
 pub(crate) const BATT_INNER_H: f32 = BATT_IY1 - BATT_IY0;
 /// Y coordinate of the 65% i-ELOOP unlock threshold side ticks (`258.0 - 48.0 * 0.65 = 226.8`).
 pub(crate) const BATT_Y65: f32 = BATT_IY1 - BATT_INNER_H * 0.65;
 
-/// L0 IEEE/ANSI zig-zag electric load resistor polyline offsets relative to `(586.0, 234.0)`.
+/// L0 IEEE/ANSI zig-zag electric load resistor polyline offsets relative to `(598.0, 234.0)`.
 pub(crate) const IELOOP_RESISTOR_PTS: [(f32, f32); 10] = [
     (-14.5, 0.0),
     (-10.2, 0.0),
@@ -72,21 +72,30 @@ pub(crate) const fn ieloop_show_65pct_ticks(
     ) && matches!(soc_x10, Some(v) if v <= BATT_SOC_CHARGING_12V_MAX_X10)
 }
 
-/// True strictly when the overhead `ALT -> 12V` bypass arch should render active.
+/// True strictly when the overhead `ALT -> 12V` bypass arch should render active
+/// (either `Direct12V` bypass or Stage 1 closed-bypass `Regenerating` with `dir_rly == 1`).
 #[inline]
-pub(crate) const fn ieloop_bypass_arch_active(elec_state: IeloopElectricalState) -> bool {
+pub(crate) const fn ieloop_bypass_arch_active(
+    elec_state: IeloopElectricalState,
+    bypass_regen: bool,
+) -> bool {
     matches!(elec_state, IeloopElectricalState::Direct12V(_))
+        || (matches!(elec_state, IeloopElectricalState::Regenerating) && bypass_regen)
 }
 
 /// Semantic accent RGB for the Concept B 12 V battery cell across all electrical modes.
 #[inline]
-pub(crate) const fn ieloop_batt_accent_rgb(elec_state: IeloopElectricalState) -> [f32; 3] {
+pub(crate) const fn ieloop_batt_accent_rgb(
+    elec_state: IeloopElectricalState,
+    bypass_regen: bool,
+) -> [f32; 3] {
     match elec_state {
         IeloopElectricalState::Direct12V(Direct12vSub::Charging12V) => RGB_AMBER_WARM,
         IeloopElectricalState::Direct12V(Direct12vSub::DcDcStandby) => RGB_ICE_FROST,
         IeloopElectricalState::Direct12V(
             Direct12vSub::HighLoad | Direct12vSub::DpfRegen | Direct12vSub::Normal,
         ) => RGB_SILVER_COOL,
+        IeloopElectricalState::Regenerating if bypass_regen => RGB_SKY_CYAN,
         IeloopElectricalState::Regenerating | IeloopElectricalState::CapacitorSupply => {
             RGB_MINT_SOFT
         }
@@ -116,11 +125,12 @@ impl KodoRenderer {
         let vis = style.vis;
         let text_a = style.text_a;
         let is_charging_12v = v.is_charging_12v_only();
+        let is_bypass_regen = v.is_bypass_regen();
         let is_engine_off = v.is_engine_off();
-        let batt_rgb = ieloop_batt_accent_rgb(v.elec_state);
+        let batt_rgb = ieloop_batt_accent_rgb(v.elec_state, is_bypass_regen);
 
         // Twin top terminal lugs drawn before body backing and border stroke.
-        let lug_a = if is_charging_12v {
+        let lug_a = if is_charging_12v || is_bypass_regen {
             0.94
         } else if is_engine_off {
             0.36
@@ -128,13 +138,27 @@ impl KodoRenderer {
             0.72
         };
         let lug_col = rgba(batt_rgb, lug_a * vis);
-        self.ribbons
-            .push_rounded_rect_fill(460.0, 203.0, 472.0, 208.5, 1.5, lug_col);
-        self.ribbons
-            .push_rounded_rect_fill(494.0, 203.0, 506.0, 208.5, 1.5, lug_col);
+        self.ribbons.push_rounded_rect_fill(
+            BATT_CX - 23.0,
+            203.0,
+            BATT_CX - 11.0,
+            208.5,
+            1.5,
+            lug_col,
+        );
+        self.ribbons.push_rounded_rect_fill(
+            BATT_CX + 11.0,
+            203.0,
+            BATT_CX + 23.0,
+            208.5,
+            1.5,
+            lug_col,
+        );
 
         // Opaque obsidian backing fill calibrated per electrical mode so 3D geometry never bleeds behind text.
-        let batt_bg = if is_charging_12v {
+        let batt_bg = if is_bypass_regen {
+            [10.0 / 255.0, 32.0 / 255.0, 52.0 / 255.0, vis]
+        } else if is_charging_12v {
             [42.0 / 255.0, 31.0 / 255.0, 13.0 / 255.0, vis]
         } else if v.is_direct() {
             [18.0 / 255.0, 25.0 / 255.0, 36.0 / 255.0, vis]
@@ -163,7 +187,7 @@ impl KodoRenderer {
         if let Some(soc_frac) = soc_frac_opt
             && let Some(fill_y0) = ieloop_batt_fill_top_y(soc_frac)
         {
-            let fill_a = if is_charging_12v {
+            let fill_a = if is_charging_12v || is_bypass_regen {
                 0.24
             } else if is_engine_off {
                 0.10
@@ -185,13 +209,13 @@ impl KodoRenderer {
             let tick_col = rgba(RGB_WHITE, 0.78 * vis);
             self.ribbons.push_segment(
                 (BATT_IX0, BATT_Y65),
-                (458.5, BATT_Y65),
+                (BATT_IX0 + 7.5, BATT_Y65),
                 1.6,
                 tick_col,
                 false,
             );
             self.ribbons.push_segment(
-                (507.5, BATT_Y65),
+                (BATT_IX1 - 7.5, BATT_Y65),
                 (BATT_IX1, BATT_Y65),
                 1.6,
                 tick_col,
@@ -200,7 +224,7 @@ impl KodoRenderer {
         }
 
         // Crisp outer cell border stroke.
-        let (stroke_w, stroke_a) = if is_charging_12v {
+        let (stroke_w, stroke_a) = if is_charging_12v || is_bypass_regen {
             (2.2, 0.95)
         } else if is_engine_off {
             (1.5, 0.40)

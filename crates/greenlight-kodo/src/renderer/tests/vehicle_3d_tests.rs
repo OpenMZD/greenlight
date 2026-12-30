@@ -8,15 +8,25 @@ use std::sync::atomic::Ordering;
 
 use super::{Gc2000TestHarness, assert_gc2000_frame_budget, mock_gl};
 use crate::glcar::bundled_default_glcar;
+use crate::msdf::{FontWeight, MsdfAtlas, TextBatcher};
 use crate::renderer::geometry::StackStr;
 use crate::renderer::gl::{
     GL_CLAMP_TO_EDGE, GL_COLOR_BUFFER_BIT, GL_DEPTH_BUFFER_BIT, GL_DEPTH_COMPONENT16, GL_LEQUAL,
     GL_LESS, GL_LINEAR, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_RGBA, GL_UNSIGNED_BYTE, GLuint,
 };
+use crate::renderer::vehicle::ieloop::IeloopVisual;
 use crate::renderer::vehicle::ieloop_battery::{
-    BATT_IY1, BATT_Y65, IELOOP_RESISTOR_PTS, format_ieloop_batt_soc, ieloop_batt_accent_rgb,
-    ieloop_batt_fill_top_y, ieloop_bypass_arch_active, ieloop_show_65pct_ticks,
+    BATT_IY1, BATT_X0, BATT_X1, BATT_Y65, IELOOP_RESISTOR_PTS, format_ieloop_batt_soc,
+    ieloop_batt_accent_rgb, ieloop_batt_fill_top_y, ieloop_bypass_arch_active,
+    ieloop_show_65pct_ticks,
 };
+use crate::renderer::vehicle::ieloop_nodes::{
+    IELOOP_ALT_CX, IELOOP_ALT_R, IELOOP_BYPASS_ARC_CTRL, IELOOP_BYPASS_ARC_END,
+    IELOOP_BYPASS_ARC_START, IELOOP_CAP_CX, IELOOP_CAP_PCT_100_FONT_PX, IELOOP_CAP_PCT_FONT_PX,
+    IELOOP_CAP_R, IELOOP_CAP_RING_THICK, IELOOP_LOAD_CX, IELOOP_LOAD_R, IELOOP_SPINE_Y,
+    ieloop_cap_pct_font_px,
+};
+use crate::renderer::vehicle::{RGB_MINT_SOFT, RGB_SKY_CYAN, eval_quad};
 use crate::renderer::vehicle_3d::shaders::{
     CAR_FRAG, CAR_GHOST_FRAG, CAR_SSAA_BLIT_FRAG, CAR_SSAA_BLIT_VERT,
 };
@@ -315,21 +325,43 @@ fn ieloop_concept_b_battery_fill_65pct_ticks_fallback_and_resistor_geometry() {
         Some(620)
     ));
 
-    // 3. Bypass arch active strictly for Direct12V modes & SOC formatting avoids em-dashes
-    assert!(ieloop_bypass_arch_active(chg));
-    assert!(ieloop_bypass_arch_active(IeloopElectricalState::Direct12V(
-        Direct12vSub::Normal
-    )));
-    assert!(!ieloop_bypass_arch_active(
-        IeloopElectricalState::Regenerating
+    // 3. Bypass arch active for Direct12V modes and Stage 1 closed-bypass Regenerating (dir_rly==1);
+    //    Stage 2 open-bypass Regenerating (dir_rly==0) keeps bypass arch OFF & battery mint-soft.
+    assert!(ieloop_bypass_arch_active(chg, false));
+    assert!(ieloop_bypass_arch_active(
+        IeloopElectricalState::Direct12V(Direct12vSub::Normal),
+        false
+    ));
+    assert!(ieloop_bypass_arch_active(
+        IeloopElectricalState::Regenerating,
+        true
     ));
     assert!(!ieloop_bypass_arch_active(
-        IeloopElectricalState::CapacitorSupply
+        IeloopElectricalState::Regenerating,
+        false
     ));
-    assert!(!ieloop_bypass_arch_active(IeloopElectricalState::EngineOff));
+    assert!(!ieloop_bypass_arch_active(
+        IeloopElectricalState::CapacitorSupply,
+        false
+    ));
+    assert!(!ieloop_bypass_arch_active(
+        IeloopElectricalState::EngineOff,
+        false
+    ));
+    assert_eq!(
+        ieloop_batt_accent_rgb(IeloopElectricalState::Regenerating, true),
+        RGB_SKY_CYAN
+    );
+    assert_eq!(
+        ieloop_batt_accent_rgb(IeloopElectricalState::Regenerating, false),
+        RGB_MINT_SOFT
+    );
     assert_ne!(
-        ieloop_batt_accent_rgb(chg),
-        ieloop_batt_accent_rgb(IeloopElectricalState::Direct12V(Direct12vSub::HighLoad))
+        ieloop_batt_accent_rgb(chg, false),
+        ieloop_batt_accent_rgb(
+            IeloopElectricalState::Direct12V(Direct12vSub::HighLoad),
+            false
+        )
     );
 
     let mut buf = StackStr::<128>::new();
@@ -2197,4 +2229,194 @@ fn vehicle_3d_cold_fade_boot_veil_exit_and_non_stop3_home_jump_converge_mist_bef
         frozen_c += usize::from(h3.renderer.last_stats().mist_ran);
     }
     assert_eq!(frozen_c, 0);
+}
+
+#[test]
+fn ieloop_enlarged_cap_geometry_bypass_clearance_and_msdf_fit() {
+    // 1. Enlarged CAP circle & typography dimensions with zero horizontal overlap on 800x480.
+    const {
+        assert!(IELOOP_CAP_R >= 64.0);
+        assert!(IELOOP_CAP_PCT_FONT_PX >= 34.0);
+        assert!(IELOOP_CAP_PCT_100_FONT_PX >= 31.0);
+    }
+    let alt_right = IELOOP_ALT_CX + IELOOP_ALT_R;
+    let cap_left = IELOOP_CAP_CX - IELOOP_CAP_R;
+    let cap_right = IELOOP_CAP_CX + IELOOP_CAP_R;
+    let load_left = IELOOP_LOAD_CX - IELOOP_LOAD_R;
+    let load_right = IELOOP_LOAD_CX + IELOOP_LOAD_R;
+    assert!(cap_left - alt_right >= 40.0, "ALT -> CAP gap too narrow");
+    assert!(BATT_X0 - cap_right >= 40.0, "CAP -> 12V gap too narrow");
+    assert!(load_left - BATT_X1 >= 40.0, "12V -> Load gap too narrow");
+    assert!(IELOOP_ALT_CX - IELOOP_ALT_R > 0.0 && load_right < 800.0);
+
+    // 2. Overhead bypass Bezier arch clears enlarged CAP rim (>= 20 px) and top bar (y >= 80 px).
+    for i in 0..=64 {
+        let t = (i as f32) / 64.0;
+        let (px, py) = eval_quad(
+            IELOOP_BYPASS_ARC_START.0,
+            IELOOP_BYPASS_ARC_START.1,
+            IELOOP_BYPASS_ARC_CTRL.0,
+            IELOOP_BYPASS_ARC_CTRL.1,
+            IELOOP_BYPASS_ARC_END.0,
+            IELOOP_BYPASS_ARC_END.1,
+            t,
+        );
+        let dx = px - IELOOP_CAP_CX;
+        let dy = py - IELOOP_SPINE_Y;
+        let dist_from_rim = (dx * dx + dy * dy).sqrt() - IELOOP_CAP_R;
+        assert!(
+            dist_from_rim >= 20.0,
+            "bypass arch sample t={t:.2} ({px:.1},{py:.1}) intrudes within {dist_from_rim:.1} px of CAP rim"
+        );
+        assert!(
+            py >= 80.0,
+            "bypass arch sample t={t:.2} ({px:.1},{py:.1}) collides with Vehicle top bar"
+        );
+    }
+
+    // 3. Real builtin MSDF atlas metrics: "100%", "99%", "88%", "0%", "--%" fit inside CAP inner ring.
+    let text = TextBatcher::new(MsdfAtlas::builtin(), 64);
+    let ring_r = IELOOP_CAP_R - (IELOOP_CAP_RING_THICK + 0.5);
+    let inner_clear_diam = 2.0 * (ring_r - IELOOP_CAP_RING_THICK * 0.5);
+    for (sample, pct_opt) in [
+        ("100%", Some(100)),
+        ("99%", Some(99)),
+        ("88%", Some(88)),
+        ("0%", Some(0)),
+        ("--%", None),
+    ] {
+        let size_px = ieloop_cap_pct_font_px(pct_opt);
+        let w = text.measure_width(sample, FontWeight::Semibold, size_px);
+        assert!(
+            w <= inner_clear_diam - 10.0,
+            "CAP label '{sample}' at {size_px}px width {w:.1} px exceeds inner clear diameter {inner_clear_diam:.1} px - 10 px"
+        );
+    }
+}
+
+#[test]
+fn ieloop_stage1_bypass_cyan_flow_and_stage2_cap_regen_routing() {
+    use mzd_protocol::{EEM_VALID_BATT_SOC, EEM_VALID_IELOOP_WARN};
+
+    // Live Stage 1 bypass regen (dir_rly == 1) vs Stage 2 cap regen (dir_rly == 0) visual routing,
+    // residual regen_glow suppression on exit, and GC2000 budget + 0 VBO growth.
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = Gc2000TestHarness::new();
+    seed_ieloop_3d_engine(&mut h, Some(590));
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
+    h.warm_all();
+    h.engine.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 480,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        h.now,
+    );
+    h.engine.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_REGEN_EQUIP
+                | EEM_VALID_DCDC
+                | EEM_VALID_BATT_SOC
+                | EEM_VALID_IELOOP_WARN
+                | EEM_VALID_IELOOP_BARS
+                | EEM_VALID_IELOOP_TOTALS,
+            regen_type: 2,
+            dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+            dcdc_soc_chrg_over_u_rq: 17,
+            battery_soc_pct_x10: 590,
+            cap_soc_pct_warn: 37,
+            regen_bar_lvl: 6,
+            regen_power_iel_raw: 520,
+            elec_load_iel_raw: 350,
+            ..EnergyEconomyEvent::default()
+        }),
+        h.now,
+    );
+    h.step_only(40);
+    let v_stage1 = IeloopVisual::from_frame(h.engine.frame());
+    assert_eq!(v_stage1.elec_state, IeloopElectricalState::Regenerating);
+    assert!(v_stage1.bypass_regen);
+    assert_eq!(v_stage1.bypass_i, 1.0);
+    assert_eq!(v_stage1.bypass_rgb, RGB_SKY_CYAN);
+    assert_eq!(v_stage1.cap_regen_i, 0.0);
+    assert_eq!(v_stage1.supply_i, 0.0);
+    assert_eq!(
+        h.engine.vehicle_telemetry().stability.display_cap_pct(),
+        Some(0),
+        "raw 0x0112=37 (1.72%) must initialize & hold cleanly at 0%"
+    );
+
+    h.renderer.render_frame(&h.engine, 0);
+    assert_gc2000_frame_budget("i-ELOOP Stage 1 bypass regen", h.renderer.last_stats());
+    let buf_data_after_stage1 = mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst);
+
+    // Direct exit from Stage 1 bypass regen into CapacitorSupply must never flash ALT -> CAP.
+    h.engine.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_REGEN_EQUIP
+                | EEM_VALID_DCDC
+                | EEM_VALID_BATT_SOC
+                | EEM_VALID_IELOOP_WARN
+                | EEM_VALID_IELOOP_BARS
+                | EEM_VALID_IELOOP_TOTALS,
+            regen_type: 2,
+            dcdc_flags: DCDC_FLAG_CTL_START,
+            dcdc_soc_chrg_over_u_rq: 0,
+            battery_soc_pct_x10: 660,
+            cap_soc_pct_warn: 60,
+            regen_bar_lvl: 0,
+            regen_power_iel_raw: 0,
+            elec_load_iel_raw: 320,
+            ..EnergyEconomyEvent::default()
+        }),
+        h.now,
+    );
+    h.step_only(30);
+    let v_after_bypass = IeloopVisual::from_frame(h.engine.frame());
+    assert_eq!(
+        v_after_bypass.elec_state,
+        IeloopElectricalState::CapacitorSupply
+    );
+    assert_eq!(
+        v_after_bypass.cap_regen_i, 0.0,
+        "residual regen_glow from Stage 1 bypass regen must not flash ALT -> CAP"
+    );
+
+    // Stage 2 open-bypass capacitor regen (dir_rly == 0) routes cyan ALT -> CAP with arch OFF.
+    h.engine.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_REGEN_EQUIP
+                | EEM_VALID_DCDC
+                | EEM_VALID_BATT_SOC
+                | EEM_VALID_IELOOP_WARN
+                | EEM_VALID_IELOOP_BARS
+                | EEM_VALID_IELOOP_TOTALS,
+            regen_type: 2,
+            dcdc_flags: DCDC_FLAG_CTL_START,
+            dcdc_soc_chrg_over_u_rq: 0,
+            battery_soc_pct_x10: 740,
+            cap_soc_pct_warn: 78,
+            regen_bar_lvl: 8,
+            regen_power_iel_raw: 1100,
+            elec_load_iel_raw: 320,
+            ..EnergyEconomyEvent::default()
+        }),
+        h.now,
+    );
+    h.step_only(20);
+    let v_stage2 = IeloopVisual::from_frame(h.engine.frame());
+    assert_eq!(v_stage2.elec_state, IeloopElectricalState::Regenerating);
+    assert!(!v_stage2.bypass_regen);
+    assert_eq!(v_stage2.bypass_i, 0.0);
+    assert_eq!(v_stage2.cap_regen_i, 1.0);
+
+    h.renderer.render_frame(&h.engine, 0);
+    assert_gc2000_frame_budget("i-ELOOP Stage 2 cap regen", h.renderer.last_stats());
+    assert_eq!(
+        mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst),
+        buf_data_after_stage1,
+        "steady-state i-ELOOP Stage 1 -> Stage 2 transitions must cause 0 VBO reallocations"
+    );
 }

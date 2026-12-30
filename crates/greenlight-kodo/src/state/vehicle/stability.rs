@@ -44,9 +44,12 @@ const CAP_PCT_CFG: StabilizerConfig = StabilizerConfig {
     hold_s: 0.75,
     step_size: 1.0,
     large_step: None,
-    deadband: 1.5,
+    // Raw 0x0112 spans [36..=94], so 1 LSB = 100/58 = 1.724%. Keep deadband > 1 LSB and
+    // endpoint latch at 2.2% so parked/empty 35..=37 ADC jitter never flaps 0% <-> 2%,
+    // while 97.5% (2.5% drop) and genuine capacitor regen unlatch cleanly.
+    deadband: 2.0,
     glide_hz: 6.0,
-    endpoint_latch: Some((0.0, 100.0, 2.0)),
+    endpoint_latch: Some((0.0, 100.0, 2.2)),
     snap_zero_immediately: false,
 };
 
@@ -87,8 +90,7 @@ const BATT_SOC_CFG: StabilizerConfig = StabilizerConfig {
 
 /// Minimum dwell time (seconds) before committing non-regen / exit electrical mode transitions.
 const ELEC_MODE_HOLD_S: f32 = 0.40;
-/// Responsive entry dwell (seconds) for committing corroborated `Regenerating` mode so Column 1
-/// switches into live Regen Power promptly on real coasts while still rejecting <= 67 ms spikes.
+/// Responsive entry dwell (seconds) for corroborated `Regenerating` (rejects <= 67 ms spikes).
 const ELEC_REGEN_ENTRY_HOLD_S: f32 = 0.10;
 
 #[inline]
@@ -177,11 +179,17 @@ impl StabilizedChannel {
         if !val.is_finite() {
             return;
         }
-        let q = quantize(val, cfg);
+        // If the first sample lands inside the lower endpoint noise band (e.g. raw 0x0112 = 37
+        // -> 1.72% < 2.2% while parked/bypassed), initialize latched cleanly at `lo` (0%).
+        let clamped_init = match cfg.endpoint_latch {
+            Some((lo, _, margin)) if (val - lo) < margin => lo,
+            _ => val,
+        };
+        let q = quantize(clamped_init, cfg);
         self.initialized = true;
-        self.ema = val;
+        self.ema = clamped_init;
         self.committed = q;
-        self.display = if cfg.glide_hz > 0.0 { val } else { q };
+        self.display = if cfg.glide_hz > 0.0 { clamped_init } else { q };
         self.hold_elapsed_s = 0.0;
     }
 
@@ -222,10 +230,12 @@ impl StabilizedChannel {
             self.ema = raw;
         }
 
-        // Optional endpoint latch (e.g., 0% and 100% cap SOC require >= 2.0% departure to unlatch).
+        // Optional endpoint latch (require both raw and EMA to clear `margin` so 1-LSB idle
+        // noise and single-frame 37->38 blips never trigger a 0% <-> 2% flap).
         let locked_at_endpoint = if let Some((lo, hi, margin)) = cfg.endpoint_latch {
-            ((self.committed <= lo + 0.05) && (raw - lo) < margin)
-                || ((self.committed >= hi - 0.05) && (hi - raw) < margin)
+            ((self.committed <= lo + 0.05) && ((raw - lo) < margin || (self.ema - lo) < margin))
+                || ((self.committed >= hi - 0.05)
+                    && ((hi - raw) < margin || (hi - self.ema) < margin))
         } else {
             false
         };
@@ -268,13 +278,17 @@ impl StabilizedChannel {
     }
 }
 
-/// 400 ms dwell-hold filter preventing transient electrical mode flaps in `col1`.
+/// 400 ms dwell-hold filter preventing transient electrical mode flaps in `col1`,
+/// while latching whether active `Regenerating` flows via the Stage 1 bypass relay (`dir_rly == 1`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ElectricalModeHold {
     initialized: bool,
     held: IeloopElectricalState,
+    held_bypass_regen: bool,
+    last_regen_was_bypass: bool,
     pending: Option<IeloopElectricalState>,
     pending_s: f32,
+    pending_bypass_s: f32,
 }
 
 impl ElectricalModeHold {
@@ -283,8 +297,11 @@ impl ElectricalModeHold {
         Self {
             initialized: false,
             held: IeloopElectricalState::EngineOff,
+            held_bypass_regen: false,
+            last_regen_was_bypass: false,
             pending: None,
             pending_s: 0.0,
+            pending_bypass_s: 0.0,
         }
     }
 
@@ -298,30 +315,78 @@ impl ElectricalModeHold {
     }
 
     #[inline]
-    pub fn snap(&mut self, state: IeloopElectricalState) {
-        self.initialized = true;
-        self.held = state;
-        self.pending = None;
-        self.pending_s = 0.0;
+    pub const fn held_bypass_regen(&self) -> Option<bool> {
+        if self.initialized {
+            Some(self.held_bypass_regen)
+        } else {
+            None
+        }
     }
 
-    /// Advance mode hysteresis with `raw` state; `EngineOff` entry/exit commits immediately,
-    /// entering `Regenerating` commits after `ELEC_REGEN_ENTRY_HOLD_S` (~100 ms), and exiting
-    /// `Regenerating` or switching between non-regen modes requires `ELEC_MODE_HOLD_S` (~400 ms).
+    /// True if the most recent committed `Regenerating` session used the Stage 1 bypass arch.
+    #[inline]
+    pub const fn last_regen_was_bypass(&self) -> bool {
+        self.last_regen_was_bypass
+    }
+
+    #[inline]
+    pub fn snap(&mut self, state: IeloopElectricalState) {
+        self.snap_with_bypass(state, false);
+    }
+
+    #[inline]
+    pub fn snap_with_bypass(&mut self, state: IeloopElectricalState, bypass_closed: bool) {
+        self.initialized = true;
+        self.held = state;
+        self.held_bypass_regen = state == IeloopElectricalState::Regenerating && bypass_closed;
+        if state == IeloopElectricalState::Regenerating {
+            self.last_regen_was_bypass = bypass_closed;
+        }
+        self.pending = None;
+        self.pending_s = 0.0;
+        self.pending_bypass_s = 0.0;
+    }
+
+    #[inline]
     pub fn update(&mut self, dt: f32, raw: IeloopElectricalState) -> IeloopElectricalState {
+        self.update_with_bypass(dt, raw, false)
+    }
+
+    /// Advance mode hysteresis with `raw` state and live `0x0153` `dir_rly` closed status.
+    /// Freezes `held_bypass_regen` across the 400 ms exit hold so Stage 2 regen never flashes
+    /// the Stage 1 cyan bypass arch while winding down into `Direct12V`.
+    pub fn update_with_bypass(
+        &mut self,
+        dt: f32,
+        raw: IeloopElectricalState,
+        raw_bypass_closed: bool,
+    ) -> IeloopElectricalState {
         if !self.initialized
             || raw == IeloopElectricalState::EngineOff
             || self.held == IeloopElectricalState::EngineOff
         {
-            self.snap(raw);
-            return self.held;
-        }
-        if raw == self.held {
-            self.pending = None;
-            self.pending_s = 0.0;
+            self.snap_with_bypass(raw, raw_bypass_closed);
             return self.held;
         }
         let dt = sanitize_dt(dt);
+        if raw == self.held {
+            self.pending = None;
+            self.pending_s = 0.0;
+            if self.held == IeloopElectricalState::Regenerating {
+                if raw_bypass_closed == self.held_bypass_regen {
+                    self.pending_bypass_s = 0.0;
+                } else {
+                    self.pending_bypass_s += dt;
+                    if self.pending_bypass_s >= ELEC_REGEN_ENTRY_HOLD_S {
+                        self.held_bypass_regen = raw_bypass_closed;
+                        self.last_regen_was_bypass = raw_bypass_closed;
+                        self.pending_bypass_s = 0.0;
+                    }
+                }
+            }
+            return self.held;
+        }
+        self.pending_bypass_s = 0.0;
         let required_hold = if raw == IeloopElectricalState::Regenerating {
             ELEC_REGEN_ENTRY_HOLD_S
         } else {
@@ -330,13 +395,29 @@ impl ElectricalModeHold {
         if self.pending == Some(raw) {
             self.pending_s += dt;
             if self.pending_s >= required_hold {
-                self.snap(raw);
+                self.snap_with_bypass(raw, raw_bypass_closed);
             }
         } else {
             self.pending = Some(raw);
             self.pending_s = dt;
         }
         self.held
+    }
+}
+
+#[inline]
+fn update_opt(ch: &mut StabilizedChannel, raw: Option<f32>, dt: f32, cfg: &StabilizerConfig) {
+    match raw {
+        Some(v) => ch.update(v, dt, cfg),
+        None => ch.clear(),
+    }
+}
+
+#[inline]
+fn snap_opt(ch: &mut StabilizedChannel, raw: Option<f32>, cfg: &StabilizerConfig) {
+    match raw {
+        Some(v) => ch.snap_quantized(v, cfg),
+        None => ch.clear(),
     }
 }
 
@@ -364,26 +445,16 @@ impl DisplayStabilityFilter {
         regen_w: Option<u16>,
     ) {
         let dt = sanitize_dt(dt);
-        match load_w {
-            Some(w) => self.load_w.update(f32::from(w), dt, &LOAD_W_CFG),
-            None => self.load_w.clear(),
-        }
-        match cap_pct {
-            Some(p) => self.cap_pct.update(p.clamp(0.0, 100.0), dt, &CAP_PCT_CFG),
-            None => self.cap_pct.clear(),
-        }
-        match bus_v {
-            Some(v) => self.bus_v.update(v, dt, &VOLT_CFG),
-            None => self.bus_v.clear(),
-        }
-        match cap_v {
-            Some(v) => self.cap_v.update(v, dt, &VOLT_CFG),
-            None => self.cap_v.clear(),
-        }
-        match regen_w {
-            Some(w) => self.regen_w.update(f32::from(w), dt, &REGEN_W_CFG),
-            None => self.regen_w.clear(),
-        }
+        update_opt(&mut self.load_w, load_w.map(f32::from), dt, &LOAD_W_CFG);
+        update_opt(
+            &mut self.cap_pct,
+            cap_pct.map(|p| p.clamp(0.0, 100.0)),
+            dt,
+            &CAP_PCT_CFG,
+        );
+        update_opt(&mut self.bus_v, bus_v, dt, &VOLT_CFG);
+        update_opt(&mut self.cap_v, cap_v, dt, &VOLT_CFG);
+        update_opt(&mut self.regen_w, regen_w.map(f32::from), dt, &REGEN_W_CFG);
     }
 
     /// Step the 400 ms electrical mode hold filter and return the calm display mode.
@@ -396,6 +467,18 @@ impl DisplayStabilityFilter {
         self.elec_mode.update(dt, raw)
     }
 
+    /// Step the electrical mode hold filter with live `0x0153` `dir_rly` closed state.
+    #[inline]
+    pub fn step_electrical_state_with_bypass(
+        &mut self,
+        dt: f32,
+        raw: IeloopElectricalState,
+        raw_bypass_closed: bool,
+    ) -> IeloopElectricalState {
+        self.elec_mode
+            .update_with_bypass(dt, raw, raw_bypass_closed)
+    }
+
     /// Snap all numeric channels cleanly to quantized raw telemetry (deterministic previews/tests).
     pub fn snap_all(
         &mut self,
@@ -405,28 +488,15 @@ impl DisplayStabilityFilter {
         cap_v: Option<f32>,
         regen_w: Option<u16>,
     ) {
-        match load_w {
-            Some(w) => self.load_w.snap_quantized(f32::from(w), &LOAD_W_CFG),
-            None => self.load_w.clear(),
-        }
-        match cap_pct {
-            Some(p) => self
-                .cap_pct
-                .snap_quantized(p.clamp(0.0, 100.0), &CAP_PCT_CFG),
-            None => self.cap_pct.clear(),
-        }
-        match bus_v {
-            Some(v) => self.bus_v.snap_quantized(v, &VOLT_CFG),
-            None => self.bus_v.clear(),
-        }
-        match cap_v {
-            Some(v) => self.cap_v.snap_quantized(v, &VOLT_CFG),
-            None => self.cap_v.clear(),
-        }
-        match regen_w {
-            Some(w) => self.regen_w.snap_quantized(f32::from(w), &REGEN_W_CFG),
-            None => self.regen_w.clear(),
-        }
+        snap_opt(&mut self.load_w, load_w.map(f32::from), &LOAD_W_CFG);
+        snap_opt(
+            &mut self.cap_pct,
+            cap_pct.map(|p| p.clamp(0.0, 100.0)),
+            &CAP_PCT_CFG,
+        );
+        snap_opt(&mut self.bus_v, bus_v, &VOLT_CFG);
+        snap_opt(&mut self.cap_v, cap_v, &VOLT_CFG);
+        snap_opt(&mut self.regen_w, regen_w.map(f32::from), &REGEN_W_CFG);
     }
 
     /// Calm `10 W`-stepped cabin load readout for printed text (zero 60 fps digit-spinning).
@@ -511,13 +581,8 @@ impl DisplayStabilityFilter {
 
 /// Exact spoke count on the 18" Mazda3 alloy wheels rendered in `side_profile.rs`.
 pub const IELOOP_WHEEL_SPOKES: usize = 10;
-/// Asymptotic visual angular speed ceiling (`rad/s`) for the 10-spoke i-ELOOP wheels.
-///
-/// At 60 fps (`dt = 1/60 s`), one inter-spoke pitch is `TAU / 10 ≈ 0.6283 rad` (`36°`).
-/// Capping visual angular velocity at `7.6 rad/s` holds per-frame advance strictly around
-/// `~20%` of one spoke pitch (`< 25%` wagon-wheel Nyquist onset = `9.42 rad/s`), preserving
-/// 1:1 true roll at parking/city speeds while preventing 60 fps shutter/reverse-spin aliasing
-/// at highway speeds.
+/// Asymptotic visual angular speed ceiling (`rad/s`) for the 10-spoke i-ELOOP wheels
+/// (`~20%` spoke pitch/frame at 60 fps, below `25%` wagon-wheel Nyquist onset = `9.42 rad/s`).
 pub const IELOOP_WHEEL_OMEGA_MAX_RAD_S: f32 = 7.6;
 
 /// Smoothly capped visual wheel angular velocity (`rad/s`) from true ground speed (`m/s`).

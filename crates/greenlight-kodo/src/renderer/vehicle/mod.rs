@@ -19,7 +19,7 @@ mod economy;
 mod economy_chart;
 pub(in crate::renderer) mod ieloop;
 pub(in crate::renderer) mod ieloop_battery;
-mod ieloop_nodes;
+pub(in crate::renderer) mod ieloop_nodes;
 mod ieloop_streams;
 mod life_bar;
 mod maintenance;
@@ -39,13 +39,14 @@ use crate::tokens::{RGB_AMBER_FOCUS, RGB_CRIMSON_DANGER, RGB_MINT_CONNECTED, RGB
 pub(super) const ROAD_Y_APEX: f32 = 342.0;
 pub(super) const ROAD_BOW: f32 = 10.0;
 
-pub(super) const RGB_SKY_CYAN: [f32; 3] = [56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0];
+pub(in crate::renderer) const RGB_SKY_CYAN: [f32; 3] = [56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0];
 pub(super) const RGB_SKY_BRIGHT: [f32; 3] = [125.0 / 255.0, 211.0 / 255.0, 252.0 / 255.0];
 pub(super) const RGB_ICE_LIGHT: [f32; 3] = [186.0 / 255.0, 230.0 / 255.0, 253.0 / 255.0];
 pub(super) const RGB_ICE_FROST: [f32; 3] = [147.0 / 255.0, 197.0 / 255.0, 253.0 / 255.0];
 pub(super) const RGB_EMERALD: [f32; 3] = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0];
 pub(super) const RGB_EMERALD_BRIGHT: [f32; 3] = [110.0 / 255.0, 231.0 / 255.0, 183.0 / 255.0];
-pub(super) const RGB_MINT_SOFT: [f32; 3] = [167.0 / 255.0, 243.0 / 255.0, 208.0 / 255.0];
+pub(in crate::renderer) const RGB_MINT_SOFT: [f32; 3] =
+    [167.0 / 255.0, 243.0 / 255.0, 208.0 / 255.0];
 pub(super) const RGB_AMBER_WARM: [f32; 3] = [253.0 / 255.0, 230.0 / 255.0, 138.0 / 255.0];
 pub(super) const RGB_AMBER_MID: [f32; 3] = [245.0 / 255.0, 158.0 / 255.0, 11.0 / 255.0];
 pub(super) const RGB_AMBER_RIB: [f32; 3] = [251.0 / 255.0, 191.0 / 255.0, 36.0 / 255.0];
@@ -71,7 +72,7 @@ pub(super) fn road_arc_y(x: f32) -> f32 {
 }
 
 #[inline]
-pub(super) fn eval_quad(
+pub(in crate::renderer) fn eval_quad(
     x0: f32,
     y0: f32,
     cx: f32,

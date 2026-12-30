@@ -5,7 +5,7 @@ use core::fmt::Write;
 use std::f32::consts::{PI, TAU};
 
 use super::ieloop::IeloopVisual;
-use super::ieloop_battery::{BATT_CX, BATT_X0, BATT_X1, IELOOP_RESISTOR_PTS};
+use super::ieloop_battery::{BATT_CX, BATT_X0, BATT_X1, BATT_Y0, IELOOP_RESISTOR_PTS};
 use super::ieloop_streams::{
     BypassArcSpec, EnergyStreamSpec, push_bypass_arc_stream, push_energy_stream,
     push_kodo_snowflake,
@@ -16,9 +16,38 @@ use super::{
 };
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::KodoRenderer;
-use crate::renderer::geometry::ArcGeom;
+use crate::renderer::geometry::{ArcGeom, Pt};
 use crate::state::KodoFrameState;
 use crate::tokens::{RGB_SLATE_LIGHT, RGB_WHITE, rgba};
+
+/// Concept B 4-node horizontal spine geometry (800x480 logical pixels).
+pub(crate) const IELOOP_SPINE_Y: f32 = 234.0;
+pub(crate) const IELOOP_ALT_CX: f32 = 224.0;
+pub(crate) const IELOOP_ALT_R: f32 = 24.0;
+pub(crate) const IELOOP_CAP_CX: f32 = 354.0;
+pub(crate) const IELOOP_CAP_R: f32 = 64.0;
+pub(crate) const IELOOP_CAP_RING_THICK: f32 = 7.0;
+pub(crate) const IELOOP_CAP_PCT_FONT_PX: f32 = 34.0;
+pub(crate) const IELOOP_CAP_PCT_100_FONT_PX: f32 = 31.0;
+
+/// Select the inner CAP percentage font size so 1-2 digit readouts (`0%..=99%`, `"--%"`) render
+/// boldly at `34 px` while 4-character `"100%"` steps to `31 px` (`~95 px` width inside the
+/// `106 px` clear ring diameter) with crisp breathing room.
+#[inline]
+pub(crate) const fn ieloop_cap_pct_font_px(cap_pct: Option<u8>) -> f32 {
+    match cap_pct {
+        Some(p) if p >= 100 => IELOOP_CAP_PCT_100_FONT_PX,
+        _ => IELOOP_CAP_PCT_FONT_PX,
+    }
+}
+pub(crate) const IELOOP_LOAD_CX: f32 = 598.0;
+pub(crate) const IELOOP_LOAD_R: f32 = 25.0;
+pub(crate) const IELOOP_BYPASS_ARC_START: Pt = (
+    IELOOP_ALT_CX + IELOOP_ALT_R * 0.62,
+    IELOOP_SPINE_Y - IELOOP_ALT_R * 0.78,
+);
+pub(crate) const IELOOP_BYPASS_ARC_CTRL: Pt = (362.0, 74.0);
+pub(crate) const IELOOP_BYPASS_ARC_END: Pt = (BATT_CX - 10.0, BATT_Y0 - 1.0);
 
 impl KodoRenderer {
     pub(super) fn draw_ieloop_power_topology(
@@ -32,11 +61,16 @@ impl KodoRenderer {
         let tel = &f.vehicle.tel;
         let vis = style.vis;
         let day_boost = style.day_boost;
-        let (alt_x, alt_y, alt_r) = (234.0f32, 234.0f32, 24.0f32);
-        let (cap_x, cap_y, cap_r, ring_thick) = (354.0f32, 234.0f32, 52.0f32, 6.0f32);
-        let (load_x, load_y, load_r) = (586.0f32, 234.0f32, 25.0f32);
+        let (alt_x, alt_y, alt_r) = (IELOOP_ALT_CX, IELOOP_SPINE_Y, IELOOP_ALT_R);
+        let (cap_x, cap_y, cap_r, ring_thick) = (
+            IELOOP_CAP_CX,
+            IELOOP_SPINE_Y,
+            IELOOP_CAP_R,
+            IELOOP_CAP_RING_THICK,
+        );
+        let (load_x, load_y, load_r) = (IELOOP_LOAD_CX, IELOOP_SPINE_Y, IELOOP_LOAD_R);
 
-        let rest_a = if v.is_direct() {
+        let rest_a = if v.is_cap_bypassed() {
             0.13
         } else if v.is_engine_off() {
             0.16
@@ -65,21 +99,21 @@ impl KodoRenderer {
             vis,
             day_boost,
         );
-        // 2. ALT -> CAP conduit (258.0 -> 301.0)
+        // 2. ALT -> CAP conduit (248.0 -> 289.0; dark when bypassed by Stage 1 dir_rly == 1)
         push_energy_stream(
             &mut self.ribbons,
             &EnergyStreamSpec {
                 start: (alt_x + alt_r, alt_y),
                 end: (cap_x - cap_r - 1.0, cap_y),
                 rgb: RGB_SKY_CYAN,
-                intensity: v.regen_i,
+                intensity: v.cap_regen_i,
                 flow_px: tel.regen_flow_px,
                 rest_alpha: rest_a,
             },
             vis,
             day_boost,
         );
-        // 3. CAP -> 12V Battery conduit (407.0 -> 449.0)
+        // 3. CAP -> 12V Battery conduit (419.0 -> 461.0)
         push_energy_stream(
             &mut self.ribbons,
             &EnergyStreamSpec {
@@ -93,18 +127,23 @@ impl KodoRenderer {
             vis,
             day_boost,
         );
-        // 4. 12V Battery -> Load conduit (517.0 -> 561.0)
-        let batt_load_rgb = if v.is_direct() {
+        // 4. 12V Battery -> Load conduit (529.0 -> 573.0)
+        let batt_load_rgb = if v.is_cap_bypassed() {
             v.bypass_rgb
         } else {
             RGB_EMERALD
         };
-        let batt_load_i = if v.is_direct() {
+        let batt_load_i = if v.is_cap_bypassed() {
             v.bypass_i
         } else if !v.is_engine_off() {
             v.supply_i.max(0.55)
         } else {
             0.0
+        };
+        let bypass_flow_px = if v.is_bypass_regen() {
+            tel.regen_flow_px
+        } else {
+            tel.supply_flow_px
         };
         push_energy_stream(
             &mut self.ribbons,
@@ -113,7 +152,7 @@ impl KodoRenderer {
                 end: (load_x - load_r, load_y),
                 rgb: batt_load_rgb,
                 intensity: batt_load_i,
-                flow_px: tel.supply_flow_px,
+                flow_px: bypass_flow_px,
                 rest_alpha: rest_a,
             },
             vis,
@@ -123,12 +162,12 @@ impl KodoRenderer {
         push_bypass_arc_stream(
             &mut self.ribbons,
             &BypassArcSpec {
-                start: (alt_x + alt_r * 0.62, alt_y - alt_r * 0.78),
-                ctrl: (364.0, 102.0),
-                end: (473.0, 207.0),
+                start: IELOOP_BYPASS_ARC_START,
+                ctrl: IELOOP_BYPASS_ARC_CTRL,
+                end: IELOOP_BYPASS_ARC_END,
                 rgb: v.bypass_rgb,
                 intensity: v.bypass_i,
-                flow_px: tel.supply_flow_px,
+                flow_px: bypass_flow_px,
             },
             vis,
             day_boost,
@@ -141,7 +180,7 @@ impl KodoRenderer {
             self.ribbons
                 .push_radial_glow(alt_x, alt_y, 32.0, 0.072, [0.0, 0.0, 0.0, scrim_a]);
             self.ribbons
-                .push_radial_glow(cap_x, cap_y, 60.0, 0.052, [0.0, 0.0, 0.0, 0.84 * vis]);
+                .push_radial_glow(cap_x, cap_y, 72.0, 0.044, [0.0, 0.0, 0.0, 0.84 * vis]);
             self.ribbons
                 .push_radial_glow(BATT_CX, alt_y, 42.0, 0.060, [0.0, 0.0, 0.0, 0.82 * vis]);
             self.ribbons
@@ -236,9 +275,9 @@ impl KodoRenderer {
         let vis = style.vis;
         let text_a = style.text_a;
         let day_boost = style.day_boost;
-        let is_regen = v.is_regen();
+        let is_cap_regen = v.is_cap_regen();
         let is_supply = v.is_supply();
-        let is_direct = v.is_direct();
+        let is_cap_bypassed = v.is_cap_bypassed();
         let is_engine_off = v.is_engine_off();
         let is_cold = v.is_cold;
         let cap_frac = v.cap_frac;
@@ -249,7 +288,7 @@ impl KodoRenderer {
             .display_cap_pct()
             .or_else(|| f.vehicle.tel.cap_soc_pct());
 
-        let cap_rgb = if is_regen {
+        let cap_rgb = if is_cap_regen {
             RGB_SKY_CYAN
         } else if is_supply {
             RGB_EMERALD
@@ -274,15 +313,15 @@ impl KodoRenderer {
                 cap_x,
                 cap_y,
                 cap_r - ring_thick - 2.0,
-                0.036,
+                0.030,
                 rgba(RGB_ICE_FROST, (0.16 * vis * day_boost).min(1.0)),
             );
-        } else if cap_frac > 0.02 && !is_direct && !is_engine_off {
+        } else if cap_frac > 0.02 && !is_cap_bypassed && !is_engine_off {
             self.ribbons.push_radial_glow(
                 cap_x,
                 cap_y,
                 cap_r - ring_thick - 2.0,
-                0.034,
+                0.028,
                 rgba(
                     cap_rgb,
                     ((0.10 + 0.16 * cap_frac) * vis * day_boost).min(1.0),
@@ -300,7 +339,7 @@ impl KodoRenderer {
         );
 
         if is_cold {
-            push_kodo_snowflake(&mut self.ribbons, (cap_x, cap_y), 21.5, vis, day_boost);
+            push_kodo_snowflake(&mut self.ribbons, (cap_x, cap_y), 26.5, vis, day_boost);
         } else {
             self.str_buf.clear();
             if let Some(pct) = cap_pct_opt {
@@ -308,7 +347,7 @@ impl KodoRenderer {
             } else {
                 let _ = write!(self.str_buf, "--%");
             }
-            let pct_col = if is_direct || is_engine_off {
+            let pct_col = if is_cap_bypassed || is_engine_off {
                 rgba(RGB_SLATE_TEXT, 0.70 * text_a)
             } else {
                 rgba(RGB_WHITE, text_a)
@@ -318,7 +357,7 @@ impl KodoRenderer {
                 cap_x,
                 cap_y + 1.0,
                 FontWeight::Semibold,
-                30.0,
+                ieloop_cap_pct_font_px(cap_pct_opt),
                 TextAlign::Center,
                 pct_col,
             );
@@ -338,9 +377,9 @@ impl KodoRenderer {
         let (cap_rgb, cap_bright) = palette;
         let vis = style.vis;
         let day_boost = style.day_boost;
-        let is_regen = v.is_regen();
+        let is_cap_regen = v.is_cap_regen();
         let is_supply = v.is_supply();
-        let is_direct = v.is_direct();
+        let is_cap_bypassed = v.is_cap_bypassed();
         let is_engine_off = v.is_engine_off();
         let is_cold = v.is_cold;
         let cap_frac = v.cap_frac;
@@ -353,7 +392,7 @@ impl KodoRenderer {
 
         let track_col = if is_cold {
             rgba(RGB_ICE_FROST, 0.22 * vis)
-        } else if is_direct {
+        } else if is_cap_bypassed {
             rgba(RGB_SLATE_LIGHT, 0.16 * vis)
         } else {
             [1.0, 1.0, 1.0, 0.13 * vis]
@@ -397,13 +436,13 @@ impl KodoRenderer {
         if let Some(tip_ang) = tip_end_angle
             && cap_frac > 0.02
             && cap_frac < 0.995
-            && (is_regen || is_supply)
+            && (is_cap_regen || is_supply)
         {
             let (ts, tc) = tip_ang.sin_cos();
             let tx = cap_x + tc * ring_r;
             let ty = cap_y + ts * ring_r;
             self.ribbons
-                .push_disc(tx, ty, 3.2, rgba(cap_bright, 0.94 * vis));
+                .push_disc(tx, ty, 3.6, rgba(cap_bright, 0.94 * vis));
         }
     }
 
@@ -417,12 +456,15 @@ impl KodoRenderer {
         let (cab_x, cab_y) = center;
         let vis = style.vis;
         let is_chg12v = v.is_chg12v();
+        let is_bypass_regen = v.is_bypass_regen();
         let is_direct = v.is_direct();
         let is_engine_off = v.is_engine_off();
-        let load_supply_active = !is_direct && !is_engine_off;
+        let load_supply_active = !is_direct && !is_bypass_regen && !is_engine_off;
         let load_active = v.supply_i > 0.15 || v.bypass_i > 0.15 || !is_engine_off;
 
-        let load_fill = if load_supply_active {
+        let load_fill = if is_bypass_regen {
+            [14.0 / 255.0, 42.0 / 255.0, 68.0 / 255.0, vis]
+        } else if load_supply_active {
             [10.0 / 255.0, 44.0 / 255.0, 36.0 / 255.0, vis]
         } else if is_direct {
             if is_chg12v {
@@ -433,7 +475,9 @@ impl KodoRenderer {
         } else {
             [6.0 / 255.0, 9.0 / 255.0, 14.0 / 255.0, vis]
         };
-        let load_stroke = if load_supply_active {
+        let load_stroke = if is_bypass_regen {
+            rgba(RGB_SKY_BRIGHT, vis)
+        } else if load_supply_active {
             rgba(RGB_EMERALD_BRIGHT, vis)
         } else if is_direct {
             rgba(
@@ -463,7 +507,9 @@ impl KodoRenderer {
 
         // L0 IEEE/ANSI zig-zag electric load resistor: 9 round-capped segments eliminate acute
         // hairpin miter pinching cleanly with zero heap allocations.
-        let res_col = if load_supply_active {
+        let res_col = if is_bypass_regen {
+            rgba(RGB_ICE_LIGHT, vis)
+        } else if load_supply_active {
             rgba(RGB_MINT_SOFT, vis)
         } else if is_direct {
             if is_chg12v {

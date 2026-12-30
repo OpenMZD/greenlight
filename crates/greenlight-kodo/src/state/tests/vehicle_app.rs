@@ -2690,3 +2690,268 @@ fn battery_soc_low_bypass_regen_composition_and_stability_feed() {
         None
     );
 }
+
+#[test]
+fn ieloop_stage1_bypass_regen_routing_winddown_freeze_and_glitch_absorption() {
+    use mzd_protocol::{
+        DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, EEM_VALID_BATT_SOC, EEM_VALID_DCDC,
+        EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_TOTALS, EnergyEconomyEvent, IgnitionState,
+        VehicleGear,
+    };
+
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.0);
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 450,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        1.0,
+    );
+
+    // 1. Start in Stage 1 Charging12V (dir_rly == 1, o17, 0 W regen).
+    let stage1_idle = EnergyEconomyEvent {
+        valid_mask: EEM_VALID_DCDC
+            | EEM_VALID_BATT_SOC
+            | EEM_VALID_IELOOP_BARS
+            | EEM_VALID_IELOOP_TOTALS,
+        dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+        dcdc_soc_chrg_over_u_rq: 17,
+        battery_soc_pct_x10: 590,
+        regen_bar_lvl: 0,
+        regen_power_iel_raw: 0,
+        elec_load_iel_raw: 320,
+        ..EnergyEconomyEvent::default()
+    };
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage1_idle), 1.0);
+    let mut t = step_frames(&mut eng, 5, 1.0 / 60.0, 1.0);
+    assert!(eng.vehicle_telemetry().is_bypass_relay_closed());
+    assert!(!eng.vehicle_telemetry().is_bypass_regen());
+    assert!(!eng.vehicle_telemetry().display_is_bypass_regen());
+
+    // 2. Real forward coast under Stage 1 (dir_rly == 1, 480 W, 6 bars) enters bypass regen after 100 ms.
+    let stage1_regen = EnergyEconomyEvent {
+        regen_bar_lvl: 6,
+        regen_power_iel_raw: 480,
+        ..stage1_idle
+    };
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage1_regen), t);
+    assert!(eng.vehicle_telemetry().is_bypass_regen());
+    t = step_frames(&mut eng, 8, 1.0 / 60.0, t); // ~133 ms
+    assert_eq!(
+        eng.vehicle_telemetry().display_electrical_state(),
+        IeloopElectricalState::Regenerating
+    );
+    assert!(eng.vehicle_telemetry().display_is_bypass_regen());
+    assert!(eng.vehicle_telemetry().display_last_regen_was_bypass());
+
+    // 3. Single 50 ms dir_rly open glitch mid-regen is absorbed without flapping bypass_regen.
+    let stage2_regen = EnergyEconomyEvent {
+        dcdc_flags: DCDC_FLAG_CTL_START,
+        dcdc_soc_chrg_over_u_rq: 0,
+        battery_soc_pct_x10: 740,
+        regen_bar_lvl: 8,
+        regen_power_iel_raw: 1100,
+        ..stage1_idle
+    };
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage2_regen), t);
+    t = step_frames(&mut eng, 3, 1.0 / 60.0, t); // 50 ms < 100 ms
+    assert!(
+        eng.vehicle_telemetry().display_is_bypass_regen(),
+        "<= 50 ms dir_rly glitch mid-regen must not flap bypass_regen"
+    );
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage1_regen), t);
+    t = step_frames(&mut eng, 2, 1.0 / 60.0, t);
+
+    // 4. Ending Stage 1 regen holds bypass_regen true across the 400 ms exit wind-down,
+    //    then clears cleanly once Charging12V commits (preserving display_last_regen_was_bypass).
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage1_idle), t);
+    t = step_frames(&mut eng, 12, 1.0 / 60.0, t); // 200 ms mid-hold
+    assert_eq!(
+        eng.vehicle_telemetry().display_electrical_state(),
+        IeloopElectricalState::Regenerating
+    );
+    assert!(eng.vehicle_telemetry().display_is_bypass_regen());
+    t = step_frames(&mut eng, 16, 1.0 / 60.0, t); // > 400 ms total
+    assert_eq!(
+        eng.vehicle_telemetry().display_electrical_state(),
+        IeloopElectricalState::Direct12V(Direct12vSub::Charging12V)
+    );
+    assert!(!eng.vehicle_telemetry().display_is_bypass_regen());
+    assert!(eng.vehicle_telemetry().display_last_regen_was_bypass());
+
+    // 5. Stage 2 open-bypass regen (dir_rly == 0) keeps bypass_regen false; when coast ends
+    //    and PCM simultaneously closes dir_rly == 1 (Direct12V Normal), display_is_bypass_regen
+    //    MUST stay false throughout the 400 ms regen exit hold (zero false cyan bypass flash!).
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(stage2_regen), t);
+    t = step_frames(&mut eng, 8, 1.0 / 60.0, t);
+    assert_eq!(
+        eng.vehicle_telemetry().display_electrical_state(),
+        IeloopElectricalState::Regenerating
+    );
+    assert!(!eng.vehicle_telemetry().display_is_bypass_regen());
+    assert!(!eng.vehicle_telemetry().display_last_regen_was_bypass());
+
+    let direct_normal = EnergyEconomyEvent {
+        dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+        dcdc_soc_chrg_over_u_rq: 0,
+        battery_soc_pct_x10: 740,
+        regen_bar_lvl: 0,
+        regen_power_iel_raw: 0,
+        ..stage1_idle
+    };
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(direct_normal), t);
+    for _ in 0..20 {
+        t = step_frames(&mut eng, 1, 1.0 / 60.0, t);
+        assert!(
+            !eng.vehicle_telemetry().display_is_bypass_regen(),
+            "Stage 2 regen wind-down into Direct12V must never flash Stage 1 cyan bypass arch"
+        );
+    }
+    t = step_frames(&mut eng, 10, 1.0 / 60.0, t);
+    assert_eq!(
+        eng.vehicle_telemetry().display_electrical_state(),
+        IeloopElectricalState::Direct12V(Direct12vSub::Normal)
+    );
+    assert!(!eng.vehicle_telemetry().display_is_bypass_regen());
+
+    // 6. Legacy frame without EEM_VALID_DCDC fails closed to non-bypass regen.
+    let legacy_regen = EnergyEconomyEvent {
+        valid_mask: EEM_VALID_IELOOP_BARS | EEM_VALID_IELOOP_TOTALS,
+        dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+        regen_bar_lvl: 5,
+        regen_power_iel_raw: 600,
+        ..EnergyEconomyEvent::default()
+    };
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(legacy_regen), t);
+    assert!(!eng.vehicle_telemetry().is_bypass_relay_closed());
+    assert!(!eng.vehicle_telemetry().is_bypass_regen());
+}
+
+#[test]
+fn ieloop_cap_soc_zero_to_two_pct_anti_flap_and_genuine_regen_rise() {
+    use mzd_protocol::{EEM_VALID_IELOOP_WARN, EnergyEconomyEvent, IgnitionState};
+
+    let raw_to_pct = |raw: u8| ((f32::from(raw) - 36.0) / 58.0).clamp(0.0, 1.0) * 100.0;
+
+    // 1. Booting / initializing directly at raw 0x0112 = 37 (1.724%) latches cleanly at 0%, never 2%.
+    let mut f = DisplayStabilityFilter::default();
+    f.step(
+        0.016,
+        Some(300),
+        Some(raw_to_pct(37)),
+        Some(14.1),
+        Some(12.2),
+        Some(0),
+    );
+    assert_eq!(f.display_cap_pct(), Some(0));
+    assert_eq!(f.display_cap_frac(), Some(0.0));
+
+    // 2. Real-car parked & Stage 1 bypassed sequence (35 -> 37 -> 36 -> 37 -> 36 over 30 s)
+    //    stays rock-steady at 0% and 0.0 ring fraction on every frame.
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.0);
+    let mut t = 1.0;
+    for &(raw, secs) in &[(35u8, 4.0f32), (37, 8.0), (36, 6.0), (37, 6.0), (36, 6.0)] {
+        eng.handle_input(
+            KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+                valid_mask: EEM_VALID_IELOOP_WARN,
+                cap_soc_pct_warn: raw,
+                ..EnergyEconomyEvent::default()
+            }),
+            t,
+        );
+        let frames = (secs * 60.0) as usize;
+        for _ in 0..frames {
+            t = step_frames(&mut eng, 1, 1.0 / 60.0, t);
+            assert_eq!(
+                eng.vehicle_telemetry().stability.display_cap_pct(),
+                Some(0),
+                "raw 0x0112={raw} must not flap 0% <-> 2%"
+            );
+            assert_eq!(
+                eng.vehicle_telemetry().stability.display_cap_frac(),
+                Some(0.0)
+            );
+        }
+    }
+
+    // 3. Single-frame raw=38 (3.45%) spike back to 37 stays rock-steady at 0%.
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_IELOOP_WARN,
+            cap_soc_pct_warn: 38,
+            ..EnergyEconomyEvent::default()
+        }),
+        t,
+    );
+    t = step_frames(&mut eng, 1, 1.0 / 60.0, t);
+    assert_eq!(eng.vehicle_telemetry().stability.display_cap_pct(), Some(0));
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_IELOOP_WARN,
+            cap_soc_pct_warn: 37,
+            ..EnergyEconomyEvent::default()
+        }),
+        t,
+    );
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert_eq!(eng.vehicle_telemetry().stability.display_cap_pct(), Some(0));
+
+    // 4. Genuine Stage 2 regen ramp (36 -> 42 -> 49 -> 73 -> 94) rises promptly without lag
+    //    (within <= 2.0% Schmitt deadband of true raw value, snapping cleanly to 100% at raw=94).
+    for &(raw, min_pct, max_pct) in &[
+        (42u8, 10u8, 11u8),
+        (49, 22, 23),
+        (73, 62, 65),
+        (94, 100, 100),
+    ] {
+        eng.handle_input(
+            KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+                valid_mask: EEM_VALID_IELOOP_WARN,
+                cap_soc_pct_warn: raw,
+                ..EnergyEconomyEvent::default()
+            }),
+            t,
+        );
+        t = step_frames(&mut eng, 120, 1.0 / 60.0, t);
+        let pct = eng
+            .vehicle_telemetry()
+            .stability
+            .display_cap_pct()
+            .expect("cap pct");
+        assert!(
+            (min_pct..=max_pct).contains(&pct),
+            "raw 0x0112={raw} expected {min_pct}..={max_pct}%, got {pct}%"
+        );
+    }
+
+    // 5. Mid-range 1-LSB chatter (raw 42 <-> 43 = 10.34% <-> 12.07%) stays rock-steady.
+    let mut f_mid = DisplayStabilityFilter::default();
+    f_mid.step(
+        0.016,
+        Some(300),
+        Some(raw_to_pct(42)),
+        Some(14.0),
+        Some(13.3),
+        Some(0),
+    );
+    assert_eq!(f_mid.display_cap_pct(), Some(10));
+    for i in 0..180 {
+        let raw = if (i / 30) % 2 == 0 { 43 } else { 42 };
+        f_mid.step(
+            1.0 / 60.0,
+            Some(300),
+            Some(raw_to_pct(raw)),
+            Some(14.0),
+            Some(13.4),
+            Some(0),
+        );
+        assert_eq!(
+            f_mid.display_cap_pct(),
+            Some(10),
+            "mid-range 1-LSB 42 <-> 43 chatter must stay steady"
+        );
+    }
+}
