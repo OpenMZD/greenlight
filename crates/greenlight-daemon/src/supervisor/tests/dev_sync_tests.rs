@@ -20,7 +20,8 @@ use greenlight_sync::{
     DevSyncConfig, DiagQueue, DiagQueueConfig, DiagQueueGate, Ed25519SigningKey, LogBundleError,
     LogBundleSources, LogUploader, MockLogUploader, MockWifiPlatform, SavedWifiNetwork,
     StaFirewallPolicy, StaLease, UploadReceipt, UploadUrlPolicy, WifiAuth, WifiConnectMode,
-    WifiError, WifiOp, WifiPlatform, base64_encode, evaluate_ssh_auth,
+    WifiError, WifiOp, WifiPlatform, authorized_keys_path, base64_encode,
+    count_authorized_keys_file, count_authorized_keys_in_dir, evaluate_ssh_auth,
     format_ssh_sha256_fingerprint, parse_openssh_user_cert,
 };
 use mzd_protocol::{HalCommand, PowerPhase, ShutdownReason};
@@ -995,10 +996,15 @@ fn live_ssh_debug_adb_auth_plain_key_ca_trust_and_driving_teardown() {
     let rendered_sshd_conf = fs::read_to_string(h.env.ssh_runtime_dir.join("sshd_config"))
         .expect("sshd_config written while Live SSH active");
     assert!(rendered_sshd_conf.contains("ListenAddress 0.0.0.0"));
-    assert!(rendered_sshd_conf.contains(&format!("--state-dir {}", h.state_dir.display())));
+    assert!(rendered_sshd_conf.contains(&format!(
+        "AuthorizedKeysFile {}\n",
+        authorized_keys_path(&h.state_dir).display()
+    )));
     assert!(rendered_sshd_conf.contains(&format!("--sock {}", h.env.ssh_auth_sock_path.display())));
+    assert!(!rendered_sshd_conf.contains("--state-dir"));
+    assert!(!rendered_sshd_conf.contains("TrustedUserCAKeys"));
 
-    // 1. Plain Ed25519 key ADB approval -> AlwaysAllow persists key & authorizes helper.
+    // 1. Plain Ed25519 key ADB approval -> AlwaysAllow appends to native authorized_keys & allows helper.
     assert_adb_plain_key_approval(&h, &mut ctrl, vctx);
 
     // 2. OpenSSH User Cert ADB approval -> Kodo AlwaysAllow translates to TrustCa!
@@ -1044,8 +1050,8 @@ fn assert_adb_plain_key_approval(
     let key_b64 = base64_encode(&key_blob);
     let key_fp = format_ssh_sha256_fingerprint(&key_blob);
 
+    let before_count = ctrl.config_snapshot().trusted_ssh_count;
     let sock1 = h.env.ssh_auth_sock_path.clone();
-    let state1 = h.state_dir.clone();
     let b64_c = key_b64.clone();
     let fp_c = key_fp.clone();
     let helper1 = thread::spawn(move || {
@@ -1054,7 +1060,6 @@ fn assert_adb_plain_key_approval(
             "ssh-ed25519",
             &b64_c,
             &fp_c,
-            &state1,
             &sock1,
             Duration::from_secs(3),
         )
@@ -1093,10 +1098,21 @@ fn assert_adb_plain_key_approval(
     let auth_line_1 = helper1.join().unwrap().expect("helper allowed plain key");
     assert_eq!(auth_line_1, format!("ssh-ed25519 {key_b64}"));
 
+    let expected_count = before_count + 1;
     let _ = poll_until(ctrl, vctx, Duration::from_secs(2), |c, _| {
-        c.config().ssh_authorized_keys.len() == 1
+        c.config_snapshot().trusted_ssh_count == expected_count
     });
-    assert_eq!(ctrl.config().ssh_authorized_keys.len(), 1);
+    assert_eq!(ctrl.config_snapshot().trusted_ssh_count, expected_count);
+    let target_file = if vctx.is_live_usb() {
+        h.env.ssh_runtime_dir.join("authorized_keys")
+    } else {
+        authorized_keys_path(&h.state_dir)
+    };
+    assert!(
+        fs::read_to_string(&target_file)
+            .unwrap()
+            .contains(&format!("ssh-ed25519 {key_b64}\n"))
+    );
 }
 
 fn assert_adb_ca_cert_approval(
@@ -1104,6 +1120,7 @@ fn assert_adb_ca_cert_approval(
     ctrl: &mut DevSyncController,
     vctx: DevSyncVehicleCtx,
 ) {
+    let before_count = ctrl.config_snapshot().trusted_ssh_count;
     let _ = ctrl.handle_action(
         DevSyncAction::OpenDevSshAuthWindow { duration_secs: 60 },
         vctx,
@@ -1120,7 +1137,6 @@ fn assert_adb_ca_cert_approval(
         parse_openssh_user_cert("ssh-ed25519-cert-v01@openssh.com", &cert_blob).unwrap();
 
     let sock2 = h.env.ssh_auth_sock_path.clone();
-    let state2 = h.state_dir.clone();
     let cert_b64_c = cert_b64.clone();
     let subj_fp_c = subj_fp.clone();
     let helper2 = thread::spawn(move || {
@@ -1129,7 +1145,6 @@ fn assert_adb_ca_cert_approval(
             "ssh-ed25519-cert-v01@openssh.com",
             &cert_b64_c,
             &subj_fp_c,
-            &state2,
             &sock2,
             Duration::from_secs(3),
         )
@@ -1170,10 +1185,21 @@ fn assert_adb_ca_cert_approval(
     let auth_line_2 = helper2.join().unwrap().expect("helper trusted CA");
     assert!(auth_line_2.starts_with("cert-authority,principals=\"root\" ssh-ed25519 "));
 
+    let expected_count = before_count + 1;
     let _ = poll_until(ctrl, vctx, Duration::from_secs(2), |c, _| {
-        c.config().ssh_trusted_user_ca_keys.len() == 1
+        c.config_snapshot().trusted_ssh_count == expected_count
     });
-    assert_eq!(ctrl.config().ssh_trusted_user_ca_keys.len(), 1);
+    assert_eq!(ctrl.config_snapshot().trusted_ssh_count, expected_count);
+    let target_file = if vctx.is_live_usb() {
+        h.env.ssh_runtime_dir.join("authorized_keys")
+    } else {
+        authorized_keys_path(&h.state_dir)
+    };
+    assert!(
+        fs::read_to_string(&target_file)
+            .unwrap()
+            .contains(&format!("{auth_line_2}\n"))
+    );
 }
 
 #[test]
@@ -1671,8 +1697,12 @@ fn p1_4_live_usb_ssh_adb_approval_never_writes_state_dir_or_clobbers_config() {
     assert!(ctrl.is_live_ssh_running());
     let live_sshd_conf = fs::read_to_string(h.env.ssh_runtime_dir.join("sshd_config"))
         .expect("sshd_config written on Live-USB Try");
-    assert!(live_sshd_conf.contains("--no-state-dir"));
+    assert!(live_sshd_conf.contains(&format!(
+        "AuthorizedKeysFile {}\n",
+        h.env.ssh_runtime_dir.join("authorized_keys").display()
+    )));
     assert!(live_sshd_conf.contains(&format!("--sock {}", h.env.ssh_auth_sock_path.display())));
+    assert!(!live_sshd_conf.contains("--no-state-dir"));
 
     // Approve BOTH a plain Ed25519 key AND an OpenSSH CA cert via ADB-style broker.
     assert_adb_plain_key_approval(&h, &mut ctrl, live_ctx);
@@ -1683,22 +1713,25 @@ fn p1_4_live_usb_ssh_adb_approval_never_writes_state_dir_or_clobbers_config() {
         fs::read_dir(&h.state_dir).unwrap().next().is_none(),
         "Live-USB Try SSH approval must NEVER write files into state_dir"
     );
-    // 2. Live config preserved developer_mode_enabled + saved_networks while merging SSH creds!
+    // 2. Live config preserved developer_mode_enabled + saved_networks while writing 2 entries to RAM authorized_keys!
     assert!(ctrl.config().developer_mode_enabled);
     assert_eq!(ctrl.config().effective_networks().len(), 1);
     assert_eq!(ctrl.config().effective_networks()[0].ssid, "LiveUsbLab");
-    assert_eq!(ctrl.config().ssh_authorized_keys.len(), 1);
-    assert_eq!(ctrl.config().ssh_trusted_user_ca_keys.len(), 1);
+    assert_eq!(
+        count_authorized_keys_file(&h.env.ssh_runtime_dir.join("authorized_keys")),
+        2
+    );
+    assert_eq!(ctrl.config_snapshot().trusted_ssh_count, 2);
     assert!(ctrl.is_live_ssh_running());
 
-    // Stop Live SSH and confirm ephemeral live-usb-state subdir is scrubbed cleanly.
+    // Stop Live SSH and shutdown -> ephemeral runtime authorized_keys is scrubbed cleanly.
     let _ = ctrl.handle_action(
         DevSyncAction::SetDevLiveSshDebug { enabled: false },
         live_ctx,
         Instant::now(),
     );
     ctrl.shutdown_all();
-    assert!(!h.env.ssh_runtime_dir.join("live-usb-state").exists());
+    assert!(!h.env.ssh_runtime_dir.join("authorized_keys").exists());
     assert!(fs::read_dir(&h.state_dir).unwrap().next().is_none());
 }
 
@@ -2387,7 +2420,7 @@ fn radio_fsm_dual_radio_wlan1_never_mutates_wlan0_ap_companion_or_sleep_state() 
 }
 
 #[test]
-fn standing_ssh_auto_starts_on_all_ifaces_survives_driving_and_stops_on_dev_off_or_forget() {
+fn standing_ssh_auto_starts_from_authorized_keys_survives_driving_and_forget_wifi() {
     let mut h = TestHarness::new("stand-ssh", vec!["wlan0".into()], false, false);
     h.env.net_ipv4_detector = Arc::new(|| {
         vec![
@@ -2401,18 +2434,21 @@ fn standing_ssh_auto_starts_on_all_ifaces_survives_driving_and_stops_on_dev_off_
     ssh_wire_string(&mut trusted_blob, b"ssh-ed25519");
     ssh_wire_string(&mut trusted_blob, &trusted_key.public_key().0);
     let trusted_b64 = base64_encode(&trusted_blob);
-    let trusted_fp = format_ssh_sha256_fingerprint(&trusted_blob);
 
     let mut cfg = DevSyncConfig::default();
     cfg.developer_mode_enabled = true;
-    cfg.ssh_authorized_keys
-        .push(format!("ssh-ed25519 {trusted_b64} dev@laptop"));
+    cfg.upsert_network(slot_wpa("slot-1", "GarageNet", WifiConnectMode::AutoOnPark))
+        .unwrap();
     h.save_config(&cfg);
+    let auth_file = authorized_keys_path(&h.state_dir);
+    let initial_auth = format!("# owner laptop\nssh-ed25519 {trusted_b64} dev@laptop\n");
+    fs::write(&auth_file, &initial_auth).unwrap();
+    fs::set_permissions(&auth_file, fs::Permissions::from_mode(0o600)).unwrap();
 
     let mut ctrl = h.build_controller();
     let vctx = parked_running();
 
-    // Auto-starts standing sshd on 0.0.0.0:2222 with ZERO saved Wi-Fi networks & ZERO AP pause.
+    // Auto-starts standing sshd on 0.0.0.0:2222 using native `<state_dir>/authorized_keys` & ZERO AP pause.
     let (evts, _, _) = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |c, _| {
         c.is_standing_ssh_ready()
     });
@@ -2431,31 +2467,20 @@ fn standing_ssh_auto_starts_on_all_ifaces_survives_driving_and_stops_on_dev_off_
         .expect("standing sshd_config");
     assert!(conf.contains("ListenAddress 0.0.0.0"));
     assert!(conf.contains("Port 2222"));
+    assert!(conf.contains(&format!("AuthorizedKeysFile {}\n", auth_file.display())));
+    assert!(!conf.contains("TrustedUserCAKeys"));
     assert!(conf.contains("PasswordAuthentication no"));
     assert!(conf.contains("PermitRootLogin prohibit-password"));
-    let static_auth = fs::read_to_string(h.env.ssh_runtime_dir.join("authorized_keys"))
-        .expect("empty static authorized_keys");
-    assert!(static_auth.is_empty());
+    assert_eq!(fs::read_to_string(&auth_file).unwrap(), initial_auth);
 
-    // Trusted key authorizes immediately while driving (Unparked & Reverse) without any modal!
+    // Standing sshd stays running while driving (Unparked & Reverse) for native AuthorizedKeysFile!
     let mut driving = vctx;
     driving.interlock = VehicleInterlock::Unparked;
     let _ = ctrl.poll(driving, Instant::now());
     assert!(ctrl.is_standing_ssh_running());
-    let authorized = evaluate_ssh_auth(
-        "root",
-        "ssh-ed25519",
-        &trusted_b64,
-        &trusted_fp,
-        &h.state_dir,
-        &h.env.ssh_auth_sock_path,
-        Duration::from_secs(2),
-    )
-    .expect("trusted key authorized while unparked");
-    assert!(authorized.starts_with(&format!("ssh-ed25519 {trusted_b64}")));
 
     // Open interactive window while parked, start unknown key auth, then shift into Reverse:
-    // modal & window close fail-closed, helper denied, YET standing sshd stays up for trusted key!
+    // modal & window close fail-closed, helper denied, YET standing sshd stays up!
     let _ = ctrl.handle_action(
         DevSyncAction::OpenDevSshAuthWindow { duration_secs: 60 },
         vctx,
@@ -2470,14 +2495,12 @@ fn standing_ssh_auto_starts_on_all_ifaces_survives_driving_and_stops_on_dev_off_
     let unk_b64 = base64_encode(&unk_blob);
     let unk_fp = format_ssh_sha256_fingerprint(&unk_blob);
     let sock_c = h.env.ssh_auth_sock_path.clone();
-    let state_c = h.state_dir.clone();
     let unk_helper = thread::spawn(move || {
         evaluate_ssh_auth(
             "root",
             "ssh-ed25519",
             &unk_b64,
             &unk_fp,
-            &state_c,
             &sock_c,
             Duration::from_secs(3),
         )
@@ -2509,7 +2532,7 @@ fn standing_ssh_auto_starts_on_all_ifaces_survives_driving_and_stops_on_dev_off_
     assert!(unk_helper.join().unwrap().is_none());
     assert!(ctrl.is_standing_ssh_running());
 
-    // Turning Developer Mode OFF stops standing sshd and cleans up runtime socket.
+    // Turning Developer Mode OFF stops standing sshd and cleans up runtime socket while preserving authorized_keys.
     let _ = ctrl.handle_action(
         DevSyncAction::SetDeveloperMode { enabled: false },
         vctx,
@@ -2520,8 +2543,10 @@ fn standing_ssh_auto_starts_on_all_ifaces_survives_driving_and_stops_on_dev_off_
         !h.env.ssh_auth_sock_path.exists()
     });
     assert!(!h.env.ssh_auth_sock_path.exists());
+    assert_eq!(fs::read_to_string(&auth_file).unwrap(), initial_auth);
 
-    // Re-enabling Developer Mode auto-starts standing sshd again; Forget wipes keys & stops it.
+    // Re-enabling Developer Mode auto-starts standing sshd again; Forget Saved Wi-Fi is strictly
+    // Wi-Fi-only (clears networks, preserves `<state_dir>/authorized_keys`, keeps standing sshd UP!).
     let _ = ctrl.handle_action(
         DevSyncAction::SetDeveloperMode { enabled: true },
         vctx,
@@ -2532,11 +2557,18 @@ fn standing_ssh_auto_starts_on_all_ifaces_survives_driving_and_stops_on_dev_off_
     });
     assert!(ctrl.is_standing_ssh_ready());
 
-    let _ = ctrl.handle_action(DevSyncAction::ForgetDevHomeWifi, vctx, Instant::now());
-    assert!(!ctrl.is_standing_ssh_running());
-    assert!(ctrl.config().ssh_authorized_keys.is_empty());
+    let forgot_out = ctrl.handle_action(DevSyncAction::ForgetDevHomeWifi, vctx, Instant::now());
+    assert!(ctrl.config().effective_networks().is_empty());
+    assert!(ctrl.is_standing_ssh_running());
+    assert_eq!(ctrl.config_snapshot().trusted_ssh_count, 1);
+    assert_eq!(fs::read_to_string(&auth_file).unwrap(), initial_auth);
+    assert!(forgot_out.kodo_inputs.iter().any(|k| matches!(
+        k,
+        KodoInput::DevSyncConfigSnapshot(s) if s.saved_network_count == 0 && s.trusted_ssh_count == 1
+    )));
     ctrl.shutdown_all();
     assert!(!h.env.ssh_auth_sock_path.exists());
+    assert_eq!(fs::read_to_string(&auth_file).unwrap(), initial_auth);
 }
 
 #[test]
@@ -2561,7 +2593,7 @@ fn direct_authorize_window_without_home_wifi_supports_allow_once_and_always_allo
     )));
 
     // Part A: Direct Authorize Window with AllowOnce stays alive through phase-2 signed auth,
-    // then stops cleanly on unpark (0 trusted keys).
+    // writes ZERO disk files, then stops cleanly on unpark (0 trusted keys).
     let open_out = ctrl.handle_action(
         DevSyncAction::OpenDevSshAuthWindow { duration_secs: 60 },
         vctx,
@@ -2585,7 +2617,6 @@ fn direct_authorize_window_without_home_wifi_supports_allow_once_and_always_allo
     let once_fp = format_ssh_sha256_fingerprint(&once_blob);
 
     let sock_c = h.env.ssh_auth_sock_path.clone();
-    let state_c = h.state_dir.clone();
     let b64_c = once_b64.clone();
     let fp_c = once_fp.clone();
     let phase1 = thread::spawn(move || {
@@ -2594,7 +2625,6 @@ fn direct_authorize_window_without_home_wifi_supports_allow_once_and_always_allo
             "ssh-ed25519",
             &b64_c,
             &fp_c,
-            &state_c,
             &sock_c,
             Duration::from_secs(3),
         )
@@ -2623,6 +2653,7 @@ fn direct_authorize_window_without_home_wifi_supports_allow_once_and_always_allo
         phase1.join().unwrap().expect("phase-1 AllowOnce"),
         format!("ssh-ed25519 {once_b64}")
     );
+    assert!(!authorized_keys_path(&h.state_dir).exists());
     // Standing sshd + broker must stay alive for OpenSSH phase-2 signed auth!
     let _ = ctrl.poll(vctx, Instant::now());
     assert!(ctrl.is_standing_ssh_running());
@@ -2631,7 +2662,6 @@ fn direct_authorize_window_without_home_wifi_supports_allow_once_and_always_allo
         "ssh-ed25519",
         &once_b64,
         &once_fp,
-        &h.state_dir,
         &h.env.ssh_auth_sock_path,
         Duration::from_secs(2),
     )
@@ -2647,7 +2677,8 @@ fn direct_authorize_window_without_home_wifi_supports_allow_once_and_always_allo
         !h.env.ssh_auth_sock_path.exists()
     });
 
-    // Part B: Direct Authorize Window with AlwaysAllow persists key & keeps standing sshd running!
+    // Part B: Direct Authorize Window with AlwaysAllow persists key to native authorized_keys
+    // & keeps standing sshd running!
     let _ = ctrl.handle_action(
         DevSyncAction::OpenDevSshAuthWindow { duration_secs: 60 },
         vctx,
@@ -2675,12 +2706,11 @@ fn approve_ephemeral_key(
     let b64_c = key_b64.to_string();
     let fp_c = key_fp.to_string();
     let helper = thread::spawn(move || {
-        greenlight_sync::evaluate_ssh_auth_opt(
+        evaluate_ssh_auth(
             "root",
             "ssh-ed25519",
             &b64_c,
             &fp_c,
-            None,
             &sock_c,
             Duration::from_secs(3),
         )
@@ -2731,9 +2761,10 @@ fn live_usb_try_never_auto_starts_from_disk_keys_and_uses_ephemeral_mode() {
 
     let mut cfg = DevSyncConfig::default();
     cfg.developer_mode_enabled = true;
-    cfg.ssh_authorized_keys
-        .push(format!("ssh-ed25519 {disk_b64} persisted-disk-key"));
     h.save_config(&cfg);
+    let disk_auth = authorized_keys_path(&h.state_dir);
+    let disk_auth_before = format!("ssh-ed25519 {disk_b64} persisted-disk-key\n");
+    fs::write(&disk_auth, &disk_auth_before).unwrap();
     let disk_before = fs::read_to_string(h.state_dir.join("dev-sync.json")).unwrap();
 
     let mut ctrl = h.build_controller();
@@ -2742,14 +2773,14 @@ fn live_usb_try_never_auto_starts_from_disk_keys_and_uses_ephemeral_mode() {
         ..parked_running()
     };
 
-    // Even though state_dir holds a persisted key, Live-USB Try MUST NOT auto-start sshd
+    // Even though state_dir holds a persisted authorized_keys, Live-USB Try MUST NOT auto-start sshd
     // and config_snapshot() must report 0 trusted keys (not the ignored disk key)!
     let _ = ctrl.poll(live_ctx, Instant::now());
     assert!(!ctrl.is_standing_ssh_running());
     assert_eq!(ctrl.config_snapshot().trusted_ssh_count, 0);
     assert!(!ctrl.config_snapshot().ssh_configured);
 
-    // Explicitly opening Authorize Window starts ephemeral standing sshd (`--no-state-dir`).
+    // Explicitly opening Authorize Window starts ephemeral standing sshd using `<runtime_dir>/authorized_keys`.
     let _ = ctrl.handle_action(
         DevSyncAction::OpenDevSshAuthWindow { duration_secs: 60 },
         live_ctx,
@@ -2758,13 +2789,14 @@ fn live_usb_try_never_auto_starts_from_disk_keys_and_uses_ephemeral_mode() {
     let _ = poll_until(&mut ctrl, live_ctx, Duration::from_secs(3), |c, _| {
         c.is_standing_ssh_ready()
     });
+    let runtime_auth = h.env.ssh_runtime_dir.join("authorized_keys");
     let conf = fs::read_to_string(h.env.ssh_runtime_dir.join("sshd_config")).unwrap();
-    assert!(conf.contains("--no-state-dir"));
+    assert!(conf.contains(&format!("AuthorizedKeysFile {}\n", runtime_auth.display())));
     assert!(conf.contains("ListenAddress 0.0.0.0"));
     assert!(h.env.ssh_runtime_dir.join("ssh_host_ed25519_key").is_file());
     assert!(!h.state_dir.join("ssh_host_ed25519_key").exists());
 
-    // Approve key #1 (even though it's on disk, --no-state-dir prompts!) then key #2 -> count == 2!
+    // Approve key #1 (written to runtime_auth) then key #2 -> count == 2!
     approve_ephemeral_key(&h, &mut ctrl, live_ctx, &disk_b64, &disk_fp, 1);
 
     let key2 = Ed25519SigningKey::from_seed([0x89; 32]);
@@ -2781,6 +2813,7 @@ fn live_usb_try_never_auto_starts_from_disk_keys_and_uses_ephemeral_mode() {
     thread::sleep(Duration::from_millis(30));
     approve_ephemeral_key(&h, &mut ctrl, live_ctx, &key2_b64, &key2_fp, 2);
     assert_eq!(ctrl.config_snapshot().trusted_ssh_count, 2);
+    assert_eq!(count_authorized_keys_file(&runtime_auth), 2);
 
     // Standing sshd stays running in RAM for the rest of the Live-USB session, even unparked!
     let mut live_unparked = live_ctx;
@@ -2788,8 +2821,8 @@ fn live_usb_try_never_auto_starts_from_disk_keys_and_uses_ephemeral_mode() {
     let _ = ctrl.poll(live_unparked, Instant::now());
     assert!(ctrl.is_standing_ssh_running());
 
-    // Dev Mode Off -> On AND cancelled ShutdownRequested -> Running wake MUST re-seed the
-    // ephemeral broker with BOTH keys so zero ghost listener ever occurs!
+    // Dev Mode Off -> On AND cancelled ShutdownRequested -> Running wake MUST re-seed
+    // `<runtime_dir>/authorized_keys` with BOTH keys from RAM with zero disk writes!
     let _ = ctrl.handle_action(
         DevSyncAction::SetDeveloperMode { enabled: false },
         live_ctx,
@@ -2797,8 +2830,9 @@ fn live_usb_try_never_auto_starts_from_disk_keys_and_uses_ephemeral_mode() {
     );
     assert!(!ctrl.is_standing_ssh_running());
     let _ = poll_until(&mut ctrl, live_ctx, Duration::from_secs(2), |_, _| {
-        !h.env.ssh_auth_sock_path.exists()
+        !h.env.ssh_auth_sock_path.exists() && !runtime_auth.exists()
     });
+    assert!(!runtime_auth.exists());
     let _ = ctrl.handle_action(
         DevSyncAction::SetDeveloperMode { enabled: true },
         live_ctx,
@@ -2807,43 +2841,26 @@ fn live_usb_try_never_auto_starts_from_disk_keys_and_uses_ephemeral_mode() {
     let _ = poll_until(&mut ctrl, live_ctx, Duration::from_secs(3), |c, _| {
         c.is_standing_ssh_ready()
     });
-    for (b64, fp) in [(&disk_b64, &disk_fp), (&key2_b64, &key2_fp)] {
-        assert_eq!(
-            greenlight_sync::evaluate_ssh_auth_opt(
-                "root",
-                "ssh-ed25519",
-                b64,
-                fp,
-                None,
-                &h.env.ssh_auth_sock_path,
-                Duration::from_secs(2),
-            ),
-            Some(format!("ssh-ed25519 {b64}"))
-        );
-    }
+    let reseeded_text = fs::read_to_string(&runtime_auth).unwrap();
+    assert!(reseeded_text.contains(&format!("ssh-ed25519 {disk_b64}\n")));
+    assert!(reseeded_text.contains(&format!("ssh-ed25519 {key2_b64}\n")));
+    assert_eq!(count_authorized_keys_file(&runtime_auth), 2);
 
     // Cancelled shutdown -> Running wake also re-seeds cleanly with zero disk writes.
     let _ = ctrl.on_shutdown_requested(ShutdownReason::AccOff);
     let _ = poll_until(&mut ctrl, live_ctx, Duration::from_secs(3), |c, _| {
         c.is_standing_ssh_ready()
     });
-    assert_eq!(
-        greenlight_sync::evaluate_ssh_auth_opt(
-            "root",
-            "ssh-ed25519",
-            &key2_b64,
-            &key2_fp,
-            None,
-            &h.env.ssh_auth_sock_path,
-            Duration::from_secs(2),
-        ),
-        Some(format!("ssh-ed25519 {key2_b64}"))
-    );
+    let woken_text = fs::read_to_string(&runtime_auth).unwrap();
+    assert!(woken_text.contains(&format!("ssh-ed25519 {disk_b64}\n")));
+    assert!(woken_text.contains(&format!("ssh-ed25519 {key2_b64}\n")));
     assert_eq!(
         fs::read_to_string(h.state_dir.join("dev-sync.json")).unwrap(),
         disk_before
     );
+    assert_eq!(fs::read_to_string(&disk_auth).unwrap(), disk_auth_before);
     ctrl.shutdown_all();
+    assert!(!runtime_auth.exists());
 }
 
 #[test]
@@ -2855,9 +2872,13 @@ fn standing_ssh_stops_on_shutdown_and_recovers_on_running_wake() {
     ssh_wire_string(&mut blob, &key.public_key().0);
     let mut cfg = DevSyncConfig::default();
     cfg.developer_mode_enabled = true;
-    cfg.ssh_authorized_keys
-        .push(format!("ssh-ed25519 {} dev@car", base64_encode(&blob)));
     h.save_config(&cfg);
+    let auth_file = authorized_keys_path(&h.state_dir);
+    fs::write(
+        &auth_file,
+        format!("ssh-ed25519 {} dev@car\n", base64_encode(&blob)),
+    )
+    .unwrap();
 
     let mut ctrl = h.build_controller();
     let vctx = parked_running();
@@ -2881,6 +2902,7 @@ fn standing_ssh_stops_on_shutdown_and_recovers_on_running_wake() {
         |_, _| !h.env.ssh_auth_sock_path.exists(),
     );
     assert!(!h.env.ssh_auth_sock_path.exists());
+    assert!(auth_file.is_file());
 
     // Cancelled shutdown / ACC-ON wake clears shutdown_inhibited and restores standing sshd.
     let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |c, _| {
@@ -2950,7 +2972,7 @@ fn companion_qr_save_concurrent_with_standing_ssh_approval_preserves_ssh_keys() 
         c.is_standing_ssh_ready()
     });
     assert_adb_plain_key_approval(&h, &mut ctrl, vctx);
-    assert_eq!(ctrl.config().ssh_authorized_keys.len(), 1);
+    assert_eq!(ctrl.config_snapshot().trusted_ssh_count, 1);
 
     // 3. Now save a Wi-Fi network AND toggle a setting via the STILL-OPEN Companion portal!
     let net_body = serde_json::json!({
@@ -2986,11 +3008,11 @@ fn companion_qr_save_concurrent_with_standing_ssh_approval_preserves_ssh_keys() 
 
     // Newly approved SSH key & developer_mode MUST survive both in RAM and on disk, and standing sshd stays up!
     assert!(ctrl.config().developer_mode_enabled);
-    assert_eq!(ctrl.config().ssh_authorized_keys.len(), 1);
+    assert_eq!(ctrl.config_snapshot().trusted_ssh_count, 1);
+    assert_eq!(count_authorized_keys_in_dir(&h.state_dir), 1);
     assert!(ctrl.is_standing_ssh_running());
     let disk = DevSyncConfig::load_from_dir(&h.state_dir).unwrap().unwrap();
     assert!(disk.developer_mode_enabled);
-    assert_eq!(disk.ssh_authorized_keys.len(), 1);
     assert_eq!(disk.effective_networks().len(), 1);
     ctrl.shutdown_all();
 }
@@ -3506,4 +3528,114 @@ fn prior_draining_qr_and_live_ssh_preempt_drain_scan0_off_thread_before_wlan0_st
     let _ = req_t2.join();
     g.assert_del_scan0_before_sta_scan();
     ctrl.shutdown_all();
+}
+
+#[test]
+fn manual_authorized_keys_drop_and_delete_drive_standing_ssh_and_kodo_count() {
+    let h = TestHarness::new("manual-ak", vec!["wlan0".into()], false, false);
+    let mut cfg = DevSyncConfig::default();
+    cfg.developer_mode_enabled = true;
+    h.save_config(&cfg);
+
+    let mut ctrl = h.build_controller();
+    let vctx = parked_running();
+    let t0 = Instant::now();
+    let _ = ctrl.poll(vctx, t0);
+    assert!(!ctrl.is_standing_ssh_running());
+    assert_eq!(ctrl.config_snapshot().trusted_ssh_count, 0);
+
+    // Manually drop a native OpenSSH authorized_keys file (comments + plain key + custom principals CA)
+    let k1 = Ed25519SigningKey::from_seed([0xa1; 32]);
+    let mut b1 = Vec::new();
+    ssh_wire_string(&mut b1, b"ssh-ed25519");
+    ssh_wire_string(&mut b1, &k1.public_key().0);
+    let k2 = Ed25519SigningKey::from_seed([0xa2; 32]);
+    let mut b2 = Vec::new();
+    ssh_wire_string(&mut b2, b"ssh-ed25519");
+    ssh_wire_string(&mut b2, &k2.public_key().0);
+
+    let auth_file = authorized_keys_path(&h.state_dir);
+    let manual_content = format!(
+        "# user managed keys\n\nssh-ed25519 {} alex@laptop\ncert-authority,principals=\"alex,root\" ssh-ed25519 {} home-ca\n",
+        base64_encode(&b1),
+        base64_encode(&b2),
+    );
+    fs::write(&auth_file, &manual_content).unwrap();
+
+    // Advance >= 1 s so 1 Hz poll picks up the manually dropped file, updates Kodo, & starts sshd
+    let t1 = t0 + Duration::from_secs(2);
+    let out1 = ctrl.poll(vctx, t1);
+    assert_eq!(ctrl.config_snapshot().trusted_ssh_count, 2);
+    assert!(out1.kodo_inputs.iter().any(|k| matches!(
+        k,
+        KodoInput::DevSyncConfigSnapshot(s) if s.trusted_ssh_count == 2 && s.ssh_configured
+    )));
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |c, _| {
+        c.is_standing_ssh_ready()
+    });
+    assert!(ctrl.is_standing_ssh_ready());
+    assert_eq!(fs::read_to_string(&auth_file).unwrap(), manual_content);
+
+    // Manually deleting `<state_dir>/authorized_keys` stops standing sshd on the next 1 Hz poll
+    fs::remove_file(&auth_file).unwrap();
+    let t2 = Instant::now() + Duration::from_secs(5);
+    let out2 = ctrl.poll(vctx, t2);
+    assert_eq!(ctrl.config_snapshot().trusted_ssh_count, 0);
+    assert!(!ctrl.is_standing_ssh_running());
+    assert!(out2.kodo_inputs.iter().any(|k| matches!(
+        k,
+        KodoInput::DevSyncConfigSnapshot(s) if s.trusted_ssh_count == 0 && !s.ssh_configured
+    )));
+    ctrl.shutdown_all();
+}
+
+#[test]
+fn legacy_dev_sync_json_ssh_keys_migrate_once_into_authorized_keys() {
+    let h = TestHarness::new("legacy-mig", vec!["wlan0".into()], false, false);
+    let k1 = Ed25519SigningKey::from_seed([0xb1; 32]);
+    let mut b1 = Vec::new();
+    ssh_wire_string(&mut b1, b"ssh-ed25519");
+    ssh_wire_string(&mut b1, &k1.public_key().0);
+    let ca1 = Ed25519SigningKey::from_seed([0xb2; 32]);
+    let mut cb1 = Vec::new();
+    ssh_wire_string(&mut cb1, b"ssh-ed25519");
+    ssh_wire_string(&mut cb1, &ca1.public_key().0);
+
+    let key_line = format!("ssh-ed25519 {} legacy@mac", base64_encode(&b1));
+    let ca_line = format!("ssh-ed25519 {} legacy-ca", base64_encode(&cb1));
+    let legacy_json = serde_json::json!({
+        "developer_mode_enabled": true,
+        "ssh_authorized_keys": [key_line],
+        "ssh_trusted_user_ca_keys": [ca_line],
+    })
+    .to_string();
+    fs::write(h.state_dir.join("dev-sync.json"), legacy_json).unwrap();
+
+    let mut ctrl = h.build_controller();
+    let vctx = parked_running();
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |c, _| {
+        c.is_standing_ssh_ready()
+    });
+    assert_eq!(ctrl.config_snapshot().trusted_ssh_count, 2);
+
+    let auth_file = authorized_keys_path(&h.state_dir);
+    let migrated = fs::read_to_string(&auth_file).unwrap();
+    assert!(migrated.contains(&format!("ssh-ed25519 {} legacy@mac\n", base64_encode(&b1))));
+    assert!(migrated.contains(&format!(
+        "cert-authority,principals=\"root\" ssh-ed25519 {}\n",
+        base64_encode(&cb1)
+    )));
+    let cleaned_json = fs::read_to_string(h.state_dir.join("dev-sync.json")).unwrap();
+    assert!(!cleaned_json.contains("ssh_authorized_keys"));
+    assert!(!cleaned_json.contains("ssh_trusted_user_ca_keys"));
+    ctrl.shutdown_all();
+
+    // Deleting `<state_dir>/authorized_keys` stays deleted on reboot (legacy arrays were stripped!)
+    fs::remove_file(&auth_file).unwrap();
+    let mut ctrl2 = h.build_controller();
+    let _ = ctrl2.poll(vctx, Instant::now());
+    assert_eq!(ctrl2.config_snapshot().trusted_ssh_count, 0);
+    assert!(!ctrl2.is_standing_ssh_running());
+    assert!(!auth_file.exists());
+    ctrl2.shutdown_all();
 }

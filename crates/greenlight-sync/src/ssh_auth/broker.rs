@@ -3,13 +3,12 @@
 //! (`/run/greenlight/ssh-auth.sock`), enforcing a bounded 60 s Authorize Window and max 1
 //! in-flight prompt.
 
-use super::helper::{DEFAULT_HELPER_READ_TIMEOUT_SECS, find_saved_authorized_line};
-use super::persist::{build_allow_line, persist_ca_and_build_reply, persist_key_and_build_reply};
+use super::helper::DEFAULT_HELPER_READ_TIMEOUT_SECS;
+use super::persist::{build_allow_line, persist_approved_line};
 use super::{
     BrokerRequest, BrokerResponse, MAX_IPC_LINE_BYTES, SshAuthDecision, SshAuthError,
     SshAuthPrompt, validate_and_build_prompt,
 };
-use crate::config::DevSyncConfig;
 use crate::wifi::ensure_secure_dir;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -40,47 +39,26 @@ const MAX_CONCURRENT_CLIENTS: usize = 8;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshAuthBrokerConfig {
     pub sock_path: PathBuf,
-    /// Persistent directory storing `dev-sync.json`, or `None` for RAM-only Live-USB Try mode
-    /// (zero disk writes on `AlwaysAllow` / `TrustCa`).
-    pub state_dir: Option<PathBuf>,
+    /// Native OpenSSH `AuthorizedKeysFile` updated atomically (`0600`) on `AlwaysAllow` / `TrustCa`:
+    /// `<state_dir>/authorized_keys` on installed boots, or `<runtime_dir>/authorized_keys` (RAM
+    /// tmpfs, zero persistent disk writes) on Live-USB Try.
+    pub authorized_keys_path: PathBuf,
     pub default_window: Duration,
     pub max_wait_per_request: Duration,
     /// Single-use grace TTL allowing OpenSSH's signed-auth second `AuthorizedKeysCommand` call to
     /// complete without popping a duplicate modal after `AllowOnce` approves the initial probe.
     pub allow_once_grace: Duration,
-    /// Optional pre-seeded in-memory SSH keys/CAs for ephemeral (`state_dir == None`) restarts.
-    pub initial_ephemeral_cfg: Option<DevSyncConfig>,
 }
 
 impl SshAuthBrokerConfig {
-    pub fn new(sock_path: impl Into<PathBuf>, state_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(sock_path: impl Into<PathBuf>, authorized_keys_path: impl Into<PathBuf>) -> Self {
         Self {
             sock_path: sock_path.into(),
-            state_dir: Some(state_dir.into()),
+            authorized_keys_path: authorized_keys_path.into(),
             default_window: Duration::from_secs(DEFAULT_AUTHORIZE_WINDOW_SECS),
             max_wait_per_request: Duration::from_secs(DEFAULT_HELPER_READ_TIMEOUT_SECS),
             allow_once_grace: Duration::from_secs(DEFAULT_ALLOW_ONCE_GRACE_SECS),
-            initial_ephemeral_cfg: None,
         }
-    }
-
-    /// Ephemeral RAM-only broker configuration for Live-USB Try sessions (zero disk writes).
-    pub fn ephemeral(sock_path: impl Into<PathBuf>) -> Self {
-        Self {
-            sock_path: sock_path.into(),
-            state_dir: None,
-            default_window: Duration::from_secs(DEFAULT_AUTHORIZE_WINDOW_SECS),
-            max_wait_per_request: Duration::from_secs(DEFAULT_HELPER_READ_TIMEOUT_SECS),
-            allow_once_grace: Duration::from_secs(DEFAULT_ALLOW_ONCE_GRACE_SECS),
-            initial_ephemeral_cfg: None,
-        }
-    }
-
-    /// Pre-seed the broker's in-memory session store (`state_dir == None`) across standing SSH
-    /// restarts without writing to disk.
-    pub fn with_initial_ephemeral_cfg(mut self, cfg: DevSyncConfig) -> Self {
-        self.initial_ephemeral_cfg = Some(cfg);
-        self
     }
 }
 
@@ -100,18 +78,15 @@ struct AllowOnceGrace {
 struct BrokerInner {
     window_deadline: Option<Instant>,
     pending: Option<PendingApproval>,
-    /// In-memory session store for ephemeral Live-USB Try approvals (`state_dir == None`) so
-    /// subsequent `ssh`/`scp` logins in the same session succeed immediately after the window closes.
-    ephemeral_cfg: DevSyncConfig,
     /// Single-use, short-lived grace entry for OpenSSH's 2-phase probe -> signed auth sequence
-    /// after `SshAuthDecision::AllowOnce` (zero disk writes; consumed on first exact match).
+    /// after `SshAuthDecision::AllowOnce` (zero file writes; consumed on first exact match).
     allow_once_grace: Option<AllowOnceGrace>,
 }
 
 /// Reusable daemon-side ADB-style SSH authorization broker listening on a `0600` Unix socket.
 pub struct SshAuthBroker {
     sock_path: PathBuf,
-    state_dir: Option<PathBuf>,
+    authorized_keys_path: PathBuf,
     default_window: Duration,
     allow_once_grace: Duration,
     inner: Arc<Mutex<BrokerInner>>,
@@ -154,7 +129,6 @@ impl SshAuthBroker {
         let inner = Arc::new(Mutex::new(BrokerInner {
             window_deadline: None,
             pending: None,
-            ephemeral_cfg: config.initial_ephemeral_cfg.unwrap_or_default(),
             allow_once_grace: None,
         }));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -181,7 +155,7 @@ impl SshAuthBroker {
 
         Ok(Self {
             sock_path: config.sock_path,
-            state_dir: config.state_dir,
+            authorized_keys_path: config.authorized_keys_path,
             default_window: config.default_window,
             allow_once_grace: config.allow_once_grace,
             inner,
@@ -248,13 +222,13 @@ impl SshAuthBroker {
 
     /// Respond to the currently pending interactive SSH approval request.
     ///
-    /// Returns `Ok(Some(updated_cfg))` when `AlwaysAllow` or `TrustCa` atomically persisted the
-    /// credential to `0600` `<state_dir>/dev-sync.json` (and closed the Authorize Window).
+    /// Returns `Ok(Some(authorized_line))` when `AlwaysAllow` or `TrustCa` atomically appended the
+    /// validated OpenSSH line to `authorized_keys_path` (`0600`) and closed the Authorize Window.
     pub fn respond(
         &self,
         request_id: u64,
         decision: SshAuthDecision,
-    ) -> Result<Option<DevSyncConfig>, SshAuthError> {
+    ) -> Result<Option<String>, SshAuthError> {
         let pending = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(ref p) = guard.pending else {
@@ -269,7 +243,7 @@ impl SshAuthBroker {
             guard.pending.take().expect("checked Some above")
         };
 
-        let (resp, persisted_cfg, new_grace) = match decision {
+        let (resp, persisted_line, new_grace) = match decision {
             SshAuthDecision::Deny => (BrokerResponse::Deny, None, None),
             SshAuthDecision::AllowOnce => match build_allow_line(&pending.prompt) {
                 Ok(line) => {
@@ -297,9 +271,8 @@ impl SshAuthBroker {
                         "use AllowOnce or TrustCa for OpenSSH certificates".to_string(),
                     ));
                 }
-                let (r, cfg) =
-                    persist_key_and_build_reply(self.state_dir.as_deref(), &pending.prompt)?;
-                (r, cfg, None)
+                let (r, line) = persist_approved_line(&self.authorized_keys_path, &pending.prompt)?;
+                (r, Some(line), None)
             }
             SshAuthDecision::TrustCa => {
                 if !pending.prompt.is_certificate {
@@ -308,43 +281,22 @@ impl SshAuthBroker {
                         "TrustCa is only valid for OpenSSH certificate requests".to_string(),
                     ));
                 }
-                let (r, cfg) =
-                    persist_ca_and_build_reply(self.state_dir.as_deref(), &pending.prompt)?;
-                (r, cfg, None)
+                let (r, line) = persist_approved_line(&self.authorized_keys_path, &pending.prompt)?;
+                (r, Some(line), None)
             }
         };
 
-        // Update in-memory authorization state BEFORE waking `reply_tx` so OpenSSH's immediate
-        // follow-up signed-auth invocation sees the updated state with zero race.
-        let returned_cfg = {
+        // Update broker state BEFORE waking `reply_tx` so OpenSSH's immediate phase-2 signed-auth
+        // check observes the committed `authorized_keys` file and updated grace with zero race.
+        {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.allow_once_grace = new_grace;
-            if let Some(updated) = persisted_cfg {
+            if persisted_line.is_some() {
                 guard.window_deadline = None;
-                if self.state_dir.is_none() {
-                    for key in &updated.ssh_authorized_keys {
-                        if !guard.ephemeral_cfg.ssh_authorized_keys.contains(key) {
-                            guard.ephemeral_cfg.ssh_authorized_keys.push(key.clone());
-                        }
-                    }
-                    for ca in &updated.ssh_trusted_user_ca_keys {
-                        if !guard.ephemeral_cfg.ssh_trusted_user_ca_keys.contains(ca) {
-                            guard
-                                .ephemeral_cfg
-                                .ssh_trusted_user_ca_keys
-                                .push(ca.clone());
-                        }
-                    }
-                    Some(guard.ephemeral_cfg.clone())
-                } else {
-                    Some(updated)
-                }
-            } else {
-                None
             }
-        };
+        }
         let _ = pending.reply_tx.try_send(resp);
-        Ok(returned_cfg)
+        Ok(persisted_line)
     }
 }
 
@@ -448,16 +400,6 @@ fn handle_broker_client(
     let wait_budget = {
         let now = Instant::now();
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(saved_line) = find_saved_authorized_line(&guard.ephemeral_cfg, &prompt) {
-            drop(guard);
-            send_broker_response(
-                &mut stream,
-                &BrokerResponse::Allow {
-                    authorized_line: saved_line,
-                },
-            );
-            return;
-        }
         if let Some(grace_line) =
             take_matching_allow_once_grace(&mut guard.allow_once_grace, &prompt, now)
         {

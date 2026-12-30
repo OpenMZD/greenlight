@@ -7,9 +7,10 @@
 //!   `mzd-vm --gui` / `mzd-vm screenshot`), consuming `/run/mzd/state.shm`, `/run/mzd/input.sock`,
 //!   `/run/mzd/hal.sock`, and zero-copy DMABUF `/run/mzd/camera.sock` + `/run/mzd/video.sock`.
 //! - `--mzd-smoke [run_dir]`: Headless `/run/mzd/*` protocol smoke test against `mzd-vm` / `mzdd`.
-//! - `ssh-auth <user> <key_type> <base64_blob> <fingerprint>`: Fast-path OpenSSH
-//!   `AuthorizedKeysCommand` helper for ADB-style parked SSH approval (0 ms saved-key lookup +
-//!   bounded broker socket query, zero HAL or GLES2 initialization).
+//! - `ssh-auth [--sock <path>] <user> <key_type> <base64_blob> <fingerprint>`: Fast-path OpenSSH
+//!   `AuthorizedKeysCommand` helper for ADB-style parked SSH approval (native `AuthorizedKeysFile`
+//!   handles pre-approved keys/CAs first; this helper queries only the bounded broker socket,
+//!   zero HAL or GLES2 initialization).
 
 #[allow(unused_macros)]
 macro_rules! gl_log {

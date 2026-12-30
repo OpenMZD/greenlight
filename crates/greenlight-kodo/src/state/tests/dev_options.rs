@@ -212,8 +212,8 @@ fn wifi_and_updates_forget_saved_wifi_works_without_dev_mode_and_restores_focus(
     let mut eng = wake_engine();
     let t = open_wifi_and_updates(&mut eng, 2.0);
 
-    // Hydrate 2 saved networks while developer_mode == false -> Row 4 Forget Saved Wi-Fi appears
-    // and Row 1 stays clean chevron-only (NO saved network count badge!)
+    // Hydrate 2 saved networks AND 2 trusted SSH keys while developer_mode == false ->
+    // Row 4 Forget Saved Wi-Fi appears, and confirming Forget preserves SSH state untouched!
     eng.handle_input(
         KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
             developer_mode: false,
@@ -221,8 +221,8 @@ fn wifi_and_updates_forget_saved_wifi_works_without_dev_mode_and_restores_focus(
             auto_upload_logs: true,
             configured_ssid: StackStr::from_str_trunc("GarageNet"),
             saved_network_count: 2,
-            ssh_configured: false,
-            trusted_ssh_count: 0,
+            ssh_configured: true,
+            trusted_ssh_count: 2,
             queued_drives: 0,
             ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
         }),
@@ -254,7 +254,8 @@ fn wifi_and_updates_forget_saved_wifi_works_without_dev_mode_and_restores_focus(
     assert!(!ConfirmKind::ForgetHomeWifi.is_destructive_action(0));
     assert!(ConfirmKind::ForgetHomeWifi.is_destructive_action(1));
 
-    // Confirm Forget -> emits ForgetDevHomeWifi, drops Row 4 cleanly, clamps focus to Row 3
+    // Confirm Forget -> emits ForgetDevHomeWifi, drops Row 4 cleanly, clamps focus to Row 3,
+    // and leaves trusted SSH key count untouched (Wi-Fi-only forget).
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.10);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
     assert_eq!(
@@ -263,6 +264,8 @@ fn wifi_and_updates_forget_saved_wifi_works_without_dev_mode_and_restores_focus(
     );
     assert_eq!(eng.active_settings_rows().len(), 4);
     assert_eq!(eng.frame().set_row_idx, 3);
+    assert!(eng.dev_state().ssh_configured);
+    assert_eq!(eng.dev_state().trusted_ssh_count, 2);
 
     // Top-left `< Wi-Fi & Updates` header tap returns to Settings -> System focused on row 0
     let hx = 0.5 * (HIT_TOP_BACK_GROUP_TITLE.x0 + HIT_TOP_BACK_GROUP_TITLE.x1);

@@ -128,7 +128,7 @@ impl DevSyncController {
                         url: StackStr::from_str_trunc(&url),
                         host_port: StackStr::from_str_trunc(&host_port),
                         saved_ssid: StackStr::new(),
-                        ssh_configured: self.config.has_ssh_credentials(),
+                        ssh_configured: self.effective_trusted_ssh_count(vctx) > 0,
                         error: StackStr::new(),
                     }));
                 self.wlan0 = Wlan0RadioState::ApCompanion(QrSetupTrack {
@@ -226,7 +226,7 @@ impl DevSyncController {
                                 url: StackStr::new(),
                                 host_port: StackStr::from_str_trunc(host_port),
                                 saved_ssid: StackStr::new(),
-                                ssh_configured: self.config.has_ssh_credentials(),
+                                ssh_configured: self.effective_trusted_ssh_count(vctx) > 0,
                                 error: StackStr::new(),
                             }));
                     }
@@ -244,6 +244,9 @@ impl DevSyncController {
                     self.config.wifi_psk = new_cfg.wifi_psk.clone();
                     self.config.upload_url = new_cfg.upload_url.clone();
                     self.config.upload_bearer_token = new_cfg.upload_bearer_token.clone();
+                    if !vctx.is_live_usb() {
+                        self.sync_disk_auth_keys_after_config_save();
+                    }
                     self.sync_diag_marker_now(vctx);
                     if self.hold_state == PostDriveHoldState::Idle {
                         self.sync_power_hold_arming(vctx.hal_connected, vctx.is_reverse(), out);

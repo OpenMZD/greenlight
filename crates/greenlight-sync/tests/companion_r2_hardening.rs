@@ -289,9 +289,9 @@ fn p1_3_atomic_cert_update_delete_and_forget_preserve_live_certs_when_config_sav
     assert_eq!(st_del_fail, 500);
     assert_eq!(fs::read(&live_ca).unwrap(), CA_PEM_A);
 
-    // 3. `forget_wifi_and_ssh_in_dir` fails -> live CA_PEM_A & in-memory slots preserved!
+    // 3. `forget_wifi_in_dir` fails -> live CA_PEM_A & in-memory slots preserved!
     let mut cfg: DevSyncConfig = serde_json::from_slice(&saved_cfg_bytes).unwrap();
-    assert!(cfg.forget_wifi_and_ssh_in_dir(&state_dir).is_err());
+    assert!(cfg.forget_wifi_in_dir(&state_dir).is_err());
     assert_eq!(cfg.saved_networks.len(), 1);
     assert_eq!(fs::read(&live_ca).unwrap(), CA_PEM_A);
 

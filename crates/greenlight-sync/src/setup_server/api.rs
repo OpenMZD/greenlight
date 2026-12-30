@@ -143,9 +143,8 @@ impl Drop for SettingsInput {
     }
 }
 
-/// Reload daemon- and broker-owned fields (`developer_mode_enabled`, `ssh_authorized_keys`,
-/// `ssh_trusted_user_ca_keys`) from the latest on-disk `dev-sync.json` so concurrent ADB SSH
-/// approvals or Kodo toggles are never clobbered when Companion saves Wi-Fi slots or settings.
+/// Reload daemon-owned `developer_mode_enabled` from the latest on-disk `dev-sync.json` so
+/// concurrent Kodo Developer Mode toggles are never clobbered when Companion saves Wi-Fi slots.
 pub(super) fn refresh_non_companion_fields_from_disk(
     state_dir: Option<&Path>,
     cfg: &mut DevSyncConfig,
@@ -155,8 +154,6 @@ pub(super) fn refresh_non_companion_fields_from_disk(
     };
     if let Ok(Some(disk)) = DevSyncConfig::load_from_dir(dir) {
         cfg.developer_mode_enabled = disk.developer_mode_enabled;
-        cfg.ssh_authorized_keys = disk.ssh_authorized_keys.clone();
-        cfg.ssh_trusted_user_ca_keys = disk.ssh_trusted_user_ca_keys.clone();
     }
 }
 

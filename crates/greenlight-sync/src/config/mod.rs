@@ -18,8 +18,10 @@ pub use networks::{
     WifiConnectMode, validate_ssid_utf8, validate_wpa_psk,
 };
 pub use ssh_keys::{
-    MAX_SSH_AUTHORIZED_KEYS, MAX_SSH_KEY_LINE_BYTES, MAX_SSH_TRUSTED_CA_KEYS,
-    validate_ssh_authorized_key_line, validate_ssh_trusted_ca_key_line,
+    AUTHORIZED_KEYS_FILENAME, MAX_AUTHORIZED_KEYS_FILE_BYTES, MAX_SSH_KEY_LINE_BYTES,
+    append_authorized_key_file, append_authorized_key_in_dir, authorized_keys_path,
+    count_authorized_keys_file, count_authorized_keys_in_dir, count_authorized_keys_str,
+    has_legacy_ssh_keys_in_dir, migrate_legacy_ssh_keys_in_dir, validate_ssh_authorized_key_line,
 };
 pub use url::{
     CARPLAY_AP_IP, MAX_BEARER_TOKEN_BYTES, MAX_UPLOAD_URL_BYTES, ParsedUploadUrl,
@@ -115,10 +117,6 @@ pub struct DevSyncConfig {
     pub upload_url: Option<String>,
     #[serde(default)]
     pub upload_bearer_token: Option<String>,
-    #[serde(default)]
-    pub ssh_authorized_keys: Vec<String>,
-    #[serde(default)]
-    pub ssh_trusted_user_ca_keys: Vec<String>,
 }
 
 impl Default for DevSyncConfig {
@@ -135,8 +133,6 @@ impl Default for DevSyncConfig {
             wifi_psk: None,
             upload_url: None,
             upload_bearer_token: None,
-            ssh_authorized_keys: Vec::new(),
-            ssh_trusted_user_ca_keys: Vec::new(),
         }
     }
 }
@@ -168,11 +164,6 @@ impl fmt::Debug for DevSyncConfig {
             .field(
                 "upload_bearer_token",
                 &self.upload_bearer_token.as_ref().map(|_| "<redacted>"),
-            )
-            .field("ssh_authorized_keys_count", &self.ssh_authorized_keys.len())
-            .field(
-                "ssh_trusted_user_ca_keys_count",
-                &self.ssh_trusted_user_ca_keys.len(),
             )
             .finish()
     }
@@ -228,26 +219,6 @@ impl DevSyncConfig {
 
         if let Some(ref token) = self.upload_bearer_token {
             validate_bearer_token(token)?;
-        }
-
-        if self.ssh_authorized_keys.len() > MAX_SSH_AUTHORIZED_KEYS {
-            return Err(ConfigError::InvalidSshKey(format!(
-                "too many ssh_authorized_keys ({} > {MAX_SSH_AUTHORIZED_KEYS})",
-                self.ssh_authorized_keys.len()
-            )));
-        }
-        for key in &self.ssh_authorized_keys {
-            validate_ssh_authorized_key_line(key)?;
-        }
-
-        if self.ssh_trusted_user_ca_keys.len() > MAX_SSH_TRUSTED_CA_KEYS {
-            return Err(ConfigError::InvalidSshKey(format!(
-                "too many ssh_trusted_user_ca_keys ({} > {MAX_SSH_TRUSTED_CA_KEYS})",
-                self.ssh_trusted_user_ca_keys.len()
-            )));
-        }
-        for ca in &self.ssh_trusted_user_ca_keys {
-            validate_ssh_trusted_ca_key_line(ca)?;
         }
 
         Ok(())
@@ -445,13 +416,9 @@ impl DevSyncConfig {
         }
     }
 
-    /// True if at least one SSH authorized key or OpenSSH User CA key is configured.
-    pub fn has_ssh_credentials(&self) -> bool {
-        !self.ssh_authorized_keys.is_empty() || !self.ssh_trusted_user_ca_keys.is_empty()
-    }
-
-    /// Zeroize and clear all saved Wi-Fi slots, legacy credentials, upload URL/token, and SSH keys.
-    pub fn forget_wifi_and_ssh(&mut self) {
+    /// Zeroize and clear all saved Wi-Fi slots, legacy Wi-Fi credentials, and upload URL/token.
+    /// Leaves native `<state_dir>/authorized_keys` untouched.
+    pub fn forget_wifi(&mut self) {
         if let Some(ref mut psk) = self.wifi_psk {
             zeroize_string(psk);
         }
@@ -463,15 +430,14 @@ impl DevSyncConfig {
         self.wifi_psk = None;
         self.upload_url = None;
         self.upload_bearer_token = None;
-        self.ssh_authorized_keys.clear();
-        self.ssh_trusted_user_ca_keys.clear();
     }
 
-    /// Zeroize and clear credentials, persist `<state_dir>/dev-sync.json` atomically FIRST, and
-    /// only then scrub `<state_dir>/wifi-certs/` so a save failure never destroys live certs.
-    pub fn forget_wifi_and_ssh_in_dir(&mut self, state_dir: &Path) -> Result<(), ConfigError> {
+    /// Zeroize and clear saved Wi-Fi credentials, persist `<state_dir>/dev-sync.json` atomically
+    /// FIRST, and only then scrub `<state_dir>/wifi-certs/` so a save failure never destroys live
+    /// certs. Leaves native `<state_dir>/authorized_keys` untouched.
+    pub fn forget_wifi_in_dir(&mut self, state_dir: &Path) -> Result<(), ConfigError> {
         let mut cleared = self.clone();
-        cleared.forget_wifi_and_ssh();
+        cleared.forget_wifi();
         cleared.save_to_dir(state_dir)?;
         *self = cleared;
         let _ = remove_all_wifi_certs(state_dir)?;
@@ -523,7 +489,19 @@ impl DevSyncConfig {
 
     /// Validate and atomically persist `<state_dir>/dev-sync.json` with `0600` permissions,
     /// `O_NOFOLLOW`, `fsync(file)`, `rename`, and `fsync(state_dir)`.
+    ///
+    /// If the existing `dev-sync.json` on disk still contains legacy `ssh_authorized_keys` /
+    /// `ssh_trusted_user_ca_keys` arrays, they are transparently migrated to
+    /// `<state_dir>/authorized_keys` (`0600`) strictly BEFORE replacing `dev-sync.json`.
     pub fn save_to_dir(&self, state_dir: &Path) -> Result<(), ConfigError> {
+        self.validate()?;
+        ensure_secure_dir(state_dir)
+            .map_err(|e| ConfigError::Io(format!("secure state dir: {e}")))?;
+        let _ = ssh_keys::migrate_legacy_ssh_keys_to_file_only(state_dir)?;
+        self.save_to_dir_inner(state_dir)
+    }
+
+    pub(super) fn save_to_dir_inner(&self, state_dir: &Path) -> Result<(), ConfigError> {
         self.validate()?;
         ensure_secure_dir(state_dir)
             .map_err(|e| ConfigError::Io(format!("secure state dir: {e}")))?;

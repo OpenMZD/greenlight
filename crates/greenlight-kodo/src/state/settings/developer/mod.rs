@@ -306,19 +306,14 @@ impl KodoEngine {
         self.rebuild_dev_settings_rows();
     }
 
-    /// Execute confirmed `ConfirmKind::ForgetHomeWifi`: emit action, clear saved Wi-Fi slots, rebuild rows.
+    /// Execute confirmed `ConfirmKind::ForgetHomeWifi`: emit action, clear saved Wi-Fi slots and
+    /// Home Wi-Fi STA state (preserving trusted SSH keys and standing SSH), and rebuild rows.
     pub(crate) fn confirm_forget_home_wifi(&mut self) {
         self.dev.configured_ssid.clear();
         self.dev.saved_network_count = 0;
-        self.dev.ssh_configured = false;
-        self.dev.trusted_ssh_count = 0;
         self.dev.live_ssh_state = DevLiveSshState::Off;
         self.dev.live_ssh_ip.clear();
-        self.dev.ssh_reachable_ips.clear();
         self.dev.live_ssh_error.clear();
-        self.dev.ssh_auth_error.clear();
-        self.dev.ssh_auth_window_s = 0.0;
-        self.deny_ssh_auth_if_open();
         self.push_action(KodoAction::ForgetDevHomeWifi);
         self.rebuild_wifi_settings_rows();
         self.rebuild_dev_settings_rows();

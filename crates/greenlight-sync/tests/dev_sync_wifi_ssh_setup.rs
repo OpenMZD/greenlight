@@ -269,8 +269,7 @@ fn openssh_ed25519_keygen_sshd_config_and_manager_lifecycle() {
         Ipv4Addr::UNSPECIFIED,
         22,
         Path::new("/run/greenlight/ssh/host"),
-        Path::new("/run/greenlight/ssh/auth"),
-        None,
+        Path::new("/var/lib/mzd/guest/greenlight/authorized_keys"),
         Path::new("/run/greenlight/ssh/sshd.pid"),
         Some(Path::new("/usr/bin/greenlight-sync")),
     )
@@ -280,8 +279,7 @@ fn openssh_ed25519_keygen_sshd_config_and_manager_lifecycle() {
         CARPLAY_AP_IP,
         22,
         Path::new("/run/greenlight/ssh/host"),
-        Path::new("/run/greenlight/ssh/auth"),
-        None,
+        Path::new("/var/lib/mzd/guest/greenlight/authorized_keys"),
         Path::new("/run/greenlight/ssh/sshd.pid"),
         Some(Path::new("/usr/bin/greenlight-sync")),
     )
@@ -293,8 +291,7 @@ fn openssh_ed25519_keygen_sshd_config_and_manager_lifecycle() {
                 forbidden,
                 22,
                 Path::new("/run/greenlight/ssh/host"),
-                Path::new("/run/greenlight/ssh/auth"),
-                None,
+                Path::new("/var/lib/mzd/guest/greenlight/authorized_keys"),
                 Path::new("/run/greenlight/ssh/sshd.pid"),
                 Some(Path::new("/usr/bin/greenlight-sync")),
             )
@@ -302,13 +299,12 @@ fn openssh_ed25519_keygen_sshd_config_and_manager_lifecycle() {
         );
     }
 
-    // Valid sshd_config with AuthorizedKeysFile, TrustedUserCAKeys, and AuthorizedKeysCommand
+    // Valid sshd_config with native AuthorizedKeysFile and AuthorizedKeysCommand (no TrustedUserCAKeys)
     let conf = render_sshd_config(
         Ipv4Addr::new(192, 168, 1, 42),
         22,
         Path::new("/run/greenlight/ssh/ssh_host_ed25519_key"),
-        Path::new("/run/greenlight/ssh/authorized_keys"),
-        Some(Path::new("/run/greenlight/ssh/trusted_user_ca_keys")),
+        Path::new("/var/lib/mzd/guest/greenlight/authorized_keys"),
         Path::new("/run/greenlight/ssh/sshd.pid"),
         Some(Path::new("/usr/bin/greenlight-sync")),
     )
@@ -319,8 +315,8 @@ fn openssh_ed25519_keygen_sshd_config_and_manager_lifecycle() {
     assert!(conf.contains("KbdInteractiveAuthentication no\n"));
     assert!(conf.contains("PermitRootLogin prohibit-password\n"));
     assert!(conf.contains("PubkeyAuthentication yes\n"));
-    assert!(conf.contains("AuthorizedKeysFile /run/greenlight/ssh/authorized_keys\n"));
-    assert!(conf.contains("TrustedUserCAKeys /run/greenlight/ssh/trusted_user_ca_keys\n"));
+    assert!(conf.contains("AuthorizedKeysFile /var/lib/mzd/guest/greenlight/authorized_keys\n"));
+    assert!(!conf.contains("TrustedUserCAKeys"));
     assert!(conf.contains("AuthorizedKeysCommand /usr/bin/greenlight-sync ssh-auth %u %t %k %f\n"));
     assert!(conf.contains("AuthorizedKeysCommandUser root\n"));
     assert!(!conf.contains("UsePAM"));
@@ -336,7 +332,7 @@ fn openssh_ed25519_keygen_sshd_config_and_manager_lifecycle() {
 #[test]
 fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
     let td = TempDir::new("ssh-mgr");
-    // Static-only SshDebugManager (allow_interactive_auth=false) fails closed with zero keys/CAs
+    // Static-only SshDebugManager (allow_interactive_auth=false) fails closed with zero keys
     let runtime_dir = td.path().join("ssh-run");
     let fake_sshd = td.path().join("fake-sshd.sh");
     fs::write(&fake_sshd, "#!/bin/sh\ntrap 'exit 0' TERM INT\nsleep 30\n").unwrap();
@@ -353,13 +349,7 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
     });
     let mut mock_plat = MockWifiPlatform::default();
     assert!(matches!(
-        static_mgr.start(
-            "wlan1",
-            Ipv4Addr::new(192, 168, 1, 42),
-            &[],
-            &[],
-            &mut mock_plat
-        ),
+        static_mgr.start("wlan1", Ipv4Addr::new(192, 168, 1, 42), &[], &mut mock_plat),
         Err(SshError::InvalidConfig(_))
     ));
 
@@ -374,20 +364,24 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
         ..SshDebugConfig::default()
     });
 
-    // Start with authorized key + OpenSSH User CA key -> opens TCP 2222, writes 0600 files, tears down cleanly
+    // Start with plain key + cert-authority CA line -> opens TCP 2222, writes 0600 files, tears down cleanly
     let auth_key = sample_ed25519_key(0x51, "dev@mac");
-    let ca_key = sample_ed25519_key(0x52, "ca@lab");
+    let ca_key = format!(
+        "cert-authority,principals=\"root\" {}",
+        sample_ed25519_key(0x52, "ca@lab")
+    );
+    let seed = [auth_key.clone(), ca_key];
     let prepared = mgr
         .start(
             "wlan1",
             Ipv4Addr::new(192, 168, 1, 42),
-            std::slice::from_ref(&auth_key),
-            std::slice::from_ref(&ca_key),
+            &seed,
             &mut mock_plat,
         )
         .unwrap()
         .clone();
     assert!(mgr.is_running());
+    assert!(prepared.authorized_keys_ephemeral);
     assert_eq!(
         fs::metadata(&prepared.sshd_config_path).unwrap().mode() & 0o777,
         0o600
@@ -400,7 +394,8 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
         fs::metadata(&prepared.host_key_path).unwrap().mode() & 0o777,
         0o600
     );
-    assert!(prepared.trusted_ca_keys_path.as_ref().unwrap().exists());
+    let rendered_auth = fs::read_to_string(&prepared.authorized_keys_path).unwrap();
+    assert!(rendered_auth.contains("cert-authority,principals=\"root\" "));
     assert!(mock_plat.ops.contains(&WifiOp::SetSshInbound {
         iface: "wlan1".into(),
         port: Some(2222),
@@ -411,7 +406,6 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
     assert!(!prepared.sshd_config_path.exists());
     assert!(!prepared.authorized_keys_path.exists());
     assert!(!prepared.host_key_path.exists());
-    assert!(!prepared.trusted_ca_keys_path.unwrap().exists());
     assert!(mock_plat.ops.contains(&WifiOp::SetSshInbound {
         iface: "wlan1".into(),
         port: None,
@@ -436,7 +430,6 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
             "wlan1",
             Ipv4Addr::new(192, 168, 1, 42),
             std::slice::from_ref(&auth_key),
-            &[],
             &mut fail_plat,
         ),
         Err(SshError::Firewall(_))
@@ -444,38 +437,88 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
     let ops_after_fail = fail_plat.ops.len();
     rollback_mgr.stop(&mut fail_plat).unwrap();
     assert_eq!(fail_plat.ops.len(), ops_after_fail);
+}
 
-    // Standing all-interface mode (0.0.0.0:2222) runs without WifiPlatform and preserves a
-    // persisted host key outside runtime_dir while scrubbing ephemeral sshd_config on stop
+#[test]
+fn ssh_debug_manager_standing_preserves_persistent_authorized_keys_and_rejects_symlinks() {
+    let td = TempDir::new("ssh-stand");
+    let runtime_dir = td.path().join("ssh-run");
+    let fake_sshd = td.path().join("fake-sshd.sh");
+    fs::write(&fake_sshd, "#!/bin/sh\ntrap 'exit 0' TERM INT\nsleep 30\n").unwrap();
+    fs::set_permissions(&fake_sshd, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Standing all-interface mode (0.0.0.0:2222) preserves BOTH persisted host key AND persisted
+    // native authorized_keys (including custom principals & comments) across restarts while
+    // tightening loose permissions to 0600 and scrubbing ephemeral sshd_config on stop.
     let persisted_host_key = td.path().join("persisted_host_ed25519");
+    let persisted_auth_keys = td.path().join("authorized_keys");
+    let custom_auth = format!(
+        "# user edited\ncert-authority,principals=\"alex,root\" {}\n",
+        sample_ed25519_key(0x53, "home-ca")
+    );
+    fs::write(&persisted_auth_keys, &custom_auth).unwrap();
+    fs::set_permissions(&persisted_auth_keys, fs::Permissions::from_mode(0o644)).unwrap();
+
     let mut standing_mgr = SshDebugManager::new(SshDebugConfig {
         runtime_dir: runtime_dir.clone(),
         host_key_path: persisted_host_key.clone(),
-        sshd_bin: td.path().join("fake-sshd.sh"),
+        authorized_keys_path: Some(persisted_auth_keys.clone()),
+        sshd_bin: fake_sshd.clone(),
         auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
         allow_interactive_auth: true,
         port: 2222,
         ..SshDebugConfig::default()
     });
     let st_files = standing_mgr
-        .start_standing(Ipv4Addr::UNSPECIFIED, &[], &[])
+        .start_standing(Ipv4Addr::UNSPECIFIED, &[])
         .unwrap()
         .clone();
     assert!(standing_mgr.is_running());
     assert_eq!(st_files.listen_addr, Ipv4Addr::UNSPECIFIED);
     assert!(!st_files.host_key_ephemeral);
+    assert!(!st_files.authorized_keys_ephemeral);
+    assert_eq!(
+        fs::metadata(&persisted_auth_keys).unwrap().mode() & 0o777,
+        0o600
+    );
     let st_conf = fs::read_to_string(&st_files.sshd_config_path).unwrap();
     assert!(st_conf.contains("ListenAddress 0.0.0.0:2222\n"));
+    assert!(st_conf.contains(&format!(
+        "AuthorizedKeysFile {}\n",
+        persisted_auth_keys.display()
+    )));
     assert!(st_conf.contains("PasswordAuthentication no\n"));
     assert!(st_conf.contains("PermitRootLogin prohibit-password\n"));
     standing_mgr.stop_standing();
     assert!(!standing_mgr.is_running());
     assert!(!st_files.sshd_config_path.exists());
-    assert!(!st_files.authorized_keys_path.exists());
     assert!(
         persisted_host_key.is_file(),
         "persisted host key outside runtime_dir must be preserved across restarts"
     );
+    assert_eq!(
+        fs::read_to_string(&persisted_auth_keys).unwrap(),
+        custom_auth,
+        "persisted authorized_keys outside runtime_dir must be preserved verbatim across restarts"
+    );
+
+    // Symlink at persistent authorized_keys_path fails closed!
+    let sym_auth = td.path().join("sym_authorized_keys");
+    std::os::unix::fs::symlink(&persisted_auth_keys, &sym_auth).unwrap();
+    let mut sym_mgr = SshDebugManager::new(SshDebugConfig {
+        runtime_dir,
+        host_key_path: persisted_host_key,
+        authorized_keys_path: Some(sym_auth),
+        sshd_bin: fake_sshd,
+        auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
+        allow_interactive_auth: true,
+        port: 2222,
+        ..SshDebugConfig::default()
+    });
+    assert!(matches!(
+        sym_mgr.start_standing(Ipv4Addr::UNSPECIFIED, &[]),
+        Err(SshError::Io(_))
+    ));
 }
 
 #[test]
@@ -536,17 +579,13 @@ fn setup_server_direct_http_same_origin_json_validation_and_immediate_shutdown()
     assert!(srv.try_recv_config().is_err());
 
     // 4. Valid JSON POST /save saves config, sends on channel, and shuts server down immediately
-    let ed = sample_ed25519_key(0x61, "iphone@safari");
-    let ca_key = sample_ed25519_key(0x62, "ca@safari");
     let json_body = serde_json::json!({
         "developer_mode_enabled": true,
         "auto_upload_on_park": true,
         "wifi_ssid": "HomeWiFi",
         "wifi_psk": "NewStrongPass99",
         "upload_url": "http://10.0.0.50:8788/upload",
-        "upload_bearer_token": "tok_safari_42",
-        "ssh_authorized_keys": format!("cert-authority,principals=\"root\" {ed}\n{ed}"),
-        "ssh_trusted_user_ca_keys": ca_key
+        "upload_bearer_token": "tok_safari_42"
     })
     .to_string();
     let (st_ok, resp_ok) = raw_http_exchange(
@@ -569,8 +608,6 @@ fn setup_server_direct_http_same_origin_json_validation_and_immediate_shutdown()
         Some("http://10.0.0.50:8788/upload")
     );
     assert_eq!(saved.upload_bearer_token.as_deref(), Some("tok_safari_42"));
-    assert_eq!(saved.ssh_authorized_keys.len(), 2);
-    assert_eq!(saved.ssh_trusted_user_ca_keys.len(), 1);
     srv.shutdown();
 
     // 5. Optional timeout shuts server down cleanly when configured; None stays open until cancelled

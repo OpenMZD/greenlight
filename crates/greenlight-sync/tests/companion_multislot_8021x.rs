@@ -332,7 +332,7 @@ fn eap_tls_peap_wpa_conf_cert_cap_and_cleanup_work_cleanly() {
     assert_eq!(lease.iface, "wlan1");
     ctrl.teardown_and_restore_ap().unwrap();
 
-    // Removing a slot removes its certs; forget_wifi_and_ssh_in_dir scrubs all remaining certs
+    // Removing a slot removes its certs; forget_wifi_in_dir scrubs all remaining certs
     let mut cfg = DevSyncConfig::default();
     cfg.upsert_network(tls_p12).unwrap();
     cfg.upsert_network(tls_pem).unwrap();
@@ -344,7 +344,7 @@ fn eap_tls_peap_wpa_conf_cert_cap_and_cleanup_work_cleanly() {
     assert!(!ca_path.exists() && !p12_path.exists());
     assert!(cli_pem.exists() && key_pem.exists());
 
-    cfg.forget_wifi_and_ssh_in_dir(&state_dir).unwrap();
+    cfg.forget_wifi_in_dir(&state_dir).unwrap();
     assert!(!cli_pem.exists() && !key_pem.exists());
     assert!(cfg.saved_networks.is_empty());
 }

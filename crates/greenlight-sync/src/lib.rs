@@ -26,17 +26,19 @@ pub mod ssh_auth;
 pub mod wifi;
 
 pub use config::{
-    CARPLAY_AP_IP, ConfigError, DEFAULT_STATE_DIR, DEFAULT_TELEMETRY_UPLOAD_URL,
-    DEFAULT_WIFI_CERTS_SUBDIR, DEV_SYNC_CONFIG_FILENAME, DevSyncConfig, MAX_BEARER_TOKEN_BYTES,
-    MAX_DEV_SYNC_CONFIG_BYTES, MAX_SAVED_WIFI_NETWORKS, MAX_SSH_AUTHORIZED_KEYS,
-    MAX_SSH_KEY_LINE_BYTES, MAX_SSH_TRUSTED_CA_KEYS, MAX_UPLOAD_URL_BYTES, MAX_WIFI_CERT_BYTES,
-    ParsedUploadUrl, SavedWifiNetwork, UploadPrivacyMode, UploadScheme, UploadUrlPolicy, WifiAuth,
-    WifiCertKind, WifiConnectMode, config_path, generate_uuid_v4, is_rfc1918_ipv4,
-    is_ssrf_forbidden_ipv4, remove_all_wifi_certs, remove_slot_certs, store_wifi_cert,
-    validate_bearer_token, validate_slot_id, validate_ssh_authorized_key_line,
-    validate_ssh_trusted_ca_key_line, validate_ssid_utf8, validate_upload_url,
-    validate_upload_url_with_policy, validate_uuid_v4, validate_wifi_cert_bytes, validate_wpa_psk,
-    wifi_certs_dir,
+    AUTHORIZED_KEYS_FILENAME, CARPLAY_AP_IP, ConfigError, DEFAULT_STATE_DIR,
+    DEFAULT_TELEMETRY_UPLOAD_URL, DEFAULT_WIFI_CERTS_SUBDIR, DEV_SYNC_CONFIG_FILENAME,
+    DevSyncConfig, MAX_AUTHORIZED_KEYS_FILE_BYTES, MAX_BEARER_TOKEN_BYTES,
+    MAX_DEV_SYNC_CONFIG_BYTES, MAX_SAVED_WIFI_NETWORKS, MAX_SSH_KEY_LINE_BYTES,
+    MAX_UPLOAD_URL_BYTES, MAX_WIFI_CERT_BYTES, ParsedUploadUrl, SavedWifiNetwork,
+    UploadPrivacyMode, UploadScheme, UploadUrlPolicy, WifiAuth, WifiCertKind, WifiConnectMode,
+    append_authorized_key_file, append_authorized_key_in_dir, authorized_keys_path, config_path,
+    count_authorized_keys_file, count_authorized_keys_in_dir, count_authorized_keys_str,
+    generate_uuid_v4, has_legacy_ssh_keys_in_dir, is_rfc1918_ipv4, is_ssrf_forbidden_ipv4,
+    migrate_legacy_ssh_keys_in_dir, remove_all_wifi_certs, remove_slot_certs, store_wifi_cert,
+    validate_bearer_token, validate_slot_id, validate_ssh_authorized_key_line, validate_ssid_utf8,
+    validate_upload_url, validate_upload_url_with_policy, validate_uuid_v4,
+    validate_wifi_cert_bytes, validate_wpa_psk, wifi_certs_dir,
 };
 pub use crypto::{
     CryptoError, Ed25519PublicKey, Ed25519Signature, Ed25519SigningKey, ParsedSshCertificate,
@@ -90,14 +92,13 @@ pub use sntp::{
 };
 pub use ssh::{
     DEFAULT_SSH_AUTH_CMD_BIN, DEFAULT_SSH_PORT, DEFAULT_SSH_RUNTIME_DIR, DEFAULT_SSHD_BIN,
-    PreparedSshFiles, SshAuthCommandConfig, SshAuthLookupMode, SshDebugConfig, SshDebugManager,
-    SshError, render_sshd_config, render_sshd_config_with_auth, validate_ssh_listen_ip,
+    PreparedSshFiles, SshAuthCommandConfig, SshDebugConfig, SshDebugManager, SshError,
+    render_sshd_config, render_sshd_config_with_auth, validate_ssh_listen_ip,
 };
 pub use ssh_auth::{
     DEFAULT_ALLOW_ONCE_GRACE_SECS, DEFAULT_AUTHORIZE_WINDOW_SECS, DEFAULT_HELPER_READ_TIMEOUT_SECS,
-    DEFAULT_SSH_AUTH_SOCK_PATH, SSH_AUTH_SOCK_ENV, SSH_AUTH_STATE_DIR_ENV, SshAuthBroker,
-    SshAuthBrokerConfig, SshAuthCliInvocation, SshAuthDecision, SshAuthError, SshAuthPrompt,
-    evaluate_ssh_auth, evaluate_ssh_auth_opt, find_saved_authorized_line,
+    DEFAULT_SSH_AUTH_SOCK_PATH, SSH_AUTH_SOCK_ENV, SshAuthBroker, SshAuthBrokerConfig,
+    SshAuthCliInvocation, SshAuthDecision, SshAuthError, SshAuthPrompt, evaluate_ssh_auth,
     format_cert_authority_line, parse_ssh_auth_cli_args, run_ssh_auth_cli,
 };
 #[cfg(target_os = "linux")]

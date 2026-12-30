@@ -10,11 +10,12 @@ use super::env::DevSyncEnv;
 use super::net_ifaces::Eth0DhcpSupervisor;
 use greenlight_kodo::state::{KodoInput, StackStr};
 use greenlight_sync::{
-    DEFAULT_HELPER_READ_TIMEOUT_SECS, DevSyncConfig, SshAuthBroker, SshAuthBrokerConfig,
-    SshAuthDecision, SshAuthLookupMode, SshAuthPrompt, SshDebugConfig, SshDebugManager,
+    DEFAULT_HELPER_READ_TIMEOUT_SECS, SshAuthBroker, SshAuthBrokerConfig, SshAuthDecision,
+    SshAuthPrompt, SshDebugConfig, SshDebugManager, authorized_keys_path,
+    count_authorized_keys_in_dir, has_legacy_ssh_keys_in_dir,
 };
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -40,9 +41,14 @@ pub(super) enum StandingSshCmd {
 pub(super) enum StandingSshEvent {
     Ready,
     AuthWindowChanged(u16),
-    AuthPrompt(SshAuthPrompt),
-    AuthPromptDismissed { request_id: u64 },
-    ConfigUpdated(DevSyncConfig),
+    AuthPrompt(Box<SshAuthPrompt>),
+    AuthPromptDismissed {
+        request_id: u64,
+    },
+    /// One validated OpenSSH public key or `cert-authority` line was atomically appended to
+    /// `authorized_keys` (`<state_dir>/authorized_keys` on installed boots, or ephemeral
+    /// `<runtime_dir>/authorized_keys` on Live-USB Try).
+    AuthorizedKeySaved(String),
     Failed(String),
     Stopped,
 }
@@ -53,8 +59,8 @@ pub(super) struct StandingSshSpec {
     pub(super) state_dir: PathBuf,
     pub(super) live_usb: bool,
     pub(super) initial_auth_window: Option<Duration>,
-    /// Pre-seeded RAM-only session keys/CAs on Live-USB Try restarts (`live_usb == true`).
-    pub(super) ephemeral_seed: Option<DevSyncConfig>,
+    /// Pre-seeded RAM-only `authorized_keys` lines on Live-USB Try restarts (`live_usb == true`).
+    pub(super) seed_authorized_lines: Vec<String>,
 }
 
 /// Non-blocking handle to the background `gl-standing-ssh` supervisor thread.
@@ -140,10 +146,17 @@ pub(super) struct StandingSshState {
     pub(super) draining: Option<JoinHandle<()>>,
     pub(super) pending_auth_window_secs: Option<u16>,
     pub(super) allow_once_hold_until: Option<Instant>,
-    /// Session-only RAM store of ADB-approved keys/CAs on Live-USB Try so standing SSH restarts
-    /// (Dev Mode Off -> On, cancelled shutdown wake, crash recovery) re-seed cleanly with 0 disk I/O.
-    pub(super) ephemeral_ssh_keys: Vec<String>,
-    pub(super) ephemeral_ssh_cas: Vec<String>,
+    /// Cached entry count from native `<state_dir>/authorized_keys` (refreshed at boot, on
+    /// approval, on `adopt_state_dir`, on Dev Mode enable, and at 1 Hz while Dev Mode is on).
+    pub(super) cached_disk_authorized_keys_count: u16,
+    /// True when legacy `ssh_authorized_keys` / `ssh_trusted_user_ca_keys` exist in `dev-sync.json`
+    /// awaiting one-time migration into `<state_dir>/authorized_keys`.
+    pub(super) legacy_ssh_migration_pending: bool,
+    pub(super) last_migration_attempt: Option<Instant>,
+    /// Session-only RAM store of ADB-approved OpenSSH lines on Live-USB Try so standing SSH
+    /// restarts (Dev Mode Off -> On, cancelled shutdown wake, crash recovery) re-seed
+    /// `<runtime_dir>/authorized_keys` cleanly with zero `state_dir` I/O.
+    pub(super) ephemeral_authorized_lines: Vec<String>,
     pub(super) last_live_usb: bool,
     pub(super) shutdown_inhibited: bool,
     pub(super) last_start_failure_at: Option<Instant>,
@@ -156,14 +169,17 @@ pub(super) struct StandingSshState {
 }
 
 impl StandingSshState {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(state_dir: &Path) -> Self {
         Self {
             active: None,
             draining: None,
             pending_auth_window_secs: None,
             allow_once_hold_until: None,
-            ephemeral_ssh_keys: Vec::new(),
-            ephemeral_ssh_cas: Vec::new(),
+            cached_disk_authorized_keys_count: count_authorized_keys_in_dir(state_dir)
+                .min(u16::MAX as usize) as u16,
+            legacy_ssh_migration_pending: has_legacy_ssh_keys_in_dir(state_dir),
+            last_migration_attempt: None,
+            ephemeral_authorized_lines: Vec::new(),
             last_live_usb: false,
             shutdown_inhibited: false,
             last_start_failure_at: None,
@@ -177,25 +193,14 @@ impl StandingSshState {
     }
 
     pub(super) fn ephemeral_trusted_count(&self) -> u16 {
-        self.ephemeral_ssh_keys
-            .len()
-            .saturating_add(self.ephemeral_ssh_cas.len())
-            .min(u16::MAX as usize) as u16
+        self.ephemeral_authorized_lines.len().min(u16::MAX as usize) as u16
     }
 
-    pub(super) fn ephemeral_seed_config(&self) -> Option<DevSyncConfig> {
-        if self.ephemeral_ssh_keys.is_empty() && self.ephemeral_ssh_cas.is_empty() {
-            return None;
-        }
-        let mut cfg = DevSyncConfig::default();
-        cfg.ssh_authorized_keys = self.ephemeral_ssh_keys.clone();
-        cfg.ssh_trusted_user_ca_keys = self.ephemeral_ssh_cas.clone();
-        Some(cfg)
-    }
-
-    pub(super) fn clear_ephemeral_trust(&mut self) {
-        self.ephemeral_ssh_keys.clear();
-        self.ephemeral_ssh_cas.clear();
+    pub(super) fn refresh_disk_state(&mut self, state_dir: &Path) {
+        self.cached_disk_authorized_keys_count =
+            count_authorized_keys_in_dir(state_dir).min(u16::MAX as usize) as u16;
+        self.legacy_ssh_migration_pending = has_legacy_ssh_keys_in_dir(state_dir);
+        self.last_migration_attempt = None;
     }
 
     pub(super) fn reap_draining(&mut self) {
@@ -228,15 +233,24 @@ fn run_standing_ssh(
     cmd_rx: Receiver<StandingSshCmd>,
     evt_tx: &Sender<StandingSshEvent>,
 ) {
-    let broker_cfg = if spec.live_usb {
-        let cfg = SshAuthBrokerConfig::ephemeral(&spec.env.ssh_auth_sock_path);
-        match spec.ephemeral_seed {
-            Some(seed) => cfg.with_initial_ephemeral_cfg(seed),
-            None => cfg,
-        }
+    let (host_key_path, auth_keys_path, seed_lines) = if spec.live_usb {
+        (
+            spec.env.ssh_runtime_dir.join("ssh_host_ed25519_key"),
+            spec.env.ssh_runtime_dir.join("authorized_keys"),
+            spec.seed_authorized_lines,
+        )
     } else {
-        SshAuthBrokerConfig::new(&spec.env.ssh_auth_sock_path, &spec.state_dir)
+        (
+            spec.state_dir.join("ssh_host_ed25519_key"),
+            authorized_keys_path(&spec.state_dir),
+            Vec::new(),
+        )
     };
+
+    // Start broker with Authorize Window closed first so the socket exists before `sshd` spawns,
+    // then start `sshd` (initializing ephemeral `<runtime_dir>/authorized_keys` if Live-USB Try),
+    // and only then open any initial Authorize Window so broker writes never race `prepare_files`.
+    let broker_cfg = SshAuthBrokerConfig::new(&spec.env.ssh_auth_sock_path, &auth_keys_path);
     let broker = match SshAuthBroker::start(broker_cfg) {
         Ok(b) => b,
         Err(e) => {
@@ -245,42 +259,28 @@ fn run_standing_ssh(
         }
     };
 
-    let mut last_window_s = 0u16;
-    if let Some(dur) = spec.initial_auth_window {
-        broker.open_authorize_window(Some(dur));
-        last_window_s = dur.as_secs().min(u16::MAX as u64) as u16;
-        let _ = evt_tx.send(StandingSshEvent::AuthWindowChanged(last_window_s));
-    }
-
-    let (host_key_path, auth_lookup) = if spec.live_usb {
-        (
-            spec.env.ssh_runtime_dir.join("ssh_host_ed25519_key"),
-            SshAuthLookupMode::EphemeralNoDisk,
-        )
-    } else {
-        (
-            spec.state_dir.join("ssh_host_ed25519_key"),
-            SshAuthLookupMode::StateDir(spec.state_dir.clone()),
-        )
-    };
     let mut ssh_mgr = SshDebugManager::new(SshDebugConfig {
         runtime_dir: spec.env.ssh_runtime_dir.clone(),
         host_key_path,
+        authorized_keys_path: Some(auth_keys_path),
         sshd_bin: spec.env.sshd_bin.clone(),
         auth_command_bin: spec.env.auth_command_bin.clone(),
-        auth_lookup,
         auth_sock_path: Some(spec.env.ssh_auth_sock_path.clone()),
         allow_interactive_auth: true,
         port: spec.env.ssh_port,
     });
 
-    // AuthorizedKeysCommand (`greenlightd ssh-auth`) is the single authoritative key/CA source,
-    // so static authorized_keys stays empty 0600 and key additions/deletions take effect at 0 ms
-    // with zero sshd restarts.
-    if let Err(e) = ssh_mgr.start_standing(Ipv4Addr::UNSPECIFIED, &[], &[]) {
+    if let Err(e) = ssh_mgr.start_standing(Ipv4Addr::UNSPECIFIED, &seed_lines) {
         drop(broker);
         let _ = evt_tx.send(StandingSshEvent::Failed(format!("SSH start: {e}")));
         return;
+    }
+
+    let mut last_window_s = 0u16;
+    if let Some(dur) = spec.initial_auth_window {
+        broker.open_authorize_window(Some(dur));
+        last_window_s = dur.as_secs().min(u16::MAX as u64) as u16;
+        let _ = evt_tx.send(StandingSshEvent::AuthWindowChanged(last_window_s));
     }
 
     gl_log!(
@@ -329,7 +329,7 @@ fn supervise_standing_loop(
         }
         while let Ok(prompt) = broker.try_recv_prompt() {
             active_prompt = Some((prompt.request_id, Instant::now()));
-            let _ = evt_tx.send(StandingSshEvent::AuthPrompt(prompt));
+            let _ = evt_tx.send(StandingSshEvent::AuthPrompt(Box::new(prompt)));
         }
 
         let rem_s = broker
@@ -400,9 +400,9 @@ fn drain_standing_cmds(
                     *active_prompt = None;
                 }
                 match broker.respond(request_id, decision) {
-                    Ok(Some(updated_cfg)) => {
+                    Ok(Some(saved_line)) => {
                         *last_window_s = 0;
-                        let _ = evt_tx.send(StandingSshEvent::ConfigUpdated(updated_cfg));
+                        let _ = evt_tx.send(StandingSshEvent::AuthorizedKeySaved(saved_line));
                         let _ = evt_tx.send(StandingSshEvent::AuthWindowChanged(0));
                     }
                     Ok(None) => {}

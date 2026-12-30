@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Integration tests for pure-Rust OpenSSH certificate parsing (`PROTOCOL.certkeys`),
-//! ADB-style `SshAuthBroker` (`0600` Unix socket + 60 s Authorize Window + max 1 in-flight),
-//! and `greenlight-sync ssh-auth` `AuthorizedKeysCommand` CLI helper.
+//! ADB-style `SshAuthBroker` (`0600` Unix socket + 60 s Authorize Window + max 1 in-flight +
+//! native `authorized_keys` persistence), and `greenlight-sync ssh-auth` `AuthorizedKeysCommand` CLI.
 
 use greenlight_sync::{
-    DevSyncConfig, Ed25519SigningKey, SSH_AUTH_SOCK_ENV, SSH_AUTH_STATE_DIR_ENV, SshAuthBroker,
-    SshAuthBrokerConfig, SshAuthDecision, base64_decode_strict, base64_encode, evaluate_ssh_auth,
-    format_openssh_ed25519_public, format_ssh_sha256_fingerprint, generate_openssh_ed25519_keypair,
-    parse_openssh_user_cert,
+    Ed25519SigningKey, SSH_AUTH_SOCK_ENV, SshAuthBroker, SshAuthBrokerConfig, SshAuthDecision,
+    authorized_keys_path, base64_decode_strict, base64_encode, config_path,
+    count_authorized_keys_file, evaluate_ssh_auth, format_openssh_ed25519_public,
+    format_ssh_sha256_fingerprint, generate_openssh_ed25519_keypair, parse_openssh_user_cert,
 };
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -201,12 +201,13 @@ fn openssh_cert_fingerprint_matches_real_ssh_keygen_lf_across_key_types() {
 }
 
 #[test]
-fn ssh_auth_broker_enforces_closed_window_allow_once_always_allow_and_fast_path() {
+fn ssh_auth_broker_enforces_closed_window_allow_once_and_native_authorized_keys() {
     let td = TempDir::new("broker-plain");
     let sock = td.path().join("run/ssh-auth.sock");
     let state_dir = td.path().join("state");
+    let auth_keys = authorized_keys_path(&state_dir);
 
-    let broker = SshAuthBroker::start(SshAuthBrokerConfig::new(&sock, &state_dir)).unwrap();
+    let broker = SshAuthBroker::start(SshAuthBrokerConfig::new(&sock, &auth_keys)).unwrap();
     assert_eq!(fs::metadata(&sock).unwrap().mode() & 0o777, 0o600);
 
     let key_wire = ed25519_wire_pubkey(0x31);
@@ -220,7 +221,6 @@ fn ssh_auth_broker_enforces_closed_window_allow_once_always_allow_and_fast_path(
             "ssh-ed25519",
             &key_b64,
             &fp,
-            &state_dir,
             &sock,
             Duration::from_secs(2)
         ),
@@ -235,7 +235,6 @@ fn ssh_auth_broker_enforces_closed_window_allow_once_always_allow_and_fast_path(
             "ssh-ed25519",
             &key_b64,
             &fp,
-            &state_dir,
             &sock,
             Duration::from_secs(2)
         ),
@@ -247,25 +246,16 @@ fn ssh_auth_broker_enforces_closed_window_allow_once_always_allow_and_fast_path(
             "ssh-ed25519",
             &key_b64,
             "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            &state_dir,
             &sock,
             Duration::from_secs(2)
         ),
         None
     );
 
-    // 3. AllowOnce -> succeeds for OpenSSH's 2-phase probe + signed auth without persisting to dev-sync.json
-    let (s1, d1, k1, f1) = (sock.clone(), state_dir.clone(), key_b64.clone(), fp.clone());
+    // 3. AllowOnce -> succeeds for OpenSSH's 2-phase probe + signed auth without writing disk
+    let (s1, k1, f1) = (sock.clone(), key_b64.clone(), fp.clone());
     let helper_once = thread::spawn(move || {
-        evaluate_ssh_auth(
-            "root",
-            "ssh-ed25519",
-            &k1,
-            &f1,
-            &d1,
-            &s1,
-            Duration::from_secs(5),
-        )
+        evaluate_ssh_auth("root", "ssh-ed25519", &k1, &f1, &s1, Duration::from_secs(5))
     });
     let prompt1 = broker.recv_prompt_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(prompt1.fingerprint, fp);
@@ -276,60 +266,55 @@ fn ssh_auth_broker_enforces_closed_window_allow_once_always_allow_and_fast_path(
     assert!(persisted1.is_none());
     let line1 = helper_once.join().unwrap().unwrap();
     assert_eq!(line1, format!("ssh-ed25519 {key_b64}"));
-    // Immediate 2nd signed-auth call from the same ssh login consumes the 1-shot grace with 0 modal
-    let line1_signed = evaluate_ssh_auth(
-        "root",
-        "ssh-ed25519",
-        &key_b64,
-        &fp,
-        &state_dir,
-        &sock,
-        Duration::from_secs(2),
-    )
-    .unwrap();
-    assert_eq!(line1_signed, line1);
+    // Immediate 2nd signed-auth call from the same ssh login consumes the 1-shot grace via CLI
+    let cli_grace = Command::new(env!("CARGO_BIN_EXE_greenlight-sync"))
+        .args(["ssh-auth", "root", "ssh-ed25519", &key_b64, &fp])
+        .env(SSH_AUTH_SOCK_ENV, &sock)
+        .output()
+        .unwrap();
+    assert!(cli_grace.status.success());
+    assert_eq!(String::from_utf8(cli_grace.stdout).unwrap().trim(), line1);
     assert!(broker.try_recv_prompt().is_err());
-    assert!(DevSyncConfig::load_from_dir(&state_dir).unwrap().is_none());
+    assert!(!auth_keys.exists());
+    assert!(!config_path(&state_dir).exists());
 
-    // 4. AlwaysAllow -> persists atomically to 0600 dev-sync.json, closes 60 s window, returns key line!
-    let (s2, d2, k2, f2) = (sock.clone(), state_dir.clone(), key_b64.clone(), fp.clone());
+    // 4. AlwaysAllow -> atomically appends to 0600 authorized_keys, closes window, zero dev-sync.json writes
+    let (s2, k2, f2) = (sock.clone(), key_b64.clone(), fp.clone());
     let helper_always = thread::spawn(move || {
-        evaluate_ssh_auth(
-            "root",
-            "ssh-ed25519",
-            &k2,
-            &f2,
-            &d2,
-            &s2,
-            Duration::from_secs(5),
-        )
+        evaluate_ssh_auth("root", "ssh-ed25519", &k2, &f2, &s2, Duration::from_secs(5))
     });
     let prompt2 = broker.recv_prompt_timeout(Duration::from_secs(2)).unwrap();
     let persisted2 = broker
         .respond(prompt2.request_id, SshAuthDecision::AlwaysAllow)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        persisted2.ssh_authorized_keys,
-        vec![format!("ssh-ed25519 {key_b64}")]
-    );
+    let expected_line = format!("ssh-ed25519 {key_b64}");
+    assert_eq!(persisted2, expected_line);
     assert!(broker.authorize_window_remaining().is_none());
-    assert_eq!(
-        helper_always.join().unwrap(),
-        Some(format!("ssh-ed25519 {key_b64}"))
-    );
+    assert_eq!(helper_always.join().unwrap(), Some(expected_line.clone()));
 
-    // 5. Subsequent call hits 0 ms saved-config fast path EVEN with broker window closed and CLI binary!
-    let cli_out = Command::new(env!("CARGO_BIN_EXE_greenlight-sync"))
-        .args(["ssh-auth", "root", "ssh-ed25519", &key_b64, &fp])
-        .env(SSH_AUTH_SOCK_ENV, &sock)
-        .env(SSH_AUTH_STATE_DIR_ENV, &state_dir)
+    assert_eq!(fs::metadata(&auth_keys).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::read_to_string(&auth_keys).unwrap(),
+        format!("{expected_line}\n")
+    );
+    assert_eq!(count_authorized_keys_file(&auth_keys), 1);
+    assert!(!config_path(&state_dir).exists());
+
+    // 5. With Authorize Window closed, AuthorizedKeysCommand returns empty stdout (exit 0) because
+    //    OpenSSH matches `<state_dir>/authorized_keys` natively before spawning the command!
+    let cli_closed = Command::new(env!("CARGO_BIN_EXE_greenlight-sync"))
+        .args(["ssh-auth", "--sock"])
+        .arg(&sock)
+        .args(["root", "ssh-ed25519", &key_b64, &fp])
         .output()
         .unwrap();
-    assert!(cli_out.status.success());
-    assert_eq!(
-        String::from_utf8(cli_out.stdout).unwrap().trim(),
-        format!("ssh-ed25519 {key_b64}")
+    assert!(cli_closed.status.success());
+    assert!(
+        String::from_utf8(cli_closed.stdout)
+            .unwrap()
+            .trim()
+            .is_empty()
     );
 }
 
@@ -338,8 +323,9 @@ fn ssh_auth_broker_handles_ca_cert_trust_concurrency_and_window_abort() {
     let td = TempDir::new("broker-cert");
     let sock = td.path().join("run/ssh-auth.sock");
     let state_dir = td.path().join("state");
+    let auth_keys = authorized_keys_path(&state_dir);
 
-    let broker = SshAuthBroker::start(SshAuthBrokerConfig::new(&sock, &state_dir)).unwrap();
+    let broker = SshAuthBroker::start(SshAuthBrokerConfig::new(&sock, &auth_keys)).unwrap();
     broker.open_authorize_window(Some(Duration::from_secs(30)));
 
     let (cert_blob, user_wire, ca_wire) =
@@ -357,7 +343,6 @@ fn ssh_auth_broker_handles_ca_cert_trust_concurrency_and_window_abort() {
             "ssh-ed25519-cert-v01@openssh.com",
             &cert_b64,
             &wrong_raw_blob_fp,
-            &state_dir,
             &sock,
             Duration::from_secs(2)
         ),
@@ -365,19 +350,13 @@ fn ssh_auth_broker_handles_ca_cert_trust_concurrency_and_window_abort() {
     );
 
     // 1. First cert request arrives -> parks on prompt; concurrent second attempt MUST Deny immediately!
-    let (s1, d1, cb1, cf1) = (
-        sock.clone(),
-        state_dir.clone(),
-        cert_b64.clone(),
-        cert_fp.clone(),
-    );
+    let (s1, cb1, cf1) = (sock.clone(), cert_b64.clone(), cert_fp.clone());
     let req1 = thread::spawn(move || {
         evaluate_ssh_auth(
             "root",
             "ssh-ed25519-cert-v01@openssh.com",
             &cb1,
             &cf1,
-            &d1,
             &s1,
             Duration::from_secs(5),
         )
@@ -398,30 +377,30 @@ fn ssh_auth_broker_handles_ca_cert_trust_concurrency_and_window_abort() {
             "ssh-ed25519",
             &other_b64,
             &other_fp,
-            &state_dir,
             &sock,
             Duration::from_secs(2)
         ),
         None
     );
 
-    // 2. TrustCa persists CA to ssh_trusted_user_ca_keys only (without polluting ssh_authorized_keys),
-    // closes window, and binds cert-authority strictly to principal="root"!
+    // 2. TrustCa atomically appends `cert-authority,principals="root" <ca_type> <ca_blob>` to
+    //    native `authorized_keys` (`0600`), closes window, and returns the exact OpenSSH line!
+    let expected_ca_line = format!("cert-authority,principals=\"root\" ssh-ed25519 {ca_b64}");
     let saved = broker
         .respond(prompt.request_id, SshAuthDecision::TrustCa)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        saved.ssh_trusted_user_ca_keys,
-        vec![format!("ssh-ed25519 {ca_b64}")]
-    );
-    assert!(saved.ssh_authorized_keys.is_empty());
-    let expected_ca_line = format!("cert-authority,principals=\"root\" ssh-ed25519 {ca_b64}");
+    assert_eq!(saved, expected_ca_line);
     assert_eq!(req1.join().unwrap(), Some(expected_ca_line.clone()));
     assert!(broker.authorize_window_remaining().is_none());
+    assert_eq!(fs::metadata(&auth_keys).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::read_to_string(&auth_keys).unwrap(),
+        format!("{expected_ca_line}\n")
+    );
+    assert_eq!(count_authorized_keys_file(&auth_keys), 1);
 
-    // 3. Another cert signed by the SAME CA succeeds in 0 ms via saved TrustedUserCAKeys even with window closed;
-    // a non-root cert principal ("guest") NEVER gets echoed into principals="..."!
+    // 3. With Authorize Window closed, helper returns None (OpenSSH evaluates `authorized_keys` natively)
     let (cert2, user2_wire, _) =
         build_synthetic_ed25519_cert(0x43, 0x42, 1, "second-laptop", &["guest"]);
     let cert2_b64 = base64_encode(&cert2);
@@ -432,11 +411,10 @@ fn ssh_auth_broker_handles_ca_cert_trust_concurrency_and_window_abort() {
             "ssh-ed25519-cert-v01@openssh.com",
             &cert2_b64,
             &cert2_fp,
-            &state_dir,
             &sock,
             Duration::from_secs(2)
         ),
-        Some(expected_ca_line)
+        None
     );
 
     // 3b. AlwaysAllow on an untrusted OpenSSH cert fails closed (must use AllowOnce or TrustCa)
@@ -445,14 +423,13 @@ fn ssh_auth_broker_handles_ca_cert_trust_concurrency_and_window_abort() {
         build_synthetic_ed25519_cert(0x55, 0x56, 1, "other-ca-cert", &["root"]);
     let cu_b64 = base64_encode(&cert_untrusted);
     let cu_fp = format_ssh_sha256_fingerprint(&untrusted_user_wire);
-    let (su, du, cbu, cfu) = (sock.clone(), state_dir.clone(), cu_b64, cu_fp);
+    let (su, cbu, cfu) = (sock.clone(), cu_b64, cu_fp);
     let req_bad_decision = thread::spawn(move || {
         evaluate_ssh_auth(
             "root",
             "ssh-ed25519-cert-v01@openssh.com",
             &cbu,
             &cfu,
-            &du,
             &su,
             Duration::from_secs(5),
         )
@@ -475,8 +452,8 @@ fn ssh_auth_broker_handles_ca_cert_trust_concurrency_and_window_abort() {
 fn ssh_auth_broker_window_close_and_explicit_deny_abort_inflight_prompts() {
     let td = TempDir::new("broker-abort");
     let sock = td.path().join("run/ssh-auth.sock");
-    let state_dir = td.path().join("state");
-    let broker = SshAuthBroker::start(SshAuthBrokerConfig::new(&sock, &state_dir)).unwrap();
+    let auth_keys = authorized_keys_path(&td.path().join("state"));
+    let broker = SshAuthBroker::start(SshAuthBrokerConfig::new(&sock, &auth_keys)).unwrap();
 
     let other_wire = ed25519_wire_pubkey(0x77);
     let other_b64 = base64_encode(&other_wire);
@@ -484,22 +461,9 @@ fn ssh_auth_broker_window_close_and_explicit_deny_abort_inflight_prompts() {
 
     // 1. Closing authorize window (Reverse / unpark) aborts an active in-flight prompt immediately with Deny!
     broker.open_authorize_window(Some(Duration::from_secs(30)));
-    let (s3, d3, k3, f3) = (
-        sock.clone(),
-        state_dir.clone(),
-        other_b64.clone(),
-        other_fp.clone(),
-    );
+    let (s3, k3, f3) = (sock.clone(), other_b64.clone(), other_fp.clone());
     let req_abort = thread::spawn(move || {
-        evaluate_ssh_auth(
-            "root",
-            "ssh-ed25519",
-            &k3,
-            &f3,
-            &d3,
-            &s3,
-            Duration::from_secs(5),
-        )
+        evaluate_ssh_auth("root", "ssh-ed25519", &k3, &f3, &s3, Duration::from_secs(5))
     });
     let _p_abort = broker.recv_prompt_timeout(Duration::from_secs(2)).unwrap();
     broker.close_authorize_window();
@@ -507,17 +471,9 @@ fn ssh_auth_broker_window_close_and_explicit_deny_abort_inflight_prompts() {
 
     // 2. Explicit Deny on screen returns None
     broker.open_authorize_window(Some(Duration::from_secs(30)));
-    let (s4, d4, k4, f4) = (sock.clone(), state_dir.clone(), other_b64, other_fp);
+    let (s4, k4, f4) = (sock.clone(), other_b64, other_fp);
     let req_deny = thread::spawn(move || {
-        evaluate_ssh_auth(
-            "root",
-            "ssh-ed25519",
-            &k4,
-            &f4,
-            &d4,
-            &s4,
-            Duration::from_secs(5),
-        )
+        evaluate_ssh_auth("root", "ssh-ed25519", &k4, &f4, &s4, Duration::from_secs(5))
     });
     let p_deny = broker.recv_prompt_timeout(Duration::from_secs(2)).unwrap();
     assert!(
@@ -532,22 +488,19 @@ fn ssh_auth_broker_window_close_and_explicit_deny_abort_inflight_prompts() {
 fn run_prompted_decision(
     broker: &SshAuthBroker,
     sock: &Path,
-    state_dir: &Path,
     key_type: &str,
     key_b64: &str,
     fp: &str,
     decision: SshAuthDecision,
 ) -> Option<String> {
-    let (s, d, kt, kb, f) = (
+    let (s, kt, kb, f) = (
         sock.to_path_buf(),
-        state_dir.to_path_buf(),
         key_type.to_string(),
         key_b64.to_string(),
         fp.to_string(),
     );
-    let handle = thread::spawn(move || {
-        evaluate_ssh_auth("root", &kt, &kb, &f, &d, &s, Duration::from_secs(5))
-    });
+    let handle =
+        thread::spawn(move || evaluate_ssh_auth("root", &kt, &kb, &f, &s, Duration::from_secs(5)));
     let prompt = broker.recv_prompt_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(prompt.fingerprint, fp);
     broker.respond(prompt.request_id, decision).unwrap();
@@ -558,9 +511,9 @@ fn run_prompted_decision(
 fn ssh_auth_broker_allow_once_two_phase_grace_consumes_once_and_rejects_mismatch() {
     let td = TempDir::new("grace1");
     let sock = td.path().join("run/ssh-auth.sock");
-    let state_dir = td.path().join("state");
+    let auth_keys = authorized_keys_path(&td.path().join("state"));
 
-    let broker = SshAuthBroker::start(SshAuthBrokerConfig::new(&sock, &state_dir)).unwrap();
+    let broker = SshAuthBroker::start(SshAuthBrokerConfig::new(&sock, &auth_keys)).unwrap();
     broker.open_authorize_window(Some(Duration::from_secs(30)));
 
     let key_a_wire = ed25519_wire_pubkey(0x81);
@@ -576,14 +529,13 @@ fn ssh_auth_broker_allow_once_two_phase_grace_consumes_once_and_rejects_mismatch
     let phase1 = run_prompted_decision(
         &broker,
         &sock,
-        &state_dir,
         "ssh-ed25519",
         &key_a_b64,
         &key_a_fp,
         SshAuthDecision::AllowOnce,
     );
     assert_eq!(phase1, Some(expected_a.clone()));
-    assert!(DevSyncConfig::load_from_dir(&state_dir).unwrap().is_none());
+    assert!(!auth_keys.exists());
 
     // 2. Spoofed fingerprint for Key A fails closed and MUST NOT consume Key A's grace
     assert_eq!(
@@ -592,7 +544,6 @@ fn ssh_auth_broker_allow_once_two_phase_grace_consumes_once_and_rejects_mismatch
             "ssh-ed25519",
             &key_a_b64,
             "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
-            &state_dir,
             &sock,
             Duration::from_secs(2),
         ),
@@ -607,7 +558,6 @@ fn ssh_auth_broker_allow_once_two_phase_grace_consumes_once_and_rejects_mismatch
         "ssh-ed25519",
         &key_a_b64,
         &key_a_fp,
-        &state_dir,
         &sock,
         Duration::from_secs(2),
     );
@@ -622,7 +572,6 @@ fn ssh_auth_broker_allow_once_two_phase_grace_consumes_once_and_rejects_mismatch
     let third = run_prompted_decision(
         &broker,
         &sock,
-        &state_dir,
         "ssh-ed25519",
         &key_a_b64,
         &key_a_fp,
@@ -636,7 +585,6 @@ fn ssh_auth_broker_allow_once_two_phase_grace_consumes_once_and_rejects_mismatch
         run_prompted_decision(
             &broker,
             &sock,
-            &state_dir,
             "ssh-ed25519",
             &key_a_b64,
             &key_a_fp,
@@ -648,7 +596,6 @@ fn ssh_auth_broker_allow_once_two_phase_grace_consumes_once_and_rejects_mismatch
         run_prompted_decision(
             &broker,
             &sock,
-            &state_dir,
             "ssh-ed25519",
             &key_b_b64,
             &key_b_fp,
@@ -661,7 +608,6 @@ fn ssh_auth_broker_allow_once_two_phase_grace_consumes_once_and_rejects_mismatch
         run_prompted_decision(
             &broker,
             &sock,
-            &state_dir,
             "ssh-ed25519",
             &key_a_b64,
             &key_a_fp,
@@ -676,7 +622,6 @@ fn ssh_auth_broker_allow_once_two_phase_grace_consumes_once_and_rejects_mismatch
             "ssh-ed25519",
             &key_a_b64,
             &key_a_fp,
-            &state_dir,
             &sock,
             Duration::from_secs(2),
         ),
@@ -688,11 +633,11 @@ fn ssh_auth_broker_allow_once_two_phase_grace_consumes_once_and_rejects_mismatch
 fn ssh_auth_broker_allow_once_grace_survives_window_expiry_scopes_certs_and_respects_ttl() {
     let td = TempDir::new("grace2");
     let sock = td.path().join("run/ssh-auth.sock");
-    let state_dir = td.path().join("state");
+    let auth_keys = authorized_keys_path(&td.path().join("state"));
 
     // 1. Natural window expiry right after AllowOnce still lets phase-2 complete within grace TTL;
     //    OpenSSH cert grace is scoped strictly to exact cert blob (NOT another cert from same CA)
-    let broker = SshAuthBroker::start(SshAuthBrokerConfig::new(&sock, &state_dir)).unwrap();
+    let broker = SshAuthBroker::start(SshAuthBrokerConfig::new(&sock, &auth_keys)).unwrap();
     let (cert1, u1_wire, ca_wire) =
         build_synthetic_ed25519_cert(0x91, 0x99, 1, "cert-once-1", &["root"]);
     let (cert2, u2_wire, _) = build_synthetic_ed25519_cert(0x92, 0x99, 1, "cert-once-2", &["root"]);
@@ -710,7 +655,6 @@ fn ssh_auth_broker_allow_once_grace_survives_window_expiry_scopes_certs_and_resp
         run_prompted_decision(
             &broker,
             &sock,
-            &state_dir,
             "ssh-ed25519-cert-v01@openssh.com",
             &cert1_b64,
             &cert1_fp,
@@ -728,7 +672,6 @@ fn ssh_auth_broker_allow_once_grace_survives_window_expiry_scopes_certs_and_resp
             "ssh-ed25519-cert-v01@openssh.com",
             &cert2_b64,
             &cert2_fp,
-            &state_dir,
             &sock,
             Duration::from_secs(2),
         ),
@@ -740,7 +683,6 @@ fn ssh_auth_broker_allow_once_grace_survives_window_expiry_scopes_certs_and_resp
             "ssh-ed25519-cert-v01@openssh.com",
             &cert1_b64,
             &cert1_fp,
-            &state_dir,
             &sock,
             Duration::from_secs(2),
         ),
@@ -752,7 +694,6 @@ fn ssh_auth_broker_allow_once_grace_survives_window_expiry_scopes_certs_and_resp
             "ssh-ed25519-cert-v01@openssh.com",
             &cert1_b64,
             &cert1_fp,
-            &state_dir,
             &sock,
             Duration::from_secs(2),
         ),
@@ -767,7 +708,7 @@ fn ssh_auth_broker_allow_once_grace_survives_window_expiry_scopes_certs_and_resp
     let expected_key = format!("ssh-ed25519 {key_b64}");
 
     let sock_ttl = td.path().join("run/ttl.sock");
-    let mut ttl_cfg = SshAuthBrokerConfig::new(&sock_ttl, &state_dir);
+    let mut ttl_cfg = SshAuthBrokerConfig::new(&sock_ttl, &auth_keys);
     ttl_cfg.allow_once_grace = Duration::from_millis(80);
     let broker_ttl = SshAuthBroker::start(ttl_cfg).unwrap();
     broker_ttl.open_authorize_window(Some(Duration::from_millis(120)));
@@ -776,7 +717,6 @@ fn ssh_auth_broker_allow_once_grace_survives_window_expiry_scopes_certs_and_resp
         run_prompted_decision(
             &broker_ttl,
             &sock_ttl,
-            &state_dir,
             "ssh-ed25519",
             &key_b64,
             &key_fp,
@@ -792,7 +732,6 @@ fn ssh_auth_broker_allow_once_grace_survives_window_expiry_scopes_certs_and_resp
             "ssh-ed25519",
             &key_b64,
             &key_fp,
-            &state_dir,
             &sock_ttl,
             Duration::from_secs(2),
         ),

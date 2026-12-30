@@ -8,11 +8,14 @@ use super::standing_ssh::{
     StandingSshCmd, StandingSshEvent, StandingSshHandle, StandingSshSpec, StandingSshTrack,
     ssh_prompt_to_kodo_input,
 };
-use super::{DevSyncController, DevSyncOutputs, DevSyncVehicleCtx};
+use super::{DIAG_MARKER_RETRY_INTERVAL, DevSyncController, DevSyncOutputs, DevSyncVehicleCtx};
 use greenlight_kodo::state::{
     DevLiveSshState, DevLiveSshUi, KodoInput, SshAuthDecision as KodoSshAuthDecision,
 };
-use greenlight_sync::{DEFAULT_ALLOW_ONCE_GRACE_SECS, SshAuthDecision};
+use greenlight_sync::{
+    DEFAULT_ALLOW_ONCE_GRACE_SECS, SshAuthDecision, count_authorized_keys_in_dir,
+    migrate_legacy_ssh_keys_in_dir,
+};
 use mzd_protocol::PowerPhase;
 use std::time::{Duration, Instant};
 
@@ -212,10 +215,11 @@ impl DevSyncController {
             state_dir: self.state_dir.clone(),
             live_usb: vctx.is_live_usb(),
             initial_auth_window: initial_window_s.map(|s| Duration::from_secs(u64::from(s))),
-            ephemeral_seed: vctx
-                .is_live_usb()
-                .then(|| self.ssh.ephemeral_seed_config())
-                .flatten(),
+            seed_authorized_lines: if vctx.is_live_usb() {
+                self.ssh.ephemeral_authorized_lines.clone()
+            } else {
+                Vec::new()
+            },
         };
         match StandingSshHandle::spawn(spec) {
             Ok(handle) => {
@@ -288,7 +292,8 @@ impl DevSyncController {
         }
 
         let prev_displayed = self.displayed_reachable_ips(vctx).to_string();
-        self.poll_net_ifaces_and_eth0(vctx, now);
+        self.maybe_migrate_legacy_ssh_keys(vctx, now, out);
+        self.poll_net_ifaces_and_eth0(vctx, now, out);
         self.reconcile_standing_ssh(vctx, now, out);
         if self.displayed_reachable_ips(vctx) != prev_displayed {
             self.emit_ssh_ui_update(vctx, out);
@@ -338,30 +343,14 @@ impl DevSyncController {
                     .push(KodoInput::DevSshAuthPromptDismissed { request_id });
                 false
             }
-            StandingSshEvent::ConfigUpdated(updated_cfg) => {
-                // Merge newly approved SSH keys/CAs without clobbering live developer_mode or
-                // saved_networks (critical on Live-USB Try and concurrent Kodo edits).
-                for key in &updated_cfg.ssh_authorized_keys {
-                    if !self.config.ssh_authorized_keys.contains(key) {
-                        self.config.ssh_authorized_keys.push(key.clone());
-                    }
-                }
-                for ca in &updated_cfg.ssh_trusted_user_ca_keys {
-                    if !self.config.ssh_trusted_user_ca_keys.contains(ca) {
-                        self.config.ssh_trusted_user_ca_keys.push(ca.clone());
-                    }
-                }
+            StandingSshEvent::AuthorizedKeySaved(saved_line) => {
                 if vctx.is_live_usb() {
-                    for key in &updated_cfg.ssh_authorized_keys {
-                        if !self.ssh.ephemeral_ssh_keys.contains(key) {
-                            self.ssh.ephemeral_ssh_keys.push(key.clone());
-                        }
+                    if !self.ssh.ephemeral_authorized_lines.contains(&saved_line) {
+                        self.ssh.ephemeral_authorized_lines.push(saved_line);
                     }
-                    for ca in &updated_cfg.ssh_trusted_user_ca_keys {
-                        if !self.ssh.ephemeral_ssh_cas.contains(ca) {
-                            self.ssh.ephemeral_ssh_cas.push(ca.clone());
-                        }
-                    }
+                } else {
+                    self.ssh.cached_disk_authorized_keys_count =
+                        count_authorized_keys_in_dir(&self.state_dir).min(u16::MAX as usize) as u16;
                 }
                 self.sync_diag_marker_now(vctx);
                 out.kodo_inputs
@@ -401,7 +390,56 @@ impl DevSyncController {
         }
     }
 
-    fn poll_net_ifaces_and_eth0(&mut self, vctx: DevSyncVehicleCtx, now: Instant) {
+    /// One-time transparent migration from legacy `dev-sync.json` SSH arrays into native
+    /// `<state_dir>/authorized_keys` (skipped on Live-USB Try; retries at 2 s if `p4` is briefly RO).
+    pub(super) fn maybe_migrate_legacy_ssh_keys(
+        &mut self,
+        vctx: DevSyncVehicleCtx,
+        now: Instant,
+        out: &mut DevSyncOutputs,
+    ) {
+        if !self.ssh.legacy_ssh_migration_pending || vctx.is_live_usb() {
+            return;
+        }
+        if self
+            .ssh
+            .last_migration_attempt
+            .is_some_and(|t| now.saturating_duration_since(t) < DIAG_MARKER_RETRY_INTERVAL)
+        {
+            return;
+        }
+        self.ssh.last_migration_attempt = Some(now);
+        match migrate_legacy_ssh_keys_in_dir(&self.state_dir) {
+            Ok(migrated) => {
+                self.ssh.legacy_ssh_migration_pending = false;
+                let fresh =
+                    count_authorized_keys_in_dir(&self.state_dir).min(u16::MAX as usize) as u16;
+                let changed = fresh != self.ssh.cached_disk_authorized_keys_count;
+                self.ssh.cached_disk_authorized_keys_count = fresh;
+                if migrated > 0 {
+                    gl_log!(
+                        "DEV_SYNC_SSH_LEGACY_MIGRATED: entries={migrated} total={fresh} dir={}",
+                        self.state_dir.display()
+                    );
+                }
+                if changed {
+                    out.kodo_inputs
+                        .push(KodoInput::DevSyncConfigSnapshot(self.config_snapshot()));
+                    self.emit_ssh_ui_update(vctx, out);
+                }
+            }
+            Err(e) => {
+                gl_warn!("DEV_SYNC_SSH_LEGACY_MIGRATE_DEFER: {e}");
+            }
+        }
+    }
+
+    fn poll_net_ifaces_and_eth0(
+        &mut self,
+        vctx: DevSyncVehicleCtx,
+        now: Instant,
+        out: &mut DevSyncOutputs,
+    ) {
         let shutting_down = self.ssh.shutdown_inhibited
             || matches!(
                 vctx.power_phase,
@@ -425,6 +463,15 @@ impl DevSyncController {
         if !due {
             self.ssh.eth0_dhcp.reap_if_finished();
             return;
+        }
+        if !vctx.is_live_usb() {
+            let fresh = count_authorized_keys_in_dir(&self.state_dir).min(u16::MAX as usize) as u16;
+            if fresh != self.ssh.cached_disk_authorized_keys_count {
+                self.ssh.cached_disk_authorized_keys_count = fresh;
+                out.kodo_inputs
+                    .push(KodoInput::DevSyncConfigSnapshot(self.config_snapshot()));
+                self.emit_ssh_ui_update(vctx, out);
+            }
         }
         self.refresh_reachable_ips_now(vctx, now);
     }

@@ -149,13 +149,14 @@ impl DevSyncController {
 
     pub(super) fn with_env(state_dir: PathBuf, env: DevSyncEnv) -> Self {
         let config = load_config_logged(&state_dir);
+        let ssh = StandingSshState::new(&state_dir);
         Self {
             env,
             state_dir,
             config,
             wlan0: Wlan0RadioState::ApIdle,
             aux_wlan1: AuxWlan1Job::Idle,
-            ssh: StandingSshState::new(),
+            ssh,
             draining_qr: Vec::new(),
             hold_state: PostDriveHoldState::Idle,
             last_sent_power_hold: None,
@@ -169,11 +170,12 @@ impl DevSyncController {
     pub(super) fn config_snapshot(&self) -> DevSyncConfigUi {
         let queued = self.queued_drives_count();
         let ap_ssid = read_live_ap_ssid(&self.env.hostapd_conf_path);
-        let ssh_override = self
-            .ssh
-            .last_live_usb
-            .then(|| self.ssh.ephemeral_trusted_count());
-        build_config_ui(&self.config, queued, &ap_ssid, ssh_override)
+        build_config_ui(
+            &self.config,
+            queued,
+            &ap_ssid,
+            self.trusted_ssh_count_for_ui(),
+        )
     }
 
     /// Clear latched PowerHold arm state when `/run/mzd/hal.sock` drops so reconnect re-syncs.
@@ -192,6 +194,7 @@ impl DevSyncController {
         let changed_dir = self.state_dir != state_dir;
         self.state_dir = state_dir;
         self.config = load_config_logged(&self.state_dir);
+        self.ssh.refresh_disk_state(&self.state_dir);
         self.diag_marker_dirty = true;
         self.last_sent_power_hold = None;
         self.ssh.last_start_failure_at = None;
@@ -240,6 +243,10 @@ impl DevSyncController {
                     self.stop_standing_ssh_async(&mut out);
                 } else {
                     self.ssh.last_start_failure_at = None;
+                    if !vctx.is_live_usb() {
+                        self.ssh.refresh_disk_state(&self.state_dir);
+                        self.maybe_migrate_legacy_ssh_keys(vctx, now, &mut out);
+                    }
                     self.reconcile_standing_ssh(vctx, now, &mut out);
                 }
                 self.persist_config_and_sync_markers(vctx, &mut out);
@@ -273,7 +280,7 @@ impl DevSyncController {
             } => {
                 self.respond_ssh_auth(request_id, decision, now);
             }
-            DevSyncAction::ForgetDevHomeWifi => self.forget_wifi_and_ssh(vctx, &mut out),
+            DevSyncAction::ForgetDevHomeWifi => self.forget_home_wifi(vctx, &mut out),
         }
         out
     }
@@ -453,10 +460,11 @@ impl DevSyncController {
         vctx: DevSyncVehicleCtx,
         out: &mut DevSyncOutputs,
     ) {
-        if !vctx.is_live_usb()
-            && let Err(e) = self.config.save_to_dir(&self.state_dir)
-        {
-            gl_warn!("DEV_SYNC_CONFIG_SAVE_ERR: {e}");
+        if !vctx.is_live_usb() {
+            match self.config.save_to_dir(&self.state_dir) {
+                Ok(()) => self.sync_disk_auth_keys_after_config_save(),
+                Err(e) => gl_warn!("DEV_SYNC_CONFIG_SAVE_ERR: {e}"),
+            }
         }
         self.sync_diag_marker_now(vctx);
         if self.hold_state == PostDriveHoldState::Idle {
@@ -466,21 +474,34 @@ impl DevSyncController {
             .push(KodoInput::DevSyncConfigSnapshot(self.config_snapshot()));
     }
 
-    fn forget_wifi_and_ssh(&mut self, vctx: DevSyncVehicleCtx, out: &mut DevSyncOutputs) {
+    pub(super) fn sync_disk_auth_keys_after_config_save(&mut self) {
+        if self.ssh.legacy_ssh_migration_pending {
+            self.ssh.legacy_ssh_migration_pending = false;
+            self.ssh.cached_disk_authorized_keys_count =
+                greenlight_sync::count_authorized_keys_in_dir(&self.state_dir)
+                    .min(u16::MAX as usize) as u16;
+        }
+    }
+
+    /// Strictly Wi-Fi-only forget: removes saved Wi-Fi networks, 802.1X certs, and upload URL/token,
+    /// stops parked Home Wi-Fi STA / Companion / Upload leases, and preserves native
+    /// `<state_dir>/authorized_keys` and standing all-interface SSH untouched.
+    fn forget_home_wifi(&mut self, vctx: DevSyncVehicleCtx, out: &mut DevSyncOutputs) {
         let restore_ap = vctx.should_restore_ap_on_cancel();
         self.stop_qr_setup(true, out);
         self.stop_live_ssh_async(restore_ap, out);
-        self.stop_standing_ssh_async(out);
         self.cancel_active_upload(restore_ap, out);
-        self.ssh.clear_ephemeral_trust();
         self.ssh.last_sta_error = None;
-        self.ssh.last_auth_error = None;
-        self.ssh.last_error = None;
         if vctx.is_live_usb() {
-            self.config.forget_wifi_and_ssh();
-        } else if let Err(e) = self.config.forget_wifi_and_ssh_in_dir(&self.state_dir) {
-            gl_warn!("DEV_SYNC_FORGET_WIFI_ERR: {e}");
-            self.config.forget_wifi_and_ssh();
+            self.config.forget_wifi();
+        } else {
+            match self.config.forget_wifi_in_dir(&self.state_dir) {
+                Ok(()) => self.sync_disk_auth_keys_after_config_save(),
+                Err(e) => {
+                    gl_warn!("DEV_SYNC_FORGET_WIFI_ERR: {e}");
+                    self.config.forget_wifi();
+                }
+            }
         }
         self.sync_diag_marker_now(vctx);
         match self.hold_state {
@@ -506,19 +527,16 @@ impl DevSyncController {
             gl_warn!("DEV_SYNC_DEVICE_ID_ERR: {e}");
             return;
         }
-        if !vctx.is_live_usb()
-            && let Err(e) = self.config.save_to_dir(&self.state_dir)
-        {
-            gl_warn!("DEV_SYNC_DEVICE_ID_SAVE_ERR: {e}");
+        if !vctx.is_live_usb() {
+            match self.config.save_to_dir(&self.state_dir) {
+                Ok(()) => self.sync_disk_auth_keys_after_config_save(),
+                Err(e) => gl_warn!("DEV_SYNC_DEVICE_ID_SAVE_ERR: {e}"),
+            }
         }
     }
 
     pub(super) fn trusted_ssh_count(&self) -> u16 {
-        self.config
-            .ssh_authorized_keys
-            .len()
-            .saturating_add(self.config.ssh_trusted_user_ca_keys.len())
-            .min(u16::MAX as usize) as u16
+        self.ssh.cached_disk_authorized_keys_count
     }
 
     pub(super) fn queued_drives_count(&self) -> u8 {

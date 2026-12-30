@@ -371,12 +371,13 @@ pub(super) fn format_upload_age(last_upload: Option<Instant>, now: Instant) -> S
     }
 }
 
-/// Build Kodo's zero-allocation [`DevSyncConfigUi`] snapshot from current config and queue state.
+/// Build Kodo's zero-allocation [`DevSyncConfigUi`] snapshot from current config, queue, and
+/// native `authorized_keys` count.
 pub(super) fn build_config_ui(
     cfg: &DevSyncConfig,
     queued_drives: u8,
     ap_ssid: &str,
-    trusted_ssh_override: Option<u16>,
+    trusted_ssh_count: u16,
 ) -> DevSyncConfigUi {
     let nets = cfg.effective_networks();
     let primary_ssid = nets
@@ -385,23 +386,13 @@ pub(super) fn build_config_ui(
         .or_else(|| nets.first())
         .map(|n| n.ssid.as_str())
         .unwrap_or("");
-    let trusted_ssh_count = trusted_ssh_override.unwrap_or_else(|| {
-        cfg.ssh_authorized_keys
-            .len()
-            .saturating_add(cfg.ssh_trusted_user_ca_keys.len())
-            .min(u16::MAX as usize) as u16
-    });
-    let ssh_configured = match trusted_ssh_override {
-        Some(n) => n > 0,
-        None => cfg.has_ssh_credentials(),
-    };
     DevSyncConfigUi {
         developer_mode: cfg.developer_mode_enabled,
         auto_download_updates: cfg.auto_download_updates,
         auto_upload_logs: cfg.share_diagnostics,
         saved_network_count: nets.len().min(u8::MAX as usize) as u8,
         configured_ssid: StackStr::from_str_trunc(primary_ssid),
-        ssh_configured,
+        ssh_configured: trusted_ssh_count > 0,
         trusted_ssh_count,
         queued_drives,
         ap_ssid: StackStr::from_str_trunc(ap_ssid),

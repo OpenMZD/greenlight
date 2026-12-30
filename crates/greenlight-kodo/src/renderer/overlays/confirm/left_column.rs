@@ -20,7 +20,7 @@ pub(crate) const AUTO_SCREEN_OFF_INFO_LINES: [&str; 3] = [
     "Wake for Nav wakes only within 0.3 mi of a turn.",
 ];
 pub(crate) const FORGET_HOME_WIFI_DETAIL: &str =
-    "Removes saved Wi-Fi networks, certificates, and SSH keys.";
+    "Removes all saved Wi-Fi networks and certificates.";
 /// Expanded left-column text width (`336 px`, leaving `12 px` clear of the `x = 412` divider)
 /// used by wrapped confirmation details and ADB-style SSH Key/CA approval prompts.
 pub(crate) const SSH_AUTH_LEFT_MAX_W: f32 = CONFIRM_B3_LEFT_MAX_W + 16.0;

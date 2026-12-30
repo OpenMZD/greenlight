@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Targeted regression tests for cancelable RAM log bundling, symlink-safe `mzd-wifi-ap` helper
-//! resolution, `SshAuthBrokerConfig::ephemeral`, and `sshd_config` / `ssh-auth` CLI flags.
+//! resolution, native OpenSSH `authorized_keys` broker persistence, and `sshd_config` / `ssh-auth`
+//! CLI flags.
 
 use greenlight_sync::{
-    DevSyncConfig, Ed25519SigningKey, LogBundleError, LogBundleSources, SshAuthBroker,
-    SshAuthBrokerConfig, SshAuthCommandConfig, SshAuthDecision, SshAuthLookupMode, base64_encode,
-    build_ram_log_bundle_cancelable, evaluate_ssh_auth_opt, format_ssh_sha256_fingerprint,
-    parse_ssh_auth_cli_args, render_sshd_config_with_auth, resolve_trusted_helper_path,
+    DEFAULT_SSH_AUTH_SOCK_PATH, Ed25519SigningKey, LogBundleError, LogBundleSources, SshAuthBroker,
+    SshAuthBrokerConfig, SshAuthCommandConfig, SshAuthDecision, base64_encode,
+    build_ram_log_bundle_cancelable, count_authorized_keys_file, evaluate_ssh_auth,
+    format_ssh_sha256_fingerprint, parse_ssh_auth_cli_args, render_sshd_config_with_auth,
+    resolve_trusted_helper_path,
 };
 use std::fs;
 use std::net::Ipv4Addr;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -168,11 +170,9 @@ fn p1_2_resolve_trusted_helper_path_handles_mzd_wifi_ap_symlink_and_rejects_unsa
 }
 
 #[test]
-fn p1_3_ssh_auth_cli_flags_ephemeral_broker_and_sshd_config_rendering() {
-    // 1. CLI flag parsing: explicit --state-dir, --no-state-dir, --sock, legacy 4-arg, invalid rel.
-    let args_state: Vec<String> = [
-        "--state-dir",
-        "/var/lib/mzd/guest/default",
+fn p1_3_ssh_auth_cli_flags_and_native_authorized_keys_sshd_config_rendering() {
+    // 1. CLI flag parsing: explicit --sock, default 4-arg, reject relative --sock & unknown flags.
+    let args_sock: Vec<String> = [
         "--sock",
         "/run/greenlight/ssh-auth.sock",
         "root",
@@ -183,36 +183,24 @@ fn p1_3_ssh_auth_cli_flags_ephemeral_broker_and_sshd_config_rendering() {
     .into_iter()
     .map(str::to_string)
     .collect();
-    let inv = parse_ssh_auth_cli_args(&args_state).expect("parse --state-dir + --sock");
-    assert_eq!(
-        inv.state_dir,
-        Some(PathBuf::from("/var/lib/mzd/guest/default"))
-    );
+    let inv = parse_ssh_auth_cli_args(&args_sock).expect("parse --sock");
     assert_eq!(
         inv.sock_path,
         PathBuf::from("/run/greenlight/ssh-auth.sock")
     );
     assert_eq!(inv.user, "root");
+    assert_eq!(inv.key_type, "ssh-ed25519");
 
-    let args_eph: Vec<String> = [
-        "--no-state-dir",
-        "--sock",
-        "/run/custom/auth.sock",
-        "root",
-        "ssh-ed25519",
-        "AAAA",
-        "SHA256:abc",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    let inv_eph = parse_ssh_auth_cli_args(&args_eph).expect("parse --no-state-dir");
-    assert_eq!(inv_eph.state_dir, None);
-    assert_eq!(inv_eph.sock_path, PathBuf::from("/run/custom/auth.sock"));
+    let args_default: Vec<String> = ["root", "ssh-ed25519", "AAAA", "SHA256:abc"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let inv_def = parse_ssh_auth_cli_args(&args_default).expect("parse 4-arg default");
+    assert_eq!(inv_def.sock_path, PathBuf::from(DEFAULT_SSH_AUTH_SOCK_PATH));
 
     let args_rel: Vec<String> = [
-        "--state-dir",
-        "relative/dir",
+        "--sock",
+        "relative/ssh-auth.sock",
         "root",
         "ssh-ed25519",
         "AAAA",
@@ -223,55 +211,71 @@ fn p1_3_ssh_auth_cli_flags_ephemeral_broker_and_sshd_config_rendering() {
     .collect();
     assert!(parse_ssh_auth_cli_args(&args_rel).is_none());
 
-    // 2. render_sshd_config_with_auth renders explicit flags cleanly.
-    let lookup_state = SshAuthLookupMode::StateDir(PathBuf::from("/var/lib/mzd/guest/default"));
+    let args_unknown: Vec<String> = [
+        "--state-dir",
+        "/var/lib/mzd/guest/default",
+        "root",
+        "ssh-ed25519",
+        "AAAA",
+        "SHA256:abc",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert!(parse_ssh_auth_cli_args(&args_unknown).is_none());
+
+    // 2. render_sshd_config_with_auth points AuthorizedKeysFile directly at native authorized_keys
+    //    and renders explicit --sock on AuthorizedKeysCommand (no TrustedUserCAKeys / --state-dir).
     let conf_state = render_sshd_config_with_auth(
-        Ipv4Addr::new(192, 168, 1, 50),
+        Ipv4Addr::UNSPECIFIED,
         22,
-        Path::new("/run/greenlight/ssh/host"),
-        Path::new("/run/greenlight/ssh/authorized_keys"),
-        None,
+        Path::new("/var/lib/mzd/guest/default/ssh_host_ed25519_key"),
+        Path::new("/var/lib/mzd/guest/default/authorized_keys"),
         Path::new("/run/greenlight/ssh/sshd.pid"),
         Some(SshAuthCommandConfig {
             bin: Path::new("/usr/bin/greenlightd"),
-            lookup: &lookup_state,
             sock_path: Some(Path::new("/run/greenlight/ssh-auth.sock")),
         }),
     )
     .unwrap();
+    assert!(conf_state.contains("AuthorizedKeysFile /var/lib/mzd/guest/default/authorized_keys\n"));
     assert!(conf_state.contains(
-        "AuthorizedKeysCommand /usr/bin/greenlightd ssh-auth --state-dir /var/lib/mzd/guest/default --sock /run/greenlight/ssh-auth.sock %u %t %k %f\n"
+        "AuthorizedKeysCommand /usr/bin/greenlightd ssh-auth --sock /run/greenlight/ssh-auth.sock %u %t %k %f\n"
     ));
+    assert!(!conf_state.contains("TrustedUserCAKeys"));
+    assert!(!conf_state.contains("--state-dir"));
+    assert!(!conf_state.contains("--no-state-dir"));
 
-    let lookup_eph = SshAuthLookupMode::EphemeralNoDisk;
     let conf_eph = render_sshd_config_with_auth(
         Ipv4Addr::new(192, 168, 1, 50),
         22,
-        Path::new("/run/greenlight/ssh/host"),
+        Path::new("/run/greenlight/ssh/ssh_host_ed25519_key"),
         Path::new("/run/greenlight/ssh/authorized_keys"),
-        None,
         Path::new("/run/greenlight/ssh/sshd.pid"),
         Some(SshAuthCommandConfig {
             bin: Path::new("/usr/bin/greenlightd"),
-            lookup: &lookup_eph,
             sock_path: Some(Path::new("/run/greenlight/ssh-auth.sock")),
         }),
     )
     .unwrap();
+    assert!(conf_eph.contains("AuthorizedKeysFile /run/greenlight/ssh/authorized_keys\n"));
     assert!(conf_eph.contains(
-        "AuthorizedKeysCommand /usr/bin/greenlightd ssh-auth --no-state-dir --sock /run/greenlight/ssh-auth.sock %u %t %k %f\n"
+        "AuthorizedKeysCommand /usr/bin/greenlightd ssh-auth --sock /run/greenlight/ssh-auth.sock %u %t %k %f\n"
     ));
 }
 
 #[test]
-fn ephemeral_broker_retains_always_allow_and_trust_ca_in_session_memory() {
-    // Ephemeral broker approves AlwaysAllow + TrustCa with ZERO disk writes, caches them in
-    // BrokerInner for subsequent ssh/scp logins after the Authorize Window closes, and keeps
-    // unrelated pre-persisted on-disk keys denied under --no-state-dir.
+fn ephemeral_authorized_keys_broker_writes_only_to_runtime_file_preserving_comments() {
     let td = TempDir::new("eph-broker");
-    let sock = td.path().join("ssh-auth.sock");
+    let sock = td.path().join("run/ssh-auth.sock");
+    let runtime_auth_keys = td.path().join("run/authorized_keys");
     let state_dir = td.path().join("persist");
     fs::create_dir_all(&state_dir).unwrap();
+
+    // Seed an existing comment line in runtime authorized_keys to prove atomic append preserves it
+    fs::create_dir_all(runtime_auth_keys.parent().unwrap()).unwrap();
+    fs::write(&runtime_auth_keys, "# manual comment\n").unwrap();
+    fs::set_permissions(&runtime_auth_keys, fs::Permissions::from_mode(0o600)).unwrap();
 
     let key = Ed25519SigningKey::from_seed([0x44; 32]);
     let mut blob = Vec::new();
@@ -280,99 +284,46 @@ fn ephemeral_broker_retains_always_allow_and_trust_ca_in_session_memory() {
     let b64 = base64_encode(&blob);
     let fp = format_ssh_sha256_fingerprint(&blob);
 
-    // Pre-populate state_dir with this key; ephemeral evaluate_ssh_auth_opt(None) must ignore it
-    // when authorize window is closed!
-    let mut disk_cfg = DevSyncConfig::default();
-    disk_cfg
-        .ssh_authorized_keys
-        .push(format!("ssh-ed25519 {b64}"));
-    disk_cfg.save_to_dir(&state_dir).unwrap();
+    // Pre-populate state_dir with a different authorized_keys file; ephemeral broker ignores it!
+    let disk_auth = state_dir.join("authorized_keys");
+    fs::write(&disk_auth, format!("ssh-ed25519 {b64} disk-only\n")).unwrap();
 
-    let broker = SshAuthBroker::start(SshAuthBrokerConfig::ephemeral(&sock)).unwrap();
+    let broker = SshAuthBroker::start(SshAuthBrokerConfig::new(&sock, &runtime_auth_keys)).unwrap();
     assert_eq!(
-        evaluate_ssh_auth_opt(
+        evaluate_ssh_auth(
             "root",
             "ssh-ed25519",
             &b64,
             &fp,
-            None,
             &sock,
-            Duration::from_secs(2),
+            Duration::from_secs(2)
         ),
-        None,
-        "--no-state-dir must not read persisted keys when window is closed"
+        None
     );
 
+    // 1. Approve plain key -> appends strictly to runtime_auth_keys (0600), zero writes to state_dir
     broker.open_authorize_window(Some(Duration::from_secs(30)));
-    let sock_c = sock.clone();
-    let b64_c = b64.clone();
-    let fp_c = fp.clone();
+    let (sock_c, b64_c, fp_c) = (sock.clone(), b64.clone(), fp.clone());
     let h = thread::spawn(move || {
-        evaluate_ssh_auth_opt(
+        evaluate_ssh_auth(
             "root",
             "ssh-ed25519",
             &b64_c,
             &fp_c,
-            None,
             &sock_c,
             Duration::from_secs(2),
         )
     });
     let prompt = broker.recv_prompt_timeout(Duration::from_secs(2)).unwrap();
-    let updated = broker
+    let saved_key = broker
         .respond(prompt.request_id, SshAuthDecision::AlwaysAllow)
         .unwrap()
-        .expect("ephemeral AlwaysAllow returns delta config");
-    assert_eq!(
-        updated.ssh_authorized_keys,
-        vec![format!("ssh-ed25519 {b64}")]
-    );
-    assert_eq!(h.join().unwrap(), Some(format!("ssh-ed25519 {b64}")));
-
-    // Immediately after AlwaysAllow closes the Authorize Window, a subsequent ssh/scp login in
-    // the SAME ephemeral session succeeds in 0 ms via the broker's in-memory session cache.
+        .expect("AlwaysAllow returns committed line");
+    assert_eq!(saved_key, format!("ssh-ed25519 {b64}"));
+    assert_eq!(h.join().unwrap(), Some(saved_key.clone()));
     assert_eq!(broker.authorize_window_remaining(), None);
-    assert_eq!(
-        evaluate_ssh_auth_opt(
-            "root",
-            "ssh-ed25519",
-            &b64,
-            &fp,
-            None,
-            &sock,
-            Duration::from_secs(2),
-        ),
-        Some(format!("ssh-ed25519 {b64}")),
-        "subsequent login with AlwaysAllow key must succeed after window closes"
-    );
 
-    // An unrelated pre-persisted key on disk STILL stays denied in --no-state-dir ephemeral mode.
-    let disk_only_key = Ed25519SigningKey::from_seed([0x45; 32]);
-    let mut disk_only_blob = Vec::new();
-    ssh_wire_str(&mut disk_only_blob, b"ssh-ed25519");
-    ssh_wire_str(&mut disk_only_blob, &disk_only_key.public_key().0);
-    let disk_only_b64 = base64_encode(&disk_only_blob);
-    let disk_only_fp = format_ssh_sha256_fingerprint(&disk_only_blob);
-    disk_cfg
-        .ssh_authorized_keys
-        .push(format!("ssh-ed25519 {disk_only_b64}"));
-    disk_cfg.save_to_dir(&state_dir).unwrap();
-    assert_eq!(
-        evaluate_ssh_auth_opt(
-            "root",
-            "ssh-ed25519",
-            &disk_only_b64,
-            &disk_only_fp,
-            None,
-            &sock,
-            Duration::from_secs(2),
-        ),
-        None,
-        "unrelated pre-persisted disk key must stay denied in ephemeral mode"
-    );
-
-    // TrustCa on an OpenSSH user cert ALSO persists in RAM for the same ephemeral session,
-    // allowing a second user cert signed by the same CA after the Authorize Window closes.
+    // 2. Approve OpenSSH User CA -> appends cert-authority,principals="root" line to runtime_auth_keys
     let ca_key = Ed25519SigningKey::from_seed([0x55; 32]);
     let subj_a = Ed25519SigningKey::from_seed([0x56; 32]);
     let (cert_a, subj_a_blob) = build_ed25519_user_cert(&ca_key, &subj_a, "laptop-a");
@@ -380,103 +331,38 @@ fn ephemeral_broker_retains_always_allow_and_trust_ca_in_session_memory() {
     let cert_a_fp = format_ssh_sha256_fingerprint(&subj_a_blob);
 
     broker.open_authorize_window(Some(Duration::from_secs(30)));
-    let sock_c2 = sock.clone();
-    let cert_a_b64_c = cert_a_b64.clone();
-    let cert_a_fp_c = cert_a_fp.clone();
+    let (sock_c2, cert_a_b64_c, cert_a_fp_c) =
+        (sock.clone(), cert_a_b64.clone(), cert_a_fp.clone());
     let h2 = thread::spawn(move || {
-        evaluate_ssh_auth_opt(
+        evaluate_ssh_auth(
             "root",
             "ssh-ed25519-cert-v01@openssh.com",
             &cert_a_b64_c,
             &cert_a_fp_c,
-            None,
             &sock_c2,
             Duration::from_secs(2),
         )
     });
     let ca_prompt = broker.recv_prompt_timeout(Duration::from_secs(2)).unwrap();
-    let ca_updated = broker
+    let ca_line = broker
         .respond(ca_prompt.request_id, SshAuthDecision::TrustCa)
         .unwrap()
-        .expect("ephemeral TrustCa returns merged ephemeral config");
-    assert_eq!(ca_updated.ssh_authorized_keys.len(), 1);
-    assert_eq!(ca_updated.ssh_trusted_user_ca_keys.len(), 1);
-    let ca_line_1 = h2.join().unwrap().expect("initial CA cert allowed");
-    assert!(ca_line_1.starts_with("cert-authority,principals=\"root\" ssh-ed25519 "));
-    assert_eq!(broker.authorize_window_remaining(), None);
-
-    let subj_b = Ed25519SigningKey::from_seed([0x57; 32]);
-    let (cert_b, subj_b_blob) = build_ed25519_user_cert(&ca_key, &subj_b, "laptop-b");
-    let cert_b_b64 = base64_encode(&cert_b);
-    let cert_b_fp = format_ssh_sha256_fingerprint(&subj_b_blob);
-    assert_eq!(
-        evaluate_ssh_auth_opt(
-            "root",
-            "ssh-ed25519-cert-v01@openssh.com",
-            &cert_b_b64,
-            &cert_b_fp,
-            None,
-            &sock,
-            Duration::from_secs(2),
-        ),
-        Some(ca_line_1),
-        "second cert signed by ephemeral trusted CA must succeed after window closes"
-    );
-}
-
-#[test]
-fn ephemeral_broker_restart_re_seeds_approved_key_and_ca_without_disk() {
-    let td = TempDir::new("eph-seed");
-    let sock = td.path().join("ssh-auth.sock");
-
-    let key = Ed25519SigningKey::from_seed([0x61; 32]);
-    let mut blob = Vec::new();
-    ssh_wire_str(&mut blob, b"ssh-ed25519");
-    ssh_wire_str(&mut blob, &key.public_key().0);
-    let b64 = base64_encode(&blob);
-    let fp = format_ssh_sha256_fingerprint(&blob);
-
-    let ca_key = Ed25519SigningKey::from_seed([0x62; 32]);
-    let mut ca_blob = Vec::new();
-    ssh_wire_str(&mut ca_blob, b"ssh-ed25519");
-    ssh_wire_str(&mut ca_blob, &ca_key.public_key().0);
-    let ca_b64 = base64_encode(&ca_blob);
-
-    let subj = Ed25519SigningKey::from_seed([0x63; 32]);
-    let (cert, subj_blob) = build_ed25519_user_cert(&ca_key, &subj, "laptop-seed");
-    let cert_b64 = base64_encode(&cert);
-    let cert_fp = format_ssh_sha256_fingerprint(&subj_blob);
-
-    let mut seed = DevSyncConfig::default();
-    seed.ssh_authorized_keys.push(format!("ssh-ed25519 {b64}"));
-    seed.ssh_trusted_user_ca_keys
-        .push(format!("ssh-ed25519 {ca_b64}"));
-    let restarted = SshAuthBroker::start(
-        SshAuthBrokerConfig::ephemeral(&sock).with_initial_ephemeral_cfg(seed),
-    )
-    .unwrap();
-    assert_eq!(
-        evaluate_ssh_auth_opt(
-            "root",
-            "ssh-ed25519",
-            &b64,
-            &fp,
-            None,
-            &sock,
-            Duration::from_secs(2),
-        ),
-        Some(format!("ssh-ed25519 {b64}"))
-    );
-    let ca_line = evaluate_ssh_auth_opt(
-        "root",
-        "ssh-ed25519-cert-v01@openssh.com",
-        &cert_b64,
-        &cert_fp,
-        None,
-        &sock,
-        Duration::from_secs(2),
-    )
-    .expect("seeded ephemeral CA must authorize cert after restart");
+        .expect("TrustCa returns committed cert-authority line");
     assert!(ca_line.starts_with("cert-authority,principals=\"root\" ssh-ed25519 "));
-    drop(restarted);
+    assert_eq!(h2.join().unwrap(), Some(ca_line.clone()));
+
+    let runtime_text = fs::read_to_string(&runtime_auth_keys).unwrap();
+    assert_eq!(
+        fs::metadata(&runtime_auth_keys).unwrap().mode() & 0o777,
+        0o600
+    );
+    assert!(runtime_text.starts_with("# manual comment\n"));
+    assert!(runtime_text.contains(&format!("{saved_key}\n")));
+    assert!(runtime_text.contains(&format!("{ca_line}\n")));
+    assert_eq!(count_authorized_keys_file(&runtime_auth_keys), 2);
+    assert_eq!(
+        fs::read_to_string(&disk_auth).unwrap(),
+        format!("ssh-ed25519 {b64} disk-only\n"),
+        "state_dir/authorized_keys must never be touched by ephemeral broker"
+    );
 }

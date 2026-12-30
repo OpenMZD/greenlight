@@ -23,10 +23,6 @@ pub(super) struct SavePayload {
     pub(super) upload_url: Option<String>,
     #[serde(default)]
     pub(super) upload_bearer_token: Option<String>,
-    #[serde(default)]
-    pub(super) ssh_authorized_keys: Option<String>,
-    #[serde(default)]
-    pub(super) ssh_trusted_user_ca_keys: Option<String>,
 }
 
 impl Drop for SavePayload {
@@ -55,9 +51,6 @@ pub(super) fn build_config_from_payload(p: &SavePayload, initial: &DevSyncConfig
         }
         None => None,
     };
-    let ssh_authorized_keys = split_nonempty_lines(p.ssh_authorized_keys.as_deref());
-    let ssh_trusted_user_ca_keys = split_nonempty_lines(p.ssh_trusted_user_ca_keys.as_deref());
-
     DevSyncConfig {
         developer_mode_enabled: p
             .developer_mode_enabled
@@ -72,8 +65,6 @@ pub(super) fn build_config_from_payload(p: &SavePayload, initial: &DevSyncConfig
         wifi_psk,
         upload_url,
         upload_bearer_token,
-        ssh_authorized_keys,
-        ssh_trusted_user_ca_keys,
     }
 }
 
@@ -97,15 +88,6 @@ fn clean_opt(raw: Option<&str>) -> Option<String> {
     } else {
         Some(s.to_string())
     }
-}
-
-fn split_nonempty_lines(raw: Option<&str>) -> Vec<String> {
-    raw.unwrap_or("")
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
 /// Backward-compatible handler for single-shot JSON `POST /save` setup submissions.

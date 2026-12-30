@@ -6,11 +6,13 @@ use flate2::read::GzDecoder;
 use greenlight_sync::{
     CARPLAY_AP_IP, ConfigError, DevSyncConfig, DiagQueue, DiagQueueConfig, DiagQueueGate,
     Ed25519SigningKey, HttpLogUploader, HttpUploadConfig, LogBundleError, LogBundleSources,
-    LogUploader, MockLogUploader, UploadMethod, UploadScheme, UploadUrlPolicy, base64_encode,
-    build_ram_log_bundle, cleanup_shutdown_tail_after_upload, config_path,
-    format_openssh_ed25519_public, is_resolved_upload_ipv4_allowed, load_pem_root_certs,
+    LogUploader, MockLogUploader, UploadMethod, UploadScheme, UploadUrlPolicy,
+    append_authorized_key_in_dir, authorized_keys_path, base64_encode, build_ram_log_bundle,
+    cleanup_shutdown_tail_after_upload, config_path, count_authorized_keys_in_dir,
+    count_authorized_keys_str, format_openssh_ed25519_public, has_legacy_ssh_keys_in_dir,
+    is_resolved_upload_ipv4_allowed, load_pem_root_certs, migrate_legacy_ssh_keys_in_dir,
     redact_log_bytes, sync_drive_logs_on_park, validate_bearer_token,
-    validate_ssh_authorized_key_line, validate_ssh_trusted_ca_key_line, validate_upload_url,
+    validate_ssh_authorized_key_line, validate_upload_url,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -106,7 +108,6 @@ fn dev_sync_config_roundtrip_0600_redaction_and_forget() {
         "cert-authority,principals=\"root,dev-1\" {}",
         sample_ed25519_pubkey(0x22, "ca@lab")
     );
-    let trusted_ca = sample_ed25519_pubkey(0x23, "user-ca@lab");
 
     let mut cfg = DevSyncConfig::default();
     cfg.developer_mode_enabled = true;
@@ -115,8 +116,6 @@ fn dev_sync_config_roundtrip_0600_redaction_and_forget() {
     cfg.wifi_psk = Some("SuperSecretPassphrase99".to_string());
     cfg.upload_url = Some("http://10.0.0.50:8788/upload".to_string());
     cfg.upload_bearer_token = Some("tok_live_987654321".to_string());
-    cfg.ssh_authorized_keys = vec![key1.clone(), ca1.clone()];
-    cfg.ssh_trusted_user_ca_keys = vec![trusted_ca.clone()];
 
     // Debug MUST redact both wifi_psk and upload_bearer_token.
     let dbg = format!("{cfg:?}");
@@ -128,27 +127,36 @@ fn dev_sync_config_roundtrip_0600_redaction_and_forget() {
         cfg.lan_upload_firewall_target().unwrap(),
         Some((Ipv4Addr::new(10, 0, 0, 50), 8788))
     );
-    assert!(cfg.has_ssh_credentials());
 
     cfg.save_to_dir(&state_dir).unwrap();
+    append_authorized_key_in_dir(&state_dir, &key1).unwrap();
+    append_authorized_key_in_dir(&state_dir, &ca1).unwrap();
+    // Deduplicating an identical entry keeps count at 2
+    assert_eq!(append_authorized_key_in_dir(&state_dir, &key1).unwrap(), 2);
+    assert_eq!(count_authorized_keys_in_dir(&state_dir), 2);
+
     let cfg_file = config_path(&state_dir);
-    let dir_mode = fs::metadata(&state_dir).unwrap().mode() & 0o777;
-    let file_mode = fs::metadata(&cfg_file).unwrap().mode() & 0o777;
-    assert_eq!(dir_mode, 0o700);
-    assert_eq!(file_mode, 0o600);
+    let ak_file = authorized_keys_path(&state_dir);
+    assert_eq!(fs::metadata(&state_dir).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&cfg_file).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(&ak_file).unwrap().mode() & 0o777, 0o600);
 
     let loaded = DevSyncConfig::load_from_dir(&state_dir).unwrap().unwrap();
     assert_eq!(loaded, cfg);
 
-    // forget_wifi_and_ssh_in_dir scrubs credentials and persists atomically.
-    cfg.forget_wifi_and_ssh_in_dir(&state_dir).unwrap();
-    assert!(!cfg.has_ssh_credentials());
+    // forget_wifi_in_dir scrubs Wi-Fi/upload creds atomically while preserving authorized_keys!
+    cfg.forget_wifi_in_dir(&state_dir).unwrap();
     assert!(cfg.wifi_ssid.is_none());
     assert!(cfg.wifi_psk.is_none());
     assert!(cfg.upload_url.is_none());
     assert!(cfg.upload_bearer_token.is_none());
     assert!(cfg.developer_mode_enabled);
     assert!(cfg.auto_upload_on_park);
+    assert_eq!(
+        count_authorized_keys_in_dir(&state_dir),
+        2,
+        "Forget Home Wi-Fi must NEVER wipe native authorized_keys"
+    );
 
     let reloaded = DevSyncConfig::load_from_dir(&state_dir).unwrap().unwrap();
     assert_eq!(reloaded, cfg);
@@ -287,10 +295,15 @@ fn dev_sync_config_validates_openssh_keys_ca_and_symlink_guards() {
         validate_ssh_authorized_key_line(&format!("principals=\"root\",cert-authority {ed}"))
             .is_ok()
     );
-    assert!(validate_ssh_trusted_ca_key_line(&ed).is_ok());
-    assert!(validate_ssh_trusted_ca_key_line(&ecdsa).is_ok());
 
-    // Reject malicious / malformed SSH key lines
+    // Native authorized_keys line counter ignores blank lines, comments, and 1-token noise while
+    // counting arbitrary manual OpenSSH entries (custom options, custom principals, comments).
+    let manual_ak = format!(
+        "# Header comment\n\n   # indented comment\n{ed}\ncert-authority,principals=\"alex,root\" {ecdsa}\nrestrict,from=\"10.0.0.0/8\" {rsa}\nstrayword\n"
+    );
+    assert_eq!(count_authorized_keys_str(&manual_ak), 3);
+
+    // Reject malicious / malformed modal-appended SSH key lines
     let bad_keys = [
         format!("command=\"/bin/sh\" {ed}"),
         format!("cert-authority,command=\"/bin/sh\" {ed}"),
@@ -312,20 +325,57 @@ fn dev_sync_config_validates_openssh_keys_ca_and_symlink_guards() {
             "expected authorized_keys line rejected: {bad:?}"
         );
     }
-    // TrustedUserCAKeys MUST NOT allow cert-authority options prefix
-    assert!(validate_ssh_trusted_ca_key_line(&format!("cert-authority {ed}")).is_err());
+
+    // One-time transparent legacy migration from dev-sync.json -> native 0600 authorized_keys
+    let td_mig = TempDir::new("cfg-mig");
+    let ca_key = sample_ed25519_pubkey(0x32, "ca@lab");
+    let ca_parts: Vec<&str> = ca_key.split_whitespace().collect();
+    let legacy_json = serde_json::json!({
+        "developer_mode_enabled": true,
+        "ssh_authorized_keys": [ed],
+        "ssh_trusted_user_ca_keys": [ca_key],
+    });
+    fs::write(
+        config_path(td_mig.path()),
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+    // Existing DevSyncConfig::load_from_dir still deserializes legacy JSON cleanly!
+    assert!(
+        DevSyncConfig::load_from_dir(td_mig.path())
+            .unwrap()
+            .unwrap()
+            .developer_mode_enabled
+    );
+    assert!(has_legacy_ssh_keys_in_dir(td_mig.path()));
+    assert_eq!(migrate_legacy_ssh_keys_in_dir(td_mig.path()).unwrap(), 2);
+    assert!(!has_legacy_ssh_keys_in_dir(td_mig.path()));
+    assert_eq!(count_authorized_keys_in_dir(td_mig.path()), 2);
+    let ak_raw = fs::read_to_string(authorized_keys_path(td_mig.path())).unwrap();
+    assert!(ak_raw.contains(&ed));
+    assert!(ak_raw.contains(&format!(
+        "cert-authority,principals=\"root\" {} {}",
+        ca_parts[0], ca_parts[1]
+    )));
+    // Second run is a 0-write no-op; manually deleting a line from authorized_keys stays deleted!
+    fs::write(authorized_keys_path(td_mig.path()), format!("{ed}\n")).unwrap();
+    assert_eq!(migrate_legacy_ssh_keys_in_dir(td_mig.path()).unwrap(), 0);
+    assert_eq!(count_authorized_keys_in_dir(td_mig.path()), 1);
 
     // Half-configured Wi-Fi fails closed
     let mut half = DevSyncConfig::default();
     half.wifi_ssid = Some("OnlySsid".to_string());
     assert!(matches!(half.validate(), Err(ConfigError::InvalidWifi(_))));
 
-    // Symlink at dev-sync.json fails closed on load
+    // Symlink at dev-sync.json or authorized_keys fails closed
     let td = TempDir::new("cfg-sym");
     let target = td.path().join("other.json");
     fs::write(&target, "{}").unwrap();
     symlink(&target, config_path(td.path())).unwrap();
     assert!(DevSyncConfig::load_from_dir(td.path()).is_err());
+    symlink(&target, authorized_keys_path(td.path())).unwrap();
+    assert_eq!(count_authorized_keys_in_dir(td.path()), 0);
+    assert!(append_authorized_key_in_dir(td.path(), &ed).is_err());
 }
 
 #[test]
