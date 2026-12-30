@@ -40,11 +40,40 @@ pub fn verify_bearer_token(headers: &HeaderMap, expected: &str) -> bool {
     bool::from(exp_hash.as_slice().ct_eq(got_hash.as_slice()))
 }
 
-/// Extract client IP from `X-Real-IP` (set by trusted reverse proxy), falling back to peer IP.
+/// True when `peer_ip` is a trusted local reverse proxy (loopback, RFC 1918 private,
+/// link-local, or IPv6 ULA/loopback, including IPv4-mapped IPv6 addresses).
+pub fn is_trusted_proxy(peer_ip: IpAddr) -> bool {
+    match peer_ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local()
+            } else {
+                v6.is_loopback()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        }
+    }
+}
+
+/// Extract client IP from `X-Real-IP` strictly when `peer_ip` is a trusted proxy and exactly
+/// one valid `X-Real-IP` header is present; fails closed to `peer_ip` on untrusted peers,
+/// duplicate headers, or malformed values.
 pub fn extract_client_ip(headers: &HeaderMap, peer_ip: IpAddr) -> IpAddr {
-    headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
+    if !is_trusted_proxy(peer_ip) {
+        return peer_ip;
+    }
+    let mut vals = headers.get_all("x-real-ip").iter();
+    let Some(first) = vals.next() else {
+        return peer_ip;
+    };
+    if vals.next().is_some() {
+        return peer_ip;
+    }
+    first
+        .to_str()
+        .ok()
         .and_then(|s| s.trim().parse::<IpAddr>().ok())
         .unwrap_or(peer_ip)
 }

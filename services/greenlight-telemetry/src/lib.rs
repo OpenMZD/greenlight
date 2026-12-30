@@ -10,10 +10,11 @@ pub mod validate;
 use std::sync::Arc;
 
 use axum::Router;
+use tokio::sync::Semaphore;
 
 use crate::auth::RateLimiter;
 use crate::config::Config;
-use crate::routes::AppState;
+use crate::routes::{AppState, MAX_CONCURRENT_UPLOADS};
 use crate::storage::Storage;
 
 /// Build the configured Axum HTTP router and shared application state.
@@ -28,6 +29,7 @@ pub fn build_app(config: Config) -> (Router, Arc<AppState>) {
         config,
         storage,
         rate_limiter,
+        upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
     });
     let router = routes::build_router(Arc::clone(&state));
     (router, state)

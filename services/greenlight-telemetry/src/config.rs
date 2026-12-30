@@ -5,14 +5,17 @@ use std::env;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8080";
 pub const DEFAULT_DATA_DIR: &str = "/data";
 pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_STORAGE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_RETENTION_DAYS: u64 = 30;
+pub const MAX_RETENTION_DAYS: u64 = 3_650;
 pub const DEFAULT_RATE_LIMIT_PER_HOUR: u32 = 10;
 pub const DEFAULT_RATE_LIMIT_PER_DAY: u32 = 30;
+pub const DEFAULT_UPLOAD_BODY_TIMEOUT_SECS: u64 = 30;
 
 /// Runtime configuration parsed strictly from environment variables.
 #[derive(Clone)]
@@ -24,6 +27,7 @@ pub struct Config {
     pub retention_days: u64,
     pub rate_limit_per_hour: u32,
     pub rate_limit_per_day: u32,
+    pub upload_body_timeout: Duration,
     pub read_token: Option<String>,
     pub ingest_token: Option<String>,
 }
@@ -38,6 +42,7 @@ impl fmt::Debug for Config {
             .field("retention_days", &self.retention_days)
             .field("rate_limit_per_hour", &self.rate_limit_per_hour)
             .field("rate_limit_per_day", &self.rate_limit_per_day)
+            .field("upload_body_timeout", &self.upload_body_timeout)
             .field(
                 "read_token",
                 &self.read_token.as_ref().map(|_| "<redacted>"),
@@ -99,6 +104,11 @@ impl Config {
             .map_err(|_| format!("MAX_UPLOAD_BYTES={max_upload_u64} exceeds usize"))?;
         let max_storage_bytes = parse_env_u64("MAX_STORAGE_BYTES", DEFAULT_MAX_STORAGE_BYTES, 1)?;
         let retention_days = parse_env_u64("RETENTION_DAYS", DEFAULT_RETENTION_DAYS, 1)?;
+        if retention_days > MAX_RETENTION_DAYS {
+            return Err(format!(
+                "RETENTION_DAYS must be <= {MAX_RETENTION_DAYS}, got {retention_days}"
+            ));
+        }
         let rate_hour_u64 = parse_env_u64(
             "RATE_LIMIT_PER_HOUR",
             u64::from(DEFAULT_RATE_LIMIT_PER_HOUR),
@@ -122,6 +132,7 @@ impl Config {
             retention_days,
             rate_limit_per_hour,
             rate_limit_per_day,
+            upload_body_timeout: Duration::from_secs(DEFAULT_UPLOAD_BODY_TIMEOUT_SECS),
             read_token: parse_env_optional_token("READ_TOKEN"),
             ingest_token: parse_env_optional_token("INGEST_TOKEN"),
         })

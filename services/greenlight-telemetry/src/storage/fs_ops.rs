@@ -1,86 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Low-level `O_NOFOLLOW` filesystem helpers, atomic file writes, and directory scanning.
+//! Low-level `O_NOFOLLOW` filesystem helpers and atomic file writes.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::StorageError;
-use crate::validate::{is_valid_bundle_file, is_valid_day, is_valid_uuid_v4};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-pub(super) struct StoredPair {
-    pub(super) day: String,
-    pub(super) ts: u64,
-    pub(super) id: String,
-    pub(super) gz_path: PathBuf,
-    pub(super) meta_path: PathBuf,
-    pub(super) total_bytes: u64,
-}
-
-pub(super) fn collect_stored_pairs(data_dir: &Path) -> Vec<StoredPair> {
-    let mut pairs = Vec::new();
-    let Ok(days) = fs::read_dir(data_dir) else {
-        return pairs;
-    };
-    for day_ent in days.flatten() {
-        let day_name = day_ent.file_name();
-        let Some(day_str) = day_name.to_str() else {
-            continue;
-        };
-        if !is_valid_day(day_str) || is_symlink_or_non_dir(&day_ent.path()) {
-            continue;
-        }
-        let Ok(devs) = fs::read_dir(day_ent.path()) else {
-            continue;
-        };
-        for dev_ent in devs.flatten() {
-            let dev_name = dev_ent.file_name();
-            let Some(dev_str) = dev_name.to_str() else {
-                continue;
-            };
-            if !is_valid_uuid_v4(dev_str) || is_symlink_or_non_dir(&dev_ent.path()) {
-                continue;
-            }
-            let dev_path = dev_ent.path();
-            let Ok(files) = fs::read_dir(&dev_path) else {
-                continue;
-            };
-            for file_ent in files.flatten() {
-                let fname = file_ent.file_name();
-                let Some(fname_str) = fname.to_str() else {
-                    continue;
-                };
-                if !is_valid_bundle_file(fname_str) {
-                    continue;
-                }
-                let Some(id) = fname_str.strip_suffix(".tar.gz") else {
-                    continue;
-                };
-                let gz_path = file_ent.path();
-                let meta_path = dev_path.join(format!("{id}.meta.json"));
-                let gz_len = fs::symlink_metadata(&gz_path).map_or(0, |m| m.len());
-                let meta_len = fs::symlink_metadata(&meta_path).map_or(0, |m| m.len());
-                let ts = id
-                    .split_once('-')
-                    .and_then(|(t, _)| t.parse::<u64>().ok())
-                    .unwrap_or(0);
-                pairs.push(StoredPair {
-                    day: day_str.to_string(),
-                    ts,
-                    id: id.to_string(),
-                    gz_path,
-                    meta_path,
-                    total_bytes: gz_len.saturating_add(meta_len),
-                });
-            }
-        }
-    }
-    pairs
-}
 
 pub(super) fn prune_empty_device_dirs(day_path: &Path) {
     if let Ok(devs) = fs::read_dir(day_path) {
@@ -108,6 +37,14 @@ pub(super) fn is_symlink_or_non_dir(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
         Ok(meta) => meta.file_type().is_symlink() || !meta.is_dir(),
         Err(_) => true,
+    }
+}
+
+pub(super) fn remove_file_ignoring_not_found(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -145,7 +82,7 @@ pub(super) fn read_regular_nofollow(
     path: &Path,
     max_bytes: usize,
 ) -> Result<Vec<u8>, StorageError> {
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
@@ -160,11 +97,15 @@ pub(super) fn read_regular_nofollow(
     if !meta.file_type().is_file() {
         return Err(StorageError::NotFound);
     }
-    let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-    if len > max_bytes {
+    let pre_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    if pre_len > max_bytes {
         return Err(StorageError::Io(io::Error::other("file exceeds read cap")));
     }
-    let mut buf = Vec::with_capacity(len);
-    file.read_to_end(&mut buf)?;
+    let mut buf = Vec::with_capacity(pre_len.min(64 * 1024));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(StorageError::Io(io::Error::other("file exceeds read cap")));
+    }
     Ok(buf)
 }

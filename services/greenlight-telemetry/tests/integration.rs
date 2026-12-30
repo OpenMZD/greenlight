@@ -3,19 +3,22 @@
 
 use std::fs;
 use std::io::Write;
-use std::net::SocketAddr;
-use std::os::unix::fs::symlink;
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
+use axum::http::{HeaderMap, HeaderValue};
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use greenlight_telemetry::auth::{extract_client_ip, is_trusted_proxy};
 use greenlight_telemetry::build_app;
 use greenlight_telemetry::config::Config;
 use greenlight_telemetry::storage::BundleMeta;
 use greenlight_telemetry::validate::{
-    day_to_epoch_days, is_valid_bundle_file, is_valid_day, is_valid_uuid_v4,
-    unix_secs_to_day_string,
+    GzipCheckError, day_to_epoch_days, is_valid_bundle_file, is_valid_day, is_valid_uuid_v4,
+    unix_secs_to_day_string, validate_gzip_and_scan_summary,
 };
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -148,6 +151,7 @@ fn base_config(dir: &TempDir) -> Config {
         retention_days: 30,
         rate_limit_per_hour: 10,
         rate_limit_per_day: 30,
+        upload_body_timeout: Duration::from_secs(5),
         read_token: Some("secret-read-token-123".to_string()),
         ingest_token: Some("secret-ingest-token-456".to_string()),
     }
@@ -491,7 +495,7 @@ async fn read_token_unset_fails_closed_with_404_and_quota_and_reaper_enforce_lim
             "1111111111111111111111111111111111111111111111111111111111111111",
             None,
             None,
-            &gz,
+            gz.clone(),
         )
         .await
         .expect("commit 1");
@@ -502,14 +506,40 @@ async fn read_token_unset_fails_closed_with_404_and_quota_and_reaper_enforce_lim
             "2222222222222222222222222222222222222222222222222222222222222222",
             None,
             None,
-            &gz,
+            gz.clone(),
         )
         .await
         .expect("commit 2");
+    // Verify 0700 permissions on day_dir
+    let day_mode = fs::metadata(dir.0.join(&b2.day))
+        .expect("day_dir meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(day_mode, 0o700);
     let listed = store.list_bundles(None, None, 10).await.expect("list");
     assert_eq!(listed.len(), 1, "FIFO quota eviction must prune oldest");
     assert_eq!(listed[0].id, b2.id);
     assert_ne!(listed[0].id, b1.id);
+
+    // Defense-in-depth: u64::MAX retention_days must never wrap negative and wipe today's data
+    let huge_ret_store =
+        greenlight_telemetry::storage::Storage::new(dir.0.clone(), 1024 * 1024, u64::MAX);
+    assert_eq!(
+        huge_ret_store
+            .reap_expired(1_700_100_000)
+            .await
+            .expect("reap"),
+        0
+    );
+    assert_eq!(
+        store
+            .list_bundles(None, None, 10)
+            .await
+            .expect("list")
+            .len(),
+        1
+    );
 
     // TTL reaper removes day folder older than 30 days
     let pruned = store
@@ -524,4 +554,169 @@ async fn read_token_unset_fails_closed_with_404_and_quota_and_reaper_enforce_lim
             .expect("list")
             .is_empty()
     );
+}
+
+#[test]
+fn trusted_proxy_x_real_ip_and_gzip_smuggling_and_ustar_prefix_hardening() {
+    // 1. Trusted proxy gate & duplicate X-Real-IP fail-closed
+    let public_peer: IpAddr = "203.0.113.5".parse().unwrap();
+    let local_proxy: IpAddr = "127.0.0.1".parse().unwrap();
+    let bridge_proxy: IpAddr = "172.18.0.2".parse().unwrap();
+    let mapped_proxy: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+    assert!(!is_trusted_proxy(public_peer));
+    assert!(is_trusted_proxy(local_proxy));
+    assert!(is_trusted_proxy(bridge_proxy));
+    assert!(is_trusted_proxy(mapped_proxy));
+
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert("x-real-ip", HeaderValue::from_static("198.51.100.99"));
+    assert_eq!(
+        extract_client_ip(&hdrs, public_peer),
+        public_peer,
+        "Untrusted public peer must NOT spoof X-Real-IP"
+    );
+    assert_eq!(
+        extract_client_ip(&hdrs, local_proxy),
+        "198.51.100.99".parse::<IpAddr>().unwrap()
+    );
+    assert_eq!(
+        extract_client_ip(&hdrs, bridge_proxy),
+        "198.51.100.99".parse::<IpAddr>().unwrap()
+    );
+    // Duplicate X-Real-IP headers fail closed to peer_ip
+    hdrs.append("x-real-ip", HeaderValue::from_static("198.51.100.100"));
+    assert_eq!(extract_client_ip(&hdrs, local_proxy), local_proxy);
+
+    // 2. Trailing unvalidated bytes after gzip member (both small < 8 KiB and large > 16 KiB) rejected
+    let valid_gz = make_tar_gz(&[("summary.json", br#"{"ok":1}"#)]);
+    assert!(validate_gzip_and_scan_summary(&valid_gz).is_ok());
+
+    let mut smuggled_small = valid_gz.clone();
+    smuggled_small.extend_from_slice(b"SMUGGLED_GARBAGE");
+    assert!(matches!(
+        validate_gzip_and_scan_summary(&smuggled_small),
+        Err(GzipCheckError::CorruptGzip(_))
+    ));
+
+    let mut smuggled_large = valid_gz.clone();
+    smuggled_large.extend_from_slice(&vec![b'Z'; 20_000]);
+    assert!(matches!(
+        validate_gzip_and_scan_summary(&smuggled_large),
+        Err(GzipCheckError::CorruptGzip(_))
+    ));
+
+    // Concatenated second gzip member also rejected
+    let mut multi_member = valid_gz.clone();
+    multi_member.extend_from_slice(&valid_gz);
+    assert!(matches!(
+        validate_gzip_and_scan_summary(&multi_member),
+        Err(GzipCheckError::CorruptGzip(_))
+    ));
+
+    // 3. USTAR prefix="subdir" + name="summary.json" must NOT match top-level summary.json
+    let mut tar = vec![0u8; 2048];
+    let body = br#"{"spoofed":true}"#;
+    tar[..12].copy_from_slice(b"summary.json");
+    tar[100..107].copy_from_slice(b"0000644");
+    tar[108..115].copy_from_slice(b"0000000");
+    tar[116..123].copy_from_slice(b"0000000");
+    tar[124..135].copy_from_slice(format!("{:011o}", body.len()).as_bytes());
+    tar[136..147].copy_from_slice(b"00000000000");
+    tar[148..156].fill(b' ');
+    tar[156] = b'0';
+    tar[257..263].copy_from_slice(b"ustar\0");
+    tar[263..265].copy_from_slice(b"00");
+    tar[345..351].copy_from_slice(b"subdir");
+    let sum: u32 = tar[..512].iter().map(|&b| u32::from(b)).sum();
+    tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    tar[512..512 + body.len()].copy_from_slice(body);
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&tar).expect("gz write");
+    let prefixed_gz = enc.finish().expect("gz finish");
+    assert_eq!(
+        validate_gzip_and_scan_summary(&prefixed_gz).expect("valid tar.gz"),
+        None,
+        "USTAR prefixed subdir/summary.json must not match top-level summary.json"
+    );
+}
+
+#[tokio::test]
+async fn upload_concurrency_cap_503_and_slowloris_body_timeout_408_and_descending_list() {
+    let dir = TempDir::new("limits");
+    let mut cfg = base_config(&dir);
+    cfg.upload_body_timeout = Duration::from_millis(150);
+    let (router, state) = build_app(cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let auth = ("Authorization", "Bearer secret-ingest-token-456");
+
+    // 1. Slowloris client declaring Content-Length: 1000 but stalling -> 408 Request Timeout
+    let mut slow = TcpStream::connect(addr).await.expect("connect");
+    let mut partial_req = format!(
+        "POST /v1/upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer secret-ingest-token-456\r\nX-Greenlight-Device-Id: {VALID_UUID_A}\r\nContent-Length: 1000\r\n\r\n"
+    )
+    .into_bytes();
+    partial_req.extend_from_slice(&[0x1f, 0x8b]);
+    slow.write_all(&partial_req).await.expect("write partial");
+    let mut resp_buf = Vec::new();
+    let _ = slow.read_to_end(&mut resp_buf).await;
+    let resp_head = String::from_utf8_lossy(&resp_buf);
+    assert!(
+        resp_head.starts_with("HTTP/1.1 408"),
+        "Stalled body must return 408 Request Timeout, got:\n{resp_head}"
+    );
+
+    // 2. Exhausting upload semaphore causes immediate 503 Service Unavailable without buffering
+    let _held = state
+        .upload_sem
+        .acquire_many(greenlight_telemetry::routes::MAX_CONCURRENT_UPLOADS as u32)
+        .await
+        .expect("acquire all");
+    let gz = make_tar_gz(&[("a.log", b"hi")]);
+    let (st, _, _) = send_http(
+        addr,
+        "POST",
+        "/v1/upload",
+        &[auth, ("X-Greenlight-Device-Id", VALID_UUID_A)],
+        &gz,
+    )
+    .await;
+    assert_eq!(st, 503);
+    drop(_held);
+
+    // 3. Descending day scan + since/limit bounds in list_bundles()
+    for (i, ts) in [1_700_000_000u64, 1_700_100_000, 1_700_200_000]
+        .iter()
+        .enumerate()
+    {
+        state
+            .storage
+            .commit_bundle(
+                VALID_UUID_A,
+                *ts,
+                &format!("{i:064x}"),
+                None,
+                None,
+                gz.clone(),
+            )
+            .await
+            .expect("commit");
+    }
+    let top2 = state
+        .storage
+        .list_bundles(Some(1_700_050_000), Some(VALID_UUID_A), 2)
+        .await
+        .expect("list");
+    assert_eq!(top2.len(), 2);
+    assert_eq!(top2[0].received_unix_s, 1_700_200_000);
+    assert_eq!(top2[1].received_unix_s, 1_700_100_000);
+
+    server.abort();
 }

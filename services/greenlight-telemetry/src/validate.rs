@@ -3,7 +3,7 @@
 
 use std::io::Read;
 
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 
 /// Maximum decompressed bytes streamed through the bounded gunzip verifier (prevents zip-bomb DoS).
 const MAX_DECOMPRESSED_SCAN_BYTES: u64 = 128 * 1024 * 1024;
@@ -271,8 +271,10 @@ pub fn validate_gzip_and_scan_summary(
             continue;
         };
         let typeflag = hdr[156];
+        let has_ustar_prefix = hdr[345] != 0;
         let name = tar_entry_name(&hdr);
         let is_summary = summary.is_none()
+            && !has_ustar_prefix
             && matches!(typeflag, 0 | b'0')
             && matches!(name, "summary.json" | "./summary.json")
             && size <= MAX_SUMMARY_JSON_BYTES as u64;
@@ -292,6 +294,12 @@ pub fn validate_gzip_and_scan_summary(
         } else if !skip_bounded(&mut dec, size.saturating_add(pad), &mut total)? {
             break;
         }
+    }
+
+    if !dec.into_inner().is_empty() {
+        return Err(GzipCheckError::CorruptGzip(
+            "trailing bytes after gzip stream",
+        ));
     }
 
     Ok(summary)
