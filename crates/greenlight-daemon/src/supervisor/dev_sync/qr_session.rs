@@ -2,10 +2,11 @@
 //! Parked Quiet Kodo Companion QR server lifecycle (`StartDevWifiSetup`, `StopDevWifiSetup`,
 //! `CompanionEvent` dispatch, legacy `POST /save` handling, and 300 s auto-timeout cleanup).
 
-use super::env::{format_host_port, format_upload_age, read_live_ap_ssid};
+use super::env::{
+    format_host_port, format_upload_age, push_qr_failed, read_live_ap_ssid, short_err,
+};
 use super::{
     DevSyncController, DevSyncOutputs, DevSyncVehicleCtx, PostDriveHoldState, QrSetupTrack,
-    push_qr_failed, short_err,
 };
 use greenlight_kodo::state::{DevQrPhase, DevWifiSetupUi, KodoInput, StackStr};
 use greenlight_sync::{
@@ -43,12 +44,21 @@ impl DevSyncController {
             push_qr_failed(out, &ap_ssid, "Disable Live SSH first");
             return;
         }
-        if !self.draining_threads.is_empty() {
+        if self.is_sta_draining() {
             push_qr_failed(out, &ap_ssid, "Wi-Fi restoring, try again");
             return;
         }
-        if let Some(old) = self.qr_setup.take() {
-            old.handle.shutdown();
+        if let Some(ref old) = self.qr_setup {
+            if !old.handle.is_finished() {
+                return;
+            }
+            if let Some(done) = self.qr_setup.take() {
+                done.handle.shutdown();
+            }
+        }
+        if self.draining.has_qr() {
+            push_qr_failed(out, &ap_ssid, "Previous setup closing, try again");
+            return;
         }
 
         let ifaces = self.env.available_wlan_ifaces();
@@ -119,8 +129,11 @@ impl DevSyncController {
 
     pub(super) fn stop_qr_setup(&mut self, notify_kodo: bool, out: &mut DevSyncOutputs) {
         if let Some(qr) = self.qr_setup.take() {
-            qr.handle.shutdown();
-            gl_log!("DEV_SYNC_QR_STOPPED");
+            // Non-blocking cancel: move into `draining_qr` so an active `/api/logs/latest` or
+            // slow HTTP write never stalls the 60 Hz FMVSS-111 Reverse / compositor loop.
+            qr.handle.cancel();
+            self.draining.push_qr(qr.handle);
+            gl_log!("DEV_SYNC_QR_STOP_REQUESTED");
             if notify_kodo {
                 out.kodo_inputs
                     .push(KodoInput::DevWifiSetupUpdate(DevWifiSetupUi {
@@ -187,7 +200,7 @@ impl DevSyncController {
                     self.config = new_cfg;
                     self.sync_diag_marker_now(vctx);
                     if self.hold_state == PostDriveHoldState::Idle {
-                        self.sync_power_hold_arming(vctx.hal_connected, out);
+                        self.sync_power_hold_arming(vctx.hal_connected, vctx.is_reverse(), out);
                     }
                     out.kodo_inputs
                         .push(KodoInput::DevSyncConfigSnapshot(self.config_snapshot()));

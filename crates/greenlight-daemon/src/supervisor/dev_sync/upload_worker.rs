@@ -6,10 +6,14 @@
 
 use super::env::DevSyncEnv;
 use super::platform::BoxedWifiPlatform;
+use super::sta_helpers::{
+    count_queued, drain_diag_queue, enqueue_bundle_logged, select_sta_candidates,
+    short_upload_error, short_wifi_error, sleep_cancelable,
+};
 use greenlight_sync::{
-    DevSyncConfig, DiagQueue, DiagQueueGate, LogBundleError, LogUploader,
-    MAX_UPLOAD_TOTAL_TIMEOUT_SECS, SavedWifiNetwork, StaFirewallPolicy, WifiStaController,
-    build_ram_log_bundle, cleanup_shutdown_tail_after_upload, select_sta_iface,
+    DevSyncConfig, DiagQueue, DiagQueueGate, LogBundleError, MAX_UPLOAD_TOTAL_TIMEOUT_SECS,
+    SavedWifiNetwork, StaFirewallPolicy, WifiStaController, build_ram_log_bundle_cancelable,
+    cleanup_shutdown_tail_after_upload, select_sta_iface,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +22,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const MANUAL_UPLOAD_BUDGET_SECS: u64 = 90;
-const CANCEL_SLEEP_SLICE_MS: u64 = 20;
 
 /// Distinguishes user-triggered parked uploads from ACC-OFF `PowerHold` post-drive sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,17 +38,27 @@ pub(super) enum UploadWorkerEvent {
     Finished(UploadFinishReport),
 }
 
+/// Terminal disposition of one upload worker pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UploadDisposition {
+    Uploaded,
+    QueuedOffline,
+    Cancelled,
+    Failed,
+}
+
 /// Terminal outcome of one upload worker pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UploadFinishReport {
     pub(super) trigger: UploadTrigger,
-    pub(super) live_uploaded: bool,
-    pub(super) queued_offline: bool,
+    pub(super) disposition: UploadDisposition,
     pub(super) queued_flushed: usize,
     pub(super) remaining_queued: u8,
     pub(super) detail: String,
     pub(super) error: Option<String>,
-    pub(super) cancelled: bool,
+    /// True when this worker paused `ap_iface` and finished with `teardown_for_sleep()`,
+    /// leaving `wlan0` down / `wifi-ap-sta-paused` active until ACC-ON AP recovery runs.
+    pub(super) ap_left_paused: bool,
 }
 
 /// Inputs required to launch one non-blocking [`UploadWorkerHandle`].
@@ -62,6 +75,7 @@ pub(super) struct UploadWorkerHandle {
     sta_iface: String,
     cancel: Arc<AtomicBool>,
     restore_ap_on_cancel: Arc<AtomicBool>,
+    ap_left_paused: Arc<AtomicBool>,
     rx: Receiver<UploadWorkerEvent>,
     thread: Option<JoinHandle<()>>,
 }
@@ -73,6 +87,7 @@ impl UploadWorkerHandle {
         let sta_iface = select_sta_iface(&spec.env.ap_iface, &ifaces, acc_off);
         let cancel = Arc::new(AtomicBool::new(false));
         let restore_ap_on_cancel = Arc::new(AtomicBool::new(!acc_off));
+        let ap_left_paused = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
 
         let ctx = UploadRunCtx {
@@ -80,6 +95,7 @@ impl UploadWorkerHandle {
             sta_iface: sta_iface.clone(),
             cancel: Arc::clone(&cancel),
             restore_ap: Arc::clone(&restore_ap_on_cancel),
+            ap_left_paused: Arc::clone(&ap_left_paused),
             tx,
         };
         let trigger = ctx.spec.trigger;
@@ -93,6 +109,7 @@ impl UploadWorkerHandle {
             sta_iface,
             cancel,
             restore_ap_on_cancel,
+            ap_left_paused,
             rx,
             thread: Some(thread),
         })
@@ -107,11 +124,8 @@ impl UploadWorkerHandle {
     }
 
     pub(super) fn cancel(&self, restore_ap: bool) {
-        if restore_ap {
-            self.restore_ap_on_cancel.store(true, Ordering::Release);
-        } else if self.trigger == UploadTrigger::PostDrivePowerHold {
-            self.restore_ap_on_cancel.store(false, Ordering::Release);
-        }
+        self.restore_ap_on_cancel
+            .store(restore_ap, Ordering::Release);
         self.cancel.store(true, Ordering::Release);
     }
 
@@ -123,8 +137,21 @@ impl UploadWorkerHandle {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    pub(super) fn into_join_handle(mut self) -> Option<JoinHandle<()>> {
-        self.thread.take()
+    pub(super) fn into_draining_parts(mut self) -> (Option<JoinHandle<()>>, Arc<AtomicBool>) {
+        (self.thread.take(), self.ap_left_paused)
+    }
+
+    pub(super) fn join_and_drain_final(mut self) -> (Option<UploadFinishReport>, bool) {
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+        let mut final_report = None;
+        while let Ok(ev) = self.rx.try_recv() {
+            if let UploadWorkerEvent::Finished(rep) = ev {
+                final_report = Some(rep);
+            }
+        }
+        (final_report, self.ap_left_paused.load(Ordering::Acquire))
     }
 
     pub(super) fn join_blocking(mut self) {
@@ -139,6 +166,7 @@ struct UploadRunCtx {
     sta_iface: String,
     cancel: Arc<AtomicBool>,
     restore_ap: Arc<AtomicBool>,
+    ap_left_paused: Arc<AtomicBool>,
     tx: Sender<UploadWorkerEvent>,
 }
 
@@ -165,7 +193,7 @@ impl UploadRunCtx {
         };
 
         if self.acc_off() && !sleep_cancelable(self.spec.env.pre_pause_ap_delay, &self.cancel) {
-            self.emit_cancelled(&queue);
+            self.emit_cancelled(&queue, false);
             return;
         }
 
@@ -184,10 +212,20 @@ impl UploadRunCtx {
             return;
         }
 
-        let candidates =
-            select_candidates(&self.spec.config, &self.spec.env, eligible, self.acc_off());
+        let candidates = select_sta_candidates(
+            &self.spec.config,
+            &self.spec.env,
+            eligible,
+            &self.sta_iface,
+            self.acc_off(),
+            &self.cancel,
+        );
+        if self.is_cancelled() {
+            self.emit_cancelled(&queue, false);
+            return;
+        }
         if candidates.is_empty() {
-            self.handle_away_from_home(&queue, gate, "Saved Wi-Fi not in range");
+            self.handle_away_from_home(&queue, gate, "Saved Wi-Fi not in range", false);
             return;
         }
 
@@ -204,24 +242,34 @@ impl UploadRunCtx {
         };
 
         let mut controller =
-            WifiStaController::new(BoxedWifiPlatform((self.spec.env.wifi_platform_factory)()))
-                .with_ap_iface(&self.spec.env.ap_iface)
-                .with_wpa_conf_path(&self.spec.env.wpa_conf_path);
+            WifiStaController::new(BoxedWifiPlatform((self.spec.env.wifi_platform_factory)(
+                Arc::clone(&self.cancel),
+            )))
+            .with_ap_iface(&self.spec.env.ap_iface)
+            .with_wpa_conf_path(&self.spec.env.wpa_conf_path);
 
         let _ = self.tx.send(UploadWorkerEvent::Connecting);
-        let (connected, connect_err) =
+        let (connected, attempted_sta, connect_err) =
             self.connect_first_candidate(&mut controller, &candidates, &fw_policy, deadline);
 
         if self.is_cancelled() {
-            self.finish_teardown(&mut controller);
-            self.emit_cancelled(&queue);
+            let ap_left_paused = if attempted_sta {
+                self.finish_teardown(&mut controller)
+            } else {
+                false
+            };
+            self.emit_cancelled(&queue, ap_left_paused);
             return;
         }
 
         if !connected {
-            self.finish_teardown(&mut controller);
+            let ap_left_paused = if attempted_sta {
+                self.finish_teardown(&mut controller)
+            } else {
+                false
+            };
             let reason = connect_err.unwrap_or_else(|| "Wi-Fi connection failed".to_string());
-            self.handle_away_from_home(&queue, gate, &reason);
+            self.handle_away_from_home(&queue, gate, &reason, ap_left_paused);
             return;
         }
 
@@ -236,11 +284,12 @@ impl UploadRunCtx {
         candidates: &[SavedWifiNetwork],
         fw_policy: &StaFirewallPolicy,
         deadline: Instant,
-    ) -> (bool, Option<String>) {
+    ) -> (bool, bool, Option<String>) {
         let mut last_err = None;
+        let mut attempted_sta = false;
         for net in candidates {
             if self.is_cancelled() {
-                return (false, None);
+                return (false, attempted_sta, None);
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem < Duration::from_secs(2) {
@@ -249,6 +298,7 @@ impl UploadRunCtx {
             }
             let assoc_t = self.spec.env.assoc_timeout.min(rem);
             let dhcp_t = self.spec.env.dhcp_timeout.min(rem);
+            attempted_sta = true;
             match controller.connect_saved_network(
                 net,
                 &self.sta_iface,
@@ -257,7 +307,7 @@ impl UploadRunCtx {
                 assoc_t,
                 dhcp_t,
             ) {
-                Ok(_lease) => return (true, None),
+                Ok(_lease) => return (true, true, None),
                 Err(e) => {
                     gl_warn!(
                         "DEV_SYNC_STA_CONNECT_MISS: slot={} ssid={} err={e}",
@@ -268,7 +318,7 @@ impl UploadRunCtx {
                 }
             }
         }
-        (false, last_err)
+        (false, attempted_sta, last_err)
     }
 
     fn upload_and_drain(
@@ -279,19 +329,47 @@ impl UploadRunCtx {
         controller: &mut WifiStaController<BoxedWifiPlatform>,
     ) -> UploadFinishReport {
         let sources = self.spec.env.log_sources_for(&self.spec.config);
-        let bundle = match build_ram_log_bundle(&sources) {
+        let bundle = match build_ram_log_bundle_cancelable(&sources, &self.cancel) {
             Ok(b) => b,
+            Err(LogBundleError::Cancelled) => {
+                let ap_left_paused = self.finish_teardown(controller);
+                return cancelled_report(self.spec.trigger, queue, ap_left_paused);
+            }
             Err(e) => {
-                self.finish_teardown(controller);
-                return failed_report(self.spec.trigger, queue, format!("Bundle failed: {e}"));
+                let ap_left_paused = self.finish_teardown(controller);
+                return failed_report(
+                    self.spec.trigger,
+                    queue,
+                    format!("Bundle failed: {e}"),
+                    ap_left_paused,
+                );
             }
         };
         if self.is_cancelled() {
-            self.finish_teardown(controller);
-            return cancelled_report(self.spec.trigger, queue);
+            let ap_left_paused = self.finish_teardown(controller);
+            return cancelled_report(self.spec.trigger, queue, ap_left_paused);
         }
 
         let rem = deadline.saturating_duration_since(Instant::now());
+        if rem < Duration::from_secs(2) {
+            let ap_left_paused = self.finish_teardown(controller);
+            let queued_offline = self.acc_off()
+                && !self.is_cancelled()
+                && enqueue_bundle_logged(queue, gate, &bundle.filename, &bundle.gz_bytes);
+            return UploadFinishReport {
+                trigger: self.spec.trigger,
+                disposition: if queued_offline {
+                    UploadDisposition::QueuedOffline
+                } else {
+                    UploadDisposition::Failed
+                },
+                queued_flushed: 0,
+                remaining_queued: count_queued(queue),
+                detail: String::new(),
+                error: Some("Upload hold budget elapsed".to_string()),
+                ap_left_paused,
+            };
+        }
         let up_timeout = rem.clamp(
             Duration::from_secs(2),
             Duration::from_secs(MAX_UPLOAD_TOTAL_TIMEOUT_SECS),
@@ -315,17 +393,15 @@ impl UploadRunCtx {
                 let flushed = drain_diag_queue(
                     queue,
                     gate,
-                    uploader.as_mut(),
-                    base_url,
-                    token,
+                    &self.spec.config,
+                    &self.spec.env,
                     deadline,
                     &self.cancel,
                 );
-                self.finish_teardown(controller);
+                let ap_left_paused = self.finish_teardown(controller);
                 UploadFinishReport {
                     trigger: self.spec.trigger,
-                    live_uploaded: true,
-                    queued_offline: false,
+                    disposition: UploadDisposition::Uploaded,
                     queued_flushed: flushed,
                     remaining_queued: count_queued(queue),
                     detail: if flushed > 0 {
@@ -334,43 +410,54 @@ impl UploadRunCtx {
                         String::new()
                     },
                     error: None,
-                    cancelled: false,
+                    ap_left_paused,
                 }
             }
             Err(LogBundleError::Cancelled) => {
-                self.finish_teardown(controller);
-                cancelled_report(self.spec.trigger, queue)
+                let ap_left_paused = self.finish_teardown(controller);
+                cancelled_report(self.spec.trigger, queue, ap_left_paused)
             }
             Err(e) => {
-                self.finish_teardown(controller);
-                let queued_offline = if self.acc_off() && !self.is_cancelled() {
-                    enqueue_bundle_logged(queue, gate, &bundle.filename, &bundle.gz_bytes)
-                } else {
-                    false
-                };
+                let ap_left_paused = self.finish_teardown(controller);
+                let queued_offline = self.acc_off()
+                    && !self.is_cancelled()
+                    && enqueue_bundle_logged(queue, gate, &bundle.filename, &bundle.gz_bytes);
                 UploadFinishReport {
                     trigger: self.spec.trigger,
-                    live_uploaded: false,
-                    queued_offline,
+                    disposition: if queued_offline {
+                        UploadDisposition::QueuedOffline
+                    } else {
+                        UploadDisposition::Failed
+                    },
                     queued_flushed: 0,
                     remaining_queued: count_queued(queue),
                     detail: String::new(),
                     error: Some(short_upload_error(&e.to_string())),
-                    cancelled: false,
+                    ap_left_paused,
                 }
             }
         }
     }
 
-    fn handle_away_from_home(&self, queue: &DiagQueue, gate: DiagQueueGate, reason: &str) {
+    fn handle_away_from_home(
+        &self,
+        queue: &DiagQueue,
+        gate: DiagQueueGate,
+        reason: &str,
+        ap_left_paused: bool,
+    ) {
         if self.is_cancelled() {
-            self.emit_cancelled(queue);
+            self.emit_cancelled(queue, ap_left_paused);
             return;
         }
         let queued_offline = if self.acc_off() {
             let sources = self.spec.env.log_sources_for(&self.spec.config);
-            match build_ram_log_bundle(&sources) {
+            match build_ram_log_bundle_cancelable(&sources, &self.cancel) {
                 Ok(b) => enqueue_bundle_logged(queue, gate, &b.filename, &b.gz_bytes),
+                Err(LogBundleError::Cancelled) => {
+                    self.emit_cancelled(queue, ap_left_paused);
+                    return;
+                }
                 Err(e) => {
                     gl_warn!("DEV_SYNC_AWAY_BUNDLE_ERR: {e}");
                     false
@@ -383,8 +470,11 @@ impl UploadRunCtx {
             .tx
             .send(UploadWorkerEvent::Finished(UploadFinishReport {
                 trigger: self.spec.trigger,
-                live_uploaded: false,
-                queued_offline,
+                disposition: if queued_offline {
+                    UploadDisposition::QueuedOffline
+                } else {
+                    UploadDisposition::Failed
+                },
                 queued_flushed: 0,
                 remaining_queued: count_queued(queue),
                 detail: if queued_offline {
@@ -393,12 +483,13 @@ impl UploadRunCtx {
                     String::new()
                 },
                 error: (!queued_offline).then(|| reason.to_string()),
-                cancelled: false,
+                ap_left_paused,
             }));
     }
 
-    fn finish_teardown(&self, controller: &mut WifiStaController<BoxedWifiPlatform>) {
+    fn finish_teardown(&self, controller: &mut WifiStaController<BoxedWifiPlatform>) -> bool {
         let restore_ap = self.restore_ap.load(Ordering::Acquire);
+        let uses_ap = self.sta_iface == self.spec.env.ap_iface;
         let res = if restore_ap {
             controller.teardown_and_restore_ap()
         } else {
@@ -407,12 +498,18 @@ impl UploadRunCtx {
         if let Err(e) = res {
             gl_warn!("DEV_SYNC_STA_TEARDOWN_ERR: restore_ap={restore_ap} err={e}");
         }
+        let left_paused = uses_ap && !restore_ap;
+        if left_paused {
+            self.ap_left_paused.store(true, Ordering::Release);
+        }
+        left_paused
     }
 
-    fn emit_cancelled(&self, queue: &DiagQueue) {
+    fn emit_cancelled(&self, queue: &DiagQueue, ap_left_paused: bool) {
         let _ = self.tx.send(UploadWorkerEvent::Finished(cancelled_report(
             self.spec.trigger,
             queue,
+            ap_left_paused,
         )));
     }
 
@@ -421,144 +518,40 @@ impl UploadRunCtx {
             self.spec.trigger,
             queue,
             reason.to_string(),
+            false,
         )));
     }
 }
 
-fn select_candidates(
-    cfg: &DevSyncConfig,
-    env: &DevSyncEnv,
-    eligible: Vec<SavedWifiNetwork>,
-    acc_off: bool,
-) -> Vec<SavedWifiNetwork> {
-    let Some(ref scanner) = env.wifi_scanner else {
-        return eligible;
-    };
-    let visible = scanner();
-    if visible.is_empty() {
-        return eligible;
-    }
-    cfg.match_visible_networks(&visible, acc_off)
-}
-
-fn drain_diag_queue(
+fn cancelled_report(
+    trigger: UploadTrigger,
     queue: &DiagQueue,
-    gate: DiagQueueGate,
-    uploader: &mut dyn LogUploader,
-    base_url: &str,
-    token: Option<&str>,
-    deadline: Instant,
-    cancel: &AtomicBool,
-) -> usize {
-    let Ok(items) = queue.list_queued() else {
-        return 0;
-    };
-    let mut flushed = 0usize;
-    for item in items {
-        if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-            break;
-        }
-        let Ok(bytes) = queue.read_bundle(&item.filename) else {
-            continue;
-        };
-        if uploader
-            .upload_bundle(base_url, &item.filename, &bytes, token)
-            .is_ok()
-        {
-            if queue.remove_confirmed(gate, &item.filename).is_ok() {
-                flushed += 1;
-            }
-        } else {
-            break;
-        }
-    }
-    flushed
-}
-
-fn enqueue_bundle_logged(
-    queue: &DiagQueue,
-    gate: DiagQueueGate,
-    filename: &str,
-    gz_bytes: &[u8],
-) -> bool {
-    match queue.enqueue(gate, filename, gz_bytes) {
-        Ok(res) => {
-            gl_log!(
-                "DEV_SYNC_DIAG_QUEUED: file={filename} bytes={} path={} evicted={}",
-                gz_bytes.len(),
-                res.path.display(),
-                res.evicted_files.len()
-            );
-            true
-        }
-        Err(e) => {
-            gl_warn!("DEV_SYNC_DIAG_QUEUE_SKIP: file={filename} reason={e}");
-            false
-        }
-    }
-}
-
-fn sleep_cancelable(dur: Duration, cancel: &AtomicBool) -> bool {
-    let deadline = Instant::now() + dur;
-    while Instant::now() < deadline {
-        if cancel.load(Ordering::Acquire) {
-            return false;
-        }
-        let rem = deadline.saturating_duration_since(Instant::now());
-        thread::sleep(rem.min(Duration::from_millis(CANCEL_SLEEP_SLICE_MS)));
-    }
-    !cancel.load(Ordering::Acquire)
-}
-
-fn count_queued(queue: &DiagQueue) -> u8 {
-    queue
-        .list_queued()
-        .map(|v| v.len().min(u8::MAX as usize) as u8)
-        .unwrap_or(0)
-}
-
-fn cancelled_report(trigger: UploadTrigger, queue: &DiagQueue) -> UploadFinishReport {
+    ap_left_paused: bool,
+) -> UploadFinishReport {
     UploadFinishReport {
         trigger,
-        live_uploaded: false,
-        queued_offline: false,
+        disposition: UploadDisposition::Cancelled,
         queued_flushed: 0,
         remaining_queued: count_queued(queue),
         detail: String::new(),
         error: None,
-        cancelled: true,
+        ap_left_paused,
     }
 }
 
-fn failed_report(trigger: UploadTrigger, queue: &DiagQueue, msg: String) -> UploadFinishReport {
+fn failed_report(
+    trigger: UploadTrigger,
+    queue: &DiagQueue,
+    msg: String,
+    ap_left_paused: bool,
+) -> UploadFinishReport {
     UploadFinishReport {
         trigger,
-        live_uploaded: false,
-        queued_offline: false,
+        disposition: UploadDisposition::Failed,
         queued_flushed: 0,
         remaining_queued: count_queued(queue),
         detail: String::new(),
         error: Some(msg),
-        cancelled: false,
-    }
-}
-
-fn short_wifi_error(raw: &str) -> String {
-    if raw.contains("association") || raw.contains("Association") {
-        "Wi-Fi association failed".to_string()
-    } else if raw.contains("DHCP") {
-        "Wi-Fi DHCP failed".to_string()
-    } else {
-        raw.chars().take(48).collect()
-    }
-}
-
-fn short_upload_error(raw: &str) -> String {
-    if raw.contains("TLS") || raw.contains("cert") {
-        "TLS certificate error".to_string()
-    } else if raw.contains("timeout") || raw.contains("timed out") {
-        "Upload timed out".to_string()
-    } else {
-        raw.chars().take(48).collect()
+        ap_left_paused,
     }
 }

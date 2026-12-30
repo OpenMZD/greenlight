@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Manual parked `Upload Diagnostics Now` orchestration and Layer-1 `CmdPowerHold` /
-//! `PowerPhase::PowerHold` post-drive upload state machine.
+//! Manual parked `Upload Diagnostics Now` orchestration, Layer-1 `CmdPowerHold` /
+//! `PowerPhase::PowerHold` post-drive upload state machine (with Reverse `InhibitedByReverse`
+//! deferral), and async ACC-ON CarPlay AP recovery after sleep teardown.
 
-use super::env::format_upload_age;
+use super::env::{format_upload_age, push_upload_failed};
+use super::sta_helpers::ApRestoreHandle;
 use super::upload_worker::{
-    UploadFinishReport, UploadJobSpec, UploadTrigger, UploadWorkerEvent, UploadWorkerHandle,
+    UploadDisposition, UploadFinishReport, UploadJobSpec, UploadTrigger, UploadWorkerEvent,
+    UploadWorkerHandle,
 };
 use super::{
-    DevSyncController, DevSyncOutputs, DevSyncVehicleCtx, HOLD_DRAIN_WAIT_BUDGET,
-    PostDriveHoldState, VehicleInterlock, push_upload_failed,
+    DevSyncController, DevSyncOutputs, DevSyncVehicleCtx, POWER_HOLD_DRAIN_TIMEOUT,
+    PostDriveHoldState, VehicleInterlock,
 };
 use greenlight_kodo::state::{DevUploadState, DevUploadStatusUi, KodoInput, StackStr};
 use greenlight_sync::select_sta_iface;
 use mzd_protocol::{HalCommand, PowerPhase};
+use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
 
 impl DevSyncController {
@@ -33,7 +37,7 @@ impl DevSyncController {
             push_upload_failed(out, queued, "Disable Live SSH before uploading");
             return;
         }
-        if !self.draining_threads.is_empty() {
+        if self.is_sta_draining() {
             push_upload_failed(out, queued, "Wi-Fi restoring, try again");
             return;
         }
@@ -76,9 +80,8 @@ impl DevSyncController {
         if let Some(up) = self.upload.take() {
             let was_manual = up.trigger() == UploadTrigger::ManualOnDemand;
             up.cancel(restore_ap);
-            if let Some(h) = up.into_join_handle() {
-                self.draining_threads.push(h);
-            }
+            let (handle, ap_paused) = up.into_draining_parts();
+            self.push_draining_worker(handle, Some(ap_paused));
             if was_manual {
                 out.kodo_inputs
                     .push(KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
@@ -91,7 +94,12 @@ impl DevSyncController {
         }
     }
 
-    pub(super) fn poll_upload(&mut self, now: Instant, out: &mut DevSyncOutputs) {
+    pub(super) fn poll_upload(
+        &mut self,
+        vctx: DevSyncVehicleCtx,
+        now: Instant,
+        out: &mut DevSyncOutputs,
+    ) {
         let mut events = Vec::new();
         let mut finished_without_report = false;
         if let Some(ref up) = self.upload {
@@ -137,12 +145,20 @@ impl DevSyncController {
             if let Some(up) = self.upload.take() {
                 up.join_blocking();
             }
-            self.apply_upload_finish(report, now, out);
+            self.apply_upload_finish(report, vctx, now, out);
         } else if finished_without_report && let Some(up) = self.upload.take() {
             let was_hold = up.trigger() == UploadTrigger::PostDrivePowerHold;
-            up.join_blocking();
-            if was_hold && self.hold_state == PostDriveHoldState::Active {
-                self.release_power_hold(out);
+            let uses_ap = up.uses_ap_iface(&self.env.ap_iface);
+            let (late_report, ap_left_paused) = up.join_and_drain_final();
+            if let Some(report) = late_report {
+                self.apply_upload_finish(report, vctx, now, out);
+            } else {
+                if ap_left_paused || (was_hold && uses_ap) {
+                    self.ap_needs_restore_on_wake = true;
+                }
+                if was_hold && self.hold_state == PostDriveHoldState::Active {
+                    self.release_power_hold(vctx, out);
+                }
             }
         }
     }
@@ -150,138 +166,272 @@ impl DevSyncController {
     fn apply_upload_finish(
         &mut self,
         report: UploadFinishReport,
+        vctx: DevSyncVehicleCtx,
         now: Instant,
         out: &mut DevSyncOutputs,
     ) {
         gl_log!(
-            "DEV_SYNC_UPLOAD_DONE: trigger={:?} uploaded={} queued_offline={} flushed={} rem={} cancelled={} err={:?}",
+            "DEV_SYNC_UPLOAD_DONE: trigger={:?} disp={:?} flushed={} rem={} ap_paused={} err={:?}",
             report.trigger,
-            report.live_uploaded,
-            report.queued_offline,
+            report.disposition,
             report.queued_flushed,
             report.remaining_queued,
-            report.cancelled,
+            report.ap_left_paused,
             report.error
         );
-        if report.live_uploaded {
+        if report.ap_left_paused {
+            self.ap_needs_restore_on_wake = true;
+        }
+        if report.disposition == UploadDisposition::Uploaded {
             self.last_upload_at = Some(now);
         }
         if report.trigger == UploadTrigger::PostDrivePowerHold {
             if self.hold_state == PostDriveHoldState::Active {
-                self.release_power_hold(out);
+                self.release_power_hold(vctx, out);
             }
             out.kodo_inputs
                 .push(KodoInput::DevSyncConfigSnapshot(self.config_snapshot()));
             return;
         }
-        if report.cancelled {
-            out.kodo_inputs
-                .push(KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
-                    state: DevUploadState::Idle,
-                    queued_drives: report.remaining_queued,
-                    last_upload_age: StackStr::new(),
-                    detail: StackStr::new(),
-                }));
-            return;
-        }
-        if report.live_uploaded {
-            let age = format_upload_age(self.last_upload_at, now);
-            out.kodo_inputs
-                .push(KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
-                    state: DevUploadState::Uploaded,
-                    queued_drives: report.remaining_queued,
-                    last_upload_age: StackStr::from_str_trunc(&age),
-                    detail: StackStr::from_str_trunc(&report.detail),
-                }));
-        } else {
-            let err = report
-                .error
-                .unwrap_or_else(|| "Diagnostics upload failed".to_string());
-            push_upload_failed(out, report.remaining_queued, &err);
+        match report.disposition {
+            UploadDisposition::Cancelled => {
+                out.kodo_inputs
+                    .push(KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
+                        state: DevUploadState::Idle,
+                        queued_drives: report.remaining_queued,
+                        last_upload_age: StackStr::new(),
+                        detail: StackStr::new(),
+                    }));
+            }
+            UploadDisposition::Uploaded => {
+                let age = format_upload_age(self.last_upload_at, now);
+                out.kodo_inputs
+                    .push(KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
+                        state: DevUploadState::Uploaded,
+                        queued_drives: report.remaining_queued,
+                        last_upload_age: StackStr::from_str_trunc(&age),
+                        detail: StackStr::from_str_trunc(&report.detail),
+                    }));
+            }
+            UploadDisposition::QueuedOffline | UploadDisposition::Failed => {
+                let err = report
+                    .error
+                    .unwrap_or_else(|| "Diagnostics upload failed".to_string());
+                push_upload_failed(out, report.remaining_queued, &err);
+            }
         }
     }
 
-    pub(super) fn step_power_hold(&mut self, vctx: DevSyncVehicleCtx, out: &mut DevSyncOutputs) {
+    pub(super) fn poll_ap_restore(&mut self) {
+        let ready = if let Some(ref handle) = self.ap_restore {
+            match handle.try_recv() {
+                Ok(res) => Some(Some(res)),
+                Err(TryRecvError::Disconnected) => Some(None),
+                Err(TryRecvError::Empty) if handle.is_finished() => Some(None),
+                Err(TryRecvError::Empty) => None,
+            }
+        } else {
+            None
+        };
+        if let Some(first_res) = ready
+            && let Some(handle) = self.ap_restore.take()
+        {
+            let (late_res, cancelled) = handle.join_and_recv();
+            match first_res.or(late_res) {
+                Some(Ok(())) => {
+                    self.ap_needs_restore_on_wake = false;
+                    gl_log!("DEV_SYNC_WAKE_AP_RESTORED: iface={}", self.env.ap_iface);
+                }
+                Some(Err(e)) => {
+                    gl_warn!("DEV_SYNC_WAKE_AP_RESTORE_ERR: {e}");
+                    if !cancelled {
+                        self.ap_needs_restore_on_wake = false;
+                    }
+                }
+                None if !cancelled => {
+                    self.ap_needs_restore_on_wake = false;
+                }
+                None => {}
+            }
+        }
+    }
+
+    pub(super) fn step_power_hold(
+        &mut self,
+        vctx: DevSyncVehicleCtx,
+        now: Instant,
+        out: &mut DevSyncOutputs,
+    ) {
         match vctx.power_phase {
-            PowerPhase::PowerHold => self.handle_power_hold_phase(vctx, out),
+            PowerPhase::PowerHold => self.handle_power_hold_phase(vctx, now, out),
             PowerPhase::Running => {
                 if self.hold_state == PostDriveHoldState::Active {
                     gl_log!("DEV_SYNC_POWER_HOLD_CANCEL_ACC_ON: restoring CarPlay AP");
                     self.cancel_active_upload(true, out);
                 }
                 if self.hold_state != PostDriveHoldState::Idle {
+                    self.hold_drain_started_at = None;
                     self.hold_state = PostDriveHoldState::Idle;
                     self.last_sent_power_hold = None;
                 }
-                self.sync_power_hold_arming(vctx.hal_connected, out);
+                self.maybe_spawn_wake_ap_restore();
+                self.sync_power_hold_arming(vctx.hal_connected, vctx.is_reverse(), out);
             }
             PowerPhase::PreWake | PowerPhase::AccOffDebounce => {
                 if self.hold_state == PostDriveHoldState::Idle {
-                    self.sync_power_hold_arming(vctx.hal_connected, out);
+                    self.sync_power_hold_arming(vctx.hal_connected, vctx.is_reverse(), out);
                 }
             }
             PowerPhase::Quiescing | PowerPhase::PoweringDown => {
-                if self.hold_state == PostDriveHoldState::Active {
+                if matches!(
+                    self.hold_state,
+                    PostDriveHoldState::Active | PostDriveHoldState::WaitingDrain
+                ) {
                     self.cancel_active_upload(false, out);
+                    self.hold_drain_started_at = None;
                     self.hold_state = PostDriveHoldState::ReleasedAwaitingShutdown;
+                } else if self.hold_state == PostDriveHoldState::PendingReleaseAfterReverse
+                    && !vctx.is_reverse()
+                {
+                    self.release_power_hold(vctx, out);
                 }
             }
         }
     }
 
-    fn handle_power_hold_phase(&mut self, vctx: DevSyncVehicleCtx, out: &mut DevSyncOutputs) {
+    fn maybe_spawn_wake_ap_restore(&mut self) {
+        if !self.ap_needs_restore_on_wake
+            || self.ap_restore.is_some()
+            || self.upload.is_some()
+            || self.live_ssh.is_some()
+            || self.draining.has_workers()
+        {
+            return;
+        }
+        match ApRestoreHandle::spawn(self.env.clone()) {
+            Ok(h) => {
+                gl_log!(
+                    "DEV_SYNC_WAKE_AP_RESTORE_START: iface={}",
+                    self.env.ap_iface
+                );
+                self.ap_restore = Some(h);
+            }
+            Err(e) => {
+                gl_warn!("DEV_SYNC_WAKE_AP_RESTORE_SPAWN_ERR: {e}");
+                self.ap_needs_restore_on_wake = false;
+            }
+        }
+    }
+
+    fn handle_power_hold_phase(
+        &mut self,
+        vctx: DevSyncVehicleCtx,
+        now: Instant,
+        out: &mut DevSyncOutputs,
+    ) {
         match self.hold_state {
             PostDriveHoldState::Idle => {
                 if vctx.interlock == VehicleInterlock::Reverse || !self.is_power_hold_eligible() {
-                    self.release_power_hold(out);
+                    self.release_power_hold(vctx, out);
                     return;
                 }
                 self.stop_qr_setup(true, out);
-                self.stop_live_ssh_async(out);
+                self.stop_live_ssh_async(false, out);
                 if self.upload.is_some() {
                     self.cancel_active_upload(false, out);
                 }
-                self.wait_draining_bounded(HOLD_DRAIN_WAIT_BUDGET);
-                if !self.draining_threads.is_empty() {
-                    gl_warn!("DEV_SYNC_POWER_HOLD_SKIP: prior STA teardown still active");
-                    self.release_power_hold(out);
+                if let Some(ap_r) = self.ap_restore.take() {
+                    ap_r.cancel();
+                    self.ap_needs_restore_on_wake = true;
+                    self.push_draining_worker(ap_r.into_join_handle(), None);
+                }
+                self.reap_draining_threads();
+                if self.draining.has_workers() {
+                    // Non-blocking drain: yield back to the 60 Hz loop so FMVSS-111 Reverse /
+                    // ACC-ON wake never stalls while Live SSH or a prior upload finishes teardown.
+                    self.hold_state = PostDriveHoldState::WaitingDrain;
+                    self.hold_drain_started_at = Some(now);
+                    gl_log!("DEV_SYNC_POWER_HOLD_WAIT_DRAIN");
                     return;
                 }
-
-                self.ensure_persisted_device_id(vctx);
-                out.disconnect_carplay = true;
-                match UploadWorkerHandle::spawn(UploadJobSpec {
-                    trigger: UploadTrigger::PostDrivePowerHold,
-                    env: self.env.clone(),
-                    config: self.config.clone(),
-                    live_usb: vctx.is_live_usb(),
-                }) {
-                    Ok(handle) => {
-                        gl_log!("DEV_SYNC_POWER_HOLD_UPLOAD_START");
-                        self.upload = Some(handle);
-                        self.hold_state = PostDriveHoldState::Active;
-                    }
-                    Err(e) => {
-                        gl_warn!("DEV_SYNC_POWER_HOLD_SPAWN_ERR: {e}");
-                        self.release_power_hold(out);
-                    }
+                self.launch_power_hold_upload(vctx, out);
+            }
+            PostDriveHoldState::WaitingDrain => {
+                if vctx.interlock == VehicleInterlock::Reverse || !self.is_power_hold_eligible() {
+                    self.hold_drain_started_at = None;
+                    self.release_power_hold(vctx, out);
+                    return;
+                }
+                if !self.draining.has_workers() {
+                    self.hold_drain_started_at = None;
+                    self.launch_power_hold_upload(vctx, out);
+                    return;
+                }
+                if self
+                    .hold_drain_started_at
+                    .is_some_and(|t| now.saturating_duration_since(t) >= POWER_HOLD_DRAIN_TIMEOUT)
+                {
+                    gl_warn!("DEV_SYNC_POWER_HOLD_SKIP: prior STA teardown timed out");
+                    self.hold_drain_started_at = None;
+                    self.release_power_hold(vctx, out);
                 }
             }
             PostDriveHoldState::Active => {
                 if vctx.interlock == VehicleInterlock::Reverse {
                     gl_log!("DEV_SYNC_POWER_HOLD_CANCEL_REVERSE");
-                    self.cancel_active_upload(true, out);
-                    self.release_power_hold(out);
+                    // ACC is OFF during PowerHold: tear down for sleep (not hostapd restart) and
+                    // defer CmdPowerHold(false) until Reverse clears to avoid InhibitedByReverse.
+                    self.cancel_active_upload(false, out);
+                    self.release_power_hold(vctx, out);
+                }
+            }
+            PostDriveHoldState::PendingReleaseAfterReverse => {
+                if !vctx.is_reverse() {
+                    self.release_power_hold(vctx, out);
                 }
             }
             PostDriveHoldState::ReleasedAwaitingShutdown => {}
         }
     }
 
-    pub(super) fn release_power_hold(&mut self, out: &mut DevSyncOutputs) {
+    fn launch_power_hold_upload(&mut self, vctx: DevSyncVehicleCtx, out: &mut DevSyncOutputs) {
+        self.ensure_persisted_device_id(vctx);
+        out.disconnect_carplay = true;
+        match UploadWorkerHandle::spawn(UploadJobSpec {
+            trigger: UploadTrigger::PostDrivePowerHold,
+            env: self.env.clone(),
+            config: self.config.clone(),
+            live_usb: vctx.is_live_usb(),
+        }) {
+            Ok(handle) => {
+                gl_log!("DEV_SYNC_POWER_HOLD_UPLOAD_START");
+                self.upload = Some(handle);
+                self.hold_state = PostDriveHoldState::Active;
+            }
+            Err(e) => {
+                gl_warn!("DEV_SYNC_POWER_HOLD_SPAWN_ERR: {e}");
+                self.release_power_hold(vctx, out);
+            }
+        }
+    }
+
+    pub(super) fn release_power_hold(&mut self, vctx: DevSyncVehicleCtx, out: &mut DevSyncOutputs) {
+        if vctx.is_reverse() {
+            // Layer-1 `mzdd` rejects `CmdPowerHold(false)` with `InhibitedByReverse` without
+            // clearing `client_hold_requested`; defer release cleanly until Reverse disengages.
+            if self.hold_state != PostDriveHoldState::PendingReleaseAfterReverse {
+                self.hold_state = PostDriveHoldState::PendingReleaseAfterReverse;
+                gl_log!("DEV_SYNC_POWER_HOLD_RELEASE_DEFERRED_REVERSE");
+            }
+            return;
+        }
         self.hold_state = PostDriveHoldState::ReleasedAwaitingShutdown;
-        self.last_sent_power_hold = Some(false);
-        out.hal_cmds.push(HalCommand::PowerHold { hold: false });
-        gl_log!("DEV_SYNC_POWER_HOLD_RELEASED");
+        if vctx.hal_connected {
+            self.last_sent_power_hold = Some(false);
+            out.hal_cmds.push(HalCommand::PowerHold { hold: false });
+            gl_log!("DEV_SYNC_POWER_HOLD_RELEASED");
+        } else {
+            self.last_sent_power_hold = None;
+        }
     }
 }

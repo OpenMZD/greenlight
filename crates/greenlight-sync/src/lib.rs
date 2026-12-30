@@ -54,10 +54,11 @@ pub use logs::{
     LogUploader, MAX_SUMMARY_JSON_BYTES, MAX_UPLOAD_TOTAL_TIMEOUT_SECS, MockLogUploader,
     PrivacyScrubConfig, QueueEnqueueResult, QueuedBundle, RAM_DIAG_EXTRA_FILES,
     RAM_LOG_ALLOWLIST_STEMS, SHUTDOWN_TAIL_ALLOWLIST, UploadMethod, UploadReceipt,
-    build_bounded_tar_gz, build_ram_log_bundle, build_s3_object_url, build_target_url,
-    cleanup_shutdown_tail_after_upload, encode_ustar_gz, format_s3_bundle_filename,
-    hash_mac_address, is_resolved_upload_ipv4_allowed, load_pem_root_certs, redact_log_bytes,
-    scrub_public_log_bytes, sync_drive_logs_on_park, validate_bundle_filename,
+    build_bounded_tar_gz, build_ram_log_bundle, build_ram_log_bundle_cancelable,
+    build_s3_object_url, build_target_url, cleanup_shutdown_tail_after_upload, encode_ustar_gz,
+    format_s3_bundle_filename, hash_mac_address, is_resolved_upload_ipv4_allowed,
+    load_pem_root_certs, redact_log_bytes, scrub_public_log_bytes, sync_drive_logs_on_park,
+    validate_bundle_filename,
 };
 pub use ota::{
     AbCommitResult, BootSlot, CurlOtaConfig, CurlOtaTransport, DEFAULT_CURL_BIN,
@@ -73,28 +74,29 @@ pub use setup_server::{
     CompanionEvent, CompanionStatusSnapshot, DEFAULT_SETUP_SERVER_PORT,
     DEFAULT_SETUP_SERVER_TIMEOUT_SECS, MAX_FAILED_TOKEN_ATTEMPTS, SHORT_TOKEN_LEN,
     SetupServerConfig, SetupServerError, SetupServerHandle, WifiScannerFn, default_setup_bind_addr,
-    parse_iw_scan_ssids, scan_nearby_ssids, unescape_iw_ssid,
+    parse_iw_scan_ssids, scan_nearby_ssids, scan_nearby_ssids_cancelable, unescape_iw_ssid,
 };
 pub use ssh::{
     DEFAULT_SSH_AUTH_CMD_BIN, DEFAULT_SSH_PORT, DEFAULT_SSH_RUNTIME_DIR, DEFAULT_SSHD_BIN,
-    PreparedSshFiles, SshDebugConfig, SshDebugManager, SshError, render_sshd_config,
-    validate_ssh_listen_ip,
+    PreparedSshFiles, SshAuthCommandConfig, SshAuthLookupMode, SshDebugConfig, SshDebugManager,
+    SshError, render_sshd_config, render_sshd_config_with_auth, validate_ssh_listen_ip,
 };
 pub use ssh_auth::{
     DEFAULT_AUTHORIZE_WINDOW_SECS, DEFAULT_HELPER_READ_TIMEOUT_SECS, DEFAULT_SSH_AUTH_SOCK_PATH,
-    SSH_AUTH_SOCK_ENV, SSH_AUTH_STATE_DIR_ENV, SshAuthBroker, SshAuthBrokerConfig, SshAuthDecision,
-    SshAuthError, SshAuthPrompt, evaluate_ssh_auth, find_saved_authorized_line,
-    format_cert_authority_line, run_ssh_auth_cli,
+    SSH_AUTH_SOCK_ENV, SSH_AUTH_STATE_DIR_ENV, SshAuthBroker, SshAuthBrokerConfig,
+    SshAuthCliInvocation, SshAuthDecision, SshAuthError, SshAuthPrompt, evaluate_ssh_auth,
+    evaluate_ssh_auth_opt, find_saved_authorized_line, format_cert_authority_line,
+    parse_ssh_auth_cli_args, run_ssh_auth_cli,
 };
 #[cfg(target_os = "linux")]
 pub use wifi::LinuxWifiPlatform;
 pub use wifi::{
     CHAIN_STA_FWD, CHAIN_STA_IN, CHAIN_STA_OUT, DEFAULT_AP_IFACE, DEFAULT_CA_BUNDLE_PATH,
-    DEFAULT_EROFS_RESOLV_CONF_PATH, DEFAULT_MZD_WIFI_AP_BIN, DEFAULT_RUNTIME_DIR,
-    DEFAULT_USB_STA_IFACE, DEFAULT_WLAN_IFACE, DEFAULT_WPA_CONF_PATH, HomeWifiProfile,
-    MockWifiPlatform, StaFirewallPolicy, StaLease, WifiError, WifiOp, WifiPlatform,
-    WifiStaController, build_sta_in_rules, build_sta_out_rules, detect_wlan_ifaces_at,
-    enforce_iface_ipv4_only_at, ensure_secure_dir, remove_wpa_config_secure,
-    render_erofs_udhcpc_script, select_sta_iface, stop_pidfile, validate_iface_name,
-    write_wpa_config_secure,
+    DEFAULT_EROFS_RESOLV_CONF_PATH, DEFAULT_MZD_WIFI_AP_BIN, DEFAULT_MZD_WIFI_AP_SCRIPT,
+    DEFAULT_RUNTIME_DIR, DEFAULT_USB_STA_IFACE, DEFAULT_WLAN_IFACE, DEFAULT_WPA_CONF_PATH,
+    HomeWifiProfile, MockWifiPlatform, StaFirewallPolicy, StaLease, WifiError, WifiOp,
+    WifiPlatform, WifiStaController, build_sta_in_rules, build_sta_out_rules,
+    detect_wlan_ifaces_at, enforce_iface_ipv4_only_at, ensure_secure_dir, remove_wpa_config_secure,
+    render_erofs_udhcpc_script, resolve_trusted_helper_path, select_sta_iface, stop_pidfile,
+    validate_iface_name, write_wpa_config_secure,
 };

@@ -11,7 +11,7 @@ use crate::config::{
     WifiAuth, WifiConnectMode,
 };
 use crate::crypto::zeroize_string;
-use crate::logs::{LogBundleSources, build_ram_log_bundle};
+use crate::logs::{LogBundleError, LogBundleSources, build_ram_log_bundle_cancelable};
 use serde::{Deserialize, Serialize};
 use std::net::TcpStream;
 
@@ -246,7 +246,7 @@ pub(super) fn handle_api_logs_latest(stream: &mut TcpStream, state: &ServerState
         src.os_version = state.status.os_version.clone();
         src
     };
-    match build_ram_log_bundle(&sources) {
+    match build_ram_log_bundle_cancelable(&sources, &state.cancel) {
         Ok(bundle) => {
             let _ = write_binary_download_response(
                 stream,
@@ -257,6 +257,7 @@ pub(super) fn handle_api_logs_latest(stream: &mut TcpStream, state: &ServerState
                 &state.saved,
             );
         }
+        Err(LogBundleError::Cancelled) => {}
         Err(e) => {
             send_json_error(stream, 500, &format!("failed building log bundle: {e}"));
         }

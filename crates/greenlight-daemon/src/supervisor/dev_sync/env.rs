@@ -4,7 +4,10 @@
 
 #[cfg(not(target_os = "linux"))]
 use super::platform::UnsupportedWifiPlatform;
-use greenlight_kodo::state::{DEV_DEFAULT_AP_SSID, DevSyncConfigUi, StackStr};
+use greenlight_kodo::state::{
+    DEV_DEFAULT_AP_SSID, DevLiveSshState, DevLiveSshUi, DevQrPhase, DevSyncConfigUi,
+    DevUploadState, DevUploadStatusUi, DevWifiSetupUi, KodoInput, StackStr,
+};
 #[cfg(target_os = "linux")]
 use greenlight_sync::LinuxWifiPlatform;
 use greenlight_sync::{
@@ -38,9 +41,9 @@ pub(super) const DEFAULT_POST_DRIVE_HOLD_BUDGET_SECS: u64 = 40;
 /// Brief delay after sending `cprxd` `DisconnectSession` before pausing `wlan0` AP on ACC-OFF.
 pub(super) const DEFAULT_PRE_PAUSE_AP_DELAY_MS: u64 = 120;
 
-/// Factory producing a fresh [`WifiPlatform`] per STA worker session.
+/// Factory producing a fresh [`WifiPlatform`] per STA worker session with cooperative cancel flag.
 pub(in crate::supervisor) type WifiPlatformFactory =
-    Arc<dyn Fn() -> Box<dyn WifiPlatform> + Send + Sync>;
+    Arc<dyn Fn(Arc<AtomicBool>) -> Box<dyn WifiPlatform> + Send + Sync>;
 
 /// Factory producing a fresh [`LogUploader`] per upload pass.
 pub(in crate::supervisor) type UploaderFactory = Arc<
@@ -54,6 +57,11 @@ pub(in crate::supervisor) type IfaceDetector = Arc<dyn Fn() -> Vec<String> + Sen
 
 /// Callback checking whether the away-from-home `DiagQueue` directory on `p4` is currently writable.
 pub(in crate::supervisor) type P4WritableCheck = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// Cancel-aware nearby SSID scanner `(iface, cancel) -> Vec<String>` used by STA workers for fast
+/// away-from-home filtering (aborts within `<= 25 ms` on cancel; empty list falls back safely).
+pub(in crate::supervisor) type CancelableWifiScanner =
+    Arc<dyn Fn(&str, &AtomicBool) -> Vec<String> + Send + Sync>;
 
 /// Runtime paths, timeouts, and pluggable OS seams for [`super::DevSyncController`].
 #[derive(Clone)]
@@ -78,6 +86,7 @@ pub(in crate::supervisor) struct DevSyncEnv {
     pub(in crate::supervisor) dhcp_timeout: Duration,
     pub(in crate::supervisor) log_sources_override: Option<LogBundleSources>,
     pub(in crate::supervisor) wifi_scanner: Option<WifiScannerFn>,
+    pub(in crate::supervisor) sta_wifi_scanner: Option<CancelableWifiScanner>,
     pub(in crate::supervisor) wifi_platform_factory: WifiPlatformFactory,
     pub(in crate::supervisor) uploader_factory: UploaderFactory,
     pub(in crate::supervisor) iface_detector: IfaceDetector,
@@ -120,6 +129,7 @@ impl DevSyncEnv {
             dhcp_timeout: Duration::from_secs(10),
             log_sources_override: None,
             wifi_scanner: None,
+            sta_wifi_scanner: default_sta_wifi_scanner(),
             wifi_platform_factory: default_wifi_platform_factory(),
             uploader_factory: default_uploader_factory(),
             iface_detector: Arc::new(|| detect_wlan_ifaces_at(Path::new("/sys/class/net"))),
@@ -158,11 +168,22 @@ impl DevSyncEnv {
 fn default_wifi_platform_factory() -> WifiPlatformFactory {
     #[cfg(target_os = "linux")]
     {
-        Arc::new(|| Box::new(LinuxWifiPlatform::default()))
+        Arc::new(|cancel| Box::new(LinuxWifiPlatform::default().with_cancel_flag(cancel)))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Arc::new(|| Box::new(UnsupportedWifiPlatform))
+        Arc::new(|_cancel| Box::new(UnsupportedWifiPlatform))
+    }
+}
+
+fn default_sta_wifi_scanner() -> Option<CancelableWifiScanner> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(Arc::new(greenlight_sync::scan_nearby_ssids_cancelable))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
@@ -363,4 +384,51 @@ pub(super) fn build_config_ui(
         queued_drives,
         ap_ssid: StackStr::from_str_trunc(ap_ssid),
     }
+}
+
+pub(super) fn load_config_logged(state_dir: &Path) -> DevSyncConfig {
+    match DevSyncConfig::load_from_dir(state_dir) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => DevSyncConfig::default(),
+        Err(e) => {
+            gl_warn!(
+                "DEV_SYNC_CONFIG_LOAD_ERR: dir={} err={e} (using defaults)",
+                state_dir.display()
+            );
+            DevSyncConfig::default()
+        }
+    }
+}
+
+pub(super) fn push_qr_failed(out: &mut super::DevSyncOutputs, ap_ssid: &str, msg: &str) {
+    out.kodo_inputs
+        .push(KodoInput::DevWifiSetupUpdate(DevWifiSetupUi {
+            phase: DevQrPhase::Failed,
+            ap_ssid: StackStr::from_str_trunc(ap_ssid),
+            error: StackStr::from_str_trunc(msg),
+            ..DevWifiSetupUi::default()
+        }));
+}
+
+pub(super) fn push_upload_failed(out: &mut super::DevSyncOutputs, queued: u8, msg: &str) {
+    out.kodo_inputs
+        .push(KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
+            state: DevUploadState::Failed,
+            queued_drives: queued,
+            last_upload_age: StackStr::new(),
+            detail: StackStr::from_str_trunc(msg),
+        }));
+}
+
+pub(super) fn push_ssh_failed(out: &mut super::DevSyncOutputs, msg: &str) {
+    out.kodo_inputs
+        .push(KodoInput::DevLiveSshUpdate(DevLiveSshUi {
+            state: DevLiveSshState::Failed,
+            error: StackStr::from_str_trunc(msg),
+            ..DevLiveSshUi::default()
+        }));
+}
+
+pub(super) fn short_err(raw: &str) -> String {
+    raw.chars().take(48).collect()
 }

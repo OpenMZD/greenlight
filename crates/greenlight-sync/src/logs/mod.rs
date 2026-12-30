@@ -14,7 +14,7 @@ pub use bundler::{
     BuiltLogBundle, DEFAULT_CMD_TIMEOUT_MS, DEFAULT_GUEST_LOG_DIR, DEFAULT_PER_FILE_TAIL_BYTES,
     DEFAULT_RAM_LOG_DIR, DEFAULT_SHUTDOWN_TAIL_DIR, LogBundleSources, RAM_DIAG_EXTRA_FILES,
     RAM_LOG_ALLOWLIST_STEMS, SHUTDOWN_TAIL_ALLOWLIST, build_ram_log_bundle,
-    cleanup_shutdown_tail_after_upload,
+    build_ram_log_bundle_cancelable, cleanup_shutdown_tail_after_upload,
 };
 pub use privacy::{
     MAX_SUMMARY_JSON_BYTES, PrivacyScrubConfig, hash_mac_address, scrub_public_log_bytes,

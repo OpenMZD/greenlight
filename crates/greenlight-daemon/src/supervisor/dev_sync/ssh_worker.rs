@@ -5,10 +5,11 @@
 
 use super::env::DevSyncEnv;
 use super::platform::BoxedWifiPlatform;
+use super::sta_helpers::select_sta_candidates;
 use greenlight_sync::{
     DEFAULT_HELPER_READ_TIMEOUT_SECS, DevSyncConfig, SavedWifiNetwork, SshAuthBroker,
-    SshAuthBrokerConfig, SshAuthDecision, SshAuthPrompt, SshDebugConfig, SshDebugManager,
-    StaFirewallPolicy, WifiStaController, select_sta_iface,
+    SshAuthBrokerConfig, SshAuthDecision, SshAuthLookupMode, SshAuthPrompt, SshDebugConfig,
+    SshDebugManager, StaFirewallPolicy, WifiStaController, select_sta_iface,
 };
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -60,6 +61,8 @@ pub(super) struct LiveSshSpec {
 pub(super) struct LiveSshHandle {
     sta_iface: String,
     cancel: Arc<AtomicBool>,
+    restore_ap: Arc<AtomicBool>,
+    ap_left_paused: Arc<AtomicBool>,
     cmd_tx: Sender<SshWorkerCmd>,
     evt_rx: Receiver<SshWorkerEvent>,
     thread: Option<JoinHandle<()>>,
@@ -71,21 +74,29 @@ impl LiveSshHandle {
         let ifaces = spec.env.available_wlan_ifaces();
         let sta_iface = select_sta_iface(&spec.env.ap_iface, &ifaces, false);
         let cancel = Arc::new(AtomicBool::new(false));
+        let restore_ap = Arc::new(AtomicBool::new(true));
+        let ap_left_paused = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
 
         let cancel_bg = Arc::clone(&cancel);
+        let restore_bg = Arc::clone(&restore_ap);
+        let paused_bg = Arc::clone(&ap_left_paused);
         let iface_bg = sta_iface.clone();
         let thread = thread::Builder::new()
             .name("gl-live-ssh".to_string())
             .spawn(move || {
-                run_ssh_worker(spec, iface_bg, cancel_bg, cmd_rx, &evt_tx);
+                run_ssh_worker(
+                    spec, iface_bg, cancel_bg, restore_bg, paused_bg, cmd_rx, &evt_tx,
+                );
             })
             .map_err(|e| format!("spawn live ssh worker: {e}"))?;
 
         Ok(Self {
             sta_iface,
             cancel,
+            restore_ap,
+            ap_left_paused,
             cmd_tx,
             evt_rx,
             thread: Some(thread),
@@ -100,7 +111,8 @@ impl LiveSshHandle {
         let _ = self.cmd_tx.send(cmd);
     }
 
-    pub(super) fn stop_async(&self) {
+    pub(super) fn stop_async(&self, restore_ap: bool) {
+        self.restore_ap.store(restore_ap, Ordering::Release);
         self.cancel.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(SshWorkerCmd::Stop);
     }
@@ -113,12 +125,24 @@ impl LiveSshHandle {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    pub(super) fn into_join_handle(mut self) -> Option<JoinHandle<()>> {
-        self.thread.take()
+    pub(super) fn into_draining_parts(mut self) -> (Option<JoinHandle<()>>, Arc<AtomicBool>) {
+        (self.thread.take(), self.ap_left_paused)
     }
 
-    pub(super) fn join_blocking(mut self) {
-        self.stop_async();
+    pub(super) fn join_and_drain(mut self, restore_ap: bool) -> (Vec<SshWorkerEvent>, bool) {
+        self.stop_async(restore_ap);
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+        let mut late = Vec::new();
+        while let Ok(ev) = self.evt_rx.try_recv() {
+            late.push(ev);
+        }
+        (late, self.ap_left_paused.load(Ordering::Acquire))
+    }
+
+    pub(super) fn join_blocking(mut self, restore_ap: bool) {
+        self.stop_async(restore_ap);
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
@@ -129,6 +153,8 @@ fn run_ssh_worker(
     spec: LiveSshSpec,
     sta_iface: String,
     cancel: Arc<AtomicBool>,
+    restore_ap: Arc<AtomicBool>,
+    ap_left_paused: Arc<AtomicBool>,
     cmd_rx: Receiver<SshWorkerCmd>,
     evt_tx: &Sender<SshWorkerEvent>,
 ) {
@@ -139,7 +165,12 @@ fn run_ssh_worker(
         ));
         return;
     }
-    let candidates = select_ssh_candidates(&spec.config, &spec.env, eligible);
+    let candidates =
+        select_sta_candidates(&spec.config, &spec.env, eligible, &sta_iface, true, &cancel);
+    if cancel.load(Ordering::Acquire) {
+        let _ = evt_tx.send(SshWorkerEvent::Stopped);
+        return;
+    }
     if candidates.is_empty() {
         let _ = evt_tx.send(SshWorkerEvent::Failed(
             "Auto Wi-Fi not in range".to_string(),
@@ -148,27 +179,50 @@ fn run_ssh_worker(
     }
 
     let mut controller =
-        WifiStaController::new(BoxedWifiPlatform((spec.env.wifi_platform_factory)()))
-            .with_ap_iface(&spec.env.ap_iface)
-            .with_wpa_conf_path(&spec.env.wpa_conf_path);
+        WifiStaController::new(BoxedWifiPlatform((spec.env.wifi_platform_factory)(
+            Arc::clone(&cancel),
+        )))
+        .with_ap_iface(&spec.env.ap_iface)
+        .with_wpa_conf_path(&spec.env.wpa_conf_path);
+    let uses_ap = sta_iface == spec.env.ap_iface;
 
-    let lease = match connect_ssh_sta(&mut controller, &candidates, &sta_iface, &spec.env, &cancel)
-    {
+    let (lease_res, attempted_sta) =
+        connect_ssh_sta(&mut controller, &candidates, &sta_iface, &spec.env, &cancel);
+    let lease = match lease_res {
         Ok(Some(lease)) => lease,
         Ok(None) => {
-            let _ = controller.teardown_and_restore_ap();
+            if attempted_sta {
+                finish_ssh_teardown(
+                    &mut controller,
+                    restore_ap.load(Ordering::Acquire),
+                    uses_ap,
+                    &ap_left_paused,
+                );
+            }
             let _ = evt_tx.send(SshWorkerEvent::Stopped);
             return;
         }
         Err(msg) => {
-            let _ = controller.teardown_and_restore_ap();
+            if attempted_sta {
+                finish_ssh_teardown(
+                    &mut controller,
+                    restore_ap.load(Ordering::Acquire),
+                    uses_ap,
+                    &ap_left_paused,
+                );
+            }
             let _ = evt_tx.send(SshWorkerEvent::Failed(msg));
             return;
         }
     };
 
     let Ok(sta_ip) = lease.ipv4_addr.parse::<Ipv4Addr>() else {
-        let _ = controller.teardown_and_restore_ap();
+        finish_ssh_teardown(
+            &mut controller,
+            restore_ap.load(Ordering::Acquire),
+            uses_ap,
+            &ap_left_paused,
+        );
         let _ = evt_tx.send(SshWorkerEvent::Failed(format!(
             "Invalid STA IPv4 {}",
             lease.ipv4_addr
@@ -177,110 +231,159 @@ fn run_ssh_worker(
     };
 
     run_ssh_daemon_session(
-        &spec,
-        &sta_iface,
-        sta_ip,
+        SshDaemonCtx {
+            spec: &spec,
+            sta_iface: &sta_iface,
+            sta_ip,
+            uses_ap,
+            cancel: &cancel,
+            restore_ap: &restore_ap,
+            ap_left_paused: &ap_left_paused,
+            cmd_rx: &cmd_rx,
+            evt_tx,
+        },
         &mut controller,
-        &cancel,
-        &cmd_rx,
-        evt_tx,
     );
 }
 
-fn run_ssh_daemon_session(
-    spec: &LiveSshSpec,
-    sta_iface: &str,
+struct SshDaemonCtx<'a> {
+    spec: &'a LiveSshSpec,
+    sta_iface: &'a str,
     sta_ip: Ipv4Addr,
+    uses_ap: bool,
+    cancel: &'a AtomicBool,
+    restore_ap: &'a AtomicBool,
+    ap_left_paused: &'a AtomicBool,
+    cmd_rx: &'a Receiver<SshWorkerCmd>,
+    evt_tx: &'a Sender<SshWorkerEvent>,
+}
+
+fn run_ssh_daemon_session(
+    ctx: SshDaemonCtx<'_>,
     controller: &mut WifiStaController<BoxedWifiPlatform>,
-    cancel: &AtomicBool,
-    cmd_rx: &Receiver<SshWorkerCmd>,
-    evt_tx: &Sender<SshWorkerEvent>,
 ) {
-    let broker_cfg = SshAuthBrokerConfig::new(&spec.env.ssh_auth_sock_path, &spec.state_dir);
+    let broker_cfg = if ctx.spec.live_usb {
+        SshAuthBrokerConfig::ephemeral(&ctx.spec.env.ssh_auth_sock_path)
+    } else {
+        SshAuthBrokerConfig::new(&ctx.spec.env.ssh_auth_sock_path, &ctx.spec.state_dir)
+    };
     let broker = match SshAuthBroker::start(broker_cfg) {
         Ok(b) => b,
         Err(e) => {
-            let _ = controller.teardown_and_restore_ap();
-            let _ = evt_tx.send(SshWorkerEvent::Failed(format!("SSH auth broker: {e}")));
+            finish_ssh_teardown(
+                controller,
+                ctx.restore_ap.load(Ordering::Acquire),
+                ctx.uses_ap,
+                ctx.ap_left_paused,
+            );
+            let _ = ctx
+                .evt_tx
+                .send(SshWorkerEvent::Failed(format!("SSH auth broker: {e}")));
             return;
         }
     };
 
-    let host_key_path = if spec.live_usb {
-        spec.env.ssh_runtime_dir.join("ssh_host_ed25519_key")
+    let (host_key_path, auth_lookup) = if ctx.spec.live_usb {
+        (
+            ctx.spec.env.ssh_runtime_dir.join("ssh_host_ed25519_key"),
+            SshAuthLookupMode::EphemeralNoDisk,
+        )
     } else {
-        spec.state_dir.join("ssh_host_ed25519_key")
+        (
+            ctx.spec.state_dir.join("ssh_host_ed25519_key"),
+            SshAuthLookupMode::StateDir(ctx.spec.state_dir.clone()),
+        )
     };
     let mut ssh_mgr = SshDebugManager::new(SshDebugConfig {
-        runtime_dir: spec.env.ssh_runtime_dir.clone(),
+        runtime_dir: ctx.spec.env.ssh_runtime_dir.clone(),
         host_key_path,
-        sshd_bin: spec.env.sshd_bin.clone(),
-        auth_command_bin: spec.env.auth_command_bin.clone(),
+        sshd_bin: ctx.spec.env.sshd_bin.clone(),
+        auth_command_bin: ctx.spec.env.auth_command_bin.clone(),
+        auth_lookup,
+        auth_sock_path: Some(ctx.spec.env.ssh_auth_sock_path.clone()),
         allow_interactive_auth: true,
-        port: spec.env.ssh_port,
+        port: ctx.spec.env.ssh_port,
     });
 
     if let Err(e) = ssh_mgr.start(
-        sta_iface,
-        sta_ip,
-        &spec.config.ssh_authorized_keys,
-        &spec.config.ssh_trusted_user_ca_keys,
+        ctx.sta_iface,
+        ctx.sta_ip,
+        &ctx.spec.config.ssh_authorized_keys,
+        &ctx.spec.config.ssh_trusted_user_ca_keys,
         controller.platform_mut(),
     ) {
         drop(broker);
-        let _ = controller.teardown_and_restore_ap();
-        let _ = evt_tx.send(SshWorkerEvent::Failed(format!("SSH start: {e}")));
+        finish_ssh_teardown(
+            controller,
+            ctx.restore_ap.load(Ordering::Acquire),
+            ctx.uses_ap,
+            ctx.ap_left_paused,
+        );
+        let _ = ctx
+            .evt_tx
+            .send(SshWorkerEvent::Failed(format!("SSH start: {e}")));
         return;
     }
 
-    let trusted_ssh_count = spec
+    let trusted_ssh_count = ctx
+        .spec
         .config
         .ssh_authorized_keys
         .len()
-        .saturating_add(spec.config.ssh_trusted_user_ca_keys.len())
+        .saturating_add(ctx.spec.config.ssh_trusted_user_ca_keys.len())
         .min(u16::MAX as usize) as u16;
-    let _ = evt_tx.send(SshWorkerEvent::Active {
-        ip_addr: sta_ip.to_string(),
+    let _ = ctx.evt_tx.send(SshWorkerEvent::Active {
+        ip_addr: ctx.sta_ip.to_string(),
         trusted_ssh_count,
     });
     gl_log!(
-        "DEV_SYNC_LIVE_SSH_ACTIVE: iface={sta_iface} ip={sta_ip} port={} trusted={trusted_ssh_count}",
-        spec.env.ssh_port
+        "DEV_SYNC_LIVE_SSH_ACTIVE: iface={} ip={} port={} trusted={trusted_ssh_count}",
+        ctx.sta_iface,
+        ctx.sta_ip,
+        ctx.spec.env.ssh_port
     );
 
-    let failed_reason = supervise_ssh_loop(&broker, &mut ssh_mgr, cancel, cmd_rx, evt_tx);
+    let failed_reason =
+        supervise_ssh_loop(&broker, &mut ssh_mgr, ctx.cancel, ctx.cmd_rx, ctx.evt_tx);
 
     broker.close_authorize_window();
     drop(broker);
     if let Err(e) = ssh_mgr.stop(controller.platform_mut()) {
         gl_warn!("DEV_SYNC_LIVE_SSH_STOP_ERR: {e}");
     }
-    if let Err(e) = controller.teardown_and_restore_ap() {
-        gl_warn!("DEV_SYNC_LIVE_SSH_AP_RESTORE_ERR: {e}");
-    }
+    finish_ssh_teardown(
+        controller,
+        ctx.restore_ap.load(Ordering::Acquire),
+        ctx.uses_ap,
+        ctx.ap_left_paused,
+    );
     match failed_reason {
         Some(msg) => {
-            let _ = evt_tx.send(SshWorkerEvent::Failed(msg));
+            let _ = ctx.evt_tx.send(SshWorkerEvent::Failed(msg));
         }
         None => {
-            let _ = evt_tx.send(SshWorkerEvent::Stopped);
+            let _ = ctx.evt_tx.send(SshWorkerEvent::Stopped);
         }
     }
 }
 
-fn select_ssh_candidates(
-    cfg: &DevSyncConfig,
-    env: &DevSyncEnv,
-    eligible: Vec<SavedWifiNetwork>,
-) -> Vec<SavedWifiNetwork> {
-    let Some(ref scanner) = env.wifi_scanner else {
-        return eligible;
+fn finish_ssh_teardown(
+    controller: &mut WifiStaController<BoxedWifiPlatform>,
+    restore_ap: bool,
+    uses_ap: bool,
+    ap_left_paused: &AtomicBool,
+) {
+    let res = if restore_ap {
+        controller.teardown_and_restore_ap()
+    } else {
+        controller.teardown_for_sleep()
     };
-    let visible = scanner();
-    if visible.is_empty() {
-        return eligible;
+    if let Err(e) = res {
+        gl_warn!("DEV_SYNC_LIVE_SSH_TEARDOWN_ERR: restore_ap={restore_ap} err={e}");
     }
-    cfg.match_visible_networks(&visible, true)
+    if uses_ap && !restore_ap {
+        ap_left_paused.store(true, Ordering::Release);
+    }
 }
 
 fn connect_ssh_sta(
@@ -289,12 +392,14 @@ fn connect_ssh_sta(
     sta_iface: &str,
     env: &DevSyncEnv,
     cancel: &AtomicBool,
-) -> Result<Option<greenlight_sync::StaLease>, String> {
+) -> (Result<Option<greenlight_sync::StaLease>, String>, bool) {
     let mut last_err = None;
+    let mut attempted_sta = false;
     for net in candidates {
         if cancel.load(Ordering::Acquire) {
-            return Ok(None);
+            return (Ok(None), attempted_sta);
         }
+        attempted_sta = true;
         match controller.connect_saved_network(
             net,
             sta_iface,
@@ -303,7 +408,7 @@ fn connect_ssh_sta(
             env.assoc_timeout,
             env.dhcp_timeout,
         ) {
-            Ok(lease) => return Ok(Some(lease)),
+            Ok(lease) => return (Ok(Some(lease)), true),
             Err(e) => {
                 gl_warn!(
                     "DEV_SYNC_SSH_STA_MISS: slot={} ssid={} err={e}",
@@ -315,11 +420,14 @@ fn connect_ssh_sta(
         }
     }
     if cancel.load(Ordering::Acquire) {
-        return Ok(None);
+        return (Ok(None), attempted_sta);
     }
-    Err(last_err
-        .map(|s| s.chars().take(48).collect())
-        .unwrap_or_else(|| "Wi-Fi connection failed".to_string()))
+    (
+        Err(last_err
+            .map(|s| s.chars().take(48).collect())
+            .unwrap_or_else(|| "Wi-Fi connection failed".to_string())),
+        attempted_sta,
+    )
 }
 
 fn supervise_ssh_loop(

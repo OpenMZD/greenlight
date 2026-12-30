@@ -310,6 +310,7 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
         auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
         allow_interactive_auth: false,
         port: 22,
+        ..SshDebugConfig::default()
     });
     let mut mock_plat = MockWifiPlatform::default();
     assert!(matches!(
@@ -331,6 +332,7 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
         auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
         allow_interactive_auth: true,
         port: 2222,
+        ..SshDebugConfig::default()
     });
 
     // Start with authorized key + OpenSSH User CA key -> opens TCP 2222, writes 0600 files, tears down cleanly
@@ -388,6 +390,7 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
         auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
         allow_interactive_auth: true,
         port: 2222,
+        ..SshDebugConfig::default()
     });
     assert!(matches!(
         rollback_mgr.start(

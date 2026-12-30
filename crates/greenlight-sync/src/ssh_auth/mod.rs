@@ -9,8 +9,9 @@ pub use broker::{
     DEFAULT_AUTHORIZE_WINDOW_SECS, DEFAULT_SSH_AUTH_SOCK_PATH, SshAuthBroker, SshAuthBrokerConfig,
 };
 pub use helper::{
-    DEFAULT_HELPER_READ_TIMEOUT_SECS, SSH_AUTH_SOCK_ENV, SSH_AUTH_STATE_DIR_ENV, evaluate_ssh_auth,
-    find_saved_authorized_line, format_cert_authority_line, run_ssh_auth_cli,
+    DEFAULT_HELPER_READ_TIMEOUT_SECS, SSH_AUTH_SOCK_ENV, SSH_AUTH_STATE_DIR_ENV,
+    SshAuthCliInvocation, evaluate_ssh_auth, evaluate_ssh_auth_opt, find_saved_authorized_line,
+    format_cert_authority_line, parse_ssh_auth_cli_args, run_ssh_auth_cli,
 };
 
 use crate::config::validate_ssh_authorized_key_line;

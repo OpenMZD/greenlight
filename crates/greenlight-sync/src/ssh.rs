@@ -61,6 +61,27 @@ impl fmt::Display for SshError {
 
 impl std::error::Error for SshError {}
 
+/// How OpenSSH `AuthorizedKeysCommand` resolves persisted SSH keys when invoked by `sshd`
+/// (which scrubs inherited environment variables).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SshAuthLookupMode {
+    /// Omit `--state-dir` / `--no-state-dir` so `ssh-auth` falls back to its env / default path.
+    #[default]
+    DefaultEnv,
+    /// Pass explicit `--state-dir <dir>` so `ssh-auth` reads the exact adopted `EvtHello` storage dir.
+    StateDir(PathBuf),
+    /// Pass `--no-state-dir` so Live-USB Try never reads stale persistent SSH credentials from disk.
+    EphemeralNoDisk,
+}
+
+/// Optional `AuthorizedKeysCommand` target binary and explicit CLI path flags rendered into `sshd_config`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SshAuthCommandConfig<'a> {
+    pub bin: &'a Path,
+    pub lookup: &'a SshAuthLookupMode,
+    pub sock_path: Option<&'a Path>,
+}
+
 /// Paths and binary configuration for [`SshDebugManager`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshDebugConfig {
@@ -68,8 +89,12 @@ pub struct SshDebugConfig {
     /// Optional persisted Ed25519 host key path (defaults to ephemeral `<runtime_dir>/ssh_host_ed25519_key`).
     pub host_key_path: PathBuf,
     pub sshd_bin: PathBuf,
-    /// Absolute path to `greenlight-sync` invoked via OpenSSH `AuthorizedKeysCommand`.
+    /// Absolute path to `greenlight-sync` / `greenlightd` invoked via OpenSSH `AuthorizedKeysCommand`.
     pub auth_command_bin: PathBuf,
+    /// Explicit `--state-dir` / `--no-state-dir` lookup directive passed to `AuthorizedKeysCommand`.
+    pub auth_lookup: SshAuthLookupMode,
+    /// Optional explicit `--sock <path>` passed to `AuthorizedKeysCommand`.
+    pub auth_sock_path: Option<PathBuf>,
     /// Allow launching `sshd` with empty static keys when ADB-style on-screen `AuthorizedKeysCommand`
     /// approval is active (default `true`; set `false` to require static keys/CAs upfront).
     pub allow_interactive_auth: bool,
@@ -84,6 +109,8 @@ impl Default for SshDebugConfig {
             runtime_dir,
             sshd_bin: PathBuf::from(DEFAULT_SSHD_BIN),
             auth_command_bin: PathBuf::from(DEFAULT_SSH_AUTH_CMD_BIN),
+            auth_lookup: SshAuthLookupMode::DefaultEnv,
+            auth_sock_path: None,
             allow_interactive_auth: true,
             port: DEFAULT_SSH_PORT,
         }
@@ -211,8 +238,12 @@ impl SshDebugManager {
         let auth_cmd_opt = self
             .config
             .allow_interactive_auth
-            .then_some(self.config.auth_command_bin.as_path());
-        let rendered_conf = render_sshd_config(
+            .then_some(SshAuthCommandConfig {
+                bin: self.config.auth_command_bin.as_path(),
+                lookup: &self.config.auth_lookup,
+                sock_path: self.config.auth_sock_path.as_deref(),
+            });
+        let rendered_conf = render_sshd_config_with_auth(
             sta_ip,
             self.config.port,
             &self.config.host_key_path,
@@ -329,6 +360,34 @@ pub fn render_sshd_config(
     pid_path: &Path,
     auth_command_bin: Option<&Path>,
 ) -> Result<String, SshError> {
+    let default_lookup = SshAuthLookupMode::DefaultEnv;
+    let auth_cmd = auth_command_bin.map(|bin| SshAuthCommandConfig {
+        bin,
+        lookup: &default_lookup,
+        sock_path: None,
+    });
+    render_sshd_config_with_auth(
+        sta_ip,
+        port,
+        host_key_path,
+        authorized_keys_path,
+        trusted_ca_keys_path,
+        pid_path,
+        auth_cmd,
+    )
+}
+
+/// Render a strict, hardened `sshd_config` with explicit `--state-dir` / `--no-state-dir` and
+/// `--sock` flags on `AuthorizedKeysCommand` (surviving OpenSSH `sshd` environment scrubbing).
+pub fn render_sshd_config_with_auth(
+    sta_ip: Ipv4Addr,
+    port: u16,
+    host_key_path: &Path,
+    authorized_keys_path: &Path,
+    trusted_ca_keys_path: Option<&Path>,
+    pid_path: &Path,
+    auth_command: Option<SshAuthCommandConfig<'_>>,
+) -> Result<String, SshError> {
     validate_ssh_listen_ip(sta_ip)?;
     if port == 0 {
         return Err(SshError::InvalidConfig("SSH port must be >= 1".to_string()));
@@ -357,12 +416,25 @@ AuthorizedKeysFile {ak}
         conf.push_str(&format!("TrustedUserCAKeys {ca_str}\n"));
     }
 
-    if let Some(cmd_bin) = auth_command_bin {
-        let cmd_str = check_config_path("AuthorizedKeysCommand", cmd_bin)?;
-        conf.push_str(&format!(
-            "AuthorizedKeysCommand {cmd_str} ssh-auth %u %t %k %f\n\
-             AuthorizedKeysCommandUser root\n"
-        ));
+    if let Some(cmd) = auth_command {
+        let cmd_str = check_config_path("AuthorizedKeysCommand", cmd.bin)?;
+        let mut line = format!("AuthorizedKeysCommand {cmd_str} ssh-auth");
+        match cmd.lookup {
+            SshAuthLookupMode::DefaultEnv => {}
+            SshAuthLookupMode::StateDir(dir) => {
+                let dir_str = check_config_path("AuthorizedKeysCommand --state-dir", dir)?;
+                line.push_str(&format!(" --state-dir {dir_str}"));
+            }
+            SshAuthLookupMode::EphemeralNoDisk => {
+                line.push_str(" --no-state-dir");
+            }
+        }
+        if let Some(sock) = cmd.sock_path {
+            let sock_str = check_config_path("AuthorizedKeysCommand --sock", sock)?;
+            line.push_str(&format!(" --sock {sock_str}"));
+        }
+        line.push_str(" %u %t %k %f\nAuthorizedKeysCommandUser root\n");
+        conf.push_str(&line);
     }
 
     // Note: omit `UsePAM` so embedded OpenSSH builds compiled `--without-pam` start cleanly

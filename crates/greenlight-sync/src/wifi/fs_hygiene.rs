@@ -3,9 +3,9 @@
 use super::WifiError;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Create (if needed) and verify a `0700` non-symlink directory atomically via `O_NOFOLLOW | O_DIRECTORY`.
@@ -312,4 +312,44 @@ pub(super) fn write_sysctl_value_no_follow(path: &Path, value: &str) -> io::Resu
 /// without modifying their target.
 pub fn enforce_iface_ipv4_only_at(path: &Path) -> io::Result<()> {
     write_sysctl_value_no_follow(path, "1\n")
+}
+
+/// Resolve and validate an executable system helper path (such as `/usr/sbin/mzd-wifi-ap`, which
+/// Mazda Gen-1 base images install as a symlink to `../../etc/mzd/init/mzd-wifi-ap.sh`).
+///
+/// Fails closed (`None`) unless the canonical target is:
+/// - a regular non-symlink executable file (`mode & 0o111 != 0`),
+/// - NOT group- or world-writable (`mode & 0o022 == 0`),
+/// - owned by `root` (or the current effective UID when running non-root tests), and
+/// - inside a non-world-writable parent directory (`parent_mode & 0o002 == 0`).
+pub fn resolve_trusted_helper_path(path: &Path) -> Option<PathBuf> {
+    let link_meta = fs::symlink_metadata(path).ok()?;
+    let target = if link_meta.file_type().is_symlink() {
+        fs::canonicalize(path).ok()?
+    } else if link_meta.file_type().is_file() {
+        path.to_path_buf()
+    } else {
+        return None;
+    };
+
+    let target_meta = fs::symlink_metadata(&target).ok()?;
+    if target_meta.file_type().is_symlink() || !target_meta.file_type().is_file() {
+        return None;
+    }
+    let mode = target_meta.permissions().mode();
+    if (mode & 0o111) == 0 || (mode & 0o022) != 0 {
+        return None;
+    }
+    // SAFETY: `libc::geteuid` has no preconditions or side effects.
+    let euid = unsafe { libc::geteuid() };
+    let uid = target_meta.uid();
+    if uid != 0 && uid != euid {
+        return None;
+    }
+    let parent = target.parent()?;
+    let parent_meta = fs::metadata(parent).ok()?;
+    if !parent_meta.file_type().is_dir() || (parent_meta.permissions().mode() & 0o002) != 0 {
+        return None;
+    }
+    Some(target)
 }

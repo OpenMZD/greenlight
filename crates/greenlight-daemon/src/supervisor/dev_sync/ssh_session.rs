@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Parked-only Live SSH Debug session orchestration and ADB-style OpenSSH key/CA prompt routing.
 
+use super::env::push_ssh_failed;
 use super::ssh_worker::{LiveSshHandle, LiveSshSpec, SshWorkerCmd, SshWorkerEvent};
-use super::{DevSyncController, DevSyncOutputs, DevSyncVehicleCtx, LiveSshTrack, push_ssh_failed};
+use super::{DevSyncController, DevSyncOutputs, DevSyncVehicleCtx, LiveSshTrack};
 use greenlight_kodo::state::{
     DevLiveSshState, DevLiveSshUi, KodoInput, SshAuthDecision as KodoSshAuthDecision, StackStr,
 };
@@ -22,7 +23,7 @@ impl DevSyncController {
             push_ssh_failed(out, "Upload in progress");
             return;
         }
-        if !self.draining_threads.is_empty() {
+        if self.is_sta_draining() {
             push_ssh_failed(out, "Wi-Fi restoring, try again");
             return;
         }
@@ -64,23 +65,22 @@ impl DevSyncController {
         }
     }
 
-    pub(super) fn stop_live_ssh_async(&mut self, out: &mut DevSyncOutputs) {
+    pub(super) fn stop_live_ssh_async(&mut self, restore_ap: bool, out: &mut DevSyncOutputs) {
         if let Some(ssh) = self.live_ssh.take() {
             if let Some((req_id, _)) = ssh.pending_prompt {
                 out.kodo_inputs
                     .push(KodoInput::DevSshAuthPromptDismissed { request_id: req_id });
             }
-            ssh.handle.stop_async();
-            if let Some(h) = ssh.handle.into_join_handle() {
-                self.draining_threads.push(h);
-            }
+            ssh.handle.stop_async(restore_ap);
+            let (handle, ap_paused) = ssh.handle.into_draining_parts();
+            self.push_draining_worker(handle, Some(ap_paused));
             out.kodo_inputs
                 .push(KodoInput::DevLiveSshUpdate(DevLiveSshUi {
                     state: DevLiveSshState::Off,
                     trusted_ssh_count: Some(self.trusted_ssh_count()),
                     ..DevLiveSshUi::default()
                 }));
-            gl_log!("DEV_SYNC_LIVE_SSH_STOP_REQUESTED");
+            gl_log!("DEV_SYNC_LIVE_SSH_STOP_REQUESTED: restore_ap={restore_ap}");
         }
     }
 
@@ -185,7 +185,15 @@ impl DevSyncController {
                 out.kodo_inputs
                     .push(KodoInput::DevSshAuthPromptDismissed { request_id: req_id });
             }
-            ssh.handle.join_blocking();
+            let (late_events, ap_left_paused) = ssh.handle.join_and_drain(vctx.awake);
+            if ap_left_paused {
+                self.ap_needs_restore_on_wake = true;
+            }
+            for ev in late_events {
+                if self.apply_ssh_worker_event(ev, vctx, out) {
+                    ended = true;
+                }
+            }
             if !ended {
                 out.kodo_inputs
                     .push(KodoInput::DevLiveSshUpdate(DevLiveSshUi {
@@ -256,7 +264,19 @@ impl DevSyncController {
                 false
             }
             SshWorkerEvent::ConfigUpdated(updated_cfg) => {
-                self.config = updated_cfg;
+                // Strictly merge newly approved SSH keys/CAs without clobbering live
+                // `developer_mode_enabled`, `saved_networks`, or toggles (critical on Live-USB Try
+                // and concurrent Kodo edits).
+                for key in &updated_cfg.ssh_authorized_keys {
+                    if !self.config.ssh_authorized_keys.contains(key) {
+                        self.config.ssh_authorized_keys.push(key.clone());
+                    }
+                }
+                for ca in &updated_cfg.ssh_trusted_user_ca_keys {
+                    if !self.config.ssh_trusted_user_ca_keys.contains(ca) {
+                        self.config.ssh_trusted_user_ca_keys.push(ca.clone());
+                    }
+                }
                 self.sync_diag_marker_now(vctx);
                 out.kodo_inputs
                     .push(KodoInput::DevSyncConfigSnapshot(self.config_snapshot()));

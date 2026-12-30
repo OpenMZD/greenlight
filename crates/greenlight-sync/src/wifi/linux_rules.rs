@@ -6,8 +6,12 @@ use super::WifiError;
 use crate::config::{CARPLAY_AP_IP, is_rfc1918_ipv4};
 use std::net::Ipv4Addr;
 
-/// Layer-1 helper binary coordinating CarPlay SoftAP pause/resume cleanly.
+/// Layer-1 helper binary coordinating CarPlay SoftAP pause/resume cleanly (typically a symlink
+/// to [`DEFAULT_MZD_WIFI_AP_SCRIPT`] in Mazda Gen-1 base images).
 pub const DEFAULT_MZD_WIFI_AP_BIN: &str = "/usr/sbin/mzd-wifi-ap";
+
+/// Canonical root-owned non-symlink script target for [`DEFAULT_MZD_WIFI_AP_BIN`].
+pub const DEFAULT_MZD_WIFI_AP_SCRIPT: &str = "/etc/mzd/init/mzd-wifi-ap.sh";
 
 /// EROFS-compatible writable DNS resolver target on tmpfs (`/etc/resolv.conf` points here).
 pub const DEFAULT_EROFS_RESOLV_CONF_PATH: &str = "/run/mzd-init/resolv.conf";

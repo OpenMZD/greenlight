@@ -24,28 +24,96 @@ pub const SSH_AUTH_STATE_DIR_ENV: &str = "GREENLIGHT_STATE_DIR";
 /// Default read timeout waiting for an on-screen ADB-style driver decision (25 s).
 pub const DEFAULT_HELPER_READ_TIMEOUT_SECS: u64 = 25;
 
-/// CLI entrypoint for `greenlight-sync ssh-auth <user> <key_type> <base64_blob> <fingerprint>`.
+/// Parsed CLI invocation for `greenlight-sync ssh-auth [--state-dir <DIR> | --no-state-dir] [--sock <PATH>] <user> <key_type> <base64_blob> <fingerprint>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshAuthCliInvocation {
+    pub state_dir: Option<PathBuf>,
+    pub sock_path: PathBuf,
+    pub user: String,
+    pub key_type: String,
+    pub key_blob_b64: String,
+    pub fingerprint: String,
+}
+
+/// Parse optional `--state-dir` / `--no-state-dir` / `--sock` flags preceding OpenSSH's 4
+/// positional `%u %t %k %f` arguments. Explicit CLI flags survive `sshd` environment scrubbing;
+/// unspecified paths fall back to `GREENLIGHT_STATE_DIR` / `GREENLIGHT_SSH_AUTH_SOCK` / defaults.
+pub fn parse_ssh_auth_cli_args(args: &[String]) -> Option<SshAuthCliInvocation> {
+    let mut idx = 0;
+    let mut explicit_state_dir: Option<Option<PathBuf>> = None;
+    let mut explicit_sock: Option<PathBuf> = None;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--state-dir" => {
+                let val = args.get(idx + 1)?;
+                if val.is_empty() || !Path::new(val).is_absolute() {
+                    return None;
+                }
+                explicit_state_dir = Some(Some(PathBuf::from(val)));
+                idx += 2;
+            }
+            "--no-state-dir" => {
+                explicit_state_dir = Some(None);
+                idx += 1;
+            }
+            "--sock" => {
+                let val = args.get(idx + 1)?;
+                if val.is_empty() || !Path::new(val).is_absolute() {
+                    return None;
+                }
+                explicit_sock = Some(PathBuf::from(val));
+                idx += 2;
+            }
+            _ => break,
+        }
+    }
+
+    let rem = &args[idx..];
+    if rem.len() != 4 {
+        return None;
+    }
+
+    let sock_path = explicit_sock.unwrap_or_else(|| {
+        std::env::var_os(SSH_AUTH_SOCK_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SSH_AUTH_SOCK_PATH))
+    });
+    let state_dir = match explicit_state_dir {
+        Some(opt) => opt,
+        None => Some(
+            std::env::var_os(SSH_AUTH_STATE_DIR_ENV)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_DIR)),
+        ),
+    };
+
+    Some(SshAuthCliInvocation {
+        state_dir,
+        sock_path,
+        user: rem[0].clone(),
+        key_type: rem[1].clone(),
+        key_blob_b64: rem[2].clone(),
+        fingerprint: rem[3].clone(),
+    })
+}
+
+/// CLI entrypoint for `greenlight-sync ssh-auth [--state-dir <DIR> | --no-state-dir] [--sock <PATH>] <user> <key_type> <base64_blob> <fingerprint>`.
 ///
 /// Prints a single validated `authorized_keys` / `cert-authority` line on allow, or prints
 /// nothing on deny, always returning `0` so OpenSSH handles denial cleanly without noisy errors.
 pub fn run_ssh_auth_cli(args: &[String]) -> i32 {
-    if args.len() != 4 {
+    let Some(inv) = parse_ssh_auth_cli_args(args) else {
         return 0;
-    }
-    let sock_path = std::env::var_os(SSH_AUTH_SOCK_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_SSH_AUTH_SOCK_PATH));
-    let state_dir = std::env::var_os(SSH_AUTH_STATE_DIR_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_DIR));
+    };
 
-    if let Some(line) = evaluate_ssh_auth(
-        &args[0],
-        &args[1],
-        &args[2],
-        &args[3],
-        &state_dir,
-        &sock_path,
+    if let Some(line) = evaluate_ssh_auth_opt(
+        &inv.user,
+        &inv.key_type,
+        &inv.key_blob_b64,
+        &inv.fingerprint,
+        inv.state_dir.as_deref(),
+        &inv.sock_path,
         Duration::from_secs(DEFAULT_HELPER_READ_TIMEOUT_SECS),
     ) {
         println!("{line}");
@@ -64,6 +132,28 @@ pub fn evaluate_ssh_auth(
     sock_path: &Path,
     read_timeout: Duration,
 ) -> Option<String> {
+    evaluate_ssh_auth_opt(
+        user,
+        key_type,
+        key_blob_b64,
+        fingerprint,
+        Some(state_dir),
+        sock_path,
+        read_timeout,
+    )
+}
+
+/// Variant of [`evaluate_ssh_auth`] accepting `state_dir: Option<&Path>` so ephemeral Live-USB
+/// Try sessions (`None`) skip persistent disk lookup and query ONLY the live broker socket.
+pub fn evaluate_ssh_auth_opt(
+    user: &str,
+    key_type: &str,
+    key_blob_b64: &str,
+    fingerprint: &str,
+    state_dir: Option<&Path>,
+    sock_path: &Path,
+    read_timeout: Duration,
+) -> Option<String> {
     let req = BrokerRequest {
         user: user.to_string(),
         key_type: key_type.to_string(),
@@ -73,7 +163,8 @@ pub fn evaluate_ssh_auth(
     let prompt = validate_and_build_prompt(0, &req).ok()?;
 
     // 1. 0 ms fast path: already trusted in persisted `<state_dir>/dev-sync.json`
-    if let Ok(Some(cfg)) = DevSyncConfig::load_from_dir(state_dir)
+    if let Some(dir) = state_dir
+        && let Ok(Some(cfg)) = DevSyncConfig::load_from_dir(dir)
         && let Some(saved_line) = find_saved_authorized_line(&cfg, &prompt)
     {
         return Some(saved_line);

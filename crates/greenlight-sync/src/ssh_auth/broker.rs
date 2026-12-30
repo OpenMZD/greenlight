@@ -37,7 +37,9 @@ const MAX_CONCURRENT_CLIENTS: usize = 8;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshAuthBrokerConfig {
     pub sock_path: PathBuf,
-    pub state_dir: PathBuf,
+    /// Persistent directory storing `dev-sync.json`, or `None` for RAM-only Live-USB Try mode
+    /// (zero disk writes on `AlwaysAllow` / `TrustCa`).
+    pub state_dir: Option<PathBuf>,
     pub default_window: Duration,
     pub max_wait_per_request: Duration,
 }
@@ -46,7 +48,17 @@ impl SshAuthBrokerConfig {
     pub fn new(sock_path: impl Into<PathBuf>, state_dir: impl Into<PathBuf>) -> Self {
         Self {
             sock_path: sock_path.into(),
-            state_dir: state_dir.into(),
+            state_dir: Some(state_dir.into()),
+            default_window: Duration::from_secs(DEFAULT_AUTHORIZE_WINDOW_SECS),
+            max_wait_per_request: Duration::from_secs(DEFAULT_HELPER_READ_TIMEOUT_SECS),
+        }
+    }
+
+    /// Ephemeral RAM-only broker configuration for Live-USB Try sessions (zero disk writes).
+    pub fn ephemeral(sock_path: impl Into<PathBuf>) -> Self {
+        Self {
+            sock_path: sock_path.into(),
+            state_dir: None,
             default_window: Duration::from_secs(DEFAULT_AUTHORIZE_WINDOW_SECS),
             max_wait_per_request: Duration::from_secs(DEFAULT_HELPER_READ_TIMEOUT_SECS),
         }
@@ -66,7 +78,7 @@ struct BrokerInner {
 /// Reusable daemon-side ADB-style SSH authorization broker listening on a `0600` Unix socket.
 pub struct SshAuthBroker {
     sock_path: PathBuf,
-    state_dir: PathBuf,
+    state_dir: Option<PathBuf>,
     default_window: Duration,
     inner: Arc<Mutex<BrokerInner>>,
     cancel: Arc<AtomicBool>,
@@ -237,7 +249,7 @@ impl SshAuthBroker {
                         "use AllowOnce or TrustCa for OpenSSH certificates".to_string(),
                     ));
                 }
-                persist_key_and_build_reply(&self.state_dir, &pending.prompt)?
+                persist_key_and_build_reply(self.state_dir.as_deref(), &pending.prompt)?
             }
             SshAuthDecision::TrustCa => {
                 if !pending.prompt.is_certificate {
@@ -246,7 +258,7 @@ impl SshAuthBroker {
                         "TrustCa is only valid for OpenSSH certificate requests".to_string(),
                     ));
                 }
-                persist_ca_and_build_reply(&self.state_dir, &pending.prompt)?
+                persist_ca_and_build_reply(self.state_dir.as_deref(), &pending.prompt)?
             }
         };
 
@@ -280,21 +292,26 @@ fn build_allow_line(prompt: &SshAuthPrompt) -> Result<String, SshAuthError> {
 }
 
 fn persist_key_and_build_reply(
-    state_dir: &Path,
+    state_dir: Option<&Path>,
     prompt: &SshAuthPrompt,
 ) -> Result<(BrokerResponse, Option<DevSyncConfig>), SshAuthError> {
     let line = format!("{} {}", prompt.key_type, prompt.key_blob_b64);
     validate_ssh_authorized_key_line(&line)
         .map_err(|e| SshAuthError::InvalidRequest(e.to_string()))?;
 
-    let mut cfg = DevSyncConfig::load_from_dir(state_dir)
-        .map_err(|e| SshAuthError::Config(e.to_string()))?
-        .unwrap_or_default();
+    let mut cfg = match state_dir {
+        Some(dir) => DevSyncConfig::load_from_dir(dir)
+            .map_err(|e| SshAuthError::Config(e.to_string()))?
+            .unwrap_or_default(),
+        None => DevSyncConfig::default(),
+    };
     if !cfg.ssh_authorized_keys.contains(&line) {
         cfg.ssh_authorized_keys.push(line.clone());
     }
-    cfg.save_to_dir(state_dir)
-        .map_err(|e| SshAuthError::Config(e.to_string()))?;
+    if let Some(dir) = state_dir {
+        cfg.save_to_dir(dir)
+            .map_err(|e| SshAuthError::Config(e.to_string()))?;
+    }
     Ok((
         BrokerResponse::Allow {
             authorized_line: line,
@@ -304,7 +321,7 @@ fn persist_key_and_build_reply(
 }
 
 fn persist_ca_and_build_reply(
-    state_dir: &Path,
+    state_dir: Option<&Path>,
     prompt: &SshAuthPrompt,
 ) -> Result<(BrokerResponse, Option<DevSyncConfig>), SshAuthError> {
     let ca_type = prompt
@@ -324,14 +341,19 @@ fn persist_ca_and_build_reply(
     validate_ssh_authorized_key_line(&auth_ca_line)
         .map_err(|e| SshAuthError::InvalidRequest(e.to_string()))?;
 
-    let mut cfg = DevSyncConfig::load_from_dir(state_dir)
-        .map_err(|e| SshAuthError::Config(e.to_string()))?
-        .unwrap_or_default();
+    let mut cfg = match state_dir {
+        Some(dir) => DevSyncConfig::load_from_dir(dir)
+            .map_err(|e| SshAuthError::Config(e.to_string()))?
+            .unwrap_or_default(),
+        None => DevSyncConfig::default(),
+    };
     if !cfg.ssh_trusted_user_ca_keys.contains(&trusted_ca_line) {
         cfg.ssh_trusted_user_ca_keys.push(trusted_ca_line);
     }
-    cfg.save_to_dir(state_dir)
-        .map_err(|e| SshAuthError::Config(e.to_string()))?;
+    if let Some(dir) = state_dir {
+        cfg.save_to_dir(dir)
+            .map_err(|e| SshAuthError::Config(e.to_string()))?;
+    }
     Ok((
         BrokerResponse::Allow {
             authorized_line: auth_ca_line,

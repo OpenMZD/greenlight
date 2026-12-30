@@ -90,10 +90,10 @@ impl SupervisorCtx {
         if storage_dir_changed {
             let out = self
                 .dev_sync
-                .adopt_state_dir(self.storage.dir().to_path_buf());
+                .adopt_state_dir(self.storage.dir().to_path_buf(), rev_hw);
             self.apply_dev_sync_outputs(out, clock);
         } else if was_not_guest_ready {
-            let out = self.dev_sync.on_hal_hello_reconnected();
+            let out = self.dev_sync.on_hal_hello_reconnected(rev_hw);
             self.apply_dev_sync_outputs(out, clock);
         }
     }
@@ -130,7 +130,8 @@ impl SupervisorCtx {
             "MZD_SHUTDOWN_REQUESTED: reason={reason:?} deadline_ms={deadline_ms} -> disconnecting CarPlay & flushing $MZD_GUEST_DIR"
         );
         self.power_sync.on_shutdown_requested();
-        self.dev_sync.on_shutdown_requested(reason);
+        let dev_out = self.dev_sync.on_shutdown_requested(reason);
+        self.apply_dev_sync_outputs(dev_out, clock);
         self.subsys.set_audio_output_ready(false);
         self.engine
             .handle_input(KodoInput::WakeSleep { awake: false }, clock.elapsed_s);

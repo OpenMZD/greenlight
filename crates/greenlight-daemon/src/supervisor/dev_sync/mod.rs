@@ -7,25 +7,28 @@ mod platform;
 mod qr_session;
 mod ssh_session;
 mod ssh_worker;
+mod sta_helpers;
 mod upload_hold;
 mod upload_worker;
 
-use env::{DevSyncEnv, build_config_ui, read_live_ap_ssid, sync_dev_diag_ram_marker};
-use greenlight_kodo::state::{
-    DevLiveSshState, DevLiveSshUi, DevQrPhase, DevSyncConfigUi, DevUploadState, DevUploadStatusUi,
-    DevWifiSetupUi, KodoInput, SshAuthDecision as KodoSshAuthDecision, StackStr,
+use env::{
+    DevSyncEnv, build_config_ui, load_config_logged, read_live_ap_ssid, sync_dev_diag_ram_marker,
 };
+use greenlight_kodo::state::{DevSyncConfigUi, KodoInput, SshAuthDecision as KodoSshAuthDecision};
 use greenlight_sync::{DevSyncConfig, SetupServerHandle};
 use mzd_protocol::{HalCommand, PowerPhase, ShutdownReason};
 use ssh_worker::LiveSshHandle;
-use std::path::{Path, PathBuf};
-use std::thread::{self, JoinHandle};
+use sta_helpers::{ApRestoreHandle, DrainingPool};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use upload_worker::{UploadTrigger, UploadWorkerHandle};
 
 const DIAG_MARKER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const SHUTDOWN_CANCEL_WAIT_BUDGET: Duration = Duration::from_millis(80);
-pub(super) const HOLD_DRAIN_WAIT_BUDGET: Duration = Duration::from_millis(150);
+pub(super) const POWER_HOLD_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Parked / motion / Reverse interlock classification passed into [`DevSyncController`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +59,11 @@ impl DevSyncVehicleCtx {
     #[inline]
     pub(super) fn is_parked_awake(self) -> bool {
         self.interlock == VehicleInterlock::Parked && self.awake
+    }
+
+    #[inline]
+    pub(super) fn is_reverse(self) -> bool {
+        self.interlock == VehicleInterlock::Reverse
     }
 
     #[inline]
@@ -103,7 +111,9 @@ pub(super) struct DevSyncOutputs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PostDriveHoldState {
     Idle,
+    WaitingDrain,
     Active,
+    PendingReleaseAfterReverse,
     ReleasedAwaitingShutdown,
 }
 
@@ -130,9 +140,12 @@ pub(super) struct DevSyncController {
     qr_setup: Option<QrSetupTrack>,
     upload: Option<UploadWorkerHandle>,
     live_ssh: Option<LiveSshTrack>,
-    draining_threads: Vec<JoinHandle<()>>,
+    ap_restore: Option<ApRestoreHandle>,
+    draining: DrainingPool,
     hold_state: PostDriveHoldState,
+    hold_drain_started_at: Option<Instant>,
     last_sent_power_hold: Option<bool>,
+    ap_needs_restore_on_wake: bool,
     last_upload_at: Option<Instant>,
     diag_marker_dirty: bool,
     last_diag_marker_attempt: Option<Instant>,
@@ -154,9 +167,12 @@ impl DevSyncController {
             qr_setup: None,
             upload: None,
             live_ssh: None,
-            draining_threads: Vec::new(),
+            ap_restore: None,
+            draining: DrainingPool::default(),
             hold_state: PostDriveHoldState::Idle,
+            hold_drain_started_at: None,
             last_sent_power_hold: None,
+            ap_needs_restore_on_wake: false,
             last_upload_at: None,
             diag_marker_dirty: true,
             last_diag_marker_attempt: None,
@@ -191,7 +207,11 @@ impl DevSyncController {
 
     /// Reload config from a newly adopted `EvtHello.guest_storage.path` directory and return the
     /// refreshed UI + PowerHold outputs.
-    pub(super) fn adopt_state_dir(&mut self, state_dir: PathBuf) -> DevSyncOutputs {
+    pub(super) fn adopt_state_dir(
+        &mut self,
+        state_dir: PathBuf,
+        reverse_active: bool,
+    ) -> DevSyncOutputs {
         let mut out = DevSyncOutputs::default();
         self.state_dir = state_dir;
         self.config = load_config_logged(&self.state_dir);
@@ -200,18 +220,18 @@ impl DevSyncController {
         out.kodo_inputs
             .push(KodoInput::DevSyncConfigSnapshot(self.config_snapshot()));
         if self.hold_state == PostDriveHoldState::Idle {
-            self.sync_power_hold_arming(true, &mut out);
+            self.sync_power_hold_arming(true, reverse_active, &mut out);
         }
         out
     }
 
     /// Reset PowerHold sync state on `HalFrame::Hello` reconnect so `mzdd` always converges to
     /// our current desired hold eligibility.
-    pub(super) fn on_hal_hello_reconnected(&mut self) -> DevSyncOutputs {
+    pub(super) fn on_hal_hello_reconnected(&mut self, reverse_active: bool) -> DevSyncOutputs {
         let mut out = DevSyncOutputs::default();
         self.last_sent_power_hold = None;
         if self.hold_state == PostDriveHoldState::Idle {
-            self.sync_power_hold_arming(true, &mut out);
+            self.sync_power_hold_arming(true, reverse_active, &mut out);
         }
         out
     }
@@ -229,7 +249,7 @@ impl DevSyncController {
             DevSyncAction::SetDeveloperMode { enabled } => {
                 self.config.developer_mode_enabled = enabled;
                 if !enabled && self.live_ssh.is_some() {
-                    self.stop_live_ssh_async(&mut out);
+                    self.stop_live_ssh_async(vctx.awake, &mut out);
                 }
                 self.persist_config_and_sync_markers(vctx, &mut out);
             }
@@ -249,7 +269,7 @@ impl DevSyncController {
                 if enabled {
                     self.start_live_ssh(vctx, &mut out);
                 } else {
-                    self.stop_live_ssh_async(&mut out);
+                    self.stop_live_ssh_async(vctx.awake, &mut out);
                 }
             }
             DevSyncAction::OpenDevSshAuthWindow { duration_secs } => {
@@ -271,54 +291,62 @@ impl DevSyncController {
     pub(super) fn poll(&mut self, vctx: DevSyncVehicleCtx, now: Instant) -> DevSyncOutputs {
         let mut out = DevSyncOutputs::default();
         self.reap_draining_threads();
+        self.poll_ap_restore();
         self.maybe_sync_diag_marker(vctx, now);
 
         if !vctx.is_parked_awake() {
+            let restore_ap = vctx.awake
+                && !matches!(
+                    vctx.power_phase,
+                    PowerPhase::PowerHold | PowerPhase::Quiescing | PowerPhase::PoweringDown
+                );
             if self.qr_setup.is_some() {
                 self.stop_qr_setup(true, &mut out);
             }
             if self.live_ssh.is_some() {
-                self.stop_live_ssh_async(&mut out);
+                self.stop_live_ssh_async(restore_ap, &mut out);
             }
             if self
                 .upload
                 .as_ref()
                 .is_some_and(|u| u.trigger() == UploadTrigger::ManualOnDemand)
             {
-                self.cancel_active_upload(true, &mut out);
+                self.cancel_active_upload(restore_ap, &mut out);
             }
         }
 
         self.poll_qr_setup(vctx, now, &mut out);
         self.poll_live_ssh(vctx, &mut out);
-        self.poll_upload(now, &mut out);
-        self.step_power_hold(vctx, &mut out);
+        self.poll_upload(vctx, now, &mut out);
+        self.step_power_hold(vctx, now, &mut out);
         out
     }
 
     /// Fail-closed immediate cancellation on `HalEvent::ShutdownRequested` (`AccOff`, `LowVoltage`,
-    /// `Thermal`, `Reboot`), strictly bounded so `CmdPowerdownReady` stays inside Mazda's 250 ms budget.
-    pub(super) fn on_shutdown_requested(&mut self, reason: ShutdownReason) {
+    /// `Thermal`, `Reboot`), strictly bounded so `CmdPowerdownReady` stays inside Mazda's 250 ms
+    /// budget, while returning UI reset inputs so cancelled shutdowns never leave Kodo stuck.
+    pub(super) fn on_shutdown_requested(&mut self, reason: ShutdownReason) -> DevSyncOutputs {
         gl_log!("DEV_SYNC_SHUTDOWN_CANCEL: reason={reason:?}");
-        if let Some(qr) = self.qr_setup.take() {
-            qr.handle.shutdown();
+        let mut out = DevSyncOutputs::default();
+        self.stop_qr_setup(true, &mut out);
+        self.stop_live_ssh_async(false, &mut out);
+        if self.upload.is_some() {
+            self.cancel_active_upload(false, &mut out);
         }
-        if let Some(ssh) = self.live_ssh.take() {
-            ssh.handle.stop_async();
-            if let Some(h) = ssh.handle.into_join_handle() {
-                self.draining_threads.push(h);
-            }
+        if let Some(ap_r) = self.ap_restore.take() {
+            ap_r.cancel();
+            self.ap_needs_restore_on_wake = true;
+            self.push_draining_worker(ap_r.into_join_handle(), None);
         }
-        if let Some(up) = self.upload.take() {
-            up.cancel(false);
-            if let Some(h) = up.into_join_handle() {
-                self.draining_threads.push(h);
-            }
-        }
-        if self.hold_state == PostDriveHoldState::Active {
+        if matches!(
+            self.hold_state,
+            PostDriveHoldState::Active | PostDriveHoldState::WaitingDrain
+        ) {
+            self.hold_drain_started_at = None;
             self.hold_state = PostDriveHoldState::ReleasedAwaitingShutdown;
         }
         self.wait_draining_bounded(SHUTDOWN_CANCEL_WAIT_BUDGET);
+        out
     }
 
     /// Blocking teardown invoked on daemon exit (`SupervisorCtx::shutdown_cleanup`) so zero
@@ -328,16 +356,17 @@ impl DevSyncController {
             qr.handle.shutdown();
         }
         if let Some(ssh) = self.live_ssh.take() {
-            ssh.handle.join_blocking();
+            ssh.handle.join_blocking(true);
         }
         if let Some(up) = self.upload.take() {
             let restore = up.trigger() == UploadTrigger::ManualOnDemand;
             up.cancel(restore);
             up.join_blocking();
         }
-        for h in self.draining_threads.drain(..) {
-            let _ = h.join();
+        if let Some(ap_r) = self.ap_restore.take() {
+            ap_r.join_blocking();
         }
+        self.draining.shutdown_all();
     }
 
     #[cfg(test)]
@@ -382,17 +411,26 @@ impl DevSyncController {
         }
         self.sync_diag_marker_now(vctx);
         if self.hold_state == PostDriveHoldState::Idle {
-            self.sync_power_hold_arming(vctx.hal_connected, out);
+            self.sync_power_hold_arming(vctx.hal_connected, vctx.is_reverse(), out);
         }
         out.kodo_inputs
             .push(KodoInput::DevSyncConfigSnapshot(self.config_snapshot()));
     }
 
-    pub(super) fn sync_power_hold_arming(&mut self, hal_connected: bool, out: &mut DevSyncOutputs) {
+    pub(super) fn sync_power_hold_arming(
+        &mut self,
+        hal_connected: bool,
+        reverse_active: bool,
+        out: &mut DevSyncOutputs,
+    ) {
         if !hal_connected {
             return;
         }
         let desired = self.is_power_hold_eligible();
+        if !desired && reverse_active {
+            // Avoid Layer-1 `AckStatus::InhibitedByReverse`; disarm cleanly once Reverse clears.
+            return;
+        }
         if self.last_sent_power_hold != Some(desired) {
             self.last_sent_power_hold = Some(desired);
             out.hal_cmds.push(HalCommand::PowerHold { hold: desired });
@@ -439,9 +477,9 @@ impl DevSyncController {
 
     fn forget_wifi_and_ssh(&mut self, vctx: DevSyncVehicleCtx, out: &mut DevSyncOutputs) {
         self.stop_qr_setup(true, out);
-        self.stop_live_ssh_async(out);
+        self.stop_live_ssh_async(vctx.awake, out);
         if self.upload.is_some() {
-            self.cancel_active_upload(true, out);
+            self.cancel_active_upload(vctx.awake, out);
         }
         if vctx.is_live_usb() {
             self.config.forget_wifi_and_ssh();
@@ -451,7 +489,7 @@ impl DevSyncController {
         }
         self.sync_diag_marker_now(vctx);
         if self.hold_state == PostDriveHoldState::Idle {
-            self.sync_power_hold_arming(vctx.hal_connected, out);
+            self.sync_power_hold_arming(vctx.hal_connected, vctx.is_reverse(), out);
         }
         out.kodo_inputs
             .push(KodoInput::DevSyncConfigSnapshot(self.config_snapshot()));
@@ -496,73 +534,29 @@ impl DevSyncController {
         (items.len(), bytes)
     }
 
+    pub(super) fn push_draining_worker(
+        &mut self,
+        handle: Option<JoinHandle<()>>,
+        ap_left_paused: Option<Arc<AtomicBool>>,
+    ) {
+        if self.draining.push_worker(handle, ap_left_paused) {
+            self.ap_needs_restore_on_wake = true;
+        }
+    }
+
+    pub(super) fn is_sta_draining(&self) -> bool {
+        self.draining.has_workers() || self.ap_restore.is_some()
+    }
+
     pub(super) fn reap_draining_threads(&mut self) {
-        let mut idx = 0;
-        while idx < self.draining_threads.len() {
-            if self.draining_threads[idx].is_finished() {
-                let h = self.draining_threads.swap_remove(idx);
-                let _ = h.join();
-            } else {
-                idx += 1;
-            }
+        if self.draining.reap() {
+            self.ap_needs_restore_on_wake = true;
         }
     }
 
     pub(super) fn wait_draining_bounded(&mut self, budget: Duration) {
-        let deadline = Instant::now() + budget;
-        loop {
-            self.reap_draining_threads();
-            if self.draining_threads.is_empty() || Instant::now() >= deadline {
-                return;
-            }
-            thread::sleep(Duration::from_millis(5));
+        if self.draining.wait_bounded(budget) {
+            self.ap_needs_restore_on_wake = true;
         }
     }
-}
-
-fn load_config_logged(state_dir: &Path) -> DevSyncConfig {
-    match DevSyncConfig::load_from_dir(state_dir) {
-        Ok(Some(cfg)) => cfg,
-        Ok(None) => DevSyncConfig::default(),
-        Err(e) => {
-            gl_warn!(
-                "DEV_SYNC_CONFIG_LOAD_ERR: dir={} err={e} (using defaults)",
-                state_dir.display()
-            );
-            DevSyncConfig::default()
-        }
-    }
-}
-
-pub(super) fn push_qr_failed(out: &mut DevSyncOutputs, ap_ssid: &str, msg: &str) {
-    out.kodo_inputs
-        .push(KodoInput::DevWifiSetupUpdate(DevWifiSetupUi {
-            phase: DevQrPhase::Failed,
-            ap_ssid: StackStr::from_str_trunc(ap_ssid),
-            error: StackStr::from_str_trunc(msg),
-            ..DevWifiSetupUi::default()
-        }));
-}
-
-pub(super) fn push_upload_failed(out: &mut DevSyncOutputs, queued: u8, msg: &str) {
-    out.kodo_inputs
-        .push(KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
-            state: DevUploadState::Failed,
-            queued_drives: queued,
-            last_upload_age: StackStr::new(),
-            detail: StackStr::from_str_trunc(msg),
-        }));
-}
-
-pub(super) fn push_ssh_failed(out: &mut DevSyncOutputs, msg: &str) {
-    out.kodo_inputs
-        .push(KodoInput::DevLiveSshUpdate(DevLiveSshUi {
-            state: DevLiveSshState::Failed,
-            error: StackStr::from_str_trunc(msg),
-            ..DevLiveSshUi::default()
-        }));
-}
-
-pub(super) fn short_err(raw: &str) -> String {
-    raw.chars().take(48).collect()
 }

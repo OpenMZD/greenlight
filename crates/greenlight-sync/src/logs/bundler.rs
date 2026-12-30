@@ -4,7 +4,7 @@
 //! in-memory `.tar.gz` with ZERO eMMC writes.
 
 use super::LogBundleError;
-use super::cmd::run_bounded_cmd;
+use super::cmd::collect_live_snapshots;
 use super::privacy::{
     PrivacyScrubConfig, SummaryParams, build_bounded_summary_json, scrub_public_log_bytes,
 };
@@ -16,7 +16,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Default RAM log directory (`/tmp`).
@@ -175,24 +175,44 @@ struct BundleMeta {
 
 /// Build a sanitized `.tar.gz` drive log bundle strictly in RAM (ZERO eMMC writes).
 pub fn build_ram_log_bundle(sources: &LogBundleSources) -> Result<BuiltLogBundle, LogBundleError> {
+    build_ram_log_bundle_inner(sources, None)
+}
+
+/// Build a sanitized `.tar.gz` drive log bundle strictly in RAM, aborting within `<= 25 ms`
+/// (killing any in-flight live snapshot command) when `cancel` is asserted.
+pub fn build_ram_log_bundle_cancelable(
+    sources: &LogBundleSources,
+    cancel: &AtomicBool,
+) -> Result<BuiltLogBundle, LogBundleError> {
+    build_ram_log_bundle_inner(sources, Some(cancel))
+}
+
+fn check_not_cancelled(cancel: Option<&AtomicBool>) -> Result<(), LogBundleError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(LogBundleError::Cancelled);
+    }
+    Ok(())
+}
+
+fn build_ram_log_bundle_inner(
+    sources: &LogBundleSources,
+    cancel: Option<&AtomicBool>,
+) -> Result<BuiltLogBundle, LogBundleError> {
+    check_not_cancelled(cancel)?;
     let now_epoch = current_epoch_secs();
     let mut entries: Vec<ArchiveEntry> = Vec::new();
     let mut raw_bytes = 0usize;
 
-    // 1. High-priority crash reports in `/tmp/crash-*.txt`
     let crash_files = collect_crash_files(sources, now_epoch, &mut entries, &mut raw_bytes);
-
-    // 2. Previous ACC-OFF shutdown tail in `/mnt/p3-persist/diag-tail/last-shutdown/`
+    check_not_cancelled(cancel)?;
     let included_shutdown_tail =
         collect_shutdown_tail(sources, now_epoch, &mut entries, &mut raw_bytes);
-
-    // 3. Always-on RAM logs (`/tmp/<stem>.log` + `<stem>.log.prev`)
+    check_not_cancelled(cancel)?;
     collect_allowlisted_ram_logs(sources, now_epoch, &mut entries, &mut raw_bytes);
-
-    // 4. Guest structured logs (`/tmp/mzd-guest-logs/*`)
+    check_not_cancelled(cancel)?;
     collect_guest_logs(sources, now_epoch, &mut entries, &mut raw_bytes);
+    check_not_cancelled(cancel)?;
 
-    // 5. Optional bounded live command snapshots (`dmesg`, `mzdctl ...`)
     let mut command_notes = Vec::new();
     if sources.run_live_commands {
         collect_live_snapshots(
@@ -201,8 +221,10 @@ pub fn build_ram_log_bundle(sources: &LogBundleSources) -> Result<BuiltLogBundle
             &mut entries,
             &mut raw_bytes,
             &mut command_notes,
-        );
+            cancel,
+        )?;
     }
+    check_not_cancelled(cancel)?;
 
     let log_file_count = entries.len();
 
@@ -472,37 +494,6 @@ fn collect_shutdown_tail(
         }
     }
     included
-}
-
-fn collect_live_snapshots(
-    sources: &LogBundleSources,
-    mtime: u64,
-    entries: &mut Vec<ArchiveEntry>,
-    raw_bytes: &mut usize,
-    notes: &mut Vec<String>,
-) {
-    let cmds: &[(&str, &str, &[&str])] = &[
-        ("snapshots/dmesg.txt", "dmesg", &[]),
-        ("snapshots/mzdctl-diag.txt", "mzdctl", &["diag"]),
-        ("snapshots/mzdctl-status.txt", "mzdctl", &["status"]),
-        ("snapshots/mzdctl-bt-info.txt", "mzdctl", &["bt", "info"]),
-    ];
-    for &(rel_path, prog, args) in cmds {
-        match run_bounded_cmd(prog, args, sources.cmd_timeout, sources.per_file_tail_bytes) {
-            Ok(out) if !out.is_empty() => {
-                let scrubbed = scrub_public_log_bytes(&out, &sources.privacy);
-                *raw_bytes = raw_bytes.saturating_add(scrubbed.len());
-                entries.push(ArchiveEntry {
-                    path: rel_path.to_string(),
-                    bytes: scrubbed,
-                    mtime_secs: mtime,
-                    priority: 3,
-                });
-            }
-            Ok(_) => notes.push(format!("{prog} {}: empty output", args.join(" "))),
-            Err(reason) => notes.push(format!("{prog} {}: {reason}", args.join(" "))),
-        }
-    }
 }
 
 fn read_scrubbed_tail(

@@ -3,12 +3,14 @@
 //! EROFS-safe `/run/mzd-init/resolv.conf` DHCPv4 DNS, strict `iptables` firewall, and SSH gate.
 
 use super::fs_hygiene::{
-    enforce_iface_ipv4_only_at, ensure_secure_dir, remove_wpa_config_secure, stop_pidfile,
-    write_sysctl_value_no_follow, write_wpa_config_secure,
+    enforce_iface_ipv4_only_at, ensure_secure_dir, remove_wpa_config_secure,
+    resolve_trusted_helper_path, stop_pidfile, write_sysctl_value_no_follow,
+    write_wpa_config_secure,
 };
 use super::linux_rules::{
     CHAIN_STA_FWD, CHAIN_STA_IN, CHAIN_STA_OUT, DEFAULT_EROFS_RESOLV_CONF_PATH,
-    DEFAULT_MZD_WIFI_AP_BIN, build_sta_in_rules, build_sta_out_rules, render_erofs_udhcpc_script,
+    DEFAULT_MZD_WIFI_AP_BIN, DEFAULT_MZD_WIFI_AP_SCRIPT, build_sta_in_rules, build_sta_out_rules,
+    render_erofs_udhcpc_script,
 };
 use super::{DEFAULT_RUNTIME_DIR, StaFirewallPolicy, StaLease, WifiError, WifiPlatform};
 use std::fs;
@@ -87,14 +89,14 @@ impl LinuxWifiPlatform {
         self.runtime_dir.join("sta-udhcpc.script")
     }
 
-    fn has_mzd_wifi_ap_helper(&self) -> bool {
-        fs::symlink_metadata(&self.mzd_wifi_ap_bin)
-            .map(|m| {
-                m.file_type().is_file()
-                    && !m.file_type().is_symlink()
-                    && (m.permissions().mode() & 0o111) != 0
-            })
-            .unwrap_or(false)
+    fn resolve_mzd_wifi_ap_helper(&self) -> Option<PathBuf> {
+        if let Some(resolved) = resolve_trusted_helper_path(&self.mzd_wifi_ap_bin) {
+            return Some(resolved);
+        }
+        if self.mzd_wifi_ap_bin == Path::new(DEFAULT_MZD_WIFI_AP_BIN) {
+            return resolve_trusted_helper_path(Path::new(DEFAULT_MZD_WIFI_AP_SCRIPT));
+        }
+        None
     }
 
     fn run_cmd(prog: &str, args: &[&str]) -> Result<String, String> {
@@ -258,8 +260,8 @@ impl WifiPlatform for LinuxWifiPlatform {
     }
 
     fn stop_ap_services(&mut self, iface: &str) -> Result<(), WifiError> {
-        if self.has_mzd_wifi_ap_helper() {
-            let helper = self.mzd_wifi_ap_bin.to_string_lossy().into_owned();
+        if let Some(helper_path) = self.resolve_mzd_wifi_ap_helper() {
+            let helper = helper_path.to_string_lossy().into_owned();
             if Self::run_cmd(&helper, &["pause", "--iface", iface]).is_ok() {
                 return Ok(());
             }
@@ -537,8 +539,8 @@ impl WifiPlatform for LinuxWifiPlatform {
 
     fn restore_ap_mode(&mut self, iface: &str) -> Result<(), WifiError> {
         let disable_v6 = format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6");
-        if self.has_mzd_wifi_ap_helper() {
-            let helper = self.mzd_wifi_ap_bin.to_string_lossy().into_owned();
+        if let Some(helper_path) = self.resolve_mzd_wifi_ap_helper() {
+            let helper = helper_path.to_string_lossy().into_owned();
             let helper_res = Self::run_cmd(&helper, &["resume", "--iface", iface])
                 .map(|_| ())
                 .map_err(WifiError::RestoreApFailed);

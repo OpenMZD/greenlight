@@ -10,7 +10,8 @@ use crate::supervisor::dev_sync::{
     VehicleInterlock,
 };
 use greenlight_kodo::state::{
-    DevLiveSshState, DevQrPhase, DevUploadState, KodoInput, SshAuthDecision as KodoSshAuthDecision,
+    DevLiveSshState, DevQrPhase, DevUploadState, HardKey, KodoAction, KodoEngine, KodoInput,
+    Screen, SettingCategoryId, SettingRowId, SshAuthDecision as KodoSshAuthDecision,
 };
 use greenlight_sync::{
     DevSyncConfig, DiagQueue, DiagQueueConfig, DiagQueueGate, Ed25519SigningKey, LogBundleError,
@@ -64,25 +65,64 @@ fn parked_running() -> DevSyncVehicleCtx {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct MockWifiBehavior {
+    fail_assoc: bool,
+    block_assoc_until_cancel: bool,
+    block_dhcp_until_cancel: bool,
+    stop_sta_delay_ms: u64,
+}
+
 struct SharedWifiPlatform {
     ops: Arc<Mutex<Vec<WifiOp>>>,
+    cancel: Arc<AtomicBool>,
+    behavior: MockWifiBehavior,
     inner: MockWifiPlatform,
 }
 
 impl SharedWifiPlatform {
-    fn new(ops: Arc<Mutex<Vec<WifiOp>>>, fail_assoc: bool, lease_ip: &str) -> Self {
+    fn new(
+        ops: Arc<Mutex<Vec<WifiOp>>>,
+        cancel: Arc<AtomicBool>,
+        behavior: MockWifiBehavior,
+        lease_ip: &str,
+    ) -> Self {
         let inner = MockWifiPlatform {
-            fail_assoc: fail_assoc.then(|| "mock assoc miss".to_string()),
+            fail_assoc: behavior.fail_assoc.then(|| "mock assoc miss".to_string()),
             lease_ip: Some(lease_ip.to_string()),
             ..MockWifiPlatform::default()
         };
-        Self { ops, inner }
+        Self {
+            ops,
+            cancel,
+            behavior,
+            inner,
+        }
     }
 
     fn flush_ops(&mut self) {
         if !self.inner.ops.is_empty() {
             self.ops.lock().unwrap().append(&mut self.inner.ops);
         }
+    }
+
+    fn wait_until_cancelled(&self, timeout: Duration, dhcp: bool) -> Result<(), WifiError> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(if dhcp {
+                    WifiError::DhcpFailed("cancelled".to_string())
+                } else {
+                    WifiError::AssociationTimeout("cancelled".to_string())
+                });
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Err(if dhcp {
+            WifiError::DhcpFailed("timed out without cancel".to_string())
+        } else {
+            WifiError::AssociationTimeout("timed out without cancel".to_string())
+        })
     }
 }
 
@@ -124,18 +164,35 @@ impl WifiPlatform for SharedWifiPlatform {
     }
 
     fn wait_sta_associated(&mut self, iface: &str, timeout: Duration) -> Result<(), WifiError> {
+        if self.behavior.block_assoc_until_cancel {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(WifiOp::WaitAssociated(iface.to_string()));
+            return self.wait_until_cancelled(timeout, false);
+        }
         let r = self.inner.wait_sta_associated(iface, timeout);
         self.flush_ops();
         r
     }
 
     fn acquire_dhcp_v4(&mut self, iface: &str, timeout: Duration) -> Result<StaLease, WifiError> {
+        if self.behavior.block_dhcp_until_cancel {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(WifiOp::AcquireDhcpV4(iface.to_string()));
+            self.wait_until_cancelled(timeout, true)?;
+        }
         let r = self.inner.acquire_dhcp_v4(iface, timeout);
         self.flush_ops();
         r
     }
 
     fn stop_sta_services(&mut self, iface: &str) -> Result<(), WifiError> {
+        if self.behavior.stop_sta_delay_ms > 0 {
+            thread::sleep(Duration::from_millis(self.behavior.stop_sta_delay_ms));
+        }
         let r = self.inner.stop_sta_services(iface);
         self.flush_ops();
         r
@@ -225,6 +282,23 @@ struct TestHarness {
 
 impl TestHarness {
     fn new(tag: &str, ifaces: Vec<String>, fail_assoc: bool, wait_for_cancel: bool) -> Self {
+        Self::with_wifi_behavior(
+            tag,
+            ifaces,
+            MockWifiBehavior {
+                fail_assoc,
+                ..MockWifiBehavior::default()
+            },
+            wait_for_cancel,
+        )
+    }
+
+    fn with_wifi_behavior(
+        tag: &str,
+        ifaces: Vec<String>,
+        wifi_behavior: MockWifiBehavior,
+        wait_for_cancel: bool,
+    ) -> Self {
         let root = TempDirGuard::new(tag);
         let state_dir = root.path().join("state");
         let tmp_logs = root.path().join("tmp-logs");
@@ -290,10 +364,12 @@ impl TestHarness {
             dhcp_timeout: Duration::from_secs(2),
             log_sources_override: Some(log_sources),
             wifi_scanner: None,
-            wifi_platform_factory: Arc::new(move || {
+            sta_wifi_scanner: None,
+            wifi_platform_factory: Arc::new(move |cancel| {
                 Box::new(SharedWifiPlatform::new(
                     Arc::clone(&ops_c),
-                    fail_assoc,
+                    cancel,
+                    wifi_behavior,
                     "192.168.50.42",
                 ))
             }),
@@ -682,13 +758,15 @@ fn post_drive_power_hold_home_upload_forces_wlan0_zero_queue_writes_and_rearms()
         h.env.diag_queue().list_queued().unwrap().is_empty(),
         "home upload must stream from RAM with 0 bytes written to diag-queue"
     );
-    let ops = h.wifi_ops.lock().unwrap();
-    assert!(ops.contains(&WifiOp::StopApServices("wlan0".into())));
-    assert!(!ops.contains(&WifiOp::SwitchToManaged("wlan1".into())));
-    assert!(
-        !ops.contains(&WifiOp::RestoreApMode("wlan0".into())),
-        "normal ACC-OFF sleep teardown must not restart hostapd"
-    );
+    {
+        let ops = h.wifi_ops.lock().unwrap();
+        assert!(ops.contains(&WifiOp::StopApServices("wlan0".into())));
+        assert!(!ops.contains(&WifiOp::SwitchToManaged("wlan1".into())));
+        assert!(
+            !ops.contains(&WifiOp::RestoreApMode("wlan0".into())),
+            "normal ACC-OFF sleep teardown must not restart hostapd"
+        );
+    }
 
     // Next wake / ACC-ON re-arms CmdPowerHold(true).
     let wake_out = ctrl.poll(running, Instant::now());
@@ -817,7 +895,7 @@ fn post_drive_power_hold_cancels_promptly_on_acc_on_and_low_voltage_shutdown() {
     thread::sleep(Duration::from_millis(40));
 
     let t1 = Instant::now();
-    ctrl2.on_shutdown_requested(ShutdownReason::LowVoltage);
+    let _ = ctrl2.on_shutdown_requested(ShutdownReason::LowVoltage);
     assert!(t1.elapsed() < Duration::from_millis(250));
     ctrl2.shutdown_all();
     assert!(
@@ -867,6 +945,10 @@ fn live_ssh_debug_adb_auth_plain_key_ca_trust_and_driving_teardown() {
         iface: "wlan0".into(),
         port: Some(2222),
     }));
+    let rendered_sshd_conf = fs::read_to_string(h.env.ssh_runtime_dir.join("sshd_config"))
+        .expect("sshd_config written while Live SSH active");
+    assert!(rendered_sshd_conf.contains(&format!("--state-dir {}", h.state_dir.display())));
+    assert!(rendered_sshd_conf.contains(&format!("--sock {}", h.env.ssh_auth_sock_path.display())));
 
     // 1. Plain Ed25519 key ADB approval -> AlwaysAllow persists key & authorizes helper.
     assert_adb_plain_key_approval(&h, &mut ctrl, vctx);
@@ -1089,4 +1171,889 @@ fn toggles_and_forget_wifi_persist_and_sync_power_hold_and_diag_marker() {
     assert!(reloaded.developer_mode_enabled);
     assert!(!reloaded.share_diagnostics);
     ctrl.shutdown_all();
+}
+
+#[test]
+fn p1_1_wifi_cancel_flag_aborts_blocking_assoc_and_dhcp_promptly() {
+    let mut cfg = DevSyncConfig::default();
+    cfg.developer_mode_enabled = true;
+    cfg.upsert_network(slot_wpa("slot-1", "HomeNet", WifiConnectMode::AutoOnPark))
+        .unwrap();
+
+    // Case A: Manual upload blocked in wait_sta_associated -> Unparked cancels in < 250 ms.
+    let h_assoc = TestHarness::with_wifi_behavior(
+        "p1-1-assoc",
+        vec!["wlan0".into()],
+        MockWifiBehavior {
+            block_assoc_until_cancel: true,
+            ..MockWifiBehavior::default()
+        },
+        false,
+    );
+    h_assoc.save_config(&cfg);
+    let mut ctrl = h_assoc.build_controller();
+    let vctx = parked_running();
+    let _ = ctrl.handle_action(DevSyncAction::TriggerDevUploadNow, vctx, Instant::now());
+    let wait_start = Instant::now();
+    while wait_start.elapsed() < Duration::from_secs(2) {
+        if h_assoc
+            .wifi_ops
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| matches!(op, WifiOp::WaitAssociated(_)))
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut unparked = vctx;
+    unparked.interlock = VehicleInterlock::Unparked;
+    let t0 = Instant::now();
+    let _ = ctrl.poll(unparked, Instant::now());
+    ctrl.shutdown_all();
+    assert!(
+        t0.elapsed() < Duration::from_millis(250),
+        "blocking assoc must abort via cancel flag, took {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        h_assoc
+            .wifi_ops
+            .lock()
+            .unwrap()
+            .contains(&WifiOp::RestoreApMode("wlan0".into()))
+    );
+
+    // Case B: Live SSH blocked in acquire_dhcp_v4 -> Reverse cancels in < 250 ms.
+    let h_dhcp = TestHarness::with_wifi_behavior(
+        "p1-1-dhcp",
+        vec!["wlan0".into()],
+        MockWifiBehavior {
+            block_dhcp_until_cancel: true,
+            ..MockWifiBehavior::default()
+        },
+        false,
+    );
+    h_dhcp.save_config(&cfg);
+    let mut ctrl2 = h_dhcp.build_controller();
+    let _ = ctrl2.handle_action(
+        DevSyncAction::SetDevLiveSshDebug { enabled: true },
+        vctx,
+        Instant::now(),
+    );
+    let wait_start = Instant::now();
+    while wait_start.elapsed() < Duration::from_secs(2) {
+        if h_dhcp
+            .wifi_ops
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| matches!(op, WifiOp::AcquireDhcpV4(_)))
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut rev = vctx;
+    rev.interlock = VehicleInterlock::Reverse;
+    let t1 = Instant::now();
+    let _ = ctrl2.poll(rev, Instant::now());
+    ctrl2.shutdown_all();
+    assert!(
+        t1.elapsed() < Duration::from_millis(250),
+        "blocking DHCP must abort via cancel flag, took {:?}",
+        t1.elapsed()
+    );
+    assert!(
+        h_dhcp
+            .wifi_ops
+            .lock()
+            .unwrap()
+            .contains(&WifiOp::RestoreApMode("wlan0".into()))
+    );
+
+    // Case C: PowerHold blocked in wait_sta_associated -> LowVoltage ShutdownRequested aborts in
+    // < 200 ms with ZERO RestoreApMode.
+    let h_lv = TestHarness::with_wifi_behavior(
+        "p1-1-hold-lv",
+        vec!["wlan0".into()],
+        MockWifiBehavior {
+            block_assoc_until_cancel: true,
+            ..MockWifiBehavior::default()
+        },
+        false,
+    );
+    h_lv.save_config(&cfg);
+    let mut ctrl3 = h_lv.build_controller();
+    let _ = ctrl3.poll(vctx, Instant::now());
+    let hold_ctx = DevSyncVehicleCtx {
+        interlock: VehicleInterlock::Parked,
+        awake: false,
+        storage: StorageTarget::Installed,
+        hal_connected: true,
+        power_phase: PowerPhase::PowerHold,
+    };
+    let _ = ctrl3.poll(hold_ctx, Instant::now());
+    let wait_start = Instant::now();
+    while wait_start.elapsed() < Duration::from_secs(2) {
+        if h_lv
+            .wifi_ops
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| matches!(op, WifiOp::WaitAssociated(_)))
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let t2 = Instant::now();
+    let _ = ctrl3.on_shutdown_requested(ShutdownReason::LowVoltage);
+    ctrl3.shutdown_all();
+    assert!(t2.elapsed() < Duration::from_millis(250));
+    assert!(
+        !h_lv
+            .wifi_ops
+            .lock()
+            .unwrap()
+            .contains(&WifiOp::RestoreApMode("wlan0".into()))
+    );
+}
+
+#[test]
+fn p1_2_reverse_defers_power_hold_release_and_skips_ap_restore_during_acc_off() {
+    let mut cfg = DevSyncConfig::default();
+    cfg.upsert_network(slot_wpa("slot-1", "HomeNet", WifiConnectMode::AutoOnPark))
+        .unwrap();
+
+    // Subtest A: Reverse mid-PowerHold upload cancels with teardown_for_sleep() (no hostapd
+    // restart) and defers PowerHold(false) strictly until Reverse clears!
+    let h = TestHarness::new("p1-2-rev-mid", vec!["wlan0".into()], false, true);
+    h.save_config(&cfg);
+    let mut ctrl = h.build_controller();
+    let running = parked_running();
+    let _ = ctrl.poll(running, Instant::now());
+
+    let hold_parked = DevSyncVehicleCtx {
+        interlock: VehicleInterlock::Parked,
+        awake: false,
+        storage: StorageTarget::Installed,
+        hal_connected: true,
+        power_phase: PowerPhase::PowerHold,
+    };
+    let _ = ctrl.poll(hold_parked, Instant::now());
+    assert!(ctrl.is_upload_running());
+    thread::sleep(Duration::from_millis(30));
+
+    let hold_rev = DevSyncVehicleCtx {
+        interlock: VehicleInterlock::Reverse,
+        ..hold_parked
+    };
+    let rev_out = ctrl.poll(hold_rev, Instant::now());
+    assert!(
+        !rev_out
+            .hal_cmds
+            .contains(&HalCommand::PowerHold { hold: false }),
+        "PowerHold(false) must NEVER be sent while Reverse is active"
+    );
+    // Repeated polls while still in Reverse continue deferring cleanly.
+    assert!(ctrl.poll(hold_rev, Instant::now()).hal_cmds.is_empty());
+
+    // Once Reverse disengages, PowerHold(false) releases immediately on the first tick!
+    let clear_out = ctrl.poll(hold_parked, Instant::now());
+    assert_eq!(
+        clear_out.hal_cmds,
+        vec![HalCommand::PowerHold { hold: false }]
+    );
+    ctrl.shutdown_all();
+    assert!(
+        !h.wifi_ops
+            .lock()
+            .unwrap()
+            .contains(&WifiOp::RestoreApMode("wlan0".into())),
+        "ACC-OFF Reverse cancel must not restart hostapd"
+    );
+
+    // Subtest B: Disarming Share Diagnostics while in Reverse during Running defers
+    // PowerHold(false) until Reverse clears.
+    let h2 = TestHarness::new("p1-2-rev-disarm", vec!["wlan0".into()], false, false);
+    h2.save_config(&cfg);
+    let mut ctrl2 = h2.build_controller();
+    let _ = ctrl2.poll(running, Instant::now());
+    assert_eq!(ctrl2.last_sent_power_hold(), Some(true));
+
+    let mut running_rev = running;
+    running_rev.interlock = VehicleInterlock::Reverse;
+    let disarm_rev = ctrl2.handle_action(
+        DevSyncAction::SetDevAutoUploadLogs { enabled: false },
+        running_rev,
+        Instant::now(),
+    );
+    assert!(
+        !disarm_rev
+            .hal_cmds
+            .contains(&HalCommand::PowerHold { hold: false })
+    );
+    let after_rev = ctrl2.poll(running, Instant::now());
+    assert_eq!(
+        after_rev.hal_cmds,
+        vec![HalCommand::PowerHold { hold: false }]
+    );
+    ctrl2.shutdown_all();
+}
+
+#[test]
+fn p1_2_wake_after_sleep_teardown_recovers_paused_ap_on_running() {
+    let mut cfg = DevSyncConfig::default();
+    cfg.upsert_network(slot_wpa("slot-1", "HomeNet", WifiConnectMode::AutoOnPark))
+        .unwrap();
+
+    // Subtest A: Completed PostDrivePowerHold upload leaves wlan0 paused for sleep;
+    // ACC turning back ON before power cut must asynchronously restore wlan0 AP!
+    let h = TestHarness::new("p1-2-wake-hold", vec!["wlan0".into()], false, false);
+    h.save_config(&cfg);
+    let mut ctrl = h.build_controller();
+    let running = parked_running();
+    let _ = ctrl.poll(running, Instant::now());
+
+    let hold_ctx = DevSyncVehicleCtx {
+        interlock: VehicleInterlock::Parked,
+        awake: false,
+        storage: StorageTarget::Installed,
+        hal_connected: true,
+        power_phase: PowerPhase::PowerHold,
+    };
+    let (_, cmds, _) = poll_until(&mut ctrl, hold_ctx, Duration::from_secs(3), |_, o| {
+        o.hal_cmds.contains(&HalCommand::PowerHold { hold: false })
+    });
+    assert!(cmds.contains(&HalCommand::PowerHold { hold: false }));
+    assert!(
+        !h.wifi_ops
+            .lock()
+            .unwrap()
+            .contains(&WifiOp::RestoreApMode("wlan0".into())),
+        "sleep teardown must leave AP paused during PowerHold"
+    );
+
+    let (_, wake_cmds, _) = poll_until(&mut ctrl, running, Duration::from_secs(2), |c, _| {
+        !c.is_sta_draining()
+            && h.wifi_ops
+                .lock()
+                .unwrap()
+                .contains(&WifiOp::RestoreApMode("wlan0".into()))
+    });
+    assert!(wake_cmds.contains(&HalCommand::PowerHold { hold: true }));
+    assert!(
+        h.wifi_ops
+            .lock()
+            .unwrap()
+            .contains(&WifiOp::RestoreApMode("wlan0".into())),
+        "ACC-ON after ReleasedAwaitingShutdown must run gl-ap-restore on wlan0"
+    );
+    ctrl.shutdown_all();
+
+    // Subtest B: Manual upload cancelled by ShutdownRequested tears down for sleep (ZERO
+    // RestoreApMode during shutdown), then resumes Running -> recovers wlan0 AP!
+    let h2 = TestHarness::new("p1-2-wake-shutdown", vec!["wlan0".into()], false, true);
+    h2.save_config(&cfg);
+    let mut ctrl2 = h2.build_controller();
+    let _ = ctrl2.handle_action(DevSyncAction::TriggerDevUploadNow, running, Instant::now());
+    let wait_start = Instant::now();
+    while wait_start.elapsed() < Duration::from_secs(2) {
+        if h2
+            .wifi_ops
+            .lock()
+            .unwrap()
+            .contains(&WifiOp::StopApServices("wlan0".into()))
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = ctrl2.on_shutdown_requested(ShutdownReason::AccOff);
+    // Wait briefly for the cancelled upload worker to finish teardown_for_sleep().
+    let _ = poll_until(
+        &mut ctrl2,
+        DevSyncVehicleCtx {
+            awake: false,
+            power_phase: PowerPhase::Quiescing,
+            ..running
+        },
+        Duration::from_secs(2),
+        |c, _| !c.is_sta_draining(),
+    );
+    assert!(
+        !h2.wifi_ops
+            .lock()
+            .unwrap()
+            .contains(&WifiOp::RestoreApMode("wlan0".into())),
+        "ManualOnDemand cancelled by ShutdownRequested must tear down for sleep"
+    );
+    let _ = poll_until(&mut ctrl2, running, Duration::from_secs(2), |c, _| {
+        !c.is_sta_draining()
+            && h2
+                .wifi_ops
+                .lock()
+                .unwrap()
+                .contains(&WifiOp::RestoreApMode("wlan0".into()))
+    });
+    assert!(
+        h2.wifi_ops
+            .lock()
+            .unwrap()
+            .contains(&WifiOp::RestoreApMode("wlan0".into())),
+        "ACC-ON after cancelled ShutdownRequested must recover wlan0 AP"
+    );
+    ctrl2.shutdown_all();
+}
+
+#[test]
+fn p1_3_qr_teardown_is_non_blocking_under_slow_http_client_and_bounded_on_shutdown() {
+    let h = TestHarness::new("p1-3-qr-nonblock", vec!["wlan0".into()], false, false);
+    let mut ctrl = h.build_controller();
+    let vctx = parked_running();
+
+    let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+    let setup_url = ctrl.setup_url().expect("QR running");
+    let rest = setup_url.strip_prefix("HTTP://").unwrap();
+    let (hp, _) = rest.split_once('/').unwrap();
+    let addr: SocketAddr = hp.parse().unwrap();
+
+    // Hold an incomplete HTTP request open so the single-threaded setup server sits inside
+    // `handle_connection` waiting on socket read (would stall synchronous `shutdown()` up to 3 s!).
+    let mut slow_client = TcpStream::connect(addr).expect("connect slow client");
+    slow_client
+        .write_all(b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        .unwrap();
+    thread::sleep(Duration::from_millis(25));
+
+    // Shifting into Reverse must NOT block the 60 Hz compositor loop!
+    let mut rev = vctx;
+    rev.interlock = VehicleInterlock::Reverse;
+    let t0 = Instant::now();
+    let out = ctrl.poll(rev, Instant::now());
+    assert!(
+        t0.elapsed() < Duration::from_millis(30),
+        "Reverse QR teardown must be strictly non-blocking, took {:?}",
+        t0.elapsed()
+    );
+    assert!(!ctrl.is_qr_running());
+    assert!(out.kodo_inputs.iter().any(|k| matches!(
+        k,
+        KodoInput::DevWifiSetupUpdate(u) if u.phase == DevQrPhase::Inactive
+    )));
+
+    // ShutdownRequested while slow client still holds draining QR stays bounded (< 150 ms).
+    let t1 = Instant::now();
+    let _ = ctrl.on_shutdown_requested(ShutdownReason::AccOff);
+    assert!(
+        t1.elapsed() < Duration::from_millis(160),
+        "ShutdownRequested must remain bounded even with slow QR client, took {:?}",
+        t1.elapsed()
+    );
+
+    // Dropping the slow client lets draining QR exit and be reaped cleanly on next poll.
+    drop(slow_client);
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(2), |c, _| {
+        let _ = c;
+        true
+    });
+    ctrl.shutdown_all();
+}
+
+#[test]
+fn p1_4_live_usb_ssh_adb_approval_never_writes_state_dir_or_clobbers_config() {
+    let h = TestHarness::new("p1-4-live-usb-ssh", vec!["wlan0".into()], false, false);
+    // Start with a completely EMPTY state_dir (zero dev-sync.json on disk!).
+    assert!(fs::read_dir(&h.state_dir).unwrap().next().is_none());
+
+    // Build controller in Live-USB Try mode and configure a Home network via Companion QR
+    // (which runs with state_dir = None in Live-USB mode) + enable Developer Mode!
+    let mut ctrl = h.build_controller();
+    let live_ctx = DevSyncVehicleCtx {
+        storage: StorageTarget::LiveUsbTry,
+        ..parked_running()
+    };
+    let _ = ctrl.handle_action(
+        DevSyncAction::SetDeveloperMode { enabled: true },
+        live_ctx,
+        Instant::now(),
+    );
+    let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, live_ctx, Instant::now());
+    let setup_url = ctrl.setup_url().expect("QR running");
+    let rest = setup_url.strip_prefix("HTTP://").unwrap();
+    let (hp, token) = rest.split_once('/').unwrap();
+    let addr: SocketAddr = hp.parse().unwrap();
+    let exch = http_raw(
+        addr,
+        &format!("GET /{token} HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"),
+    );
+    let cookie = parse_cookie_from_response(&exch);
+    let st_resp = http_raw(
+        addr,
+        &format!(
+            "GET /api/state HTTP/1.1\r\nHost: {hp}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    let csrf = extract_json_body(&st_resp)["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let net_body = serde_json::json!({
+        "id": "slot-1",
+        "ssid": "LiveUsbLab",
+        "mode": "auto_on_park",
+        "auth_type": "wpa_psk",
+        "psk": "LiveUsbSecretPass123"
+    })
+    .to_string();
+    let post_resp = http_raw(
+        addr,
+        &format!(
+            "POST /api/networks HTTP/1.1\r\nHost: {hp}\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{net_body}",
+            net_body.len()
+        ),
+    );
+    assert!(post_resp.starts_with("HTTP/1.1 200"));
+    let _ = poll_until(&mut ctrl, live_ctx, Duration::from_secs(2), |c, _| {
+        c.config().effective_networks().len() == 1
+    });
+    let _ = ctrl.handle_action(DevSyncAction::StopDevWifiSetup, live_ctx, Instant::now());
+
+    // Start Live SSH in Live-USB Try mode and wait until Active.
+    let _ = ctrl.handle_action(
+        DevSyncAction::SetDevLiveSshDebug { enabled: true },
+        live_ctx,
+        Instant::now(),
+    );
+    let _ = poll_until(&mut ctrl, live_ctx, Duration::from_secs(3), |_, o| {
+        o.kodo_inputs.iter().any(|k| {
+            matches!(
+                k,
+                KodoInput::DevLiveSshUpdate(u) if u.state == DevLiveSshState::Active
+            )
+        })
+    });
+    assert!(ctrl.is_live_ssh_running());
+    let live_sshd_conf = fs::read_to_string(h.env.ssh_runtime_dir.join("sshd_config"))
+        .expect("sshd_config written on Live-USB Try");
+    assert!(live_sshd_conf.contains("--no-state-dir"));
+    assert!(live_sshd_conf.contains(&format!("--sock {}", h.env.ssh_auth_sock_path.display())));
+
+    // Approve BOTH a plain Ed25519 key AND an OpenSSH CA cert via ADB-style broker.
+    assert_adb_plain_key_approval(&h, &mut ctrl, live_ctx);
+    assert_adb_ca_cert_approval(&h, &mut ctrl, live_ctx);
+
+    // 1. ZERO writes to persistent state_dir (must still be 100% empty!).
+    assert!(
+        fs::read_dir(&h.state_dir).unwrap().next().is_none(),
+        "Live-USB Try SSH approval must NEVER write files into state_dir"
+    );
+    // 2. Live config preserved developer_mode_enabled + saved_networks while merging SSH creds!
+    assert!(ctrl.config().developer_mode_enabled);
+    assert_eq!(ctrl.config().effective_networks().len(), 1);
+    assert_eq!(ctrl.config().effective_networks()[0].ssid, "LiveUsbLab");
+    assert_eq!(ctrl.config().ssh_authorized_keys.len(), 1);
+    assert_eq!(ctrl.config().ssh_trusted_user_ca_keys.len(), 1);
+    assert!(ctrl.is_live_ssh_running());
+
+    // Stop Live SSH and confirm ephemeral live-usb-state subdir is scrubbed cleanly.
+    let _ = ctrl.handle_action(
+        DevSyncAction::SetDevLiveSshDebug { enabled: false },
+        live_ctx,
+        Instant::now(),
+    );
+    ctrl.shutdown_all();
+    assert!(!h.env.ssh_runtime_dir.join("live-usb-state").exists());
+    assert!(fs::read_dir(&h.state_dir).unwrap().next().is_none());
+}
+
+#[test]
+fn p2_1_and_p2_2_shutdown_tears_down_live_ssh_for_sleep_and_resets_kodo_ui() {
+    let mut cfg = DevSyncConfig::default();
+    cfg.developer_mode_enabled = true;
+    cfg.upsert_network(slot_wpa("slot-1", "HomeLab", WifiConnectMode::AutoOnPark))
+        .unwrap();
+
+    // Subtest A: Live SSH active -> poll() with awake=false (Quiescing) tears down for sleep
+    // (ZERO RestoreApMode), then later Running wake restores wlan0 AP cleanly!
+    let h = TestHarness::new("p2-1-ssh-sleep", vec!["wlan0".into()], false, false);
+    h.save_config(&cfg);
+    let mut ctrl = h.build_controller();
+    let vctx = parked_running();
+    let _ = ctrl.handle_action(
+        DevSyncAction::SetDevLiveSshDebug { enabled: true },
+        vctx,
+        Instant::now(),
+    );
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |_, o| {
+        o.kodo_inputs.iter().any(|k| {
+            matches!(
+                k,
+                KodoInput::DevLiveSshUpdate(u) if u.state == DevLiveSshState::Active
+            )
+        })
+    });
+    let quiescing = DevSyncVehicleCtx {
+        awake: false,
+        power_phase: PowerPhase::Quiescing,
+        ..vctx
+    };
+    let q_out = ctrl.poll(quiescing, Instant::now());
+    assert!(q_out.kodo_inputs.iter().any(|k| matches!(
+        k,
+        KodoInput::DevLiveSshUpdate(u) if u.state == DevLiveSshState::Off
+    )));
+    let _ = poll_until(&mut ctrl, quiescing, Duration::from_secs(2), |c, _| {
+        !c.is_sta_draining()
+    });
+    assert!(
+        !h.wifi_ops
+            .lock()
+            .unwrap()
+            .contains(&WifiOp::RestoreApMode("wlan0".into())),
+        "sleep/Quiescing SSH teardown must NOT restart hostapd"
+    );
+    // Later wake to Running recovers wlan0 AP via gl-ap-restore!
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(2), |c, _| {
+        !c.is_sta_draining()
+            && h.wifi_ops
+                .lock()
+                .unwrap()
+                .contains(&WifiOp::RestoreApMode("wlan0".into()))
+    });
+    assert!(
+        h.wifi_ops
+            .lock()
+            .unwrap()
+            .contains(&WifiOp::RestoreApMode("wlan0".into()))
+    );
+    ctrl.shutdown_all();
+
+    // Subtest B: on_shutdown_requested() emits Kodo UI reset inputs (QR Inactive + Upload Idle)
+    // that unblock a real KodoEngine after a cancelled shutdown, with ZERO RestoreApMode!
+    let h2 = TestHarness::new("p2-2-shutdown-ui", vec!["wlan0".into()], false, true);
+    h2.save_config(&cfg);
+    let mut ctrl2 = h2.build_controller();
+    let _ = ctrl2.handle_action(DevSyncAction::TriggerDevUploadNow, vctx, Instant::now());
+    let wait_start = Instant::now();
+    while wait_start.elapsed() < Duration::from_secs(2) {
+        if h2
+            .wifi_ops
+            .lock()
+            .unwrap()
+            .contains(&WifiOp::StopApServices("wlan0".into()))
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut eng = KodoEngine::new_live();
+    eng.handle_input(KodoInput::WakeSleep { awake: true }, 1.0);
+    eng.handle_input(
+        KodoInput::DevSyncConfigSnapshot(ctrl2.config_snapshot()),
+        1.05,
+    );
+    // Navigate KodoEngine straight to Settings -> System -> Developer Options -> Upload Diagnostics.
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), 1.10);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+        1.15,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), 1.20);
+    let dev_idx = eng
+        .active_settings_rows()
+        .iter()
+        .position(|r| r.id == SettingRowId::SystemDeveloperOptions)
+        .expect("SystemDeveloperOptions row visible when developer_mode=true");
+    for step in 0..dev_idx {
+        eng.handle_input(KodoInput::CommanderRotate(1), 1.22 + (step as f64) * 0.01);
+    }
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.35);
+    let upload_idx = eng
+        .active_settings_rows()
+        .iter()
+        .position(|r| r.id == SettingRowId::DevUploadLogsNow)
+        .expect("DevUploadLogsNow row inside Developer Options");
+    for step in 0..upload_idx {
+        eng.handle_input(KodoInput::CommanderRotate(1), 1.40 + (step as f64) * 0.01);
+    }
+    let _ = eng.drain_actions().count();
+
+    // While Uploading, pressing Upload Diagnostics Now is blocked (emits 0 actions).
+    eng.handle_input(
+        KodoInput::DevUploadStatusUpdate(greenlight_kodo::state::DevUploadStatusUi {
+            state: DevUploadState::Uploading,
+            queued_drives: 0,
+            last_upload_age: greenlight_kodo::state::StackStr::new(),
+            detail: greenlight_kodo::state::StackStr::new(),
+        }),
+        1.50,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.55);
+    assert!(
+        eng.drain_actions().next().is_none(),
+        "TriggerDevUploadNow must be suppressed while Uploading"
+    );
+
+    // on_shutdown_requested() returns DevUploadStatusUpdate(Idle) which unblocks KodoEngine!
+    let shut_out = ctrl2.on_shutdown_requested(ShutdownReason::AccOff);
+    assert!(shut_out.kodo_inputs.iter().any(|k| matches!(
+        k,
+        KodoInput::DevUploadStatusUpdate(u) if u.state == DevUploadState::Idle
+    )));
+    for ki in shut_out.kodo_inputs {
+        eng.handle_input(ki, 2.0);
+    }
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.10);
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::TriggerDevUploadNow),
+        "KodoEngine must accept TriggerDevUploadNow after on_shutdown_requested resets state to Idle"
+    );
+
+    ctrl2.shutdown_all();
+    assert!(
+        !h2.wifi_ops
+            .lock()
+            .unwrap()
+            .contains(&WifiOp::RestoreApMode("wlan0".into()))
+    );
+}
+
+#[test]
+fn power_hold_with_active_live_ssh_drains_non_blocking_without_hostapd_restart() {
+    // Live SSH teardown takes 220 ms (exceeding the old 150 ms blocking wait); entering
+    // PowerPhase::PowerHold must NOT block the 60 Hz loop, must NOT restart hostapd, and must
+    // launch the post-drive upload cleanly once teardown completes.
+    let h = TestHarness::with_wifi_behavior(
+        "p1-4-hold-wait-drain",
+        vec!["wlan0".into()],
+        MockWifiBehavior {
+            stop_sta_delay_ms: 220,
+            ..MockWifiBehavior::default()
+        },
+        false,
+    );
+    let mut cfg = DevSyncConfig::default();
+    cfg.developer_mode_enabled = true;
+    cfg.upsert_network(slot_wpa("slot-1", "HomeNet", WifiConnectMode::AutoOnPark))
+        .unwrap();
+    h.save_config(&cfg);
+
+    let mut ctrl = h.build_controller();
+    let running = parked_running();
+    let _ = ctrl.poll(running, Instant::now());
+    let _ = ctrl.handle_action(
+        DevSyncAction::SetDevLiveSshDebug { enabled: true },
+        running,
+        Instant::now(),
+    );
+    let _ = poll_until(&mut ctrl, running, Duration::from_secs(3), |_, o| {
+        o.kodo_inputs.iter().any(|k| {
+            matches!(
+                k,
+                KodoInput::DevLiveSshUpdate(u) if u.state == DevLiveSshState::Active
+            )
+        })
+    });
+    assert!(ctrl.is_live_ssh_running());
+
+    // Transition straight into PowerHold (even if awake hasn't flipped false on the first frame!).
+    let hold_ctx = DevSyncVehicleCtx {
+        interlock: VehicleInterlock::Parked,
+        awake: false,
+        storage: StorageTarget::Installed,
+        hal_connected: true,
+        power_phase: PowerPhase::PowerHold,
+    };
+    let t0 = Instant::now();
+    let first_hold = ctrl.poll(hold_ctx, Instant::now());
+    assert!(
+        t0.elapsed() < Duration::from_millis(40),
+        "PowerHold entry must transition to WaitingDrain non-blockingly, took {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        !first_hold
+            .hal_cmds
+            .contains(&HalCommand::PowerHold { hold: false }),
+        "PowerHold must wait for Live SSH teardown instead of giving up early"
+    );
+
+    // Poll until Live SSH finishes its 220 ms teardown, post-drive upload runs, and hold releases!
+    let (_, cmds, disc) = poll_until(&mut ctrl, hold_ctx, Duration::from_secs(4), |_, o| {
+        o.hal_cmds.contains(&HalCommand::PowerHold { hold: false })
+    });
+    assert!(disc);
+    assert!(cmds.contains(&HalCommand::PowerHold { hold: false }));
+    assert_eq!(h.uploads.lock().unwrap().len(), 1);
+    assert!(
+        !h.wifi_ops
+            .lock()
+            .unwrap()
+            .contains(&WifiOp::RestoreApMode("wlan0".into())),
+        "PowerHold entry must tear down Live SSH for sleep without restarting hostapd"
+    );
+    ctrl.shutdown_all();
+}
+
+#[test]
+fn drain_diag_queue_reclamps_per_bundle_timeout_to_remaining_deadline() {
+    struct TimingUploader {
+        timeouts: Arc<Mutex<Vec<Duration>>>,
+        timeout: Duration,
+        sleep_per_upload: Duration,
+    }
+    impl LogUploader for TimingUploader {
+        fn upload_bundle(
+            &mut self,
+            base_url: &str,
+            filename: &str,
+            gz_bytes: &[u8],
+            _bearer_token: Option<&str>,
+        ) -> Result<UploadReceipt, LogBundleError> {
+            self.timeouts.lock().unwrap().push(self.timeout);
+            thread::sleep(self.sleep_per_upload);
+            Ok(UploadReceipt {
+                status: 200,
+                bytes_sent: gz_bytes.len(),
+                target_url: format!("{base_url}/{filename}"),
+            })
+        }
+    }
+
+    let mut h = TestHarness::new("p2-1-reclamp", vec!["wlan0".into()], false, false);
+    h.env.post_drive_budget = Duration::from_secs(5);
+    let recorded_timeouts: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+    let rt_c = Arc::clone(&recorded_timeouts);
+    h.env.uploader_factory = Arc::new(move |_cfg, _env, total_timeout, _cancel| {
+        Box::new(TimingUploader {
+            timeouts: Arc::clone(&rt_c),
+            timeout: total_timeout,
+            sleep_per_upload: Duration::from_millis(1_800),
+        })
+    });
+
+    let mut cfg = DevSyncConfig::default();
+    cfg.upsert_network(slot_wpa("slot-1", "HomeNet", WifiConnectMode::AutoOnPark))
+        .unwrap();
+    h.save_config(&cfg);
+
+    let queue = h.env.diag_queue();
+    let gate = DiagQueueGate {
+        p4_rw_ready: true,
+        live_usb: false,
+    };
+    for idx in 1..=3 {
+        queue
+            .enqueue(
+                gate,
+                &format!("queued-drive-{idx:03}.tar.gz"),
+                b"\x1f\x8b\x08\x00mock-gz",
+            )
+            .unwrap();
+    }
+
+    let mut ctrl = h.build_controller();
+    let _ = ctrl.poll(parked_running(), Instant::now());
+    let hold_ctx = DevSyncVehicleCtx {
+        interlock: VehicleInterlock::Parked,
+        awake: false,
+        storage: StorageTarget::Installed,
+        hal_connected: true,
+        power_phase: PowerPhase::PowerHold,
+    };
+    let (_, cmds, _) = poll_until(&mut ctrl, hold_ctx, Duration::from_secs(8), |_, o| {
+        o.hal_cmds.contains(&HalCommand::PowerHold { hold: false })
+    });
+    assert!(cmds.contains(&HalCommand::PowerHold { hold: false }));
+
+    let seen = recorded_timeouts.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        2,
+        "expected live + 1 queued bundle before rem < 2 s bail, got {seen:?}"
+    );
+    assert!(
+        seen[1] < seen[0] - Duration::from_millis(1_200),
+        "queued bundle timeout must shrink strictly with remaining deadline: {seen:?}"
+    );
+    assert_eq!(queue.list_queued().unwrap().len(), 2);
+    ctrl.shutdown_all();
+}
+
+#[test]
+fn sta_wifi_scanner_filters_away_and_aborts_on_cancel() {
+    let mut cfg = DevSyncConfig::default();
+    cfg.upsert_network(slot_wpa("slot-1", "HomeNet", WifiConnectMode::AutoOnPark))
+        .unwrap();
+    cfg.upsert_network(slot_wpa(
+        "slot-2",
+        "HomeBackup",
+        WifiConnectMode::AutoOnPark,
+    ))
+    .unwrap();
+
+    // Case A: Cancelable STA scanner sees only unrelated SSIDs -> fast away-from-home enqueue
+    // with ZERO STA connect attempts.
+    let mut h = TestHarness::new("p2-2-scan-miss", vec!["wlan0".into()], false, false);
+    h.env.sta_wifi_scanner = Some(Arc::new(|_iface, _cancel| {
+        vec!["CoffeeShop".to_string(), "Neighbor5G".to_string()]
+    }));
+    h.save_config(&cfg);
+    let mut ctrl = h.build_controller();
+    let _ = ctrl.poll(parked_running(), Instant::now());
+    let hold_ctx = DevSyncVehicleCtx {
+        interlock: VehicleInterlock::Parked,
+        awake: false,
+        storage: StorageTarget::Installed,
+        hal_connected: true,
+        power_phase: PowerPhase::PowerHold,
+    };
+    let (_, cmds, _) = poll_until(&mut ctrl, hold_ctx, Duration::from_secs(3), |_, o| {
+        o.hal_cmds.contains(&HalCommand::PowerHold { hold: false })
+    });
+    assert!(cmds.contains(&HalCommand::PowerHold { hold: false }));
+    assert!(h.wifi_ops.lock().unwrap().is_empty());
+    assert_eq!(h.env.diag_queue().list_queued().unwrap().len(), 1);
+    ctrl.shutdown_all();
+
+    // Case B: Cancel asserted mid-scan aborts promptly with ZERO STA connect attempts!
+    let mut h2 = TestHarness::new("p2-2-scan-cancel", vec!["wlan0".into()], false, false);
+    let scan_started = Arc::new(AtomicBool::new(false));
+    let scan_started_c = Arc::clone(&scan_started);
+    h2.env.sta_wifi_scanner = Some(Arc::new(move |_iface, cancel| {
+        scan_started_c.store(true, Ordering::Release);
+        let dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl {
+            if cancel.load(Ordering::Acquire) {
+                return Vec::new();
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        vec!["HomeNet".to_string()]
+    }));
+    h2.save_config(&cfg);
+    let mut ctrl2 = h2.build_controller();
+    let vctx = parked_running();
+    let _ = ctrl2.handle_action(DevSyncAction::TriggerDevUploadNow, vctx, Instant::now());
+    let ws = Instant::now();
+    while ws.elapsed() < Duration::from_secs(2) && !scan_started.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(scan_started.load(Ordering::Acquire));
+
+    let mut unparked = vctx;
+    unparked.interlock = VehicleInterlock::Unparked;
+    let t0 = Instant::now();
+    let _ = ctrl2.poll(unparked, Instant::now());
+    ctrl2.shutdown_all();
+    assert!(t0.elapsed() < Duration::from_millis(250));
+    assert!(
+        h2.wifi_ops.lock().unwrap().is_empty(),
+        "cancel during SSID scan must abort before pausing AP or attempting STA connect"
+    );
 }
