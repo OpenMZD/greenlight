@@ -275,7 +275,7 @@ impl SshDebugManager {
         self.prepared = Some(files);
         self.active_iface = Some(sta_iface.to_string());
 
-        if let Err(e) = platform.set_ssh_inbound(sta_iface, true) {
+        if let Err(e) = platform.set_ssh_inbound(sta_iface, Some(self.config.port)) {
             self.stop_process_and_cleanup();
             return Err(SshError::Firewall(e));
         }
@@ -283,20 +283,21 @@ impl SshDebugManager {
         Ok(self.prepared.as_ref().expect("prepared files stored"))
     }
 
-    /// Stop `sshd` (`SIGTERM` -> bounded wait -> `SIGKILL` + reap), close TCP 22 in
-    /// `GREENLIGHT_STA_IN`, and securely remove runtime config and keys.
+    /// Stop `sshd` (`SIGTERM` -> bounded wait -> `SIGKILL` + reap), close the configured SSH TCP
+    /// port in `GREENLIGHT_STA_IN`, and securely remove runtime config and keys.
     pub fn stop(&mut self, platform: &mut dyn WifiPlatform) -> Result<(), SshError> {
         let iface = self.active_iface.take();
         self.stop_process_and_cleanup();
         if let Some(ref ifname) = iface {
             platform
-                .set_ssh_inbound(ifname, false)
+                .set_ssh_inbound(ifname, None)
                 .map_err(SshError::Firewall)?;
         }
         Ok(())
     }
 
     fn stop_process_and_cleanup(&mut self) {
+        self.active_iface = None;
         if let Some(mut child) = self.child.take() {
             terminate_child_gracefully(&mut child, Duration::from_millis(STOP_GRACE_MS));
         }
@@ -364,11 +365,16 @@ AuthorizedKeysFile {ak}
         ));
     }
 
+    // Note: omit `UsePAM` so embedded OpenSSH builds compiled `--without-pam` start cleanly
+    // (PAM-enabled builds default `UsePAM` to `no` when invoked with `-f <custom_conf>`).
     conf.push_str(
         "\
-UsePAM no
+AllowAgentForwarding no
 AllowTcpForwarding no
 X11Forwarding no
+PermitTunnel no
+PermitUserEnvironment no
+AuthorizedPrincipalsFile none
 Subsystem sftp internal-sftp
 ",
     );

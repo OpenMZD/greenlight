@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -96,7 +96,7 @@ fn dual_radio_sta_controller_leaves_ap_untouched_and_acc_off_forces_internal_wla
     let profile = HomeWifiProfile::new("HomeNet", "StrongPassphrase123", "wlan1");
     let policy = StaFirewallPolicy {
         lan_upload_target: Some((Ipv4Addr::new(192, 168, 1, 50), 8788)),
-        allow_ssh_inbound: false,
+        ssh_inbound_port: None,
     };
     let lease = ctrl
         .connect_sta_with_policy(&profile, policy.clone())
@@ -104,10 +104,10 @@ fn dual_radio_sta_controller_leaves_ap_untouched_and_acc_off_forces_internal_wla
     assert_eq!(lease.iface, "wlan1");
     assert_eq!(ctrl.platform().firewall_policy, policy);
 
-    ctrl.set_ssh_inbound(true).unwrap();
-    assert!(ctrl.platform().firewall_policy.allow_ssh_inbound);
-    ctrl.set_ssh_inbound(false).unwrap();
-    assert!(!ctrl.platform().firewall_policy.allow_ssh_inbound);
+    ctrl.set_ssh_inbound(Some(2222)).unwrap();
+    assert_eq!(ctrl.platform().firewall_policy.ssh_inbound_port, Some(2222));
+    ctrl.set_ssh_inbound(None).unwrap();
+    assert_eq!(ctrl.platform().firewall_policy.ssh_inbound_port, None);
 
     ctrl.teardown_and_restore_ap().unwrap();
     let ops = &ctrl.platform().ops;
@@ -120,11 +120,11 @@ fn dual_radio_sta_controller_leaves_ap_untouched_and_acc_off_forces_internal_wla
     assert!(ops.contains(&WifiOp::ApplyFirewallAndDropIpv6Ra("wlan1".into())));
     assert!(ops.contains(&WifiOp::SetSshInbound {
         iface: "wlan1".into(),
-        enabled: true
+        port: Some(2222),
     }));
     assert!(ops.contains(&WifiOp::SetSshInbound {
         iface: "wlan1".into(),
-        enabled: false
+        port: None,
     }));
 
     // Single-radio STA on wlan0 MUST pause AP on connect and restore AP on teardown
@@ -149,15 +149,15 @@ fn dual_radio_sta_controller_leaves_ap_untouched_and_acc_off_forces_internal_wla
 
 #[test]
 fn linux_firewall_rule_builders_and_erofs_udhcpc_script_enforce_hardening() {
-    // GREENLIGHT_STA_IN: TCP 22 closed by default, open ONLY when allow_ssh=true
-    let in_default = build_sta_in_rules(false);
+    // GREENLIGHT_STA_IN: SSH closed by default, open strictly for configured port, port 0 rejected
+    let in_default = build_sta_in_rules(None).unwrap();
     assert!(!in_default.iter().any(|r| r.contains(&"22".to_string())));
     assert_eq!(
         in_default.last().unwrap(),
         &vec!["-A", "GREENLIGHT_STA_IN", "-j", "DROP"]
     );
 
-    let in_ssh = build_sta_in_rules(true);
+    let in_ssh = build_sta_in_rules(Some(2222)).unwrap();
     assert!(in_ssh.iter().any(|r| r
         == &vec![
             "-A",
@@ -165,7 +165,7 @@ fn linux_firewall_rule_builders_and_erofs_udhcpc_script_enforce_hardening() {
             "-p",
             "tcp",
             "--dport",
-            "22",
+            "2222",
             "-j",
             "ACCEPT"
         ]));
@@ -173,6 +173,7 @@ fn linux_firewall_rule_builders_and_erofs_udhcpc_script_enforce_hardening() {
         in_ssh.last().unwrap(),
         &vec!["-A", "GREENLIGHT_STA_IN", "-j", "DROP"]
     );
+    assert!(build_sta_in_rules(Some(0)).is_err());
 
     // GREENLIGHT_STA_OUT: TCP 443 always allowed; LAN target added strictly for validated RFC1918
     let out_https = build_sta_out_rules(None).unwrap();
@@ -283,6 +284,13 @@ fn openssh_ed25519_keygen_sshd_config_and_manager_lifecycle() {
     assert!(conf.contains("TrustedUserCAKeys /run/greenlight/ssh/trusted_user_ca_keys\n"));
     assert!(conf.contains("AuthorizedKeysCommand /usr/bin/greenlight-sync ssh-auth %u %t %k %f\n"));
     assert!(conf.contains("AuthorizedKeysCommandUser root\n"));
+    assert!(!conf.contains("UsePAM"));
+    assert!(conf.contains("AllowAgentForwarding no\n"));
+    assert!(conf.contains("AllowTcpForwarding no\n"));
+    assert!(conf.contains("X11Forwarding no\n"));
+    assert!(conf.contains("PermitTunnel no\n"));
+    assert!(conf.contains("PermitUserEnvironment no\n"));
+    assert!(conf.contains("AuthorizedPrincipalsFile none\n"));
     assert!(conf.contains("Subsystem sftp internal-sftp\n"));
 }
 
@@ -315,17 +323,17 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
         Err(SshError::InvalidConfig(_))
     ));
 
-    // Interactive ADB-style manager (allow_interactive_auth=true) starts cleanly with AuthorizedKeysCommand
+    // Interactive ADB-style manager (allow_interactive_auth=true) plumbs custom port cleanly
     let mut mgr = SshDebugManager::new(SshDebugConfig {
         runtime_dir: runtime_dir.clone(),
         host_key_path: runtime_dir.join("ssh_host_ed25519_key"),
-        sshd_bin: fake_sshd,
+        sshd_bin: fake_sshd.clone(),
         auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
         allow_interactive_auth: true,
-        port: 22,
+        port: 2222,
     });
 
-    // Start with authorized key + OpenSSH User CA key -> opens TCP 22, writes 0600 files, tears down cleanly
+    // Start with authorized key + OpenSSH User CA key -> opens TCP 2222, writes 0600 files, tears down cleanly
     let auth_key = sample_ed25519_key(0x51, "dev@mac");
     let ca_key = sample_ed25519_key(0x52, "ca@lab");
     let prepared = mgr
@@ -354,7 +362,7 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
     assert!(prepared.trusted_ca_keys_path.as_ref().unwrap().exists());
     assert!(mock_plat.ops.contains(&WifiOp::SetSshInbound {
         iface: "wlan1".into(),
-        enabled: true
+        port: Some(2222),
     }));
 
     mgr.stop(&mut mock_plat).unwrap();
@@ -365,8 +373,35 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
     assert!(!prepared.trusted_ca_keys_path.unwrap().exists());
     assert!(mock_plat.ops.contains(&WifiOp::SetSshInbound {
         iface: "wlan1".into(),
-        enabled: false
+        port: None,
     }));
+
+    // Rollback on firewall failure clears active_iface so subsequent stop() is a clean no-op
+    let mut fail_plat = MockWifiPlatform {
+        fail_ssh_inbound: Some("iptables failed".to_string()),
+        ..MockWifiPlatform::default()
+    };
+    let mut rollback_mgr = SshDebugManager::new(SshDebugConfig {
+        runtime_dir: runtime_dir.clone(),
+        host_key_path: runtime_dir.join("ssh_host_ed25519_key"),
+        sshd_bin: fake_sshd,
+        auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
+        allow_interactive_auth: true,
+        port: 2222,
+    });
+    assert!(matches!(
+        rollback_mgr.start(
+            "wlan1",
+            Ipv4Addr::new(192, 168, 1, 42),
+            std::slice::from_ref(&auth_key),
+            &[],
+            &mut fail_plat,
+        ),
+        Err(SshError::Firewall(_))
+    ));
+    let ops_after_fail = fail_plat.ops.len();
+    rollback_mgr.stop(&mut fail_plat).unwrap();
+    assert_eq!(fail_plat.ops.len(), ops_after_fail);
 }
 
 #[test]
@@ -528,4 +563,106 @@ fn setup_server_enforces_token_pin_validation_and_immediate_shutdown() {
     std::thread::sleep(Duration::from_millis(150));
     assert!(cancel_srv.is_finished());
     cancel_srv.shutdown();
+}
+
+#[test]
+fn setup_server_handles_safari_preconnect_fast_cancel_and_strict_http_framing() {
+    let loopback_zero = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let srv = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: loopback_zero,
+            timeout: Duration::from_secs(30),
+            initial_config: DevSyncConfig::default(),
+            require_pin: false,
+        },
+        None,
+    )
+    .unwrap();
+    let addr = srv.bind_addr();
+    let tok = srv.token().to_string();
+
+    // 1. Hold an idle Safari speculative preconnect socket open (sending 0 bytes!)
+    let _preconnect = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+
+    // 2. Strict HTTP framing checks MUST succeed immediately despite the idle preconnect socket!
+    let t0 = Instant::now();
+    let (st_te, _) = raw_http_exchange(
+        addr,
+        "POST /save HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    );
+    assert_eq!(st_te, 501);
+    assert!(t0.elapsed() < Duration::from_secs(1));
+
+    let (st_dup_cl, _) = raw_http_exchange(
+        addr,
+        "POST /save HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+    );
+    assert_eq!(st_dup_cl, 400);
+
+    let (st_bad_reqline, _) = raw_http_exchange(addr, "GET / HTTP/2.0\r\nHost: localhost\r\n\r\n");
+    assert_eq!(st_bad_reqline, 400);
+
+    let (st_bad_pct_q, _) = raw_http_exchange(
+        addr,
+        &format!("GET /?token={tok}&x=%A HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+    );
+    assert_eq!(st_bad_pct_q, 400);
+
+    let bad_form = format!("token={tok}&wifi_ssid=Home%");
+    let (st_bad_pct_body, _) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /save HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{bad_form}",
+            bad_form.len()
+        ),
+    );
+    assert_eq!(st_bad_pct_body, 400);
+
+    // 3. Real POST /save completes immediately even while the preconnect socket stays open!
+    let ok_json = serde_json::json!({ "token": tok, "developer_mode_enabled": true }).to_string();
+    let t_save = Instant::now();
+    let (st_ok, _) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /save HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_json}",
+            ok_json.len()
+        ),
+    );
+    assert_eq!(st_ok, 200);
+    assert!(t_save.elapsed() < Duration::from_secs(1));
+    let _saved = srv.recv_config_timeout(Duration::from_secs(2)).unwrap();
+
+    // Shutdown MUST join rapidly (< 500 ms) even with the preconnect socket still open!
+    let t_drop = Instant::now();
+    srv.shutdown();
+    assert!(
+        t_drop.elapsed() < Duration::from_millis(500),
+        "shutdown stalled on preconnect socket: {:?}",
+        t_drop.elapsed()
+    );
+
+    // 4. Active Slowloris partial-header socket MUST NOT stall Reverse/unpark Drop::join()!
+    let slow_srv = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: loopback_zero,
+            timeout: Duration::from_secs(30),
+            initial_config: DevSyncConfig::default(),
+            require_pin: false,
+        },
+        None,
+    )
+    .unwrap();
+    let mut slow_client =
+        TcpStream::connect_timeout(&slow_srv.bind_addr(), Duration::from_secs(2)).unwrap();
+    slow_client.write_all(b"POST /save HTTP/1.1\r\n").unwrap();
+    slow_client.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(40));
+
+    let t_cancel = Instant::now();
+    drop(slow_srv);
+    assert!(
+        t_cancel.elapsed() < Duration::from_millis(500),
+        "Drop::join() blocked on Slowloris client: {:?}",
+        t_cancel.elapsed()
+    );
 }

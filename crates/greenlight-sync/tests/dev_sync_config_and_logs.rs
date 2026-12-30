@@ -4,13 +4,13 @@
 
 use flate2::read::GzDecoder;
 use greenlight_sync::{
-    ConfigError, DevSyncConfig, DiagQueue, DiagQueueConfig, DiagQueueGate, Ed25519SigningKey,
-    HttpLogUploader, HttpUploadConfig, LogBundleError, LogBundleSources, LogUploader,
-    MockLogUploader, UploadMethod, UploadScheme, UploadUrlPolicy, base64_encode,
+    CARPLAY_AP_IP, ConfigError, DevSyncConfig, DiagQueue, DiagQueueConfig, DiagQueueGate,
+    Ed25519SigningKey, HttpLogUploader, HttpUploadConfig, LogBundleError, LogBundleSources,
+    LogUploader, MockLogUploader, UploadMethod, UploadScheme, UploadUrlPolicy, base64_encode,
     build_ram_log_bundle, cleanup_shutdown_tail_after_upload, config_path,
-    format_openssh_ed25519_public, load_pem_root_certs, redact_log_bytes, sync_drive_logs_on_park,
-    validate_bearer_token, validate_ssh_authorized_key_line, validate_ssh_trusted_ca_key_line,
-    validate_upload_url,
+    format_openssh_ed25519_public, is_resolved_upload_ipv4_allowed, load_pem_root_certs,
+    redact_log_bytes, sync_drive_logs_on_park, validate_bearer_token,
+    validate_ssh_authorized_key_line, validate_ssh_trusted_ca_key_line, validate_upload_url,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -195,6 +195,13 @@ fn dev_sync_config_rejects_ssrf_urls_bad_tokens_and_malicious_ssh_keys() {
         "http://10.0.0.50:0/upload",
         "https://localhost/upload",
         "https://127.0.0.1/upload",
+        "https://127.1/upload",
+        "https://0177.0.0.1/upload",
+        "https://0x7f.0.0.1/upload",
+        "https://0x7f.0x0.0x0.0x1/upload",
+        "https://192.168.25601/upload",
+        "https://169.254.43518/upload",
+        "https://2130706433/upload",
         "https://169.254.169.254/upload",
         "https://192.168.100.1/upload",
         "https://logs.example.com:8443/upload",
@@ -209,12 +216,62 @@ fn dev_sync_config_rejects_ssrf_urls_bad_tokens_and_malicious_ssh_keys() {
         );
     }
 
+    // DNS-rebinding resolved IPv4 SSRF guard matrix
+    assert!(!is_resolved_upload_ipv4_allowed(
+        Ipv4Addr::LOCALHOST,
+        true,
+        UploadUrlPolicy::Strict
+    ));
+    assert!(!is_resolved_upload_ipv4_allowed(
+        Ipv4Addr::new(169, 254, 169, 254),
+        true,
+        UploadUrlPolicy::Strict
+    ));
+    assert!(!is_resolved_upload_ipv4_allowed(
+        CARPLAY_AP_IP,
+        true,
+        UploadUrlPolicy::Strict
+    ));
+    assert!(!is_resolved_upload_ipv4_allowed(
+        Ipv4Addr::new(100, 64, 0, 1),
+        true,
+        UploadUrlPolicy::Strict
+    ));
+    assert!(is_resolved_upload_ipv4_allowed(
+        Ipv4Addr::new(93, 184, 216, 34),
+        true,
+        UploadUrlPolicy::Strict
+    ));
+    assert!(is_resolved_upload_ipv4_allowed(
+        Ipv4Addr::new(10, 0, 0, 50),
+        false,
+        UploadUrlPolicy::Strict
+    ));
+    assert!(!is_resolved_upload_ipv4_allowed(
+        CARPLAY_AP_IP,
+        false,
+        UploadUrlPolicy::Strict
+    ));
+    assert!(!is_resolved_upload_ipv4_allowed(
+        Ipv4Addr::LOCALHOST,
+        false,
+        UploadUrlPolicy::Strict
+    ));
+    assert!(is_resolved_upload_ipv4_allowed(
+        Ipv4Addr::LOCALHOST,
+        false,
+        UploadUrlPolicy::AllowLoopbackForTests
+    ));
+
     // Bearer token hygiene
     assert!(validate_bearer_token("gl_tok_abc123.XYZ-_").is_ok());
     assert!(validate_bearer_token("").is_err());
     assert!(validate_bearer_token("has space").is_err());
     assert!(validate_bearer_token("bad\r\nX-Injected: 1").is_err());
+}
 
+#[test]
+fn dev_sync_config_validates_openssh_keys_ca_and_symlink_guards() {
     // Valid OpenSSH keys & CA lines
     let ed = sample_ed25519_pubkey(0x31, "user@host");
     let ecdsa = sample_ssh_wire_key("ecdsa-sha2-nistp256", 65, "nist@host");
@@ -376,6 +433,29 @@ fn ram_log_bundler_redacts_secrets_enforces_allowlist_and_compressed_cap() {
     let red = String::from_utf8(redact_log_bytes(b"passphrase=abc12345 ok=1\n")).unwrap();
     assert_eq!(red, "passphrase=<redacted> ok=1\n");
 
+    // Single-quoted secret values and quoted Bearer tokens must also be redacted
+    let single_q = String::from_utf8(redact_log_bytes(
+        b"psk='HomePass123' wifi_psk='SingleSecret!' 'psk': 'DictVal99'\n\
+          Bearer \"QuotedBearerTok1\" and Bearer 'SingleBearerTok2' end\n",
+    ))
+    .unwrap();
+    for secret in [
+        "HomePass123",
+        "SingleSecret!",
+        "DictVal99",
+        "QuotedBearerTok1",
+        "SingleBearerTok2",
+    ] {
+        assert!(
+            !single_q.contains(secret),
+            "single/quoted secret {secret:?} leaked: {single_q}"
+        );
+    }
+    assert!(single_q.contains("psk='<redacted>'"));
+    assert!(single_q.contains("wifi_psk='<redacted>'"));
+    assert!(single_q.contains("Bearer \"<redacted>\""));
+    assert!(single_q.contains("Bearer '<redacted>'"));
+
     // Verify real system `tar -tzf` parses our POSIX ustar gzip stream cleanly
     let tar_path = td.path().join("bundle.tar.gz");
     fs::write(&tar_path, &bundle.gz_bytes).unwrap();
@@ -511,23 +591,41 @@ fn diag_queue_enforces_gates_sibling_path_fifo_eviction_and_park_sync_flow() {
     ));
     assert!(!queue_dir.exists());
 
-    // Free-space floor fails closed
+    // Free-space floor fails closed WITHOUT destroying existing queued bundles
+    let tight_dir = td.path().join("tight-free");
+    let seed_q = DiagQueue::new(DiagQueueConfig {
+        queue_dir: tight_dir.clone(),
+        max_bundles: 2,
+        max_total_bytes: 512,
+        min_free_bytes: 1024,
+    });
+    let rw_gate_seed = DiagQueueGate {
+        p4_rw_ready: true,
+        live_usb: false,
+    };
+    seed_q
+        .enqueue(rw_gate_seed, "keep-001.tar.gz", &[7u8; 64])
+        .unwrap();
+    seed_q
+        .enqueue(rw_gate_seed, "keep-002.tar.gz", &[8u8; 64])
+        .unwrap();
     let tight_free_q = DiagQueue::new(DiagQueueConfig {
-        queue_dir: td.path().join("tight-free"),
+        queue_dir: tight_dir,
+        max_bundles: 2,
+        max_total_bytes: 512,
         min_free_bytes: u64::MAX / 2,
-        ..DiagQueueConfig::default()
     });
     assert!(matches!(
-        tight_free_q.enqueue(
-            DiagQueueGate {
-                p4_rw_ready: true,
-                live_usb: false
-            },
-            "b1.tar.gz",
-            &[1u8; 64]
-        ),
+        tight_free_q.enqueue(rw_gate_seed, "b3.tar.gz", &[9u8; 64]),
         Err(LogBundleError::InsufficientFreeSpace { .. })
     ));
+    let preserved: Vec<String> = tight_free_q
+        .list_queued()
+        .unwrap()
+        .into_iter()
+        .map(|b| b.filename)
+        .collect();
+    assert_eq!(preserved, vec!["keep-001.tar.gz", "keep-002.tar.gz"]);
 
     // FIFO oldest eviction across count cap (3) and byte cap (300 B)
     let rw_gate = DiagQueueGate {
@@ -549,8 +647,16 @@ fn diag_queue_enforces_gates_sibling_path_fifo_eviction_and_park_sync_flow() {
         names,
         vec!["drive-002.tar.gz", "drive-003.tar.gz", "drive-004.tar.gz"]
     );
+}
 
-    // End-to-end sync_drive_logs_on_park:
+#[test]
+fn sync_drive_logs_on_park_queues_away_and_sweeps_cleanly_at_home() {
+    let td = TempDir::new("park-sync");
+    let rw_gate = DiagQueueGate {
+        p4_rw_ready: true,
+        live_usb: false,
+    };
+
     // 1) Away from home (uploader=None) queues to p4 and leaves last-shutdown intact
     let tmp_dir = td.path().join("ram-tmp");
     let tail_dir = td.path().join("p3/diag-tail/last-shutdown");

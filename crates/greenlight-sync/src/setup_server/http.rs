@@ -7,9 +7,19 @@ use crate::crypto::zeroize_bytes;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// Hard cap on incoming HTTP request bytes (32 KiB).
 const MAX_HTTP_REQUEST_BYTES: usize = 32 * 1024;
+
+/// Short read slice so workers observe `cancel` / `saved` within <= 50 ms.
+const READ_SLICE_TIMEOUT: Duration = Duration::from_millis(50);
+
+pub(super) enum ReadReqError {
+    Cancelled,
+    HttpStatus(u16),
+}
 
 pub(super) struct HttpRequest {
     pub(super) method: String,
@@ -25,58 +35,52 @@ impl Drop for HttpRequest {
     }
 }
 
-pub(super) fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, u16> {
+pub(super) fn read_http_request(
+    stream: &mut TcpStream,
+    cancel: &AtomicBool,
+    saved: &AtomicBool,
+    deadline: Instant,
+) -> Result<HttpRequest, ReadReqError> {
+    let _ = stream.set_read_timeout(Some(READ_SLICE_TIMEOUT));
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
+
     let header_end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
         }
         if buf.len() >= MAX_HTTP_REQUEST_BYTES {
-            return Err(413);
+            zeroize_bytes(&mut buf);
+            return Err(ReadReqError::HttpStatus(413));
         }
-        let n = stream.read(&mut chunk).map_err(|_| 400u16)?;
+        let n = read_chunk_bounded(stream, &mut chunk, cancel, saved, deadline)
+            .inspect_err(|_| zeroize_bytes(&mut buf))?;
         if n == 0 {
-            return Err(400);
+            zeroize_bytes(&mut buf);
+            return Err(ReadReqError::HttpStatus(400));
         }
         buf.extend_from_slice(&chunk[..n]);
     };
 
-    let head_str = std::str::from_utf8(&buf[..header_end]).map_err(|_| 400u16)?;
-    let mut lines = head_str.split("\r\n");
-    let req_line = lines.next().ok_or(400u16)?;
-    let mut req_parts = req_line.split_whitespace();
-    let method = req_parts.next().ok_or(400u16)?.to_string();
-    let target = req_parts.next().ok_or(400u16)?;
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (target.to_string(), String::new()),
-    };
+    let (method, path, query, headers, content_len) =
+        parse_http_head(&buf[..header_end]).inspect_err(|_| zeroize_bytes(&mut buf))?;
 
-    let mut headers = BTreeMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-
-    let content_len: usize = headers
-        .get("content-length")
-        .map(|v| v.parse::<usize>().map_err(|_| 400u16))
-        .transpose()?
-        .unwrap_or(0);
     let body_start = header_end + 4;
     if body_start.saturating_add(content_len) > MAX_HTTP_REQUEST_BYTES {
-        return Err(413);
+        zeroize_bytes(&mut buf);
+        return Err(ReadReqError::HttpStatus(413));
     }
     while buf.len() < body_start + content_len {
-        let n = stream.read(&mut chunk).map_err(|_| 400u16)?;
+        let n = read_chunk_bounded(stream, &mut chunk, cancel, saved, deadline)
+            .inspect_err(|_| zeroize_bytes(&mut buf))?;
         if n == 0 {
-            return Err(400);
+            zeroize_bytes(&mut buf);
+            return Err(ReadReqError::HttpStatus(400));
         }
         buf.extend_from_slice(&chunk[..n]);
         if buf.len() > MAX_HTTP_REQUEST_BYTES {
-            return Err(413);
+            zeroize_bytes(&mut buf);
+            return Err(ReadReqError::HttpStatus(413));
         }
     }
 
@@ -91,6 +95,99 @@ pub(super) fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, u
     })
 }
 
+fn read_chunk_bounded(
+    stream: &mut TcpStream,
+    chunk: &mut [u8],
+    cancel: &AtomicBool,
+    saved: &AtomicBool,
+    deadline: Instant,
+) -> Result<usize, ReadReqError> {
+    loop {
+        if cancel.load(Ordering::Acquire) || saved.load(Ordering::Acquire) {
+            return Err(ReadReqError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(ReadReqError::HttpStatus(408));
+        }
+        match stream.read(chunk) {
+            Ok(n) => return Ok(n),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Err(ReadReqError::HttpStatus(400)),
+        }
+    }
+}
+
+type ParsedHttpHead = (String, String, String, BTreeMap<String, String>, usize);
+
+fn parse_http_head(head_bytes: &[u8]) -> Result<ParsedHttpHead, ReadReqError> {
+    let head_str = std::str::from_utf8(head_bytes).map_err(|_| ReadReqError::HttpStatus(400))?;
+    let mut lines = head_str.split("\r\n");
+    let req_line = lines.next().ok_or(ReadReqError::HttpStatus(400))?;
+
+    // Strict HTTP/1.x request line: exactly 3 single-space-delimited tokens.
+    let mut req_parts = req_line.split(' ');
+    let method = req_parts.next().ok_or(ReadReqError::HttpStatus(400))?;
+    let target = req_parts.next().ok_or(ReadReqError::HttpStatus(400))?;
+    let version = req_parts.next().ok_or(ReadReqError::HttpStatus(400))?;
+    if req_parts.next().is_some()
+        || method.is_empty()
+        || !method.bytes().all(|b| b.is_ascii_uppercase())
+        || !target.starts_with('/')
+        || target.bytes().any(|b| !(0x21..=0x7e).contains(&b))
+        || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+    {
+        return Err(ReadReqError::HttpStatus(400));
+    }
+
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.to_string(), String::new()),
+    };
+
+    let mut headers = BTreeMap::new();
+    let mut content_len: Option<usize> = None;
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(ReadReqError::HttpStatus(400));
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_string();
+        if key.is_empty() {
+            return Err(ReadReqError::HttpStatus(400));
+        }
+        if key == "transfer-encoding" {
+            return Err(ReadReqError::HttpStatus(501));
+        }
+        if key == "content-length" {
+            if content_len.is_some() || val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ReadReqError::HttpStatus(400));
+            }
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| ReadReqError::HttpStatus(400))?;
+            content_len = Some(parsed);
+        }
+        headers.insert(key, val);
+    }
+
+    Ok((
+        method.to_string(),
+        path,
+        query,
+        headers,
+        content_len.unwrap_or(0),
+    ))
+}
+
 pub(super) fn write_response(
     stream: &mut TcpStream,
     status: u16,
@@ -102,7 +199,10 @@ pub(super) fn write_response(
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        408 => "Request Timeout",
+        409 => "Conflict",
         413 => "Payload Too Large",
+        501 => "Not Implemented",
         _ => "Error",
     };
     let resp = format!(
@@ -119,7 +219,7 @@ pub(super) fn write_response(
     stream.flush()
 }
 
-pub(super) fn parse_form_urlencoded(input: &str) -> BTreeMap<String, String> {
+pub(super) fn parse_form_urlencoded(input: &str) -> Result<BTreeMap<String, String>, ()> {
     let mut map = BTreeMap::new();
     for pair in input.split('&') {
         if pair.is_empty() {
@@ -129,11 +229,11 @@ pub(super) fn parse_form_urlencoded(input: &str) -> BTreeMap<String, String> {
             Some((k, v)) => (k, v),
             None => (pair, ""),
         };
-        if let (Ok(dk), Ok(dv)) = (percent_decode(k), percent_decode(v)) {
-            map.insert(dk, dv);
-        }
+        let dk = percent_decode(k)?;
+        let dv = percent_decode(v)?;
+        map.insert(dk, dv);
     }
-    map
+    Ok(map)
 }
 
 fn percent_decode(s: &str) -> Result<String, ()> {
@@ -146,7 +246,10 @@ fn percent_decode(s: &str) -> Result<String, ()> {
                 out.push(b' ');
                 i += 1;
             }
-            b'%' if i + 2 < bytes.len() => {
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(());
+                }
                 let hi = hex_val(bytes[i + 1]).ok_or(())?;
                 let lo = hex_val(bytes[i + 2]).ok_or(())?;
                 out.push((hi << 4) | lo);

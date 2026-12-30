@@ -76,8 +76,10 @@ pub fn parse_openssh_user_cert(
         return Err(CryptoError::InvalidPublicKey);
     }
 
-    // Key-type-specific certified public key fields per PROTOCOL.certkeys
-    skip_cert_subject_pubkey(&mut cur, expected_cert_type)?;
+    // Key-type-specific certified public key fields per PROTOCOL.certkeys; also reconstruct the
+    // plain subject public key wire blob so `cert_fingerprint` matches OpenSSH `sshd` `%f` and
+    // `ssh-keygen -lf` (`sshkey_fingerprint_raw(..., force_plain=1)`).
+    let subject_plain_blob = extract_cert_subject_plain_pubkey(&mut cur, expected_cert_type)?;
 
     let serial = cur.read_u64()?;
     let cert_kind = cur.read_u32()?;
@@ -106,7 +108,7 @@ pub fn parse_openssh_user_cert(
     let ca_key_type = extract_ca_key_type(sig_key_raw)?;
     let ca_pubkey_b64 = base64_encode(sig_key_raw);
     let ca_fingerprint = format_ssh_sha256_fingerprint(sig_key_raw);
-    let cert_fingerprint = format_ssh_sha256_fingerprint(cert_blob);
+    let cert_fingerprint = format_ssh_sha256_fingerprint(&subject_plain_blob);
 
     Ok(ParsedSshCertificate {
         cert_type: expected_cert_type.to_string(),
@@ -123,44 +125,65 @@ pub fn parse_openssh_user_cert(
     })
 }
 
-fn skip_cert_subject_pubkey(cur: &mut WireCursor<'_>, cert_type: &str) -> Result<(), CryptoError> {
+fn push_ssh_string(dst: &mut Vec<u8>, data: &[u8]) {
+    dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    dst.extend_from_slice(data);
+}
+
+fn extract_cert_subject_plain_pubkey(
+    cur: &mut WireCursor<'_>,
+    cert_type: &str,
+) -> Result<Vec<u8>, CryptoError> {
+    let mut plain = Vec::with_capacity(64);
     match cert_type {
         "ssh-ed25519-cert-v01@openssh.com" => {
             let pk = cur.read_string()?;
             if pk.len() != 32 {
                 return Err(CryptoError::InvalidPublicKey);
             }
+            push_ssh_string(&mut plain, b"ssh-ed25519");
+            push_ssh_string(&mut plain, pk);
         }
         "sk-ssh-ed25519-cert-v01@openssh.com" => {
             let pk = cur.read_string()?;
-            let _app = cur.read_string()?;
-            if pk.len() != 32 {
+            let app = cur.read_string()?;
+            if pk.len() != 32 || app.is_empty() {
                 return Err(CryptoError::InvalidPublicKey);
             }
+            push_ssh_string(&mut plain, b"sk-ssh-ed25519@openssh.com");
+            push_ssh_string(&mut plain, pk);
+            push_ssh_string(&mut plain, app);
         }
         "ecdsa-sha2-nistp256-cert-v01@openssh.com"
         | "ecdsa-sha2-nistp384-cert-v01@openssh.com"
         | "ecdsa-sha2-nistp521-cert-v01@openssh.com" => {
-            let expected_curve: &[u8] = if cert_type.contains("nistp256") {
-                b"nistp256"
+            let (plain_type, expected_curve): (&[u8], &[u8]) = if cert_type.contains("nistp256") {
+                (b"ecdsa-sha2-nistp256", b"nistp256")
             } else if cert_type.contains("nistp384") {
-                b"nistp384"
+                (b"ecdsa-sha2-nistp384", b"nistp384")
             } else {
-                b"nistp521"
+                (b"ecdsa-sha2-nistp521", b"nistp521")
             };
             let curve = cur.read_string()?;
             let q = cur.read_string()?;
             if curve != expected_curve || q.is_empty() {
                 return Err(CryptoError::InvalidPublicKey);
             }
+            push_ssh_string(&mut plain, plain_type);
+            push_ssh_string(&mut plain, curve);
+            push_ssh_string(&mut plain, q);
         }
         "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com" => {
             let curve = cur.read_string()?;
             let q = cur.read_string()?;
-            let _app = cur.read_string()?;
-            if curve != b"nistp256" || q.is_empty() {
+            let app = cur.read_string()?;
+            if curve != b"nistp256" || q.is_empty() || app.is_empty() {
                 return Err(CryptoError::InvalidPublicKey);
             }
+            push_ssh_string(&mut plain, b"sk-ecdsa-sha2-nistp256@openssh.com");
+            push_ssh_string(&mut plain, curve);
+            push_ssh_string(&mut plain, q);
+            push_ssh_string(&mut plain, app);
         }
         "ssh-rsa-cert-v01@openssh.com" => {
             let e = cur.read_string()?;
@@ -168,10 +191,13 @@ fn skip_cert_subject_pubkey(cur: &mut WireCursor<'_>, cert_type: &str) -> Result
             if e.is_empty() || n.is_empty() {
                 return Err(CryptoError::InvalidPublicKey);
             }
+            push_ssh_string(&mut plain, b"ssh-rsa");
+            push_ssh_string(&mut plain, e);
+            push_ssh_string(&mut plain, n);
         }
         _ => return Err(CryptoError::InvalidPublicKey),
     }
-    Ok(())
+    Ok(plain)
 }
 
 fn parse_principals(buf: &[u8]) -> Result<Vec<String>, CryptoError> {

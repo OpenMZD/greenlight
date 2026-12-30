@@ -104,22 +104,23 @@ pub(super) fn validate_and_build_prompt(
 
     let decoded = base64_decode_strict(&req.key_blob_b64)
         .map_err(|e| SshAuthError::InvalidRequest(format!("invalid key base64: {e}")))?;
-    let computed_fp = format_ssh_sha256_fingerprint(&decoded);
-    if !ct_eq_bytes(computed_fp.as_bytes(), req.fingerprint.as_bytes()) {
-        return Err(SshAuthError::InvalidRequest(
-            "SSH fingerprint does not match key blob".to_string(),
-        ));
-    }
 
     if is_openssh_cert_type(&req.key_type) {
         let cert = parse_openssh_user_cert(&req.key_type, &decoded)
             .map_err(|e| SshAuthError::InvalidRequest(format!("invalid OpenSSH cert: {e}")))?;
+        // OpenSSH `sshd` `%f` hashes the plain subject public key (`force_plain=1`), matching
+        // `cert.cert_fingerprint` and `ssh-keygen -lf`.
+        if !ct_eq_bytes(cert.cert_fingerprint.as_bytes(), req.fingerprint.as_bytes()) {
+            return Err(SshAuthError::InvalidRequest(
+                "SSH certificate fingerprint does not match subject key".to_string(),
+            ));
+        }
         return Ok(SshAuthPrompt {
             request_id,
             user: req.user.clone(),
             key_type: req.key_type.clone(),
             key_blob_b64: req.key_blob_b64.clone(),
-            fingerprint: computed_fp,
+            fingerprint: cert.cert_fingerprint,
             is_certificate: true,
             cert_key_id: Some(cert.key_id),
             cert_principals: cert.valid_principals,
@@ -127,6 +128,13 @@ pub(super) fn validate_and_build_prompt(
             ca_pubkey_b64: Some(cert.ca_pubkey_b64),
             ca_fingerprint: Some(cert.ca_fingerprint),
         });
+    }
+
+    let computed_fp = format_ssh_sha256_fingerprint(&decoded);
+    if !ct_eq_bytes(computed_fp.as_bytes(), req.fingerprint.as_bytes()) {
+        return Err(SshAuthError::InvalidRequest(
+            "SSH fingerprint does not match key blob".to_string(),
+        ));
     }
 
     let candidate_line = format!("{} {}", req.key_type, req.key_blob_b64);

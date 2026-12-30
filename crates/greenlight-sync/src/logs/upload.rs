@@ -4,17 +4,24 @@
 
 use super::LogBundleError;
 use super::queue::validate_bundle_filename;
-use crate::config::{UploadUrlPolicy, validate_bearer_token, validate_upload_url_with_policy};
+use crate::config::{
+    CARPLAY_AP_IP, UploadUrlPolicy, is_rfc1918_ipv4, is_ssrf_forbidden_ipv4, validate_bearer_token,
+    validate_upload_url_with_policy,
+};
 use crate::wifi::DEFAULT_CA_BUNDLE_PATH;
 use std::fs::OpenOptions;
 use std::io::{self, Read};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use ureq::config::IpFamily;
+use ureq::config::{Config as UreqConfig, IpFamily};
+use ureq::http::Uri;
 use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider, parse_pem};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use ureq::{Agent, SendBody};
 
 /// Default TCP/TLS connect timeout (8 s, fits comfortably inside post-drive hold budget).
@@ -133,6 +140,9 @@ impl HttpLogUploader {
             Duration::from_secs(MAX_UPLOAD_TOTAL_TIMEOUT_SECS),
         );
 
+        let per_read = Duration::from_secs(10).min(total_timeout);
+        let per_write = Duration::from_secs(5).min(total_timeout);
+
         let mut builder = Agent::config_builder()
             .ip_family(IpFamily::Ipv4Only)
             .proxy(None)
@@ -141,8 +151,8 @@ impl HttpLogUploader {
             .http_status_as_error(false)
             .timeout_connect(Some(connect_timeout))
             .timeout_global(Some(total_timeout))
-            .timeout_per_read(Some(Duration::from_secs(2)))
-            .timeout_per_write(Some(Duration::from_secs(2)));
+            .timeout_per_read(Some(per_read))
+            .timeout_per_write(Some(per_write));
 
         if https_only {
             let certs = load_pem_root_certs(&self.config.ca_bundle_path)?;
@@ -158,7 +168,16 @@ impl HttpLogUploader {
             builder = builder.tls_config(tls);
         }
 
-        Ok(builder.build().new_agent())
+        let agent_cfg = builder.build();
+        let resolver = SsrfGuardedResolver {
+            https_only,
+            url_policy: self.config.url_policy,
+        };
+        Ok(Agent::with_parts(
+            agent_cfg,
+            DefaultConnector::default(),
+            resolver,
+        ))
     }
 }
 
@@ -231,6 +250,60 @@ impl LogUploader for HttpLogUploader {
             bytes_sent: gz_bytes.len(),
             target_url,
         })
+    }
+}
+
+/// Return `true` if a DNS-resolved IPv4 address is permitted for upload under the active
+/// transport scheme (`https_only`) and [`UploadUrlPolicy`], defending against DNS rebinding
+/// onto loopback, link-local metadata, or the isolated CarPlay SoftAP.
+pub fn is_resolved_upload_ipv4_allowed(
+    ip: Ipv4Addr,
+    https_only: bool,
+    policy: UploadUrlPolicy,
+) -> bool {
+    if https_only {
+        !is_ssrf_forbidden_ipv4(ip)
+    } else {
+        match policy {
+            UploadUrlPolicy::Strict => is_rfc1918_ipv4(ip) && ip != CARPLAY_AP_IP,
+            UploadUrlPolicy::AllowLoopbackForTests => {
+                (is_rfc1918_ipv4(ip) && ip != CARPLAY_AP_IP) || ip == Ipv4Addr::LOCALHOST
+            }
+        }
+    }
+}
+
+/// Custom `ureq` resolver wrapping [`DefaultResolver`] to reject SSRF/DNS-rebinding IPv4
+/// addresses BEFORE any TCP socket connect attempt.
+#[derive(Debug, Clone, Copy)]
+struct SsrfGuardedResolver {
+    https_only: bool,
+    url_policy: UploadUrlPolicy,
+}
+
+impl Resolver for SsrfGuardedResolver {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &UreqConfig,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let resolved = DefaultResolver::default().resolve(uri, config, timeout)?;
+        let mut allowed = self.empty();
+        for &addr in &resolved {
+            if let SocketAddr::V4(v4) = addr
+                && is_resolved_upload_ipv4_allowed(*v4.ip(), self.https_only, self.url_policy)
+            {
+                allowed.push(addr);
+            }
+        }
+        if allowed.is_empty() {
+            return Err(ureq::Error::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "resolved upload address blocked by SSRF guard",
+            )));
+        }
+        Ok(allowed)
     }
 }
 

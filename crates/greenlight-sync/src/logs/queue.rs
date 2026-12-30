@@ -148,27 +148,46 @@ impl DiagQueue {
         ensure_secure_dir(&self.config.queue_dir)
             .map_err(|e| LogBundleError::Io(format!("secure queue dir: {e}")))?;
 
-        let mut existing = self.list_queued()?;
-        let mut total_bytes: u64 = existing.iter().map(|b| b.size_bytes).sum();
-        let mut evicted_files = Vec::new();
+        let existing = self.list_queued()?;
+        let total_bytes: u64 = existing.iter().map(|b| b.size_bytes).sum();
 
-        // FIFO oldest eviction to keep count < max_bundles and total + incoming <= max_total_bytes.
-        while !existing.is_empty()
-            && (existing.len() >= self.config.max_bundles
-                || total_bytes.saturating_add(incoming_len) > self.config.max_total_bytes)
+        // Plan FIFO oldest eviction BEFORE unlinking anything, and verify free-space feasibility
+        // so older drive bundles are NEVER destroyed when the filesystem cannot meet the free floor.
+        let mut keep_count = existing.len();
+        let mut keep_bytes = total_bytes;
+        let mut evict_count = 0usize;
+        let mut planned_freed_bytes = 0u64;
+        while evict_count < existing.len()
+            && (keep_count >= self.config.max_bundles
+                || keep_bytes.saturating_add(incoming_len) > self.config.max_total_bytes)
         {
-            let oldest = existing.remove(0);
+            let sz = existing[evict_count].size_bytes;
+            keep_count -= 1;
+            keep_bytes = keep_bytes.saturating_sub(sz);
+            planned_freed_bytes = planned_freed_bytes.saturating_add(sz);
+            evict_count += 1;
+        }
+
+        let avail_before = available_fs_bytes(&self.config.queue_dir)?;
+        let required = self.config.min_free_bytes.saturating_add(incoming_len);
+        if avail_before.saturating_add(planned_freed_bytes) < required {
+            return Err(LogBundleError::InsufficientFreeSpace {
+                available_bytes: avail_before,
+                required_bytes: required,
+            });
+        }
+
+        let mut evicted_files = Vec::new();
+        for oldest in existing.into_iter().take(evict_count) {
             if fs::remove_file(&oldest.path).is_ok() {
-                total_bytes = total_bytes.saturating_sub(oldest.size_bytes);
                 evicted_files.push(oldest.filename);
             } else {
                 break;
             }
         }
 
-        // Verify backing filesystem retains >= min_free_bytes after adding this bundle.
+        // Re-verify live available space after planned eviction before allocating the new bundle.
         let avail = available_fs_bytes(&self.config.queue_dir)?;
-        let required = self.config.min_free_bytes.saturating_add(incoming_len);
         if avail < required {
             return Err(LogBundleError::InsufficientFreeSpace {
                 available_bytes: avail,

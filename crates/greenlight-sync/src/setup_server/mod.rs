@@ -7,20 +7,21 @@
 //! and shuts down immediately.
 
 mod http;
+mod payload;
 
-use crate::config::{CARPLAY_AP_IP, ConfigError, DevSyncConfig};
+use crate::config::{CARPLAY_AP_IP, DevSyncConfig};
 use crate::crypto::{ct_eq_bytes, encode_hex, fill_os_random, zeroize_bytes, zeroize_string};
 use http::{
-    HttpRequest, json_quote, parse_form_urlencoded, read_http_request, render_saved_html,
-    render_setup_html, write_response,
+    HttpRequest, ReadReqError, json_quote, parse_form_urlencoded, read_http_request,
+    render_saved_html, render_setup_html, write_response,
 };
-use serde::Deserialize;
+use payload::{build_config_from_payload, format_safe_validation_error, parse_save_payload};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -30,11 +31,17 @@ pub const DEFAULT_SETUP_SERVER_PORT: u16 = 8790;
 /// Default auto-shutdown timeout for the parked setup server (300 s).
 pub const DEFAULT_SETUP_SERVER_TIMEOUT_SECS: u64 = 300;
 
-/// Per-socket read/write timeout so a stalled client cannot wedge shutdown.
-const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Overall per-request wall-clock deadline defending against Slowloris trickles.
+const PER_REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Poll interval for checking `cancel` and overall `timeout`.
-const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Bounded response write timeout so a half-closed client cannot block shutdown.
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Poll interval for checking `cancel`, `saved`, and overall `timeout`.
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Maximum concurrent client sockets served simultaneously (handles Safari speculative preconnect).
+const MAX_CONCURRENT_CLIENTS: usize = 8;
 
 /// Default bind socket address (`192.168.100.1:8790`).
 pub fn default_setup_bind_addr() -> SocketAddr {
@@ -158,15 +165,16 @@ impl SetupServerHandle {
         let cancel = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let (tx, rx) = mpsc::channel();
 
-        let state = ServerState {
+        let state = Arc::new(ServerState {
             token: token.clone(),
             pin: pin.clone(),
             require_pin: config.require_pin,
             initial: config.initial_config,
             timeout: config.timeout,
             cancel: Arc::clone(&cancel),
-            tx,
-        };
+            saved: AtomicBool::new(false),
+            tx: Mutex::new(Some(tx)),
+        });
 
         let thread = thread::Builder::new()
             .name("gl-setup-http".to_string())
@@ -234,7 +242,8 @@ struct ServerState {
     initial: DevSyncConfig,
     timeout: Duration,
     cancel: Arc<AtomicBool>,
-    tx: mpsc::Sender<DevSyncConfig>,
+    saved: AtomicBool,
+    tx: Mutex<Option<mpsc::Sender<DevSyncConfig>>>,
 }
 
 impl Drop for ServerState {
@@ -244,19 +253,67 @@ impl Drop for ServerState {
     }
 }
 
-fn run_server_loop(listener: TcpListener, state: ServerState) {
+struct ActiveWorkerGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
+    let mut i = 0;
+    while i < workers.len() {
+        if workers[i].is_finished() {
+            let _ = workers.swap_remove(i).join();
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn run_server_loop(listener: TcpListener, state: Arc<ServerState>) {
     let start = Instant::now();
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+
     loop {
-        if state.cancel.load(Ordering::Acquire) || start.elapsed() >= state.timeout {
+        reap_finished_workers(&mut workers);
+        if state.cancel.load(Ordering::Acquire)
+            || state.saved.load(Ordering::Acquire)
+            || start.elapsed() >= state.timeout
+        {
             break;
         }
         match listener.accept() {
             Ok((mut stream, _peer)) => {
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
-                if handle_client(&mut stream, &state) {
-                    break;
+                let prev = active.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_CONCURRENT_CLIENTS {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
+                    let _ = write_response(
+                        &mut stream,
+                        503,
+                        "text/plain; charset=utf-8",
+                        "Service Busy\n",
+                    );
+                    continue;
+                }
+                let state_c = Arc::clone(&state);
+                let active_c = Arc::clone(&active);
+                let req_deadline = Instant::now() + PER_REQUEST_DEADLINE;
+                match thread::Builder::new()
+                    .name("gl-setup-conn".to_string())
+                    .spawn(move || {
+                        let _guard = ActiveWorkerGuard(active_c);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
+                        handle_client(&mut stream, &state_c, req_deadline);
+                    }) {
+                    Ok(h) => workers.push(h),
+                    Err(_) => {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                    }
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -267,20 +324,35 @@ fn run_server_loop(listener: TcpListener, state: ServerState) {
             }
         }
     }
+
+    // Signal any in-flight workers (e.g. Safari preconnect or Slowloris) to exit within <= 50 ms.
+    state.cancel.store(true, Ordering::Release);
+    for h in workers {
+        let _ = h.join();
+    }
 }
 
-fn handle_client(stream: &mut TcpStream, state: &ServerState) -> bool {
-    let req = match read_http_request(stream) {
+fn handle_client(stream: &mut TcpStream, state: &ServerState, req_deadline: Instant) {
+    let req = match read_http_request(stream, &state.cancel, &state.saved, req_deadline) {
         Ok(r) => r,
-        Err(status) => {
-            let _ = write_response(stream, status, "text/plain; charset=utf-8", "Bad Request\n");
-            return false;
+        Err(ReadReqError::Cancelled) => return,
+        Err(ReadReqError::HttpStatus(status)) => {
+            let _ = write_response(
+                stream,
+                status,
+                "text/plain; charset=utf-8",
+                "Request Rejected\n",
+            );
+            return;
         }
     };
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
-            let q = parse_form_urlencoded(&req.query);
+            let Ok(q) = parse_form_urlencoded(&req.query) else {
+                let _ = write_response(stream, 400, "text/plain; charset=utf-8", "Bad Query\n");
+                return;
+            };
             let provided = q
                 .get("token")
                 .map(String::as_str)
@@ -293,62 +365,19 @@ fn handle_client(stream: &mut TcpStream, state: &ServerState) -> bool {
                     "text/plain; charset=utf-8",
                     "Forbidden: invalid setup token\n",
                 );
-                return false;
+                return;
             }
             let page = render_setup_html(&state.initial, &state.token, state.require_pin, None);
             let _ = write_response(stream, 200, "text/html; charset=utf-8", &page);
-            false
         }
         ("POST", "/save") => handle_save_post(stream, &req, state),
         _ => {
             let _ = write_response(stream, 404, "text/plain; charset=utf-8", "Not Found\n");
-            false
         }
     }
 }
 
-#[derive(Default, Deserialize)]
-struct SavePayload {
-    #[serde(default)]
-    token: Option<String>,
-    #[serde(default)]
-    pin: Option<String>,
-    #[serde(default)]
-    developer_mode_enabled: Option<bool>,
-    #[serde(default)]
-    auto_upload_on_park: Option<bool>,
-    #[serde(default)]
-    wifi_ssid: Option<String>,
-    #[serde(default)]
-    wifi_psk: Option<String>,
-    #[serde(default)]
-    upload_url: Option<String>,
-    #[serde(default)]
-    upload_bearer_token: Option<String>,
-    #[serde(default)]
-    ssh_authorized_keys: Option<String>,
-    #[serde(default)]
-    ssh_trusted_user_ca_keys: Option<String>,
-}
-
-impl Drop for SavePayload {
-    fn drop(&mut self) {
-        if let Some(ref mut s) = self.token {
-            zeroize_string(s);
-        }
-        if let Some(ref mut s) = self.pin {
-            zeroize_string(s);
-        }
-        if let Some(ref mut s) = self.wifi_psk {
-            zeroize_string(s);
-        }
-        if let Some(ref mut s) = self.upload_bearer_token {
-            zeroize_string(s);
-        }
-    }
-}
-
-fn handle_save_post(stream: &mut TcpStream, req: &HttpRequest, state: &ServerState) -> bool {
+fn handle_save_post(stream: &mut TcpStream, req: &HttpRequest, state: &ServerState) {
     let is_json = req
         .headers
         .get("content-type")
@@ -358,11 +387,14 @@ fn handle_save_post(stream: &mut TcpStream, req: &HttpRequest, state: &ServerSta
         Ok(p) => p,
         Err(msg) => {
             let _ = write_response(stream, 400, "text/plain; charset=utf-8", &msg);
-            return false;
+            return;
         }
     };
 
-    let q = parse_form_urlencoded(&req.query);
+    let Ok(q) = parse_form_urlencoded(&req.query) else {
+        let _ = write_response(stream, 400, "text/plain; charset=utf-8", "Bad Query\n");
+        return;
+    };
     let provided_tok = payload
         .token
         .as_deref()
@@ -376,7 +408,7 @@ fn handle_save_post(stream: &mut TcpStream, req: &HttpRequest, state: &ServerSta
             "text/plain; charset=utf-8",
             "Forbidden: invalid setup token\n",
         );
-        return false;
+        return;
     }
 
     if state.require_pin {
@@ -392,7 +424,7 @@ fn handle_save_post(stream: &mut TcpStream, req: &HttpRequest, state: &ServerSta
                 "text/plain; charset=utf-8",
                 "Forbidden: invalid setup PIN\n",
             );
-            return false;
+            return;
         }
     }
 
@@ -407,10 +439,21 @@ fn handle_save_post(stream: &mut TcpStream, req: &HttpRequest, state: &ServerSta
                 render_setup_html(&state.initial, &state.token, state.require_pin, Some(&msg));
             let _ = write_response(stream, 400, "text/html; charset=utf-8", &page);
         }
-        return false;
+        return;
     }
 
-    let _ = state.tx.send(cfg);
+    let tx_opt = state.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(tx) = tx_opt else {
+        let _ = write_response(
+            stream,
+            409,
+            "text/plain; charset=utf-8",
+            "Configuration already saved\n",
+        );
+        return;
+    };
+    let _ = tx.send(cfg);
+    state.saved.store(true, Ordering::Release);
     if is_json {
         let _ = write_response(
             stream,
@@ -421,98 +464,5 @@ fn handle_save_post(stream: &mut TcpStream, req: &HttpRequest, state: &ServerSta
     } else {
         let ok_html = render_saved_html();
         let _ = write_response(stream, 200, "text/html; charset=utf-8", &ok_html);
-    }
-    true
-}
-
-fn parse_save_payload(body: &[u8], is_json: bool) -> Result<SavePayload, String> {
-    if is_json {
-        serde_json::from_slice(body).map_err(|_| "Invalid JSON payload\n".to_string())
-    } else {
-        let text = std::str::from_utf8(body)
-            .map_err(|_| "Request body must be valid UTF-8\n".to_string())?;
-        let map = parse_form_urlencoded(text);
-        Ok(SavePayload {
-            token: map.get("token").cloned(),
-            pin: map.get("pin").cloned(),
-            developer_mode_enabled: Some(
-                map.get("developer_mode_enabled")
-                    .is_some_and(|v| is_truthy(v)),
-            ),
-            auto_upload_on_park: Some(map.get("auto_upload_on_park").is_some_and(|v| is_truthy(v))),
-            wifi_ssid: map.get("wifi_ssid").cloned(),
-            wifi_psk: map.get("wifi_psk").cloned(),
-            upload_url: map.get("upload_url").cloned(),
-            upload_bearer_token: map.get("upload_bearer_token").cloned(),
-            ssh_authorized_keys: map.get("ssh_authorized_keys").cloned(),
-            ssh_trusted_user_ca_keys: map.get("ssh_trusted_user_ca_keys").cloned(),
-        })
-    }
-}
-
-fn build_config_from_payload(p: &SavePayload, initial: &DevSyncConfig) -> DevSyncConfig {
-    let wifi_ssid = clean_opt(p.wifi_ssid.as_deref());
-    let wifi_psk = match clean_opt(p.wifi_psk.as_deref()) {
-        Some(new_psk) => Some(new_psk),
-        None if wifi_ssid.is_some() && wifi_ssid == initial.wifi_ssid => initial.wifi_psk.clone(),
-        None => None,
-    };
-    let upload_url = clean_opt(p.upload_url.as_deref());
-    let upload_bearer_token = match clean_opt(p.upload_bearer_token.as_deref()) {
-        Some(new_tok) => Some(new_tok),
-        None if upload_url.is_some() && upload_url == initial.upload_url => {
-            initial.upload_bearer_token.clone()
-        }
-        None => None,
-    };
-    let ssh_authorized_keys = split_nonempty_lines(p.ssh_authorized_keys.as_deref());
-    let ssh_trusted_user_ca_keys = split_nonempty_lines(p.ssh_trusted_user_ca_keys.as_deref());
-
-    DevSyncConfig {
-        developer_mode_enabled: p
-            .developer_mode_enabled
-            .unwrap_or(initial.developer_mode_enabled),
-        auto_upload_on_park: p.auto_upload_on_park.unwrap_or(initial.auto_upload_on_park),
-        wifi_ssid,
-        wifi_psk,
-        upload_url,
-        upload_bearer_token,
-        ssh_authorized_keys,
-        ssh_trusted_user_ca_keys,
-    }
-}
-
-fn clean_opt(raw: Option<&str>) -> Option<String> {
-    let s = raw?.trim();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s.to_string())
-    }
-}
-
-fn split_nonempty_lines(raw: Option<&str>) -> Vec<String> {
-    raw.unwrap_or("")
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-fn is_truthy(v: &str) -> bool {
-    matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
-}
-
-fn format_safe_validation_error(err: &ConfigError) -> String {
-    match err {
-        ConfigError::InvalidWifi(_) => {
-            "Invalid Home Wi-Fi SSID or WPA2 passphrase (8 to 63 ASCII chars or 64-hex PMK)."
-                .to_string()
-        }
-        ConfigError::InvalidBearerToken(_) => {
-            "Invalid Bearer token (printable ASCII without spaces or control chars).".to_string()
-        }
-        other => other.to_string(),
     }
 }

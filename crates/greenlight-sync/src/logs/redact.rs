@@ -98,6 +98,30 @@ fn redact_bearer_occurrences(line: &str) -> String {
                 out.push(' ');
                 i += 1;
             }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                out.push(quote as char);
+                i += 1;
+                let start = i;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i > start {
+                    out.push_str(REDACTED);
+                }
+                if i < bytes.len() && bytes[i] == quote {
+                    out.push(quote as char);
+                    i += 1;
+                }
+                continue;
+            }
             let start = i;
             while i < bytes.len() && !is_token_delimiter(bytes[i]) {
                 i += 1;
@@ -145,11 +169,14 @@ fn redact_secret_kv(line: &str) -> String {
     while i < bytes.len() {
         if let Some(key_len) = match_secret_key_at(lower_bytes, i) {
             let key_end = i + key_len;
-            if let Some((val_start, val_end, quoted)) = find_secret_value_span(bytes, key_end) {
+            if let Some((val_start, val_end, quote)) = find_secret_value_span(bytes, key_end) {
                 out.push_str(&line[i..val_start]);
                 out.push_str(REDACTED);
-                if quoted && val_end < bytes.len() && bytes[val_end] == b'"' {
-                    out.push('"');
+                if let Some(q) = quote
+                    && val_end < bytes.len()
+                    && bytes[val_end] == q
+                {
+                    out.push(q as char);
                     i = val_end + 1;
                 } else {
                     i = val_end;
@@ -180,9 +207,9 @@ fn match_secret_key_at(lower: &[u8], pos: usize) -> Option<usize> {
     None
 }
 
-fn find_secret_value_span(bytes: &[u8], mut pos: usize) -> Option<(usize, usize, bool)> {
-    // Allow optional closing quote on JSON keys like `"wifi_psk": "secret"`.
-    if pos < bytes.len() && bytes[pos] == b'"' {
+fn find_secret_value_span(bytes: &[u8], mut pos: usize) -> Option<(usize, usize, Option<u8>)> {
+    // Allow optional closing quote on JSON/Python keys like `"wifi_psk": "..."` or `'psk': '...'`.
+    if pos < bytes.len() && (bytes[pos] == b'"' || bytes[pos] == b'\'') {
         pos += 1;
     }
     while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
@@ -198,7 +225,8 @@ fn find_secret_value_span(bytes: &[u8], mut pos: usize) -> Option<(usize, usize,
     if pos >= bytes.len() {
         return None;
     }
-    if bytes[pos] == b'"' {
+    if bytes[pos] == b'"' || bytes[pos] == b'\'' {
+        let quote = bytes[pos];
         let val_start = pos + 1;
         let mut cur = val_start;
         while cur < bytes.len() {
@@ -206,12 +234,12 @@ fn find_secret_value_span(bytes: &[u8], mut pos: usize) -> Option<(usize, usize,
                 cur += 2;
                 continue;
             }
-            if bytes[cur] == b'"' {
-                return Some((val_start, cur, true));
+            if bytes[cur] == quote {
+                return Some((val_start, cur, Some(quote)));
             }
             cur += 1;
         }
-        return Some((val_start, bytes.len(), false));
+        return Some((val_start, bytes.len(), None));
     }
     // Preserve JSON `null` unredacted so structure stays readable.
     if bytes[pos..].starts_with(b"null")
@@ -227,7 +255,7 @@ fn find_secret_value_span(bytes: &[u8], mut pos: usize) -> Option<(usize, usize,
     if cur == val_start {
         return None;
     }
-    Some((val_start, cur, false))
+    Some((val_start, cur, None))
 }
 
 fn is_ident_char(b: u8) -> bool {

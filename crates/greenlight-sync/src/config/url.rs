@@ -241,7 +241,9 @@ fn validate_http_lan_target(
     })
 }
 
-fn is_ssrf_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+/// True if `ip` is forbidden as an HTTPS upload target (loopback, unspecified, link-local,
+/// multicast, broadcast, documentation, CGNAT, or the isolated CarPlay SoftAP address).
+pub fn is_ssrf_forbidden_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
     ip.is_loopback()
         || ip.is_unspecified()
@@ -267,6 +269,7 @@ fn validate_public_dns_host(host: &str) -> Result<(), ConfigError> {
             "invalid or forbidden hostname {host:?}"
         )));
     }
+    let mut last_label = "";
     for label in lower.split('.') {
         if label.is_empty()
             || label.len() > 63
@@ -280,6 +283,29 @@ fn validate_public_dns_host(host: &str) -> Result<(), ConfigError> {
                 "invalid DNS label {label:?} in hostname"
             )));
         }
+        last_label = label;
+    }
+    // Reject numeric/octal/hex `inet_aton` IPv4 shorthands (e.g. `127.1`, `0177.0.0.1`,
+    // `0x7f.0.0.1`, `192.168.25601`, `169.254.43518`) by requiring a valid non-numeric TLD:
+    // either purely ASCII letters (>= 2 chars) or an `xn--` punycode label.
+    if !is_valid_dns_tld(last_label) {
+        return Err(ConfigError::InvalidUploadUrl(format!(
+            "hostname {host:?} must end with a valid non-numeric TLD"
+        )));
     }
     Ok(())
+}
+
+fn is_valid_dns_tld(tld: &str) -> bool {
+    if tld.len() < 2 {
+        return false;
+    }
+    if tld.bytes().all(|b| b.is_ascii_lowercase()) {
+        return true;
+    }
+    tld.starts_with("xn--")
+        && tld.len() > 4
+        && tld[4..]
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }

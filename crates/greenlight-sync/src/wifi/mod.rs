@@ -56,8 +56,8 @@ impl Drop for ZeroizingString {
 pub struct StaFirewallPolicy {
     /// Explicit validated RFC1918 LAN HTTP upload target `(ip, port)` permitted in `GREENLIGHT_STA_OUT`.
     pub lan_upload_target: Option<(Ipv4Addr, u16)>,
-    /// Permit inbound TCP 22 in `GREENLIGHT_STA_IN` ONLY while Live SSH Debug is active with keys/CA.
-    pub allow_ssh_inbound: bool,
+    /// Permit inbound TCP `<port>` in `GREENLIGHT_STA_IN` ONLY while Live SSH Debug is active.
+    pub ssh_inbound_port: Option<u16>,
 }
 
 /// Select the STA wireless interface cleanly:
@@ -322,8 +322,9 @@ pub trait WifiPlatform: Send {
     fn restore_ap_mode(&mut self, iface: &str) -> Result<(), WifiError>;
     /// Configure optional LAN upload target & SSH inbound firewall exceptions prior to link UP.
     fn set_firewall_policy(&mut self, _policy: StaFirewallPolicy) {}
-    /// Dynamically open or close inbound TCP 22 on `iface` while Live SSH Debug is active.
-    fn set_ssh_inbound(&mut self, _iface: &str, _enabled: bool) -> Result<(), WifiError> {
+    /// Dynamically open (`Some(port)`) or close (`None`) inbound SSH TCP on `iface` while Live
+    /// SSH Debug is active.
+    fn set_ssh_inbound(&mut self, _iface: &str, _port: Option<u16>) -> Result<(), WifiError> {
         Ok(())
     }
 }
@@ -472,22 +473,23 @@ impl<P: WifiPlatform> WifiStaController<P> {
         }
     }
 
-    /// Open or close inbound TCP 22 on the active STA interface (used by `SshDebugManager`).
-    pub fn set_ssh_inbound(&mut self, enabled: bool) -> Result<(), WifiError> {
+    /// Open (`Some(port)`) or close (`None`) inbound SSH TCP on the active STA interface
+    /// (used by `SshDebugManager`).
+    pub fn set_ssh_inbound(&mut self, port: Option<u16>) -> Result<(), WifiError> {
         let Some(ref iface) = self.active_iface else {
-            if enabled {
+            if port.is_some() {
                 return Err(WifiError::FirewallFailed(
                     "cannot enable SSH inbound without an active STA interface".to_string(),
                 ));
             }
             return Ok(());
         };
-        if enabled && !self.sta_active {
+        if port.is_some() && !self.sta_active {
             return Err(WifiError::FirewallFailed(
                 "cannot enable SSH inbound while STA is inactive".to_string(),
             ));
         }
-        self.platform.set_ssh_inbound(iface, enabled)
+        self.platform.set_ssh_inbound(iface, port)
     }
 
     /// Cleanly tear down STA mode, zeroize & delete temporary PSK config, remove firewall rules,

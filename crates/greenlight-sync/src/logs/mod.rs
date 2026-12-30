@@ -26,7 +26,7 @@ pub use tar_gz::{
 pub use upload::{
     DEFAULT_UPLOAD_CONNECT_TIMEOUT_SECS, DEFAULT_UPLOAD_TOTAL_TIMEOUT_SECS, HttpLogUploader,
     HttpUploadConfig, LogUploader, MAX_UPLOAD_TOTAL_TIMEOUT_SECS, MockLogUploader, UploadMethod,
-    UploadReceipt, build_target_url, load_pem_root_certs,
+    UploadReceipt, build_target_url, is_resolved_upload_ipv4_allowed, load_pem_root_certs,
 };
 
 use std::fmt;

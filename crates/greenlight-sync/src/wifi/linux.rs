@@ -203,19 +203,40 @@ impl WifiPlatform for LinuxWifiPlatform {
         self.firewall_policy = policy;
     }
 
-    fn set_ssh_inbound(&mut self, _iface: &str, enabled: bool) -> Result<(), WifiError> {
-        self.firewall_policy.allow_ssh_inbound = enabled;
-        Self::iptables_delete_all(&[
-            "-D",
-            CHAIN_STA_IN,
-            "-p",
-            "tcp",
-            "--dport",
-            "22",
-            "-j",
-            "ACCEPT",
-        ]);
-        if enabled {
+    fn set_ssh_inbound(&mut self, _iface: &str, port: Option<u16>) -> Result<(), WifiError> {
+        if port == Some(0) {
+            return Err(WifiError::FirewallFailed(
+                "refusing SSH inbound firewall rule on port 0".to_string(),
+            ));
+        }
+        let prev_port = self.firewall_policy.ssh_inbound_port.take();
+        if let Some(old) = prev_port {
+            let old_str = old.to_string();
+            Self::iptables_delete_all(&[
+                "-D",
+                CHAIN_STA_IN,
+                "-p",
+                "tcp",
+                "--dport",
+                &old_str,
+                "-j",
+                "ACCEPT",
+            ]);
+        }
+        if let Some(new_port) = port {
+            let port_str = new_port.to_string();
+            if prev_port != Some(new_port) {
+                Self::iptables_delete_all(&[
+                    "-D",
+                    CHAIN_STA_IN,
+                    "-p",
+                    "tcp",
+                    "--dport",
+                    &port_str,
+                    "-j",
+                    "ACCEPT",
+                ]);
+            }
             Self::run_cmd(
                 "iptables",
                 &[
@@ -225,12 +246,13 @@ impl WifiPlatform for LinuxWifiPlatform {
                     "-p",
                     "tcp",
                     "--dport",
-                    "22",
+                    &port_str,
                     "-j",
                     "ACCEPT",
                 ],
             )
             .map_err(WifiError::FirewallFailed)?;
+            self.firewall_policy.ssh_inbound_port = Some(new_port);
         }
         Ok(())
     }
@@ -276,10 +298,11 @@ impl WifiPlatform for LinuxWifiPlatform {
         enforce_iface_ipv4_only_at(Path::new(&disable_v6))
             .map_err(|e| WifiError::FirewallFailed(format!("{disable_v6}: {e}")))?;
 
-        // 2. INPUT chain: ESTABLISHED,RELATED + DHCPv4 (+ optional TCP 22 when SSH active) + DROP.
+        // 2. INPUT chain: ESTABLISHED,RELATED + DHCPv4 (+ optional SSH TCP port) + DROP.
+        let in_rules = build_sta_in_rules(self.firewall_policy.ssh_inbound_port)?;
         Self::ensure_fresh_chain(CHAIN_STA_IN)?;
         Self::add_established_accept(CHAIN_STA_IN)?;
-        for rule in build_sta_in_rules(self.firewall_policy.allow_ssh_inbound) {
+        for rule in in_rules {
             Self::run_iptables_owned(&rule)?;
         }
         Self::iptables_delete_all(&["-D", "INPUT", "-i", iface, "-j", CHAIN_STA_IN]);
@@ -491,7 +514,7 @@ impl WifiPlatform for LinuxWifiPlatform {
     }
 
     fn clear_sta_firewall(&mut self, iface: &str) -> Result<(), WifiError> {
-        self.firewall_policy.allow_ssh_inbound = false;
+        self.firewall_policy.ssh_inbound_port = None;
         Self::iptables_delete_all(&["-D", "INPUT", "-i", iface, "-j", CHAIN_STA_IN]);
         let _ = Self::run_cmd("iptables", &["-F", CHAIN_STA_IN]);
         let _ = Self::run_cmd("iptables", &["-X", CHAIN_STA_IN]);

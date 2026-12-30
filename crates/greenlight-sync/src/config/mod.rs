@@ -11,8 +11,8 @@ pub use ssh_keys::{
 };
 pub use url::{
     CARPLAY_AP_IP, MAX_BEARER_TOKEN_BYTES, MAX_UPLOAD_URL_BYTES, ParsedUploadUrl, UploadScheme,
-    UploadUrlPolicy, is_rfc1918_ipv4, validate_bearer_token, validate_upload_url,
-    validate_upload_url_with_policy,
+    UploadUrlPolicy, is_rfc1918_ipv4, is_ssrf_forbidden_ipv4, validate_bearer_token,
+    validate_upload_url, validate_upload_url_with_policy,
 };
 
 use crate::crypto::{zeroize_bytes, zeroize_string};

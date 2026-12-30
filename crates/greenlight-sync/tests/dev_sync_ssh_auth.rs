@@ -63,9 +63,10 @@ fn build_synthetic_ed25519_cert(
     cert_kind: u32,
     key_id: &str,
     principals: &[&str],
-) -> (Vec<u8>, Vec<u8>) {
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let user_sk = Ed25519SigningKey::from_seed([user_seed; 32]);
     let ca_sk = Ed25519SigningKey::from_seed([ca_seed; 32]);
+    let user_wire = ed25519_wire_pubkey(user_seed);
     let ca_wire = ed25519_wire_pubkey(ca_seed);
 
     let mut cert = Vec::new();
@@ -93,12 +94,12 @@ fn build_synthetic_ed25519_cert(
     push_ssh_str(&mut sig_blob, b"ssh-ed25519");
     push_ssh_str(&mut sig_blob, &sig.0);
     push_ssh_str(&mut cert, &sig_blob);
-    (cert, ca_wire)
+    (cert, user_wire, ca_wire)
 }
 
 #[test]
 fn openssh_cert_parser_extracts_ca_fingerprint_key_id_principals_and_rejects_host_certs() {
-    let (cert_blob, ca_wire) =
+    let (cert_blob, user_wire, ca_wire) =
         build_synthetic_ed25519_cert(0x11, 0x22, 1, "alex-yubikey-2026", &["root", "dev"]);
     let parsed = parse_openssh_user_cert("ssh-ed25519-cert-v01@openssh.com", &cert_blob).unwrap();
     assert_eq!(parsed.serial, 42);
@@ -111,7 +112,13 @@ fn openssh_cert_parser_extracts_ca_fingerprint_key_id_principals_and_rejects_hos
         parsed.ca_fingerprint,
         format_ssh_sha256_fingerprint(&ca_wire)
     );
+    // OpenSSH `sshd` `%f` and `ssh-keygen -lf` hash the plain subject public key (`force_plain=1`),
+    // NOT the raw certificate wire blob!
     assert_eq!(
+        parsed.cert_fingerprint,
+        format_ssh_sha256_fingerprint(&user_wire)
+    );
+    assert_ne!(
         parsed.cert_fingerprint,
         format_ssh_sha256_fingerprint(&cert_blob)
     );
@@ -119,33 +126,63 @@ fn openssh_cert_parser_extracts_ca_fingerprint_key_id_principals_and_rejects_hos
     assert!(!parsed.ca_fingerprint.ends_with('='));
 
     // Reject host certificates (type == 2) fail-closed
-    let (host_cert, _) = build_synthetic_ed25519_cert(0x11, 0x22, 2, "host-1", &["car.local"]);
+    let (host_cert, _, _) = build_synthetic_ed25519_cert(0x11, 0x22, 2, "host-1", &["car.local"]);
     assert!(parse_openssh_user_cert("ssh-ed25519-cert-v01@openssh.com", &host_cert).is_err());
 
     // Reject trailing garbage bytes
     let mut bad_trailing = cert_blob.clone();
     bad_trailing.push(0x00);
     assert!(parse_openssh_user_cert("ssh-ed25519-cert-v01@openssh.com", &bad_trailing).is_err());
+}
 
-    // Cross-check against real `ssh-keygen -s` signed OpenSSH certificate when available
+#[test]
+fn openssh_cert_fingerprint_matches_real_ssh_keygen_lf_across_key_types() {
     let td = TempDir::new("real-cert");
     let ca_priv = td.path().join("ca_ed25519");
-    let user_pub = td.path().join("user_ed25519.pub");
     let (ca_pem, ca_pub_line) = generate_openssh_ed25519_keypair("test-ca").unwrap();
-    let (_, user_pub_line) = generate_openssh_ed25519_keypair("test-user").unwrap();
+    let expected_ca_b64 = ca_pub_line.split_whitespace().nth(1).unwrap();
     fs::write(&ca_priv, &ca_pem).unwrap();
     fs::set_permissions(&ca_priv, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::write(&user_pub, format!("{user_pub_line}\n")).unwrap();
 
-    if let Ok(out) = Command::new("ssh-keygen")
-        .args(["-s"])
-        .arg(&ca_priv)
-        .args(["-I", "real-id-01", "-n", "root,ops", "-V", "-1m:+1h"])
-        .arg(&user_pub)
-        .output()
-        && out.status.success()
-    {
-        let cert_file = td.path().join("user_ed25519-cert.pub");
+    // Cross-check Ed25519, ECDSA (nistp256), and RSA certificates directly against `ssh-keygen -lf`
+    let cases: &[(&str, &[&str])] = &[
+        ("ed25519", &["-t", "ed25519"]),
+        ("ecdsa", &["-t", "ecdsa", "-b", "256"]),
+        ("rsa", &["-t", "rsa", "-b", "2048"]),
+    ];
+    for (name, gen_flags) in cases {
+        let user_priv = td.path().join(format!("user_{name}"));
+        let user_pub = td.path().join(format!("user_{name}.pub"));
+        let Ok(gen_out) = Command::new("ssh-keygen")
+            .args(*gen_flags)
+            .args(["-N", "", "-q", "-f"])
+            .arg(&user_priv)
+            .output()
+        else {
+            return;
+        };
+        if !gen_out.status.success() {
+            return;
+        }
+        let sign_out = Command::new("ssh-keygen")
+            .args(["-s"])
+            .arg(&ca_priv)
+            .args(["-I", "real-id-01", "-n", "root,ops", "-V", "-1m:+1h"])
+            .arg(&user_pub)
+            .output()
+            .unwrap();
+        assert!(sign_out.status.success());
+
+        let cert_file = td.path().join(format!("user_{name}-cert.pub"));
+        let lf_out = Command::new("ssh-keygen")
+            .args(["-lf"])
+            .arg(&cert_file)
+            .output()
+            .unwrap();
+        assert!(lf_out.status.success());
+        let lf_stdout = String::from_utf8(lf_out.stdout).unwrap();
+        let ssh_keygen_fp = lf_stdout.split_whitespace().nth(1).unwrap();
+
         let cert_line = fs::read_to_string(&cert_file).unwrap();
         let mut parts = cert_line.split_whitespace();
         let ct = parts.next().unwrap();
@@ -155,8 +192,11 @@ fn openssh_cert_parser_extracts_ca_fingerprint_key_id_principals_and_rejects_hos
         assert_eq!(real_parsed.key_id, "real-id-01");
         assert_eq!(real_parsed.valid_principals, vec!["root", "ops"]);
         assert_eq!(real_parsed.ca_key_type, "ssh-ed25519");
-        let expected_ca_b64 = ca_pub_line.split_whitespace().nth(1).unwrap();
         assert_eq!(real_parsed.ca_pubkey_b64, expected_ca_b64);
+        assert_eq!(
+            real_parsed.cert_fingerprint, ssh_keygen_fp,
+            "cert_fingerprint must match OpenSSH `ssh-keygen -lf` / `%f` for {name}"
+        );
     }
 }
 
@@ -289,12 +329,27 @@ fn ssh_auth_broker_handles_ca_cert_trust_concurrency_and_window_abort() {
     let broker = SshAuthBroker::start(SshAuthBrokerConfig::new(&sock, &state_dir)).unwrap();
     broker.open_authorize_window(Some(Duration::from_secs(30)));
 
-    let (cert_blob, ca_wire) =
+    let (cert_blob, user_wire, ca_wire) =
         build_synthetic_ed25519_cert(0x41, 0x42, 1, "yubikey-cert", &["root"]);
     let cert_b64 = base64_encode(&cert_blob);
-    let cert_fp = format_ssh_sha256_fingerprint(&cert_blob);
+    let cert_fp = format_ssh_sha256_fingerprint(&user_wire);
+    let wrong_raw_blob_fp = format_ssh_sha256_fingerprint(&cert_blob);
     let ca_b64 = base64_encode(&ca_wire);
     let ca_fp = format_ssh_sha256_fingerprint(&ca_wire);
+
+    // Passing SHA256(raw_cert_blob) instead of OpenSSH `%f` (plain subject key hash) fails closed!
+    assert_eq!(
+        evaluate_ssh_auth(
+            "root",
+            "ssh-ed25519-cert-v01@openssh.com",
+            &cert_b64,
+            &wrong_raw_blob_fp,
+            &state_dir,
+            &sock,
+            Duration::from_secs(2)
+        ),
+        None
+    );
 
     // 1. First cert request arrives -> parks on prompt; concurrent second attempt MUST Deny immediately!
     let (s1, d1, cb1, cf1) = (
@@ -354,9 +409,10 @@ fn ssh_auth_broker_handles_ca_cert_trust_concurrency_and_window_abort() {
 
     // 3. Another cert signed by the SAME CA succeeds in 0 ms via saved TrustedUserCAKeys even with window closed;
     // a non-root cert principal ("guest") NEVER gets echoed into principals="..."!
-    let (cert2, _) = build_synthetic_ed25519_cert(0x43, 0x42, 1, "second-laptop", &["guest"]);
+    let (cert2, user2_wire, _) =
+        build_synthetic_ed25519_cert(0x43, 0x42, 1, "second-laptop", &["guest"]);
     let cert2_b64 = base64_encode(&cert2);
-    let cert2_fp = format_ssh_sha256_fingerprint(&cert2);
+    let cert2_fp = format_ssh_sha256_fingerprint(&user2_wire);
     assert_eq!(
         evaluate_ssh_auth(
             "root",
@@ -372,10 +428,10 @@ fn ssh_auth_broker_handles_ca_cert_trust_concurrency_and_window_abort() {
 
     // 3b. AlwaysAllow on an untrusted OpenSSH cert fails closed (must use AllowOnce or TrustCa)
     broker.open_authorize_window(Some(Duration::from_secs(30)));
-    let (cert_untrusted, _) =
+    let (cert_untrusted, untrusted_user_wire, _) =
         build_synthetic_ed25519_cert(0x55, 0x56, 1, "other-ca-cert", &["root"]);
     let cu_b64 = base64_encode(&cert_untrusted);
-    let cu_fp = format_ssh_sha256_fingerprint(&cert_untrusted);
+    let cu_fp = format_ssh_sha256_fingerprint(&untrusted_user_wire);
     let (su, du, cbu, cfu) = (sock.clone(), state_dir.clone(), cu_b64, cu_fp);
     let req_bad_decision = thread::spawn(move || {
         evaluate_ssh_auth(
@@ -396,7 +452,24 @@ fn ssh_auth_broker_handles_ca_cert_trust_concurrency_and_window_abort() {
     );
     assert_eq!(req_bad_decision.join().unwrap(), None);
 
-    // 4. Closing authorize window (Reverse / unpark) aborts an active in-flight prompt immediately with Deny!
+    // Ensure format_openssh_ed25519_public matches our wire helper
+    let sk = Ed25519SigningKey::from_seed([0x42; 32]);
+    let pub_line = format_openssh_ed25519_public(&sk.public_key(), "");
+    assert_eq!(pub_line, format!("ssh-ed25519 {ca_b64}"));
+}
+
+#[test]
+fn ssh_auth_broker_window_close_and_explicit_deny_abort_inflight_prompts() {
+    let td = TempDir::new("broker-abort");
+    let sock = td.path().join("run/ssh-auth.sock");
+    let state_dir = td.path().join("state");
+    let broker = SshAuthBroker::start(SshAuthBrokerConfig::new(&sock, &state_dir)).unwrap();
+
+    let other_wire = ed25519_wire_pubkey(0x77);
+    let other_b64 = base64_encode(&other_wire);
+    let other_fp = format_ssh_sha256_fingerprint(&other_wire);
+
+    // 1. Closing authorize window (Reverse / unpark) aborts an active in-flight prompt immediately with Deny!
     broker.open_authorize_window(Some(Duration::from_secs(30)));
     let (s3, d3, k3, f3) = (
         sock.clone(),
@@ -419,7 +492,7 @@ fn ssh_auth_broker_handles_ca_cert_trust_concurrency_and_window_abort() {
     broker.close_authorize_window();
     assert_eq!(req_abort.join().unwrap(), None);
 
-    // 5. Explicit Deny on screen returns None
+    // 2. Explicit Deny on screen returns None
     broker.open_authorize_window(Some(Duration::from_secs(30)));
     let (s4, d4, k4, f4) = (sock.clone(), state_dir.clone(), other_b64, other_fp);
     let req_deny = thread::spawn(move || {
@@ -441,9 +514,4 @@ fn ssh_auth_broker_handles_ca_cert_trust_concurrency_and_window_abort() {
             .is_none()
     );
     assert_eq!(req_deny.join().unwrap(), None);
-
-    // Ensure format_openssh_ed25519_public matches our wire helper
-    let sk = Ed25519SigningKey::from_seed([0x42; 32]);
-    let pub_line = format_openssh_ed25519_public(&sk.public_key(), "");
-    assert_eq!(pub_line, format!("ssh-ed25519 {ca_b64}"));
 }

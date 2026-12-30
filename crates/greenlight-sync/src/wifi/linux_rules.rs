@@ -18,9 +18,9 @@ pub const CHAIN_STA_FWD: &str = "GREENLIGHT_STA_FWD";
 
 /// Build `GREENLIGHT_STA_IN` append rules (applied AFTER `ESTABLISHED,RELATED`).
 ///
-/// Permits DHCPv4 replies (UDP 67 -> 68), optionally TCP 22 ONLY when `allow_ssh` is true,
-/// and terminates with unconditional `DROP`.
-pub fn build_sta_in_rules(allow_ssh: bool) -> Vec<Vec<String>> {
+/// Permits DHCPv4 replies (UDP 67 -> 68), optionally TCP `<port>` ONLY when `ssh_inbound_port`
+/// is `Some(port)` (`port >= 1`), and terminates with unconditional `DROP`.
+pub fn build_sta_in_rules(ssh_inbound_port: Option<u16>) -> Result<Vec<Vec<String>>, WifiError> {
     let mut rules = vec![
         vec![
             "-A",
@@ -39,22 +39,22 @@ pub fn build_sta_in_rules(allow_ssh: bool) -> Vec<Vec<String>> {
         .collect(),
     ];
 
-    if allow_ssh {
-        rules.push(
-            vec![
-                "-A",
-                CHAIN_STA_IN,
-                "-p",
-                "tcp",
-                "--dport",
-                "22",
-                "-j",
-                "ACCEPT",
-            ]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
-        );
+    if let Some(port) = ssh_inbound_port {
+        if port == 0 {
+            return Err(WifiError::FirewallFailed(
+                "refusing SSH inbound firewall rule on port 0".to_string(),
+            ));
+        }
+        rules.push(vec![
+            "-A".to_string(),
+            CHAIN_STA_IN.to_string(),
+            "-p".to_string(),
+            "tcp".to_string(),
+            "--dport".to_string(),
+            port.to_string(),
+            "-j".to_string(),
+            "ACCEPT".to_string(),
+        ]);
     }
 
     rules.push(
@@ -63,7 +63,7 @@ pub fn build_sta_in_rules(allow_ssh: bool) -> Vec<Vec<String>> {
             .map(str::to_string)
             .collect(),
     );
-    rules
+    Ok(rules)
 }
 
 /// Build `GREENLIGHT_STA_OUT` append rules (applied AFTER `ESTABLISHED,RELATED`).

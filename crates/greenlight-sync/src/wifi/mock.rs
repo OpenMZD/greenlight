@@ -16,7 +16,7 @@ pub enum WifiOp {
     StartWpaSupplicant { iface: String, conf_path: PathBuf },
     WaitAssociated(String),
     AcquireDhcpV4(String),
-    SetSshInbound { iface: String, enabled: bool },
+    SetSshInbound { iface: String, port: Option<u16> },
     StopStaServices(String),
     RemoveWpaConfig(PathBuf),
     ClearFirewall(String),
@@ -34,6 +34,7 @@ pub struct MockWifiPlatform {
     pub fail_dhcp: Option<String>,
     pub fail_teardown: Option<String>,
     pub fail_restore_ap: Option<String>,
+    pub fail_ssh_inbound: Option<String>,
     pub lease_ip: Option<String>,
 }
 
@@ -42,12 +43,20 @@ impl WifiPlatform for MockWifiPlatform {
         self.firewall_policy = policy;
     }
 
-    fn set_ssh_inbound(&mut self, iface: &str, enabled: bool) -> Result<(), WifiError> {
-        self.firewall_policy.allow_ssh_inbound = enabled;
+    fn set_ssh_inbound(&mut self, iface: &str, port: Option<u16>) -> Result<(), WifiError> {
+        if port == Some(0) {
+            return Err(WifiError::FirewallFailed(
+                "refusing SSH inbound firewall rule on port 0".to_string(),
+            ));
+        }
         self.ops.push(WifiOp::SetSshInbound {
             iface: iface.to_string(),
-            enabled,
+            port,
         });
+        if let Some(ref msg) = self.fail_ssh_inbound {
+            return Err(WifiError::FirewallFailed(msg.clone()));
+        }
+        self.firewall_policy.ssh_inbound_port = port;
         Ok(())
     }
 
@@ -131,7 +140,7 @@ impl WifiPlatform for MockWifiPlatform {
     }
 
     fn clear_sta_firewall(&mut self, iface: &str) -> Result<(), WifiError> {
-        self.firewall_policy.allow_ssh_inbound = false;
+        self.firewall_policy.ssh_inbound_port = None;
         self.ops.push(WifiOp::ClearFirewall(iface.to_string()));
         Ok(())
     }

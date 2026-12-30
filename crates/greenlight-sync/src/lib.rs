@@ -28,9 +28,9 @@ pub use config::{
     CARPLAY_AP_IP, ConfigError, DEFAULT_STATE_DIR, DEV_SYNC_CONFIG_FILENAME, DevSyncConfig,
     MAX_BEARER_TOKEN_BYTES, MAX_DEV_SYNC_CONFIG_BYTES, MAX_SSH_AUTHORIZED_KEYS,
     MAX_SSH_KEY_LINE_BYTES, MAX_SSH_TRUSTED_CA_KEYS, MAX_UPLOAD_URL_BYTES, ParsedUploadUrl,
-    UploadScheme, UploadUrlPolicy, config_path, is_rfc1918_ipv4, validate_bearer_token,
-    validate_ssh_authorized_key_line, validate_ssh_trusted_ca_key_line, validate_upload_url,
-    validate_upload_url_with_policy,
+    UploadScheme, UploadUrlPolicy, config_path, is_rfc1918_ipv4, is_ssrf_forbidden_ipv4,
+    validate_bearer_token, validate_ssh_authorized_key_line, validate_ssh_trusted_ca_key_line,
+    validate_upload_url, validate_upload_url_with_policy,
 };
 pub use crypto::{
     CryptoError, Ed25519PublicKey, Ed25519Signature, Ed25519SigningKey, ParsedSshCertificate,
@@ -49,8 +49,8 @@ pub use logs::{
     LogUploader, MAX_UPLOAD_TOTAL_TIMEOUT_SECS, MockLogUploader, QueueEnqueueResult, QueuedBundle,
     RAM_DIAG_EXTRA_FILES, RAM_LOG_ALLOWLIST_STEMS, SHUTDOWN_TAIL_ALLOWLIST, UploadMethod,
     UploadReceipt, build_bounded_tar_gz, build_ram_log_bundle, build_target_url,
-    cleanup_shutdown_tail_after_upload, encode_ustar_gz, load_pem_root_certs, redact_log_bytes,
-    sync_drive_logs_on_park, validate_bundle_filename,
+    cleanup_shutdown_tail_after_upload, encode_ustar_gz, is_resolved_upload_ipv4_allowed,
+    load_pem_root_certs, redact_log_bytes, sync_drive_logs_on_park, validate_bundle_filename,
 };
 pub use ota::{
     AbCommitResult, BootSlot, CurlOtaConfig, CurlOtaTransport, DEFAULT_CURL_BIN,
