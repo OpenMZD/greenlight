@@ -10,10 +10,10 @@
 
   <h1>Greenlight</h1>
 
-  <p><strong>Instant wireless CarPlay for Mazda — zero retrofit hardware required.</strong></p>
+  <p><strong>Instant wireless CarPlay for Mazda, zero retrofit hardware required.</strong></p>
 
   <p>
-    A pure-Rust infotainment OS for 2014+ Mazda Connect Gen-1 — the flagship OS of <a href="https://github.com/aeharding/mzd-kit">mzd-kit</a>.
+    A pure-Rust infotainment OS for 2014+ Mazda Connect Gen-1, the flagship OS of <a href="https://github.com/aeharding/mzd-kit">mzd-kit</a>.
   </p>
 
   <p>
@@ -38,10 +38,10 @@
 
 <br />
 
-- **A ground-up rebuild** — mainline Linux and pure-Rust 60 fps GLES2 with zero factory webviews or legacy Mazda Connect code.
-- **Instant wireless CarPlay, zero hardware mods** — runs on your stock factory unit with no USB hub retrofit or dongles via [`cprxd`](https://github.com/aeharding/cprxd).
-- **Native cabin audio & controls** — FM/RDS radio, lossless USB audio (FLAC / MP3 / WAV), factory Bose DSP, and physical Commander knob.
-- **Dual-boot & byte-perfect factory restore** — try from USB with zero internal writes, dual-boot alongside stock Mazda Connect, or restore a byte-for-byte exact factory system anytime via [`mzd-kit`](https://github.com/aeharding/mzd-kit).
+- **A ground-up rebuild:** mainline Linux and pure-Rust 60 fps GLES2 with zero factory webviews or legacy Mazda Connect code.
+- **Instant wireless CarPlay, zero hardware mods:** runs on your stock factory unit with no USB hub retrofit or dongles via [`cprxd`](https://github.com/aeharding/cprxd).
+- **Native cabin audio & controls:** FM/RDS radio, lossless USB audio (FLAC / MP3 / WAV), factory Bose DSP, and physical Commander knob.
+- **Dual-boot & byte-perfect factory restore:** try from USB with zero internal writes, dual-boot alongside stock Mazda Connect, or restore a byte-for-byte exact factory system anytime via [`mzd-kit`](https://github.com/aeharding/mzd-kit).
 
 <br />
 
@@ -57,7 +57,7 @@
 <br />
 
 <sub>
-  <strong>Experimental Automotive Software — No Warranty.</strong>
+  <strong>Experimental Automotive Software (No Warranty).</strong>
   Licensed under <a href="LICENSE">GNU GPL-3.0-or-later</a> (Inter font <a href="NOTICE">SIL OFL-1.1</a>).
   No proprietary firmware blobs or unlicensed CarPlay binaries are included in this repository.
 </sub>

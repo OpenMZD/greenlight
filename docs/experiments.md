@@ -1,4 +1,8 @@
-# Greenlight OS — Silicon Experiments, Dead Ends & Hardware Traps
+# Greenlight OS: Silicon Experiments, Dead Ends & Hardware Traps
+
+> **Historical Archive Notice (Pre-Split v1.0 / Phase 1-2B Log):**
+> The measurements below were captured on real Mazda Connect Gen-1 silicon prior to the 3-repo split. Most Layer-1 kernel, DTS, boot, Bluetooth, Wi-Fi, and Mesa fixes documented here now live permanently in [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit), and Wireless CarPlay RFCOMM/coexistence fixes live in [`aeharding/cprxd`](https://github.com/aeharding/cprxd).
+> In addition, the old Single-Stage Split-TOOB `17.808 MiB` `/dev/ffx00` payload ceiling referenced in several historical entries below is **retired**: under Two-Stage `mzd-boot`, `/dev/ffx00` holds only the tiny `~82 KiB` `mzd-stage1.bin` loader, `mmcblk0p3` (`16 MiB`) holds `~1.1 MiB` `stage2-overlay.cpio.gz`, and Greenlight OS lives on `~700+ MiB` eMMC `p4` (Live-USB caps: `zImage+DTB <= 16 MiB`, `initramfs <= 64 MiB`). Kept here as an empirical silicon reference so proven hardware traps are never re-discovered.
 
 *Empirical hardware/software log verified on real Mazda Connect Gen-1 silicon (i.MX6Q rev 1.2 Dual Cortex-A9 @ 996 MHz, 1 GiB DDR3, Vivante GC2000 rev 5108, CODA960 VPU, TI WL1285Q).*
 
@@ -8,34 +12,34 @@
 
 ## 1. Proven Dead Ends & Hardware Traps
 
-### 1.1 Mesa `etnaviv` Disk Shader Cache — Phase 1 False Dead End (`-Dshader-cache=disabled`) → **SOLVED (`10.1×` Win!)**
+### 1.1 Mesa `etnaviv` Disk Shader Cache: Phase 1 False Dead End (`-Dshader-cache=disabled`) -> **SOLVED (`10.1x` Win!)**
 - **Phase 1 Symptom:** Testing `MESA_SHADER_CACHE_DIR` against the initial Mesa 22.3.6 build wrote **`0 bytes`** and reported `GL_NUM_PROGRAM_BINARY_FORMATS == 0` (even though `GL_OES_get_program_binary` was advertised).
-- **Root Cause Found:** `scripts/build-etnaviv-userspace.sh` had explicitly passed **`-Dshader-cache=disabled`**! In actual Mesa source (`etnaviv_disk_cache.c`), `etnaviv` *does* implement full GLSL→NIR + Vivante GC2000 ISA disk caching for only `+20 KiB` raw.
-- **Live GC2000 Resolution (`EXP-4`, landed in `cb13016`):** Re-enabling `-Dshader-cache=enabled` on **Mesa 24.0.9** cut warm Kodo shader compilation **`10.1×` (`702.5 → 69.6 ms`; all 10 linked programs `639.6 → 25.6 ms` = `25.0×`; `mist` `170 → 5.21 ms`; Frame-2 render `578 → 81.2 ms`)** — proving why build flags must always be audited before declaring a driver dead end!
+- **Root Cause Found:** `scripts/build-etnaviv-userspace.sh` had explicitly passed **`-Dshader-cache=disabled`**! In actual Mesa source (`etnaviv_disk_cache.c`), `etnaviv` *does* implement full GLSL->NIR + Vivante GC2000 ISA disk caching for only `+20 KiB` raw.
+- **Live GC2000 Resolution (`EXP-4`, landed in `cb13016`):** Re-enabling `-Dshader-cache=enabled` on **Mesa 24.0.9** cut warm Kodo shader compilation **`10.1x` (`702.5 -> 69.6 ms`; all 10 linked programs `639.6 -> 25.6 ms` = `25.0x`; `mist` `170 -> 5.21 ms`; Frame-2 render `578 -> 81.2 ms`)**, proving why build flags must always be audited before declaring a driver dead end!
 
 ---
 
 ### 1.2 Stock `3.0.35` Has NO `ext4` Filesystem Driver
 - **Hypothesis:** Stage Stage-1 RAM vault (`GLV1`) directly from `GL_DATA` (`ext4` partition p4) inside the Stock `3.0.35` carrier (`greenlight-boot`) before kexec.
-- **Empirical Result on Live Stock `3.0.35`:** `/proc/filesystems` exposes only `vfat`, `msdos`, `squashfs`, and proprietary `relfs` — **`ext4` is NOT compiled in**.
+- **Empirical Result on Live Stock `3.0.35`:** `/proc/filesystems` exposes only `vfat`, `msdos`, `squashfs`, and proprietary `relfs`; **`ext4` is NOT compiled in**.
 - **Consequence & Working Path:** Stock `3.0.35` cannot mount `GL_DATA` (`ext4`). The Stage-1 `< 8 KiB` `GLV1` vault MUST be transported via FAT32 `CMUBOOT/greenlight-vault.bin` (refreshed atomically by Linux 7 `settle-boot.sh` with anti-clobber & zero-wear unchanged guards).
 - **Do Not Retry:** Never add `ext4` mount attempts inside Stock `3.0.35` carrier code.
 
 ---
 
 ### 1.3 IBC `1.68.21` Does NOT Auto-Fallback to `mtd7` on Corrupt `/dev/ffx00`
-- **Hypothesis (Phase 2 Option A2):** If a direct-boot kernel written to `/dev/ffx00` fails to boot, IBC `1.68.21` will automatically fall back to the recovery image in SPI NOR `mtd7`.
+- **Hypothesis (Historical Phase 2 Option A2):** If a direct-boot kernel written to `/dev/ffx00` fails to boot, IBC `1.68.21` will automatically fall back to the recovery image in SPI NOR `mtd7`.
 - **Empirical Result (Binary & Live Flash Recon):**
   - IBC `1.68.21` checks `mtd1[0] != 0xff` (factory recovery flag) to decide `mtd7` vs `/dev/ffx00`. It has **no CRC/boot-failure auto-fallback** from a bad `/dev/ffx00` image to `mtd7`.
-  - However, `/dev/ffx00` (`TOOB` header, zero CRC, supports native `type=3` FDT `.dtb`) has **`18.05 MiB` of unused empty space** (`sectors 7,784..44,743`) after Stock `3.0.35`.
-- **Consequence & Working Path:**
-  - Never flash `/dev/ffx00` without verified physical hardware recovery (`uuu` USB OTG1 SDP or SOIC-8 3.3 V SPI NOR clip + verified off-device 8 MiB NOR + `/dev/ffx00` backup + 1 read-only drill).
-  - Keep Linux 7 `zImage` **`< 17 MiB`** so Phase 2 dual-slot fits cleanly inside `/dev/ffx00`'s `18.05 MiB` empty space without overwriting Stock `3.0.35`.
+  - `/dev/ffx00` (`TOOB` header, zero CRC, supports native `type=3` FDT `.dtb`) has **`18.05 MiB` of unused empty space** (`sectors 7,784..44,743`) after Stock `3.0.35`.
+- **Consequence & Working Path (Superseded by Two-Stage `mzd-boot`):**
+  - Never flash `/dev/ffx00` without verified recovery protections (Two-Stage `mzd-boot` in `aeharding/mzd-kit` keeps factory Stock `3.0.35` sectors untouched and writes only a tiny `~82 KiB` `mzd-stage1.bin` into unused `/dev/ffx00` tail sectors with atomic Sector-0 flip + 3-strike Stage-2 Recovery).
+  - Historical Split-TOOB required fitting the entire OS inside `/dev/ffx00`; that ceiling is **retired**. Under Two-Stage, Greenlight OS (`zImage` + `guest-initramfs`) lives on `~700+ MiB` eMMC `p4`, so never artificially trim features for the old Split-TOOB space budget.
 
 ---
 
 ### 1.4 Mainline Linux `7.3.7` `clk-imx6q` Corrupts WL1285Q `32.768 kHz` Slow Clock (`CCM_CCOSR` Bit 8)
-- **Symptom:** Any cold reset of TI WL1285Q Bluetooth (`DO_BT_EN` / `GPIO4_IO16` `0 → 1`) — including early kexec before Stock's BT daemon ran or Phase 2 direct boot — hung WL1285Q's BT ROM bootloader dead (`UART4_USR1.RTSS = 0`, `hci0: command 0x1001 tx timeout (-110)`, zero bytes on `HCI_Reset` at `115,200` bps).
+- **Symptom:** Any cold reset of TI WL1285Q Bluetooth (`DO_BT_EN` / `GPIO4_IO16` `0 -> 1`), including early kexec before Stock's BT daemon ran or Phase 2 direct boot, hung WL1285Q's BT ROM bootloader dead (`UART4_USR1.RTSS = 0`, `hci0: command 0x1001 tx timeout (-110)`, zero bytes on `HCI_Reset` at `115,200` bps).
 - **Root Cause Proven via Live Register Diff:**
   - Stock `3.0.35`: `CCM_CCOSR (0x020c4060) = 0x012E008E` (bit 8 `CLK_OUT_SEL = 0` → pin `CCM_CLKO1` drives `cko1 = 32.768 kHz` to WL1285Q `SLOW_CLK`).
   - Mainline Linux `7.3.7` default: `CCM_CCOSR = 0x012E018E` (bit 8 `CLK_OUT_SEL = 1` → `clk-imx6q` parented `cko` to `cko2 = 12 MHz`, clocking WL1285Q `SLOW_CLK` 366× too fast!).
@@ -58,7 +62,7 @@
 
 ### 1.7 `CONFIG_NVMEM=n` Starts `hci-ti` Serdev `hci0` in `HCI_UNCONFIGURED` State
 - **Symptom:** With `CONFIG_NVMEM=n` (required by our Zero-Brick policy keeping `ocotp` disabled), `hci_ti_probe()` logs `Failed to get "bd-address" nvmem cell (-95)` (`-EOPNOTSUPP`) and sets `HCI_QUIRK_INVALID_BDADDR`.
-- **Trap:** `btmgmt --index 0 info` and `power on/off` return **`status 0x11 (Invalid Index)`** while unconfigured — ONLY `MGMT_OP_READ_CONFIG_INFO` (`btmgmt --index 0 config` showing `missing options: public-address`) and direct `MGMT_OP_SET_PUBLIC_ADDRESS` (`btmgmt --index 0 public-addr <MAC>`) succeed!
+- **Trap:** `btmgmt --index 0 info` and `power on/off` return **`status 0x11 (Invalid Index)`** while unconfigured: ONLY `MGMT_OP_READ_CONFIG_INFO` (`btmgmt --index 0 config` showing `missing options: public-address`) and direct `MGMT_OP_SET_PUBLIC_ADDRESS` (`btmgmt --index 0 public-addr <MAC>`) succeed!
 - **Working Fix:** Check config-info / unconfigured state and send `MGMT_OP_SET_PUBLIC_ADDRESS` directly (no `power on/off` roundtrip).
 
 ---
@@ -79,7 +83,7 @@
 ---
 
 ### 1.10 Stock `3.0.35` LZO `zImage` First-Magic Trap & Uncached `ioremap` Kexec Tax
-- **Trap A:** Stock `3.0.35`'s `zImage` is LZO1X-compressed, and the first `\x89LZO` signature at offset `0x16a0` is the decompressor's constant — the actual LZO stream starts at `0x17e4`.
+- **Trap A:** Stock `3.0.35`'s `zImage` is LZO1X-compressed, and the first `\x89LZO` signature at offset `0x16a0` is the decompressor's constant; the actual LZO stream starts at `0x17e4`.
 - **Trap B:** Stock `3.0.35` `ioremap()` defaults to `MT_DEVICE` (uncached, `~15 MB/s` copy tax during kexec staging). Live kernel inspection proved `MT_DEVICE_CACHED == 2` (`prot_pte=0x26f` WB cached), enabling `GLK2` 55× faster cached staging + `0 ms` in-place `0x38000000` decompression (`Patch 0006`).
 
 ---
@@ -111,7 +115,7 @@
   - **Wi-Fi win confirmed:** `coex_off=+150 ms` slashed `bt_wifi_creds_sent → mdns_phone_found` from `3,618 ms` mean (`2,953–4,815 ms`) down to **`2,533 ms` (`-1,085 ms`)**, and `creds → RECORD` from `4,786 ms` down to **`3,327 ms` (`-1,459 ms`)**, with `0` `wlcore: down`. (`+50 ms` is too early and starved iAP2 cred delivery on 1/2 trials.)
   - **Hidden Trap Discovered:** Cutting `bt_coex_state=0` while the BT iAP2 ACL connection is still active drops WL1285Q's shared 2.4 GHz RF switch away from BT, causing the active BT iAP2 session to stall until **`IO error: Connection timed out (os error 110)` exactly `4.84–5.00 s` later** (the Bluetooth LMP Link Supervision Timeout). iOS stalls `ModesChanged` / `SETUP Screen` until that zombie BT link times out (`RECORD → first_idr_rx` jumped `+1,403 ms`, from `1,740 ms` to `3,143 ms`, canceling the Wi-Fi gain!).
   - **Watchdog Pitfall:** Any restore watchdog timer for early `bt_coex_state=0` MUST be cancelled immediately on `mdns_phone_found` and `rtsp_tcp_accepted` (never left running until `open_screen`, or it can fire mid-RTSP and flip `bt_coex_state` back to `1`).
-- **Next Path (`EXP-2b`):** Explicitly disconnect the BT iAP2 / ACL link cleanly (`LMP_DETACH`, ~20 ms while `bt_coex_state=1` is still active) `+200–250 ms` after sending Wi-Fi credentials, wait for disconnect completion, and *then* flip `bt_coex_state=0` (see §1.17 — **PROVEN `-3.20 s` WIN!**).
+- **Next Path (`EXP-2b`):** Explicitly disconnect the BT iAP2 / ACL link cleanly (`LMP_DETACH`, ~20 ms while `bt_coex_state=1` is still active) `+200–250 ms` after sending Wi-Fi credentials, wait for disconnect completion, and *then* flip `bt_coex_state=0` (see §1.17, **PROVEN `-3.20 s` WIN!**).
 
 ---
 
@@ -149,7 +153,7 @@
 
 ### 1.19 Linux `net/bluetooth/hci_sock.c` `write()` Returns `0` on `HCI_UNCONFIGURED` Early Rejection (`#47`)
 - **Symptom:** On a cold `HCI_UNCONFIGURED` `hci0`, `greenlight-boot bt-addr` failed with `BT_ADDR_FAIL: MGMT socket I/O error: short MGMT write (0 != 6 bytes)` on 3/3 boots (even though it succeeded in `10 ms` once `hci0` was configured).
-- **Root Cause Proven in Linux `7.3.7` (`net/bluetooth/hci_sock.c:1671-1742`, `hci_mgmt_cmd()`):** When `MGMT_OP_READ_INFO (0x0004)` is sent to an `HCI_UNCONFIGURED` (or absent) controller, `hci_mgmt_cmd()` early-rejects via `err = mgmt_cmd_status(sk, index, opcode, MGMT_STATUS_INVALID_INDEX);` (`net/bluetooth/mgmt_util.c`) — queueing the `INVALID_INDEX` event onto the socket **and returning `0` instead of `msglen` (`6`) from `write()`**!
+- **Root Cause Proven in Linux `7.3.7` (`net/bluetooth/hci_sock.c:1671-1742`, `hci_mgmt_cmd()`):** When `MGMT_OP_READ_INFO (0x0004)` is sent to an `HCI_UNCONFIGURED` (or absent) controller, `hci_mgmt_cmd()` early-rejects via `err = mgmt_cmd_status(sk, index, opcode, MGMT_STATUS_INVALID_INDEX);` (`net/bluetooth/mgmt_util.c`), queueing the `INVALID_INDEX` event onto the socket **and returning `0` instead of `msglen` (`6`) from `write()`**!
 - **Working Fix (`92099e9`):** Accept `write() == 0` alongside `write() == pkt.len()` in `LinuxMgmtSocket::send_cmd()` (matching BlueZ `src/shared/mgmt.c`, which only checks `ret < 0`). Verified **3/3 cold `HCI_UNCONFIGURED` PASS** (`BT_ADDR_OK: changed=1`, `bt_ready = 1.220 s` exact on all 3 boots!).
 
 ---
@@ -172,7 +176,7 @@
 - **Symptom:** During live 1-Tap Zero-USB Uninstall (`rdinit=/gl-flash-helper` with `GL_FH_RESTORE_ERASED_FILL=1`), PID 1 loaded `ffxos.ko`/`flashfx.ko`/`ffxblk.ko` by `+3.03 s` and atomically restored factory Sector 0 (`63929151...`) at `~+3.3 s` (so the CMU booted 100% bone-stock Mazda Connect with zero brick risk), **but the Renesas VIP MCU reset the i.MX6Q CPU at `+20.402 s`** (`"Detected CMU reboot in previous cycle"`) mid-way through refilling `36,488` tail sectors (`18.68 MiB` @ `~0.75 MiB/s` FlashFX NAND = `~23 s`), leaving sectors `~33,000..43,112` non-`0xfe`.
 - **Root Cause Proven on Live Stock `3.0.35`:**
   1. Even with external HW WDI disabled (`GPIO3_IO23 = DO_WDI_DISABLE = 1` in `kexec_stock_shim.S`), the Renesas VIP MCU runs an independent **`~20 s` SPI heartbeat watchdog** expecting `0x0030` (`MSG_HB_RESP`) over `/dev/spidev1.0` (`ecspi2`, `4 MHz`, `SPI_MODE_3`, paced by `GPIO42` falling edge). Both `uninstall --restore-erased-fill` (`~23 s`) and `action=update` (`~28 s` for `17.8 MiB` Split-TOOB + readback) exceed `20 s`.
-  2. Stock `3.0.35`'s `spidev` driver is a **loadable module** (`spidev.ko`, `10,193 B`), NOT built into Stock's `zImage` and NOT inside Stock's `type=1` initrd — it lives on Stock rootfs `/dev/ffx01p1` at `/lib/modules/3.0.35/kernel/drivers/spi/spidev.ko`, while Stock's `type=1` initrd already carries `relos.ko`, `reliance.ko`, and `relfs.ko`.
+  2. Stock `3.0.35`'s `spidev` driver is a **loadable module** (`spidev.ko`, `10,193 B`), NOT built into Stock's `zImage` and NOT inside Stock's `type=1` initrd: it lives on Stock rootfs `/dev/ffx01p1` at `/lib/modules/3.0.35/kernel/drivers/spi/spidev.ko`, while Stock's `type=1` initrd already carries `relos.ko`, `reliance.ko`, and `relfs.ko`.
 - **Zero-Blob Working Fix (`tools/option-a2-ffx00/src/pid1_helper.rs`, `#56`):**
   1. Load `relos.ko` → `reliance.ko` → `relfs.ko`, mount `/dev/ffx01p1` strictly read-only (`MS_RDONLY | MS_NOATIME = 0x401`) onto `/newroot`, `SYS_init_module` the user's own `spidev.ko`, and **unconditionally `umount("/newroot")` before any `/dev/ffx00` write**.
   2. Spawn a `128 KiB`-stack background `VipKeepaliveGuard` thread strictly locked to `/dev/spidev1.0` (refusing `spidev0.*` SPI-NOR!), polling `GPIO42`, pulsing `DO_WDI` (`GPIO84`, `400 ms`), and running the 20-byte startup (`0x0030`/`0x0043`/`0x0050`/`0x0051`/`0x0002`/`0x0160`) + `900 ms`/reactive `0x0030` heartbeat with adaptive `cs_change = 0 → 1` fallback. Fail closed before writing `/dev/ffx00` on long flashes (`update` or `restore_erased_fill=1`) if VIP keepalive fails to start.
@@ -209,7 +213,7 @@ Measured across 3 consecutive `0.000 A` cold power cycles on real silicon (`12.0
 
 | Metric | Phase 1 Baseline (`867cc58`) | Phase 1.5 Verified (`92099e9`) | Delta / Notes |
 |---|---|---|---|
-| `zImage-dtb` size (pure single-pass LZ4) | `26.15 MiB` (`36.65` initramfs + `11.03` kernel) | **`16.95 MiB`** (`zImage` `16.91/17.00 MiB`) | **`-9.20 MiB (-35.2%)`** — `1.10 MiB` inside `/dev/ffx00` tail! |
+| `zImage-dtb` size (pure single-pass LZ4, historical Split-TOOB) | `26.15 MiB` (`36.65` initramfs + `11.03` kernel) | **`16.95 MiB`** (`zImage` `16.91/17.00 MiB`) | **`-9.20 MiB (-35.2%)`** (historical Split-TOOB era; superseded by Two-Stage `p4`) |
 | `CMUBOOT` usage (`--no-initramfs`) | `27.0 / 63.0 MiB` (`43%`) | **`17.6 / 63.0 MiB` (`28%`)** | **`-9.4 MiB`**; `5,175 B` vault intact 3/3 |
 | OpenSSL / systemd / gcrypt / libdw / libexpat (Mesa) / btmgmt | All present | **`0 / 0 / 0 / 0 / 0 / NONE` (3/3)** | Verified via `/proc/<pid>/maps` (`dbus-daemon` still uses `libexpat.so.1` for XML config; Mesa/`greenlightd` `EXPAT_COUNT=0`) |
 | Kernel `T=0` → Kodo GC2000 Frame-0 | `0.789–0.829 s` (`134.9–146.4 ms`) | `0.863–0.893 s` (`163–166 ms` cold Mesa 24.0.9) | Warm Mesa 24.0.9 shader cache: `10.1×` (`702→69.6 ms`, §1.1) |

@@ -226,7 +226,7 @@ jobs:
           ### Verified Release Assets
           - \`${ZIP_NAME}\` (${ZIP_BYTES} bytes: deterministic deflated ZIP of the verified \`mzd-pack\` \`live-usb\` + Two-Stage bundle built on \`mzd-kit v${KIT_VERSION}\` and \`cprxd v${CPRXD_VERSION}\`; extract directly to the root of a FAT32 USB drive for **both** zero-install Live-USB Try and on-car Two-Stage Install)
           - \`${USB_NAME}\` (${USB_BYTES} bytes: deterministic USTAR + \`zstd -19 -T1\` archive of the exact same verified Live-USB + Two-Stage bundle)
-          - \`greenlightd-armhf\` (${BIN_BYTES} bytes: stripped ARMv7-A Cortex-A9 hard-float Layer-2 guest binary, \`GLIBC <= 2.34\`, \`0 libatomic\`, \`0\` X11, \`<= 4.0 MiB\`)
+          - \`greenlightd-armhf\` (${BIN_BYTES} bytes: stripped ARMv7-A Cortex-A9 hard-float Layer-2 guest binary, \`GLIBC <= 2.34\`, \`0 libatomic\`, \`0\` X11, \`<= 6.0 MiB\`)
           - \`greenlight-SHA256SUMS.txt\`
 
           ### Reproducibility & Conformance Attestation
