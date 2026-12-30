@@ -46,6 +46,45 @@ fn ssh_wire_str(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
+fn build_ed25519_user_cert(
+    ca: &Ed25519SigningKey,
+    subject: &Ed25519SigningKey,
+    key_id: &str,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut subj_blob = Vec::new();
+    ssh_wire_str(&mut subj_blob, b"ssh-ed25519");
+    ssh_wire_str(&mut subj_blob, &subject.public_key().0);
+
+    let mut ca_blob = Vec::new();
+    ssh_wire_str(&mut ca_blob, b"ssh-ed25519");
+    ssh_wire_str(&mut ca_blob, &ca.public_key().0);
+
+    let mut principals = Vec::new();
+    ssh_wire_str(&mut principals, b"root");
+
+    let mut cert = Vec::new();
+    ssh_wire_str(&mut cert, b"ssh-ed25519-cert-v01@openssh.com");
+    ssh_wire_str(&mut cert, &[0x42u8; 32]);
+    ssh_wire_str(&mut cert, &subject.public_key().0);
+    cert.extend_from_slice(&1u64.to_be_bytes());
+    cert.extend_from_slice(&1u32.to_be_bytes());
+    ssh_wire_str(&mut cert, key_id.as_bytes());
+    ssh_wire_str(&mut cert, &principals);
+    cert.extend_from_slice(&0u64.to_be_bytes());
+    cert.extend_from_slice(&u64::MAX.to_be_bytes());
+    ssh_wire_str(&mut cert, &[]);
+    ssh_wire_str(&mut cert, &[]);
+    ssh_wire_str(&mut cert, &[]);
+    ssh_wire_str(&mut cert, &ca_blob);
+
+    let sig = ca.sign(&cert);
+    let mut sig_blob = Vec::new();
+    ssh_wire_str(&mut sig_blob, b"ssh-ed25519");
+    ssh_wire_str(&mut sig_blob, &sig.0);
+    ssh_wire_str(&mut cert, &sig_blob);
+    (cert, subj_blob)
+}
+
 #[test]
 fn p0_1_ram_log_bundle_cancelable_aborts_promptly() {
     let td = TempDir::new("bundle-cancel");
@@ -222,9 +261,13 @@ fn p1_3_ssh_auth_cli_flags_ephemeral_broker_and_sshd_config_rendering() {
     assert!(conf_eph.contains(
         "AuthorizedKeysCommand /usr/bin/greenlightd ssh-auth --no-state-dir --sock /run/greenlight/ssh-auth.sock %u %t %k %f\n"
     ));
+}
 
-    // 3. Ephemeral broker approves AlwaysAllow with ZERO disk writes, and evaluate_ssh_auth_opt(None)
-    // skips persisted keys when authorize window is closed.
+#[test]
+fn ephemeral_broker_retains_always_allow_and_trust_ca_in_session_memory() {
+    // Ephemeral broker approves AlwaysAllow + TrustCa with ZERO disk writes, caches them in
+    // BrokerInner for subsequent ssh/scp logins after the Authorize Window closes, and keeps
+    // unrelated pre-persisted on-disk keys denied under --no-state-dir.
     let td = TempDir::new("eph-broker");
     let sock = td.path().join("ssh-auth.sock");
     let state_dir = td.path().join("persist");
@@ -285,4 +328,97 @@ fn p1_3_ssh_auth_cli_flags_ephemeral_broker_and_sshd_config_rendering() {
         vec![format!("ssh-ed25519 {b64}")]
     );
     assert_eq!(h.join().unwrap(), Some(format!("ssh-ed25519 {b64}")));
+
+    // Immediately after AlwaysAllow closes the Authorize Window, a subsequent ssh/scp login in
+    // the SAME ephemeral session succeeds in 0 ms via the broker's in-memory session cache.
+    assert_eq!(broker.authorize_window_remaining(), None);
+    assert_eq!(
+        evaluate_ssh_auth_opt(
+            "root",
+            "ssh-ed25519",
+            &b64,
+            &fp,
+            None,
+            &sock,
+            Duration::from_secs(2),
+        ),
+        Some(format!("ssh-ed25519 {b64}")),
+        "subsequent login with AlwaysAllow key must succeed after window closes"
+    );
+
+    // An unrelated pre-persisted key on disk STILL stays denied in --no-state-dir ephemeral mode.
+    let disk_only_key = Ed25519SigningKey::from_seed([0x45; 32]);
+    let mut disk_only_blob = Vec::new();
+    ssh_wire_str(&mut disk_only_blob, b"ssh-ed25519");
+    ssh_wire_str(&mut disk_only_blob, &disk_only_key.public_key().0);
+    let disk_only_b64 = base64_encode(&disk_only_blob);
+    let disk_only_fp = format_ssh_sha256_fingerprint(&disk_only_blob);
+    disk_cfg
+        .ssh_authorized_keys
+        .push(format!("ssh-ed25519 {disk_only_b64}"));
+    disk_cfg.save_to_dir(&state_dir).unwrap();
+    assert_eq!(
+        evaluate_ssh_auth_opt(
+            "root",
+            "ssh-ed25519",
+            &disk_only_b64,
+            &disk_only_fp,
+            None,
+            &sock,
+            Duration::from_secs(2),
+        ),
+        None,
+        "unrelated pre-persisted disk key must stay denied in ephemeral mode"
+    );
+
+    // TrustCa on an OpenSSH user cert ALSO persists in RAM for the same ephemeral session,
+    // allowing a second user cert signed by the same CA after the Authorize Window closes.
+    let ca_key = Ed25519SigningKey::from_seed([0x55; 32]);
+    let subj_a = Ed25519SigningKey::from_seed([0x56; 32]);
+    let (cert_a, subj_a_blob) = build_ed25519_user_cert(&ca_key, &subj_a, "laptop-a");
+    let cert_a_b64 = base64_encode(&cert_a);
+    let cert_a_fp = format_ssh_sha256_fingerprint(&subj_a_blob);
+
+    broker.open_authorize_window(Some(Duration::from_secs(30)));
+    let sock_c2 = sock.clone();
+    let cert_a_b64_c = cert_a_b64.clone();
+    let cert_a_fp_c = cert_a_fp.clone();
+    let h2 = thread::spawn(move || {
+        evaluate_ssh_auth_opt(
+            "root",
+            "ssh-ed25519-cert-v01@openssh.com",
+            &cert_a_b64_c,
+            &cert_a_fp_c,
+            None,
+            &sock_c2,
+            Duration::from_secs(2),
+        )
+    });
+    let ca_prompt = broker.recv_prompt_timeout(Duration::from_secs(2)).unwrap();
+    let ca_updated = broker
+        .respond(ca_prompt.request_id, SshAuthDecision::TrustCa)
+        .unwrap()
+        .expect("ephemeral TrustCa returns delta config");
+    assert_eq!(ca_updated.ssh_trusted_user_ca_keys.len(), 1);
+    let ca_line_1 = h2.join().unwrap().expect("initial CA cert allowed");
+    assert!(ca_line_1.starts_with("cert-authority,principals=\"root\" ssh-ed25519 "));
+    assert_eq!(broker.authorize_window_remaining(), None);
+
+    let subj_b = Ed25519SigningKey::from_seed([0x57; 32]);
+    let (cert_b, subj_b_blob) = build_ed25519_user_cert(&ca_key, &subj_b, "laptop-b");
+    let cert_b_b64 = base64_encode(&cert_b);
+    let cert_b_fp = format_ssh_sha256_fingerprint(&subj_b_blob);
+    assert_eq!(
+        evaluate_ssh_auth_opt(
+            "root",
+            "ssh-ed25519-cert-v01@openssh.com",
+            &cert_b_b64,
+            &cert_b_fp,
+            None,
+            &sock,
+            Duration::from_secs(2),
+        ),
+        Some(ca_line_1),
+        "second cert signed by ephemeral trusted CA must succeed after window closes"
+    );
 }

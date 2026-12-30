@@ -3,7 +3,9 @@
 //! (`/run/greenlight/ssh-auth.sock`), enforcing a bounded 60 s Authorize Window and max 1
 //! in-flight prompt.
 
-use super::helper::{DEFAULT_HELPER_READ_TIMEOUT_SECS, format_cert_authority_line};
+use super::helper::{
+    DEFAULT_HELPER_READ_TIMEOUT_SECS, find_saved_authorized_line, format_cert_authority_line,
+};
 use super::{
     BrokerRequest, BrokerResponse, MAX_IPC_LINE_BYTES, SshAuthDecision, SshAuthError,
     SshAuthPrompt, validate_and_build_prompt,
@@ -73,6 +75,9 @@ struct PendingApproval {
 struct BrokerInner {
     window_deadline: Option<Instant>,
     pending: Option<PendingApproval>,
+    /// In-memory session store for ephemeral Live-USB Try approvals (`state_dir == None`) so
+    /// subsequent `ssh`/`scp` logins in the same session succeed immediately after the window closes.
+    ephemeral_cfg: DevSyncConfig,
 }
 
 /// Reusable daemon-side ADB-style SSH authorization broker listening on a `0600` Unix socket.
@@ -120,6 +125,7 @@ impl SshAuthBroker {
         let inner = Arc::new(Mutex::new(BrokerInner {
             window_deadline: None,
             pending: None,
+            ephemeral_cfg: DevSyncConfig::default(),
         }));
         let cancel = Arc::new(AtomicBool::new(false));
         let (prompt_tx, prompt_rx) = mpsc::channel();
@@ -262,8 +268,23 @@ impl SshAuthBroker {
             }
         };
 
-        if persisted_cfg.is_some() {
+        if let Some(ref updated) = persisted_cfg {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if self.state_dir.is_none() {
+                for key in &updated.ssh_authorized_keys {
+                    if !guard.ephemeral_cfg.ssh_authorized_keys.contains(key) {
+                        guard.ephemeral_cfg.ssh_authorized_keys.push(key.clone());
+                    }
+                }
+                for ca in &updated.ssh_trusted_user_ca_keys {
+                    if !guard.ephemeral_cfg.ssh_trusted_user_ca_keys.contains(ca) {
+                        guard
+                            .ephemeral_cfg
+                            .ssh_trusted_user_ca_keys
+                            .push(ca.clone());
+                    }
+                }
+            }
             guard.window_deadline = None;
         }
         let _ = pending.reply_tx.try_send(resp);
@@ -455,6 +476,16 @@ fn handle_broker_client(
     let wait_budget = {
         let now = Instant::now();
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(saved_line) = find_saved_authorized_line(&guard.ephemeral_cfg, &prompt) {
+            drop(guard);
+            send_broker_response(
+                &mut stream,
+                &BrokerResponse::Allow {
+                    authorized_line: saved_line,
+                },
+            );
+            return;
+        }
         let Some(dl) = guard.window_deadline else {
             send_broker_response(&mut stream, &BrokerResponse::Deny);
             return;
