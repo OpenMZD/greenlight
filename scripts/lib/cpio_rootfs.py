@@ -43,6 +43,30 @@ def resolve_source_date_epoch(raw_epoch: str | None = None) -> int:
     return max(0, min(USTAR_MAX_MTIME, int(stripped)))
 
 
+def resolve_zstd_compress_args(
+    fast: bool | None = None,
+    *,
+    wlog21: bool = False,
+) -> list[str]:
+    """Return zstd CLI args: strict -19 -T1 by default (and always in CI/repro), or -3 -T0 locally."""
+    strict_env = (
+        os.environ.get("CI_MODE") == "1"
+        or os.environ.get("REPRO_MODE") == "1"
+        or os.environ.get("GITHUB_ACTIONS") == "true"
+    )
+    use_fast = False
+    if not strict_env:
+        if fast is True:
+            use_fast = True
+        elif fast is None and os.environ.get("GREENLIGHT_FAST_ZSTD") == "1":
+            use_fast = True
+
+    cmd = ["zstd", "-3", "-T0"] if use_fast else ["zstd", "-19", "-T1"]
+    if wlog21:
+        cmd.append("--zstd=wlog=21")
+    return cmd
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -416,12 +440,17 @@ def patch_newc_cpio(raw: bytes, replacements: dict[str, bytes]) -> bytes:
 
 
 def cmd_patch_base(argv: list[str]) -> int:
-    if len(argv) not in (4, 5):
+    fast_flag: bool | None = None
+    pos_args = list(argv)
+    if pos_args and pos_args[0] == "--fast":
+        fast_flag = True
+        pos_args = pos_args[1:]
+    if len(pos_args) not in (4, 5):
         raise SystemExit(
-            "Usage: cpio_rootfs.py patch-base <orig_base> <out_base> <mzdd> <mzdctl> [drive_diag]"
+            "Usage: cpio_rootfs.py patch-base [--fast] <orig_base> <out_base> <mzdd> <mzdctl> [drive_diag]"
         )
-    orig_base, out_base, mzdd_p, mzdctl_p = argv[:4]
-    diag_p = argv[4] if len(argv) == 5 else ""
+    orig_base, out_base, mzdd_p, mzdctl_p = pos_args[:4]
+    diag_p = pos_args[4] if len(pos_args) == 5 else ""
 
     repl = {
         "bin/mzdd": pathlib.Path(mzdd_p).read_bytes(),
@@ -455,7 +484,7 @@ def cmd_patch_base(argv: list[str]) -> int:
     orig_ir_cpio = subprocess.check_output(["zstd", "-dc"], input=files[ir_key][1])
     patched_ir_cpio = patch_newc_cpio(orig_ir_cpio, repl)
     patched_ir_zst = subprocess.check_output(
-        ["zstd", "-19", "-T1", "--zstd=wlog=21", "-q", "-c"],
+        [*resolve_zstd_compress_args(fast_flag, wlog21=True), "-q", "-c"],
         input=patched_ir_cpio,
     )
     files[ir_key] = (0o644, patched_ir_zst)
@@ -503,7 +532,7 @@ def cmd_patch_base(argv: list[str]) -> int:
             tf.addfile(ti, io.BytesIO(data))
 
     subprocess.run(
-        ["zstd", "-19", "-T1", "-f", "-q", "-o", out_base],
+        [*resolve_zstd_compress_args(fast_flag, wlog21=False), "-f", "-q", "-o", out_base],
         input=tar_buf.getvalue(),
         check=True,
     )

@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Single-source-of-truth ARMv7 cross-build, mzd-check 4/4, and deterministic Live-USB builder
-# for Greenlight OS — invoked identically by local dev, GitHub Actions CI, and Releases.
+# for Greenlight OS, invoked identically by local dev, GitHub Actions CI, and Releases.
 #
 # Usage:
 #   ./scripts/build-live-usb.sh [options]
 #
 # Options:
-#   --ci                     Fail-closed CI/Release mode (forbids --local-*, --serve, --diag)
+#   --ci                     Fail-closed CI/Release mode (forbids --local-*, --serve, --diag, --fast)
 #   --elf-only               Build/verify ARMv7 greenlightd ELF + clippy + mzd-check 4/4 only
-#   --repro                  Two clean independent passes + byte-for-byte cmp verification
+#   --repro                  Two clean independent passes + byte-for-byte cmp verification (strict zstd -19 -T1)
+#   --fast                   Use fast multi-threaded zstd -3 -T0 (default for local dev; forbidden in CI/repro)
+#   --strict-zstd            Force deterministic single-threaded zstd -19 -T1 for local dev builds
 #   --version <ver>          Release/bundle version (X.Y.Z[-prerelease])
 #   --out-dir <dir>          Output directory (default: <repo>/dist; never /tmp on macOS)
 #   --meta-out <file>        Optional path to write KEY=VALUE metadata (KIT_VERSION, CPRXD_VERSION)
@@ -33,6 +35,8 @@ LOCK_FILE="${ROOT_DIR}/mzd-kit.lock"
 CI_MODE=0
 ELF_ONLY=0
 REPRO_MODE=0
+FORCE_FAST_ZSTD=0
+FORCE_STRICT_ZSTD=0
 MAKE_ZIP=0
 DIAG_MODE=0
 SERVE_MODE=0
@@ -43,6 +47,7 @@ OUT_DIR=""
 META_OUT=""
 LOCAL_MZD_KIT=""
 LOCAL_CPRXD=""
+CARGO_CACHE_DIR="${GREENLIGHT_CARGO_CACHE_DIR:-}"
 # Soft binary size cap (6 MiB; raised from 4 MiB after linking pure-Rust greenlight-sync TLS/Companion/ssh-auth).
 MAX_BINARY_BYTES="${MAX_BINARY_BYTES:-6291456}"
 BUNDLE_CACHE_DIR="${MZD_BUNDLE_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/mzd-build}"
@@ -64,6 +69,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --repro)
       REPRO_MODE=1
+      shift
+      ;;
+    --fast)
+      FORCE_FAST_ZSTD=1
+      shift
+      ;;
+    --strict-zstd)
+      FORCE_STRICT_ZSTD=1
       shift
       ;;
     --version)
@@ -123,7 +136,23 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Track whether caller explicitly pinned SOURCE_DATE_EPOCH for a reproducible local build
+USER_SOURCE_DATE_EPOCH_SET=0
+if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+  USER_SOURCE_DATE_EPOCH_SET=1
+fi
+
 # Fail-closed flag invariants
+if [[ "$FORCE_FAST_ZSTD" -eq 1 && "$FORCE_STRICT_ZSTD" -eq 1 ]]; then
+  echo "ERROR: --fast cannot be combined with --strict-zstd" >&2
+  exit 2
+fi
+if [[ "$FORCE_FAST_ZSTD" -eq 1 ]]; then
+  if [[ "$CI_MODE" -eq 1 || "$REPRO_MODE" -eq 1 || "${GITHUB_ACTIONS:-}" == "true" || "$USER_SOURCE_DATE_EPOCH_SET" -eq 1 ]]; then
+    echo "ERROR: --fast cannot be combined with --ci, --repro, GITHUB_ACTIONS=true, or explicit SOURCE_DATE_EPOCH" >&2
+    exit 2
+  fi
+fi
 if [[ "$CI_MODE" -eq 1 ]]; then
   if [[ -n "$LOCAL_MZD_KIT" || -n "$LOCAL_CPRXD" || "$SERVE_MODE" -eq 1 || "$DIAG_MODE" -eq 1 ]]; then
     echo "ERROR: --ci forbids --local-mzd-kit, --local-cprxd, --serve, and --diag" >&2
@@ -131,10 +160,18 @@ if [[ "$CI_MODE" -eq 1 ]]; then
   fi
 fi
 if [[ "$ELF_ONLY" -eq 1 ]]; then
-  if [[ "$MAKE_ZIP" -eq 1 || "$SERVE_MODE" -eq 1 || -n "$LOCAL_MZD_KIT" || -n "$LOCAL_CPRXD" || "$REPRO_MODE" -eq 1 || "$DIAG_MODE" -eq 1 ]]; then
-    echo "ERROR: --elf-only cannot be combined with --zip, --serve, --local-*, --repro, or --diag" >&2
+  if [[ "$MAKE_ZIP" -eq 1 || "$SERVE_MODE" -eq 1 || -n "$LOCAL_MZD_KIT" || -n "$LOCAL_CPRXD" || "$REPRO_MODE" -eq 1 || "$DIAG_MODE" -eq 1 || "$FORCE_FAST_ZSTD" -eq 1 || "$FORCE_STRICT_ZSTD" -eq 1 ]]; then
+    echo "ERROR: --elf-only cannot be combined with --zip, --serve, --local-*, --repro, --diag, --fast, or --strict-zstd" >&2
     exit 2
   fi
+fi
+
+# Use fast multi-threaded zstd -3 -T0 for local dev builds; keep strict reproducible zstd -19 -T1
+# whenever --ci, --repro, --strict-zstd, GITHUB_ACTIONS=true, or explicit SOURCE_DATE_EPOCH is active.
+if [[ "$FORCE_STRICT_ZSTD" -eq 1 || "$CI_MODE" -eq 1 || "$REPRO_MODE" -eq 1 || "${GITHUB_ACTIONS:-}" == "true" || "$USER_SOURCE_DATE_EPOCH_SET" -eq 1 ]]; then
+  FAST_ZSTD=0
+else
+  FAST_ZSTD=1
 fi
 
 # Resolve default version from root Cargo.toml
@@ -251,15 +288,34 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   docker build -f "$DOCKERFILE" -t "$IMAGE" "$SCRIPT_DIR"
 fi
 
-if [[ "$CLEAN_TARGET" -eq 1 ]]; then
-  echo "=== Cleaning warm target volume greenlight-cargo-target-armhf ==="
-  docker volume rm -f greenlight-cargo-target-armhf >/dev/null 2>&1 || true
-fi
+if [[ -n "$CARGO_CACHE_DIR" ]]; then
+  CARGO_CACHE_CANON="$(canonicalize_path "$CARGO_CACHE_DIR")"
+  reject_tmp_mount "$CARGO_CACHE_CANON" "GREENLIGHT_CARGO_CACHE_DIR"
+  mkdir -p "${CARGO_CACHE_DIR}/registry" "${CARGO_CACHE_DIR}/git" "${CARGO_CACHE_DIR}/target"
+  CARGO_CACHE_DIR="$(cd "$CARGO_CACHE_DIR" && pwd -P)"
+  reject_tmp_mount "$CARGO_CACHE_DIR" "GREENLIGHT_CARGO_CACHE_DIR"
+  if [[ "$CLEAN_TARGET" -eq 1 ]]; then
+    echo "=== Cleaning host Cargo target cache ${CARGO_CACHE_DIR}/target ==="
+    rm -rf "${CARGO_CACHE_DIR}/target"
+    mkdir -p "${CARGO_CACHE_DIR}/target"
+  fi
+  CARGO_REGISTRY_MOUNT="${CARGO_CACHE_DIR}/registry"
+  CARGO_GIT_MOUNT="${CARGO_CACHE_DIR}/git"
+  CARGO_TARGET_MOUNT="${CARGO_CACHE_DIR}/target"
+else
+  if [[ "$CLEAN_TARGET" -eq 1 ]]; then
+    echo "=== Cleaning warm target volume greenlight-cargo-target-armhf ==="
+    docker volume rm -f greenlight-cargo-target-armhf >/dev/null 2>&1 || true
+  fi
 
-# Ensure shared/warm named Docker volumes exist
-for vol in mzd-cargo-registry mzd-cargo-git greenlight-cargo-target-armhf; do
-  docker volume create "$vol" >/dev/null
-done
+  # Ensure shared/warm named Docker volumes exist
+  for vol in mzd-cargo-registry mzd-cargo-git greenlight-cargo-target-armhf; do
+    docker volume create "$vol" >/dev/null
+  done
+  CARGO_REGISTRY_MOUNT="mzd-cargo-registry"
+  CARGO_GIT_MOUNT="mzd-cargo-git"
+  CARGO_TARGET_MOUNT="greenlight-cargo-target-armhf"
+fi
 
 fetch_verified_bundle() {
   local name="$1"
@@ -362,17 +418,19 @@ if [[ "$ELF_ONLY" -eq 0 ]]; then
   fi
 fi
 
-# Assemble Docker bind mounts (source strictly :ro; named volumes for Cargo cache)
+# Assemble Docker bind mounts (source strictly :ro; named volumes or host dir for Cargo cache)
 DOCKER_ARGS=(
   run --rm
   -v "${ROOT_DIR}:/src:ro"
   -v "${OUT_DIR}:/out:rw"
-  -v "mzd-cargo-registry:/usr/local/cargo/registry"
-  -v "mzd-cargo-git:/usr/local/cargo/git"
-  -v "greenlight-cargo-target-armhf:/cache/target"
+  -v "${CARGO_REGISTRY_MOUNT}:/usr/local/cargo/registry"
+  -v "${CARGO_GIT_MOUNT}:/usr/local/cargo/git"
+  -v "${CARGO_TARGET_MOUNT}:/cache/target"
   -e "CI_MODE=${CI_MODE}"
   -e "ELF_ONLY=${ELF_ONLY}"
   -e "REPRO_MODE=${REPRO_MODE}"
+  -e "FAST_ZSTD=${FAST_ZSTD}"
+  -e "GITHUB_ACTIONS=${GITHUB_ACTIONS:-}"
   -e "MAKE_ZIP=${MAKE_ZIP}"
   -e "DIAG_MODE=${DIAG_MODE}"
   -e "RELEASE_VERSION=${VERSION}"

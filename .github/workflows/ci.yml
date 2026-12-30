@@ -176,7 +176,18 @@ jobs:
             docker save "$IMG" | zstd -3 -T0 -o "$CACHE_TAR"
           fi
 
-      - name: Run Unified ARMv7 Check, Clippy, Stripped Release Build & mzd-check 4/4 Gate
+      - name: Restore Cached ARMv7 Cargo Registry & Target
+        id: armhf_cargo_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/greenlight-armhf-cargo
+          key: greenlight-armhf-cargo-${{ hashFiles('scripts/Dockerfile.armhf') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            greenlight-armhf-cargo-${{ hashFiles('scripts/Dockerfile.armhf') }}-
+
+      - name: Run Unified ARMv7 Clippy, Stripped Release Build & mzd-check 4/4 Gate
+        env:
+          GREENLIGHT_CARGO_CACHE_DIR: ${{ runner.temp }}/greenlight-armhf-cargo
         run: |
           set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/greenlight-ci-armhf"
@@ -184,6 +195,29 @@ jobs:
           ./scripts/build-live-usb.sh --ci --elf-only --out-dir "$OUT_DIR"
           ls -lh "$OUT_DIR"
           cat "${OUT_DIR}/greenlight-SHA256SUMS.txt"
+
+      - name: Prepare ARMv7 Cargo Cache for Save
+        if: steps.armhf_cargo_cache.outputs.cache-hit != 'true'
+        env:
+          CARGO_CACHE_DIR: ${{ runner.temp }}/greenlight-armhf-cargo
+        run: |
+          set -euo pipefail
+          if [ -d "$CARGO_CACHE_DIR" ]; then
+            sudo chown -R "$(id -u):$(id -g)" "$CARGO_CACHE_DIR"
+            # Prune workspace crate artifacts and final binaries so the saved cache stays lean
+            # and holds reusable Cargo registry + compiled third-party / mzd-* dependencies.
+            for prof_dir in \
+              "${CARGO_CACHE_DIR}/target/armv7-unknown-linux-gnueabihf/debug" \
+              "${CARGO_CACHE_DIR}/target/armv7-unknown-linux-gnueabihf/release" \
+              "${CARGO_CACHE_DIR}/target/debug" \
+              "${CARGO_CACHE_DIR}/target/release"; do
+              [ -d "$prof_dir" ] || continue
+              rm -rf "${prof_dir}/incremental" "${prof_dir}/examples" \
+                "${prof_dir}"/greenlightd* \
+                "${prof_dir}"/deps/greenlight* "${prof_dir}"/deps/libgreenlight* \
+                "${prof_dir}"/.fingerprint/greenlight*
+            done
+          fi
 
   cpp-strict:
     name: C/C++ Asset Bakers & ARMv7 Bench Probes (-Werror)

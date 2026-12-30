@@ -7,13 +7,16 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import os
 import pathlib
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 LIB_DIR = pathlib.Path(__file__).resolve().parent
 if str(LIB_DIR) not in sys.path:
@@ -588,6 +591,188 @@ class UnifiedMultiFrameInitramfsTests(unittest.TestCase):
                 ),
                 0,
             )
+
+    def test_zstd_mode_selection_and_fast_patch_base_fail_closed_in_ci_repro(self) -> None:
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("CI_MODE", "REPRO_MODE", "GITHUB_ACTIONS", "GREENLIGHT_FAST_ZSTD")
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            # Default without env or explicit flag stays strict reproducible -19 -T1
+            self.assertEqual(cpio_rootfs.resolve_zstd_compress_args(), ["zstd", "-19", "-T1"])
+            self.assertEqual(
+                cpio_rootfs.resolve_zstd_compress_args(wlog21=True),
+                ["zstd", "-19", "-T1", "--zstd=wlog=21"],
+            )
+            # Explicit fast=True uses -3 -T0 while preserving wlog=21 when requested
+            self.assertEqual(cpio_rootfs.resolve_zstd_compress_args(True), ["zstd", "-3", "-T0"])
+            self.assertEqual(
+                cpio_rootfs.resolve_zstd_compress_args(True, wlog21=True),
+                ["zstd", "-3", "-T0", "--zstd=wlog=21"],
+            )
+
+        with mock.patch.dict(os.environ, {**clean_env, "GREENLIGHT_FAST_ZSTD": "1"}, clear=True):
+            self.assertEqual(cpio_rootfs.resolve_zstd_compress_args(), ["zstd", "-3", "-T0"])
+            self.assertEqual(cpio_rootfs.resolve_zstd_compress_args(False), ["zstd", "-19", "-T1"])
+
+        # CI_MODE=1, REPRO_MODE=1, and GITHUB_ACTIONS=true always force strict -19 -T1
+        for strict_key, strict_val in (
+            ("CI_MODE", "1"),
+            ("REPRO_MODE", "1"),
+            ("GITHUB_ACTIONS", "true"),
+        ):
+            with mock.patch.dict(
+                os.environ,
+                {**clean_env, "GREENLIGHT_FAST_ZSTD": "1", strict_key: strict_val},
+                clear=True,
+            ):
+                self.assertEqual(
+                    cpio_rootfs.resolve_zstd_compress_args(True, wlog21=True),
+                    ["zstd", "-19", "-T1", "--zstd=wlog=21"],
+                    msg=f"{strict_key}={strict_val} must force strict zstd -19 -T1",
+                )
+
+        # Round-trip cmd_patch_base --fast produces valid unified-capable base tarball
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            base_tar = root / "mzd-kit-base-0.4.6.tar.zst"
+            patched_fast = root / "patched-fast.tar.zst"
+            _make_base_bundle(base_tar, kit_version="0.4.6")
+            new_mzdd = root / "mzdd.new"
+            new_mzdctl = root / "mzdctl.new"
+            new_mzdd.write_bytes(b"\x7fELF-mzdd-fast")
+            new_mzdctl.write_bytes(b"\x7fELF-mzdctl-fast")
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                self.assertEqual(
+                    cpio_rootfs.cmd_patch_base(
+                        ["--fast", str(base_tar), str(patched_fast), str(new_mzdd), str(new_mzdctl)]
+                    ),
+                    0,
+                )
+            info = cpio_rootfs.inspect_base_bundle(str(patched_fast))
+            self.assertTrue(info["unified_capable"])
+
+    def test_build_live_usb_flag_guards_and_bench_push_ssh_validation(self) -> None:
+        scripts_dir = LIB_DIR.parent
+        build_sh = scripts_dir / "build-live-usb.sh"
+        push_sh = scripts_dir / "bench-push-ssh.sh"
+
+        # build-live-usb.sh must reject --fast combined with --ci, --repro, GITHUB_ACTIONS, or SOURCE_DATE_EPOCH
+        for extra_args, extra_env in (
+            (["--ci", "--fast"], {}),
+            (["--repro", "--fast"], {}),
+            (["--fast", "--strict-zstd"], {}),
+            (["--elf-only", "--fast"], {}),
+            (["--fast"], {"GITHUB_ACTIONS": "true"}),
+            (["--fast"], {"SOURCE_DATE_EPOCH": "1700000000"}),
+        ):
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("GITHUB_ACTIONS", "SOURCE_DATE_EPOCH")
+            }
+            env.update(extra_env)
+            res = subprocess.run(
+                ["bash", str(build_sh), *extra_args],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                res.returncode,
+                2,
+                msg=f"expected exit 2 for {extra_args} env={extra_env}, got {res.returncode}: {res.stderr}",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            # Minimal valid 32-bit LE ARM ET_DYN ELF header (52 bytes)
+            arm_elf = bytearray(52)
+            arm_elf[0:6] = b"\x7fELF\x01\x01"
+            struct.pack_into("<HH", arm_elf, 16, 3, 40)
+            arm_path = root / "greenlightd-armhf"
+            arm_path.write_bytes(bytes(arm_elf))
+
+            # Non-ARM (x86_64) ELF header must be rejected fail-closed
+            x64_elf = bytearray(64)
+            x64_elf[0:6] = b"\x7fELF\x02\x01"
+            struct.pack_into("<HH", x64_elf, 16, 3, 62)
+            x64_path = root / "greenlightd-x64"
+            x64_path.write_bytes(bytes(x64_elf))
+
+            ok = subprocess.run(
+                [
+                    "bash",
+                    str(push_sh),
+                    "--host",
+                    "192.0.2.50",
+                    "--binary",
+                    str(arm_path),
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+            self.assertIn("bench-push-ssh.sh DRY RUN", ok.stdout)
+            self.assertIn("root@192.0.2.50:22", ok.stdout)
+            self.assertIn("remote_bin:   /bin/mzd-guest", ok.stdout)
+
+            # Reject x86_64 binary
+            bad_arch = subprocess.run(
+                [
+                    "bash",
+                    str(push_sh),
+                    "--host",
+                    "192.0.2.50",
+                    "--binary",
+                    str(x64_path),
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_arch.returncode, 0)
+            self.assertIn("32-bit little-endian ARM ELF", bad_arch.stderr)
+
+            # Reject option-injecting host, path-traversal / non-canonical remote-bin, and invalid port
+            for bad_args in (
+                ["--host", "-oProxyCommand=evil", "--binary", str(arm_path), "--dry-run"],
+                ["--host", "192.0.2.50", "--port", "99999", "--binary", str(arm_path), "--dry-run"],
+                ["--host", "192.0.2.50", "--remote-bin", "/usr/bin/../bin/sh", "--binary", str(arm_path), "--dry-run"],
+                ["--host", "192.0.2.50", "--remote-bin", "/bin//mzd-guest", "--binary", str(arm_path), "--dry-run"],
+                ["--host", "192.0.2.50", "--remote-bin", "/bin/./mzd-guest", "--binary", str(arm_path), "--dry-run"],
+                ["--host", "192.0.2.50", "--remote-bin", "/bin/.", "--binary", str(arm_path), "--dry-run"],
+                ["--host", "192.0.2.50", "--remote-bin", "/bin/mzd-guest/", "--binary", str(arm_path), "--dry-run"],
+                ["--host", "192.0.2.50", "--build", "--binary", str(arm_path), "--dry-run"],
+            ):
+                bad = subprocess.run(
+                    ["bash", str(push_sh), *bad_args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(bad.returncode, 2, msg=f"expected exit 2 for {bad_args}, got {bad.returncode}")
+
+            # Extract embedded REMOTE_SCRIPT and validate BusyBox POSIX sh -n syntax + key invariants
+            src = push_sh.read_text(encoding="utf-8")
+            start = src.index("read -r -d '' REMOTE_SCRIPT <<'REMOTE_EOF' || true\n")
+            body = src[start:].split("\n", 1)[1].split("\nREMOTE_EOF\n", 1)[0]
+            self.assertIn('BIN_NAME="$(basename "$REMOTE_BIN")"', body)
+            self.assertNotIn("pidof greenlightd", body)
+            self.assertLess(
+                body.index('kill -STOP "$SUP_PID"'),
+                body.index('OLD_PID="$(read_pid_file'),
+                msg="SUP_PID must be paused before sampling OLD_PID",
+            )
+            remote_sh = root / "remote.sh"
+            remote_sh.write_text(body + "\n", encoding="utf-8")
+            sh_chk = subprocess.run(["sh", "-n", str(remote_sh)], capture_output=True, text=True, check=False)
+            self.assertEqual(sh_chk.returncode, 0, msg=sh_chk.stderr)
 
 
 if __name__ == "__main__":

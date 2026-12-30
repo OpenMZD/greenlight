@@ -38,6 +38,14 @@ export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
 CARGO_HOME_EFF="${CARGO_HOME:-/usr/local/cargo}"
 RUSTUP_HOME_EFF="${RUSTUP_HOME:-/usr/local/rustup}"
 
+# Fail-closed compression policy: strict single-threaded zstd -19 -T1 whenever CI,
+# reproducibility mode, or GitHub Actions is active; optional fast zstd -3 -T0 locally.
+FAST_ZSTD_EFF="${FAST_ZSTD:-0}"
+if [ "${CI_MODE:-0}" = "1" ] || [ "${REPRO_MODE:-0}" = "1" ] || [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  FAST_ZSTD_EFF=0
+fi
+export GREENLIGHT_FAST_ZSTD="${FAST_ZSTD_EFF}"
+
 prepare_staged_guest_manifest() {
   local src_dir="$1"
   local stage_dir="$2"
@@ -139,8 +147,7 @@ if [ "$ELF_ONLY" = "1" ]; then
   export CARGO_TARGET_DIR="/cache/target"
   export RUSTFLAGS="-C target-cpu=cortex-a9 -C debuginfo=0 --remap-path-prefix=/src=/greenlight --remap-path-prefix=${CARGO_TARGET_DIR}=/target --remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=${RUSTUP_HOME_EFF}=/rustup --remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/usr/local/rustup=/rustup"
 
-  echo "=== ARMv7 Workspace Check & Clippy (--all-features --all-targets -D warnings) ==="
-  cargo check --locked --target armv7-unknown-linux-gnueabihf --workspace --all-features
+  echo "=== ARMv7 Workspace Clippy (--all-features --all-targets -D warnings) ==="
   cargo clippy --locked --target armv7-unknown-linux-gnueabihf --workspace --all-features --all-targets -- -D warnings
 
   echo "=== ARMv7 Release Build (cortex-a9) ==="
@@ -442,12 +449,20 @@ run_pack_pass() {
         "${verify_extra[@]}"
     fi
 
-    # Deterministic USTAR + single-threaded zstd archive (bit-identical across local & CI)
+    # Deterministic USTAR archive; fast multi-threaded zstd -3 -T0 for local dev or
+    # strict single-threaded zstd -19 -T1 for CI/repro/release builds.
+    local zstd_archive_args=(-19 -T1)
+    if [ "${FAST_ZSTD_EFF}" = "1" ]; then
+      zstd_archive_args=(-3 -T0)
+      echo "=== Compressing Live-USB archive (fast local dev mode: zstd -3 -T0) ==="
+    else
+      echo "=== Compressing Live-USB archive (strict reproducible mode: zstd -19 -T1) ==="
+    fi
     (
       cd "${dist_dir}/live-usb"
       LC_ALL=C ls -A1 | LC_ALL=C sort \
         | tar --format=ustar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -T - -cf - \
-        | zstd -19 -T1 --no-progress -o "${dist_dir}/greenlight-${RELEASE_VERSION}-live-usb.tar.zst"
+        | zstd "${zstd_archive_args[@]}" --no-progress -o "${dist_dir}/greenlight-${RELEASE_VERSION}-live-usb.tar.zst"
     )
     chmod 0644 "${dist_dir}/greenlight-${RELEASE_VERSION}-live-usb.tar.zst"
 
