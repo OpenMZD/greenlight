@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Cookie + CSRF-authenticated JSON & binary API handlers for the quiet Kodo Obsidian
+//! Mobile Companion server (`/api/state`, `/api/wifi/scan`, `/api/settings`,
+//! `/api/upload-now`, `/api/logs/latest`).
+
+use super::ServerState;
+use super::http::{HttpRequest, json_quote, write_binary_download_response, write_response};
+use super::wifi_scan::scan_nearby_ssids;
+use crate::config::{
+    DEFAULT_TELEMETRY_UPLOAD_URL, DevSyncConfig, MAX_SAVED_WIFI_NETWORKS, SavedWifiNetwork,
+    WifiAuth, WifiConnectMode,
+};
+use crate::crypto::zeroize_string;
+use crate::logs::{LogBundleSources, build_ram_log_bundle};
+use serde::{Deserialize, Serialize};
+use std::net::TcpStream;
+
+/// Live status metadata surfaced on the Companion UI `System` tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompanionStatusSnapshot {
+    pub queued_logs_count: usize,
+    pub queued_logs_bytes: u64,
+    pub last_sync_label: String,
+    pub os_version: String,
+    pub vip_link_label: String,
+    pub wifi_scan_iface: Option<String>,
+}
+
+impl Default for CompanionStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            queued_logs_count: 0,
+            queued_logs_bytes: 0,
+            last_sync_label: "Never".to_string(),
+            os_version: env!("CARGO_PKG_VERSION").to_string(),
+            vip_link_label: "Online".to_string(),
+            wifi_scan_iface: None,
+        }
+    }
+}
+
+/// Live events emitted by the parked Companion server to `greenlight-daemon`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompanionEvent {
+    /// An iPhone exchanged the short QR path token and established an authenticated session.
+    ClientConnected,
+    /// User added/edited/removed a Wi-Fi slot or toggled updates/diagnostics/custom server.
+    ConfigUpdated(DevSyncConfig),
+    /// User tapped `Upload Diagnostics Now` on the mobile `System` tab.
+    UploadNowRequested,
+}
+
+#[derive(Serialize)]
+struct CertPresence {
+    has_ca_cert: bool,
+    has_client_cert: bool,
+    has_private_key: bool,
+}
+
+#[derive(Serialize)]
+struct SecretPresence {
+    has_key_passphrase: bool,
+    has_password: bool,
+}
+
+#[derive(Serialize)]
+struct NetworkView {
+    id: String,
+    ssid: String,
+    mode: WifiConnectMode,
+    auth_type: &'static str,
+    security_label: &'static str,
+    identity: Option<String>,
+    domain_suffix_match: Option<String>,
+    #[serde(flatten)]
+    certs: CertPresence,
+    #[serde(flatten)]
+    secrets: SecretPresence,
+}
+
+#[derive(Serialize)]
+struct CompanionToggles {
+    auto_download_updates: bool,
+    share_diagnostics: bool,
+    scrub_public_uploads: bool,
+    auto_upload_on_park: bool,
+}
+
+#[derive(Serialize)]
+struct StateResponse<'a> {
+    csrf_token: &'a str,
+    max_networks: usize,
+    networks: Vec<NetworkView>,
+    #[serde(flatten)]
+    toggles: CompanionToggles,
+    developer_mode_enabled: bool,
+    upload_url: String,
+    default_upload_url: &'static str,
+    is_custom_upload_url: bool,
+    has_bearer_token: bool,
+    device_id: Option<String>,
+    queued_logs_count: usize,
+    queued_logs_bytes: u64,
+    last_sync_label: &'a str,
+    os_version: &'a str,
+    vip_link_label: &'a str,
+}
+
+#[derive(Default, Deserialize)]
+struct SettingsInput {
+    #[serde(default)]
+    auto_download_updates: Option<bool>,
+    #[serde(default)]
+    share_diagnostics: Option<bool>,
+    #[serde(default)]
+    scrub_public_uploads: Option<bool>,
+    #[serde(default)]
+    auto_upload_on_park: Option<bool>,
+    #[serde(default)]
+    upload_url: Option<String>,
+    #[serde(default)]
+    upload_bearer_token: Option<String>,
+    #[serde(default)]
+    clear_bearer_token: bool,
+    #[serde(default)]
+    reset_device_id: bool,
+}
+
+impl Drop for SettingsInput {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.upload_bearer_token {
+            zeroize_string(s);
+        }
+    }
+}
+
+pub(super) fn handle_api_get_state(stream: &mut TcpStream, state: &ServerState, csrf_token: &str) {
+    let cfg = state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    send_state_json(stream, &cfg, &state.status, csrf_token);
+}
+
+pub(super) fn handle_api_wifi_scan(stream: &mut TcpStream, state: &ServerState) {
+    let ssids = if let Some(ref scanner) = state.wifi_scanner {
+        scanner()
+    } else if let Some(ref iface) = state.status.wifi_scan_iface {
+        scan_nearby_ssids(iface)
+    } else {
+        Vec::new()
+    };
+    let body = serde_json::json!({ "ssids": ssids }).to_string();
+    let _ = write_response(stream, 200, "application/json; charset=utf-8", &body);
+}
+
+pub(super) fn handle_api_post_settings(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    state: &ServerState,
+    csrf_token: &str,
+) {
+    let input: SettingsInput = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(_) => {
+            send_json_error(stream, 400, "Invalid settings JSON payload");
+            return;
+        }
+    };
+
+    let mut guard = state.config.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next_cfg = guard.clone();
+    if let Some(v) = input.auto_download_updates {
+        next_cfg.auto_download_updates = v;
+    }
+    if let Some(v) = input.share_diagnostics {
+        next_cfg.share_diagnostics = v;
+    }
+    if let Some(v) = input.scrub_public_uploads {
+        next_cfg.set_scrub_public_uploads(v);
+    }
+    if let Some(v) = input.auto_upload_on_park {
+        next_cfg.auto_upload_on_park = v;
+    }
+    if let Some(ref raw_url) = input.upload_url {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() || trimmed == DEFAULT_TELEMETRY_UPLOAD_URL {
+            next_cfg.upload_url = None;
+        } else {
+            next_cfg.upload_url = Some(trimmed.to_string());
+        }
+    }
+    if input.clear_bearer_token {
+        next_cfg.upload_bearer_token = None;
+    } else if let Some(ref tok) = input.upload_bearer_token {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            next_cfg.upload_bearer_token = Some(trimmed.to_string());
+        }
+    }
+    if input.reset_device_id
+        && let Err(e) = next_cfg.reset_device_id()
+    {
+        send_json_error(stream, 500, &e.to_string());
+        return;
+    }
+
+    if let Err(e) = next_cfg.validate() {
+        send_json_error(stream, 400, &e.to_string());
+        return;
+    }
+    if let Some(ref dir) = state.state_dir
+        && let Err(e) = next_cfg.save_to_dir(dir)
+    {
+        send_json_error(stream, 500, &format!("failed saving config: {e}"));
+        return;
+    }
+
+    *guard = next_cfg.clone();
+    drop(guard);
+    state.emit_event(CompanionEvent::ConfigUpdated(next_cfg.clone()));
+    send_state_json(stream, &next_cfg, &state.status, csrf_token);
+}
+
+pub(super) fn handle_api_upload_now(stream: &mut TcpStream, state: &ServerState) {
+    state.emit_event(CompanionEvent::UploadNowRequested);
+    let _ = write_response(
+        stream,
+        200,
+        "application/json; charset=utf-8",
+        "{\"ok\":true,\"status\":\"requested\"}\n",
+    );
+}
+
+pub(super) fn handle_api_logs_latest(stream: &mut TcpStream, state: &ServerState) {
+    let sources = if let Some(ref custom) = state.log_sources {
+        custom.clone()
+    } else {
+        let cfg = state
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut src = LogBundleSources::from_dev_sync_config(&cfg, true);
+        src.os_version = state.status.os_version.clone();
+        src
+    };
+    match build_ram_log_bundle(&sources) {
+        Ok(bundle) => {
+            let _ = write_binary_download_response(
+                stream,
+                "application/gzip",
+                &bundle.filename,
+                &bundle.gz_bytes,
+            );
+        }
+        Err(e) => {
+            send_json_error(stream, 500, &format!("failed building log bundle: {e}"));
+        }
+    }
+}
+
+pub(super) fn send_state_json(
+    stream: &mut TcpStream,
+    cfg: &DevSyncConfig,
+    status: &CompanionStatusSnapshot,
+    csrf_token: &str,
+) {
+    let networks = cfg
+        .effective_networks()
+        .into_iter()
+        .map(network_to_view)
+        .collect();
+    let payload = StateResponse {
+        csrf_token,
+        max_networks: MAX_SAVED_WIFI_NETWORKS,
+        networks,
+        toggles: CompanionToggles {
+            auto_download_updates: cfg.auto_download_updates,
+            share_diagnostics: cfg.share_diagnostics,
+            scrub_public_uploads: cfg.scrub_public_uploads(),
+            auto_upload_on_park: cfg.auto_upload_on_park,
+        },
+        developer_mode_enabled: cfg.developer_mode_enabled,
+        upload_url: cfg.upload_url.clone().unwrap_or_default(),
+        default_upload_url: DEFAULT_TELEMETRY_UPLOAD_URL,
+        is_custom_upload_url: cfg.is_custom_upload_url(),
+        has_bearer_token: cfg.upload_bearer_token.is_some(),
+        device_id: cfg.device_id.clone(),
+        queued_logs_count: status.queued_logs_count,
+        queued_logs_bytes: status.queued_logs_bytes,
+        last_sync_label: &status.last_sync_label,
+        os_version: &status.os_version,
+        vip_link_label: &status.vip_link_label,
+    };
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let _ = write_response(stream, 200, "application/json; charset=utf-8", &json);
+    } else {
+        send_json_error(stream, 500, "Failed serializing state");
+    }
+}
+
+fn network_to_view(net: SavedWifiNetwork) -> NetworkView {
+    let auth_type = net.auth.kind_tag();
+    let security_label = net.auth.security_label();
+    let (
+        identity,
+        domain_suffix_match,
+        has_ca_cert,
+        has_client_cert,
+        has_private_key,
+        has_key_passphrase,
+        has_password,
+    ) = match &net.auth {
+        WifiAuth::WpaPsk { .. } => (None, None, false, false, false, false, true),
+        WifiAuth::EapTls {
+            identity,
+            ca_cert_path,
+            private_key_path,
+            key_passphrase,
+            domain_suffix_match,
+            ..
+        } => (
+            Some(identity.clone()),
+            domain_suffix_match.clone(),
+            ca_cert_path.is_some(),
+            true,
+            private_key_path.is_some(),
+            key_passphrase.as_ref().is_some_and(|p| !p.is_empty()),
+            false,
+        ),
+        WifiAuth::EapPeap {
+            identity,
+            ca_cert_path,
+            domain_suffix_match,
+            ..
+        } => (
+            Some(identity.clone()),
+            domain_suffix_match.clone(),
+            ca_cert_path.is_some(),
+            false,
+            false,
+            false,
+            true,
+        ),
+    };
+    NetworkView {
+        id: net.id,
+        ssid: net.ssid,
+        mode: net.mode,
+        auth_type,
+        security_label,
+        identity,
+        domain_suffix_match,
+        certs: CertPresence {
+            has_ca_cert,
+            has_client_cert,
+            has_private_key,
+        },
+        secrets: SecretPresence {
+            has_key_passphrase,
+            has_password,
+        },
+    }
+}
+
+pub(super) fn send_json_error(stream: &mut TcpStream, status: u16, msg: &str) {
+    let body = format!("{{\"error\":{}}}\n", json_quote(msg));
+    let _ = write_response(stream, status, "application/json; charset=utf-8", &body);
+}
+
+pub(super) fn clean_opt(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}

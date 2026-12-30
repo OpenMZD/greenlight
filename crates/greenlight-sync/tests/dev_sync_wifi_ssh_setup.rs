@@ -419,6 +419,7 @@ fn setup_server_enforces_token_pin_validation_and_immediate_shutdown() {
             timeout: Duration::from_secs(30),
             initial_config: initial,
             require_pin: false,
+            ..SetupServerConfig::default()
         },
         None,
     )
@@ -510,6 +511,7 @@ fn setup_server_enforces_token_pin_validation_and_immediate_shutdown() {
             timeout: Duration::from_secs(30),
             initial_config: DevSyncConfig::default(),
             require_pin: true,
+            ..SetupServerConfig::default()
         },
         None,
     )
@@ -555,6 +557,7 @@ fn setup_server_enforces_token_pin_validation_and_immediate_shutdown() {
             timeout: Duration::from_secs(30),
             initial_config: DevSyncConfig::default(),
             require_pin: false,
+            ..SetupServerConfig::default()
         },
         Some(Arc::clone(&cancel)),
     )
@@ -574,6 +577,7 @@ fn setup_server_handles_safari_preconnect_fast_cancel_and_strict_http_framing() 
             timeout: Duration::from_secs(30),
             initial_config: DevSyncConfig::default(),
             require_pin: false,
+            ..SetupServerConfig::default()
         },
         None,
     )
@@ -648,6 +652,7 @@ fn setup_server_handles_safari_preconnect_fast_cancel_and_strict_http_framing() 
             timeout: Duration::from_secs(30),
             initial_config: DevSyncConfig::default(),
             require_pin: false,
+            ..SetupServerConfig::default()
         },
         None,
     )

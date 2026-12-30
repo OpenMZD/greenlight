@@ -108,16 +108,15 @@ fn dev_sync_config_roundtrip_0600_redaction_and_forget() {
     );
     let trusted_ca = sample_ed25519_pubkey(0x23, "user-ca@lab");
 
-    let mut cfg = DevSyncConfig {
-        developer_mode_enabled: true,
-        auto_upload_on_park: true,
-        wifi_ssid: Some("GarageWiFi".to_string()),
-        wifi_psk: Some("SuperSecretPassphrase99".to_string()),
-        upload_url: Some("http://10.0.0.50:8788/upload".to_string()),
-        upload_bearer_token: Some("tok_live_987654321".to_string()),
-        ssh_authorized_keys: vec![key1.clone(), ca1.clone()],
-        ssh_trusted_user_ca_keys: vec![trusted_ca.clone()],
-    };
+    let mut cfg = DevSyncConfig::default();
+    cfg.developer_mode_enabled = true;
+    cfg.auto_upload_on_park = true;
+    cfg.wifi_ssid = Some("GarageWiFi".to_string());
+    cfg.wifi_psk = Some("SuperSecretPassphrase99".to_string());
+    cfg.upload_url = Some("http://10.0.0.50:8788/upload".to_string());
+    cfg.upload_bearer_token = Some("tok_live_987654321".to_string());
+    cfg.ssh_authorized_keys = vec![key1.clone(), ca1.clone()];
+    cfg.ssh_trusted_user_ca_keys = vec![trusted_ca.clone()];
 
     // Debug MUST redact both wifi_psk and upload_bearer_token.
     let dbg = format!("{cfg:?}");

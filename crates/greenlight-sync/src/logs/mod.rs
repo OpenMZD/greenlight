@@ -3,6 +3,8 @@
 //! and pure-Rust HTTP/HTTPS log upload (`ureq 3` + `rustls`).
 
 mod bundler;
+mod cmd;
+mod privacy;
 mod queue;
 mod redact;
 mod tar_gz;
@@ -13,6 +15,9 @@ pub use bundler::{
     DEFAULT_RAM_LOG_DIR, DEFAULT_SHUTDOWN_TAIL_DIR, LogBundleSources, RAM_DIAG_EXTRA_FILES,
     RAM_LOG_ALLOWLIST_STEMS, SHUTDOWN_TAIL_ALLOWLIST, build_ram_log_bundle,
     cleanup_shutdown_tail_after_upload,
+};
+pub use privacy::{
+    MAX_SUMMARY_JSON_BYTES, PrivacyScrubConfig, hash_mac_address, scrub_public_log_bytes,
 };
 pub use queue::{
     DEFAULT_DIAG_QUEUE_DIR, DEFAULT_MAX_QUEUE_TOTAL_BYTES, DEFAULT_MAX_QUEUED_BUNDLES,
@@ -26,7 +31,8 @@ pub use tar_gz::{
 pub use upload::{
     DEFAULT_UPLOAD_CONNECT_TIMEOUT_SECS, DEFAULT_UPLOAD_TOTAL_TIMEOUT_SECS, HttpLogUploader,
     HttpUploadConfig, LogUploader, MAX_UPLOAD_TOTAL_TIMEOUT_SECS, MockLogUploader, UploadMethod,
-    UploadReceipt, build_target_url, is_resolved_upload_ipv4_allowed, load_pem_root_certs,
+    UploadReceipt, build_s3_object_url, build_target_url, format_s3_bundle_filename,
+    is_resolved_upload_ipv4_allowed, load_pem_root_certs,
 };
 
 use std::fmt;

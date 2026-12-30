@@ -4,16 +4,20 @@
 //! in-memory `.tar.gz` with ZERO eMMC writes.
 
 use super::LogBundleError;
-use super::redact::redact_log_bytes;
+use super::cmd::run_bounded_cmd;
+use super::privacy::{
+    PrivacyScrubConfig, SummaryParams, build_bounded_summary_json, scrub_public_log_bytes,
+};
 use super::tar_gz::{ArchiveEntry, DEFAULT_MAX_BUNDLE_COMPRESSED_BYTES, build_bounded_tar_gz};
+use super::upload::format_s3_bundle_filename;
+use crate::config::DevSyncConfig;
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Default RAM log directory (`/tmp`).
 pub const DEFAULT_RAM_LOG_DIR: &str = "/tmp";
@@ -95,6 +99,12 @@ pub struct LogBundleSources {
     pub max_compressed_bytes: usize,
     pub per_file_tail_bytes: usize,
     pub cmd_timeout: Duration,
+    /// On-car public-upload privacy scrubber configuration (default enabled).
+    pub privacy: PrivacyScrubConfig,
+    /// Optional anonymous persistent UUIDv4 `device_id` recorded in `summary.json`.
+    pub device_id: Option<String>,
+    /// Greenlight OS version string recorded in `summary.json` and S3 bundle filename.
+    pub os_version: String,
 }
 
 impl Default for LogBundleSources {
@@ -107,6 +117,38 @@ impl Default for LogBundleSources {
             max_compressed_bytes: DEFAULT_MAX_BUNDLE_COMPRESSED_BYTES,
             per_file_tail_bytes: DEFAULT_PER_FILE_TAIL_BYTES,
             cmd_timeout: Duration::from_millis(DEFAULT_CMD_TIMEOUT_MS),
+            privacy: PrivacyScrubConfig::default(),
+            device_id: None,
+            os_version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+}
+
+impl LogBundleSources {
+    /// Build [`LogBundleSources`] pre-populated with `cfg`'s saved Wi-Fi SSIDs, anonymous
+    /// `device_id`, and privacy scrubber toggle.
+    pub fn from_dev_sync_config(cfg: &DevSyncConfig, for_public_upload: bool) -> Self {
+        let known_ssids = cfg
+            .effective_networks()
+            .into_iter()
+            .map(|n| n.ssid)
+            .collect();
+        let mac_hash_salt = cfg
+            .device_id
+            .clone()
+            .unwrap_or_else(|| "greenlight-anon".to_string());
+        Self {
+            privacy: PrivacyScrubConfig {
+                enabled: if for_public_upload {
+                    cfg.scrub_public_uploads()
+                } else {
+                    false
+                },
+                known_ssids,
+                mac_hash_salt,
+            },
+            device_id: cfg.device_id.clone(),
+            ..Self::default()
         }
     }
 }
@@ -126,6 +168,7 @@ struct BundleMeta {
     schema: u32,
     created_epoch_s: u64,
     redacted: bool,
+    privacy_scrubbed: bool,
     included_shutdown_tail: Vec<String>,
     command_notes: Vec<String>,
 }
@@ -137,7 +180,7 @@ pub fn build_ram_log_bundle(sources: &LogBundleSources) -> Result<BuiltLogBundle
     let mut raw_bytes = 0usize;
 
     // 1. High-priority crash reports in `/tmp/crash-*.txt`
-    collect_crash_files(sources, now_epoch, &mut entries, &mut raw_bytes);
+    let crash_files = collect_crash_files(sources, now_epoch, &mut entries, &mut raw_bytes);
 
     // 2. Previous ACC-OFF shutdown tail in `/mnt/p3-persist/diag-tail/last-shutdown/`
     let included_shutdown_tail =
@@ -161,11 +204,33 @@ pub fn build_ram_log_bundle(sources: &LogBundleSources) -> Result<BuiltLogBundle
         );
     }
 
-    // 6. Metadata manifest (priority 0: always retained first)
+    let log_file_count = entries.len();
+
+    // 6. Compact <= 2 KiB `summary.json` (priority 0: always retained first)
+    let summary_bytes = build_bounded_summary_json(&SummaryParams {
+        created_epoch_s: now_epoch,
+        device_id: sources.device_id.as_deref(),
+        os_version: &sources.os_version,
+        privacy_scrubbed: sources.privacy.enabled,
+        crash_files: &crash_files,
+        has_shutdown_tail: !included_shutdown_tail.is_empty(),
+        log_file_count,
+        raw_bytes,
+    })?;
+    raw_bytes = raw_bytes.saturating_add(summary_bytes.len());
+    entries.push(ArchiveEntry {
+        path: "summary.json".to_string(),
+        bytes: summary_bytes,
+        mtime_secs: now_epoch,
+        priority: 0,
+    });
+
+    // 7. Metadata manifest (priority 0: always retained first)
     let meta = BundleMeta {
         schema: 1,
         created_epoch_s: now_epoch,
         redacted: true,
+        privacy_scrubbed: sources.privacy.enabled,
         included_shutdown_tail: included_shutdown_tail.clone(),
         command_notes,
     };
@@ -192,7 +257,11 @@ pub fn build_ram_log_bundle(sources: &LogBundleSources) -> Result<BuiltLogBundle
         .collect();
 
     let seq = BUNDLE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let filename = format!("greenlight-drive-{now_epoch}-{seq}.tar.gz");
+    let filename = if sources.device_id.is_some() {
+        format_s3_bundle_filename(now_epoch, &sources.os_version)
+    } else {
+        format!("greenlight-drive-{now_epoch}-{seq}.tar.gz")
+    };
     Ok(BuiltLogBundle {
         filename,
         gz_bytes,
@@ -263,7 +332,9 @@ fn collect_allowlisted_ram_logs(
         for suffix in [".log", ".log.prev"] {
             let fname = format!("{stem}{suffix}");
             let path = sources.tmp_dir.join(&fname);
-            if let Ok(Some(bytes)) = read_redacted_tail(&path, sources.per_file_tail_bytes) {
+            if let Ok(Some(bytes)) =
+                read_scrubbed_tail(&path, sources.per_file_tail_bytes, &sources.privacy)
+            {
                 *raw_bytes = raw_bytes.saturating_add(bytes.len());
                 entries.push(ArchiveEntry {
                     path: format!("logs/{fname}"),
@@ -280,7 +351,9 @@ fn collect_allowlisted_ram_logs(
     }
     for &extra in RAM_DIAG_EXTRA_FILES {
         let path = sources.tmp_dir.join(extra);
-        if let Ok(Some(bytes)) = read_redacted_tail(&path, sources.per_file_tail_bytes) {
+        if let Ok(Some(bytes)) =
+            read_scrubbed_tail(&path, sources.per_file_tail_bytes, &sources.privacy)
+        {
             *raw_bytes = raw_bytes.saturating_add(bytes.len());
             entries.push(ArchiveEntry {
                 path: format!("logs/{extra}"),
@@ -297,12 +370,13 @@ fn collect_crash_files(
     mtime: u64,
     entries: &mut Vec<ArchiveEntry>,
     raw_bytes: &mut usize,
-) {
+) -> Vec<String> {
+    let mut collected = Vec::new();
     if !is_real_non_symlink_dir(&sources.tmp_dir) {
-        return;
+        return collected;
     }
     let Ok(rd) = fs::read_dir(&sources.tmp_dir) else {
-        return;
+        return collected;
     };
     let mut names: Vec<String> = rd
         .flatten()
@@ -314,7 +388,9 @@ fn collect_crash_files(
 
     for name in names {
         let path = sources.tmp_dir.join(&name);
-        if let Ok(Some(bytes)) = read_redacted_tail(&path, sources.per_file_tail_bytes) {
+        if let Ok(Some(bytes)) =
+            read_scrubbed_tail(&path, sources.per_file_tail_bytes, &sources.privacy)
+        {
             *raw_bytes = raw_bytes.saturating_add(bytes.len());
             entries.push(ArchiveEntry {
                 path: format!("logs/{name}"),
@@ -322,8 +398,10 @@ fn collect_crash_files(
                 mtime_secs: mtime,
                 priority: 1,
             });
+            collected.push(name);
         }
     }
+    collected
 }
 
 fn collect_guest_logs(
@@ -348,7 +426,9 @@ fn collect_guest_logs(
 
     for name in names {
         let path = sources.guest_logs_dir.join(&name);
-        if let Ok(Some(bytes)) = read_redacted_tail(&path, sources.per_file_tail_bytes) {
+        if let Ok(Some(bytes)) =
+            read_scrubbed_tail(&path, sources.per_file_tail_bytes, &sources.privacy)
+        {
             *raw_bytes = raw_bytes.saturating_add(bytes.len());
             entries.push(ArchiveEntry {
                 path: format!("logs/guest/{name}"),
@@ -378,7 +458,9 @@ fn collect_shutdown_tail(
     }
     for &name in SHUTDOWN_TAIL_ALLOWLIST {
         let path = sources.shutdown_tail_dir.join(name);
-        if let Ok(Some(bytes)) = read_redacted_tail(&path, sources.per_file_tail_bytes) {
+        if let Ok(Some(bytes)) =
+            read_scrubbed_tail(&path, sources.per_file_tail_bytes, &sources.privacy)
+        {
             *raw_bytes = raw_bytes.saturating_add(bytes.len());
             entries.push(ArchiveEntry {
                 path: format!("prev-shutdown/{name}"),
@@ -408,7 +490,7 @@ fn collect_live_snapshots(
     for &(rel_path, prog, args) in cmds {
         match run_bounded_cmd(prog, args, sources.cmd_timeout, sources.per_file_tail_bytes) {
             Ok(out) if !out.is_empty() => {
-                let scrubbed = redact_log_bytes(&out);
+                let scrubbed = scrub_public_log_bytes(&out, &sources.privacy);
                 *raw_bytes = raw_bytes.saturating_add(scrubbed.len());
                 entries.push(ArchiveEntry {
                     path: rel_path.to_string(),
@@ -423,86 +505,11 @@ fn collect_live_snapshots(
     }
 }
 
-/// RAII child guard guaranteeing every spawned snapshot subprocess is killed and reaped.
-struct SnapshotChildGuard {
-    child: Option<Child>,
-}
-
-impl SnapshotChildGuard {
-    fn new(child: Child) -> Self {
-        Self { child: Some(child) }
-    }
-
-    fn kill_and_wait(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-}
-
-impl Drop for SnapshotChildGuard {
-    fn drop(&mut self) {
-        self.kill_and_wait();
-    }
-}
-
-fn run_bounded_cmd(
-    prog: &str,
-    args: &[&str],
-    timeout: Duration,
+fn read_scrubbed_tail(
+    path: &Path,
     max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    let mut child = Command::new(prog)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn failed: {e}"))?;
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "missing stdout pipe".to_string())?;
-    let reader_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.take(max_bytes as u64).read_to_end(&mut buf);
-        buf
-    });
-
-    let mut guard = SnapshotChildGuard::new(child);
-    let start = Instant::now();
-    let timed_out = loop {
-        let child_ref = guard.child.as_mut().expect("child present");
-        match child_ref.try_wait() {
-            Ok(Some(_)) => {
-                let _ = guard.child.take();
-                break false;
-            }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    guard.kill_and_wait();
-                    break true;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                guard.kill_and_wait();
-                let _ = reader_handle.join();
-                return Err(format!("wait failed: {e}"));
-            }
-        }
-    };
-
-    let buf = reader_handle.join().unwrap_or_default();
-    if timed_out {
-        return Err(format!("timed out after {} ms", timeout.as_millis()));
-    }
-    Ok(buf)
-}
-
-fn read_redacted_tail(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    privacy: &PrivacyScrubConfig,
+) -> io::Result<Option<Vec<u8>>> {
     let mut f = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -527,7 +534,7 @@ fn read_redacted_tail(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8
     }
     let mut raw = Vec::with_capacity(len.min(cap) as usize);
     f.take(cap).read_to_end(&mut raw)?;
-    Ok(Some(redact_log_bytes(&raw)))
+    Ok(Some(scrub_public_log_bytes(&raw, privacy)))
 }
 
 fn is_real_non_symlink_dir(path: &Path) -> bool {

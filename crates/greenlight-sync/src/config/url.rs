@@ -2,7 +2,85 @@
 //! Strict upload URL and HTTP Bearer token validation with SSRF and CarPlay AP self-target guards.
 
 use super::ConfigError;
+use crate::crypto::fill_os_random;
+use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
+
+/// Privacy mode controlling whether GPS, phone names, Home SSIDs, VINs, and raw BT MACs are
+/// scrubbed on-car before uploading diagnostic bundles to public HTTPS endpoints.
+///
+/// Passwords, PSKs, Bearer tokens, LinkKeys, and PEM private keys are ALWAYS redacted
+/// unconditionally regardless of this setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadPrivacyMode {
+    /// Default ON for public HTTPS: scrub GPS, phone names, Home SSIDs, VINs, and hash MACs.
+    #[default]
+    ScrubPublicPii,
+    /// Preserve non-secret diagnostic details (e.g. for private LAN or local iPhone download).
+    FullLocalDebug,
+}
+
+impl UploadPrivacyMode {
+    pub fn is_scrubbed(self) -> bool {
+        self == Self::ScrubPublicPii
+    }
+}
+
+/// Generate a fresh RFC 4122 Version-4 anonymous UUID string via OS CSPRNG.
+pub fn generate_uuid_v4() -> Result<String, ConfigError> {
+    let mut b = [0u8; 16];
+    fill_os_random(&mut b).map_err(|e| ConfigError::Io(format!("UUIDv4 RNG: {e}")))?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    ))
+}
+
+/// Validate a canonical lowercase RFC 4122 UUIDv4 string (`8-4-4-4-12`).
+pub fn validate_uuid_v4(id: &str) -> Result<(), ConfigError> {
+    let b = id.as_bytes();
+    if b.len() != 36
+        || b[8] != b'-'
+        || b[13] != b'-'
+        || b[18] != b'-'
+        || b[23] != b'-'
+        || b[14] != b'4'
+        || !matches!(b[19], b'8' | b'9' | b'a' | b'b')
+    {
+        return Err(ConfigError::InvalidWifi(format!(
+            "invalid device_id UUIDv4 {id:?}"
+        )));
+    }
+    for (idx, &ch) in b.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            continue;
+        }
+        if !matches!(ch, b'0'..=b'9' | b'a'..=b'f') {
+            return Err(ConfigError::InvalidWifi(format!(
+                "invalid hex character in device_id {id:?}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Maximum byte length of an upload URL.
 pub const MAX_UPLOAD_URL_BYTES: usize = 512;

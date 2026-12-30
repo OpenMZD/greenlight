@@ -10,7 +10,7 @@
 //! - [`logs`]: Sanitized RAM-to-`.tar.gz` drive log bundler, bounded away-from-home `p4` queue,
 //!   and pure-Rust `ureq 3` + `rustls` HTTP/HTTPS uploader
 //! - [`ota`]: Ed25519-signed OTA manifest verifier, HTTPS transport, RAM-first A/B staging
-//! - [`setup_server`]: Parked-only iPhone Safari QR setup micro-HTTP server (`192.168.100.1:8790`)
+//! - [`setup_server`]: Parked-only Quiet Kodo Companion micro-HTTP server (`192.168.100.1:80`)
 //! - [`ssh`]: Standard OpenSSH `sshd` debug manager bound strictly to `<sta_ip>:22`
 //! - [`wifi`]: Per-interface AP/STA controller with dual-radio USB STA support, EROFS DNS,
 //!   and strict `INPUT`/`OUTPUT`/`FORWARD` firewall
@@ -25,12 +25,17 @@ pub mod ssh_auth;
 pub mod wifi;
 
 pub use config::{
-    CARPLAY_AP_IP, ConfigError, DEFAULT_STATE_DIR, DEV_SYNC_CONFIG_FILENAME, DevSyncConfig,
-    MAX_BEARER_TOKEN_BYTES, MAX_DEV_SYNC_CONFIG_BYTES, MAX_SSH_AUTHORIZED_KEYS,
-    MAX_SSH_KEY_LINE_BYTES, MAX_SSH_TRUSTED_CA_KEYS, MAX_UPLOAD_URL_BYTES, ParsedUploadUrl,
-    UploadScheme, UploadUrlPolicy, config_path, is_rfc1918_ipv4, is_ssrf_forbidden_ipv4,
-    validate_bearer_token, validate_ssh_authorized_key_line, validate_ssh_trusted_ca_key_line,
-    validate_upload_url, validate_upload_url_with_policy,
+    CARPLAY_AP_IP, ConfigError, DEFAULT_STATE_DIR, DEFAULT_TELEMETRY_UPLOAD_URL,
+    DEFAULT_WIFI_CERTS_SUBDIR, DEV_SYNC_CONFIG_FILENAME, DevSyncConfig, MAX_BEARER_TOKEN_BYTES,
+    MAX_DEV_SYNC_CONFIG_BYTES, MAX_SAVED_WIFI_NETWORKS, MAX_SSH_AUTHORIZED_KEYS,
+    MAX_SSH_KEY_LINE_BYTES, MAX_SSH_TRUSTED_CA_KEYS, MAX_UPLOAD_URL_BYTES, MAX_WIFI_CERT_BYTES,
+    ParsedUploadUrl, SavedWifiNetwork, UploadPrivacyMode, UploadScheme, UploadUrlPolicy, WifiAuth,
+    WifiCertKind, WifiConnectMode, config_path, generate_uuid_v4, is_rfc1918_ipv4,
+    is_ssrf_forbidden_ipv4, remove_all_wifi_certs, remove_slot_certs, store_wifi_cert,
+    validate_bearer_token, validate_slot_id, validate_ssh_authorized_key_line,
+    validate_ssh_trusted_ca_key_line, validate_ssid_utf8, validate_upload_url,
+    validate_upload_url_with_policy, validate_uuid_v4, validate_wifi_cert_bytes, validate_wpa_psk,
+    wifi_certs_dir,
 };
 pub use crypto::{
     CryptoError, Ed25519PublicKey, Ed25519Signature, Ed25519SigningKey, ParsedSshCertificate,
@@ -46,11 +51,13 @@ pub use logs::{
     DEFAULT_RAM_LOG_DIR, DEFAULT_SHUTDOWN_TAIL_DIR, DEFAULT_UPLOAD_CONNECT_TIMEOUT_SECS,
     DEFAULT_UPLOAD_TOTAL_TIMEOUT_SECS, DiagQueue, DiagQueueConfig, DiagQueueGate,
     DriveLogSyncOutcome, HttpLogUploader, HttpUploadConfig, LogBundleError, LogBundleSources,
-    LogUploader, MAX_UPLOAD_TOTAL_TIMEOUT_SECS, MockLogUploader, QueueEnqueueResult, QueuedBundle,
-    RAM_DIAG_EXTRA_FILES, RAM_LOG_ALLOWLIST_STEMS, SHUTDOWN_TAIL_ALLOWLIST, UploadMethod,
-    UploadReceipt, build_bounded_tar_gz, build_ram_log_bundle, build_target_url,
-    cleanup_shutdown_tail_after_upload, encode_ustar_gz, is_resolved_upload_ipv4_allowed,
-    load_pem_root_certs, redact_log_bytes, sync_drive_logs_on_park, validate_bundle_filename,
+    LogUploader, MAX_SUMMARY_JSON_BYTES, MAX_UPLOAD_TOTAL_TIMEOUT_SECS, MockLogUploader,
+    PrivacyScrubConfig, QueueEnqueueResult, QueuedBundle, RAM_DIAG_EXTRA_FILES,
+    RAM_LOG_ALLOWLIST_STEMS, SHUTDOWN_TAIL_ALLOWLIST, UploadMethod, UploadReceipt,
+    build_bounded_tar_gz, build_ram_log_bundle, build_s3_object_url, build_target_url,
+    cleanup_shutdown_tail_after_upload, encode_ustar_gz, format_s3_bundle_filename,
+    hash_mac_address, is_resolved_upload_ipv4_allowed, load_pem_root_certs, redact_log_bytes,
+    scrub_public_log_bytes, sync_drive_logs_on_park, validate_bundle_filename,
 };
 pub use ota::{
     AbCommitResult, BootSlot, CurlOtaConfig, CurlOtaTransport, DEFAULT_CURL_BIN,
@@ -63,8 +70,10 @@ pub use ota::{
     validate_safe_rel_path, verify_signed_envelope,
 };
 pub use setup_server::{
-    DEFAULT_SETUP_SERVER_PORT, DEFAULT_SETUP_SERVER_TIMEOUT_SECS, SetupServerConfig,
-    SetupServerError, SetupServerHandle, default_setup_bind_addr,
+    CompanionEvent, CompanionStatusSnapshot, DEFAULT_SETUP_SERVER_PORT,
+    DEFAULT_SETUP_SERVER_TIMEOUT_SECS, MAX_FAILED_TOKEN_ATTEMPTS, SHORT_TOKEN_LEN,
+    SetupServerConfig, SetupServerError, SetupServerHandle, WifiScannerFn, default_setup_bind_addr,
+    parse_iw_scan_ssids, scan_nearby_ssids, unescape_iw_ssid,
 };
 pub use ssh::{
     DEFAULT_SSH_AUTH_CMD_BIN, DEFAULT_SSH_PORT, DEFAULT_SSH_RUNTIME_DIR, DEFAULT_SSHD_BIN,
@@ -86,5 +95,6 @@ pub use wifi::{
     MockWifiPlatform, StaFirewallPolicy, StaLease, WifiError, WifiOp, WifiPlatform,
     WifiStaController, build_sta_in_rules, build_sta_out_rules, detect_wlan_ifaces_at,
     enforce_iface_ipv4_only_at, ensure_secure_dir, remove_wpa_config_secure,
-    render_erofs_udhcpc_script, select_sta_iface, stop_pidfile, write_wpa_config_secure,
+    render_erofs_udhcpc_script, select_sta_iface, stop_pidfile, validate_iface_name,
+    write_wpa_config_secure,
 };

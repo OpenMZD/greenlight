@@ -42,9 +42,12 @@ const CANCEL_CHUNK_BYTES: usize = 16 * 1024;
 /// HTTP method & URL path convention used when uploading a `.tar.gz` log bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UploadMethod {
-    /// `PUT <base_url>/<filename>` (directly compatible with LAN `fw-upload` receivers).
+    /// `PUT <base_url>/<filename>` (compatible with LAN `fw-upload`, WebDAV, and S3 buckets).
     #[default]
     PutWithFilename,
+    /// Unified S3-compatible public-PUT path: `PUT <base_url>/<device_id>/<filename>`
+    /// (works identically with `telemetry.greenlight.harding.dev`, S3/R2/MinIO/Garage, WebDAV, and LAN servers).
+    PutDeviceScoped,
     /// `PUT <url>` directly without appending `<filename>`.
     PutExact,
     /// `POST <url>` with `X-Greenlight-Filename: <filename>`.
@@ -78,6 +81,11 @@ pub struct HttpUploadConfig {
     pub total_timeout: Duration,
     pub method: UploadMethod,
     pub url_policy: UploadUrlPolicy,
+    /// Optional anonymous persistent UUIDv4 `device_id` (sent in `X-Greenlight-Device-Id` and
+    /// used as the S3 path prefix `<base_url>/<device_id>/<filename>` under `PutDeviceScoped`).
+    pub device_id: Option<String>,
+    /// Greenlight OS version string sent in `X-Greenlight-Version`.
+    pub os_version: String,
 }
 
 impl Default for HttpUploadConfig {
@@ -88,6 +96,8 @@ impl Default for HttpUploadConfig {
             total_timeout: Duration::from_secs(DEFAULT_UPLOAD_TOTAL_TIMEOUT_SECS),
             method: UploadMethod::PutWithFilename,
             url_policy: UploadUrlPolicy::Strict,
+            device_id: None,
+            os_version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }
 }
@@ -199,18 +209,36 @@ impl LogUploader for HttpLogUploader {
             validate_bearer_token(tok).map_err(|e| LogBundleError::Upload(e.to_string()))?;
         }
 
-        let target_url = build_target_url(&parsed.to_url_string(), filename, self.config.method);
+        let target_url = match self.config.method {
+            UploadMethod::PutDeviceScoped => {
+                let dev_id = self.config.device_id.as_deref().ok_or_else(|| {
+                    LogBundleError::Upload(
+                        "PutDeviceScoped upload requires a valid device_id".to_string(),
+                    )
+                })?;
+                build_s3_object_url(&parsed.to_url_string(), dev_id, filename)?
+            }
+            other => build_target_url(&parsed.to_url_string(), filename, other),
+        };
         let agent = self.build_agent(parsed.is_https())?;
         let mut reader = CancelableReader::new(gz_bytes, self.cancel.clone());
         let body = SendBody::from_reader(&mut reader);
+        let ver_header = sanitize_header_value(&self.config.os_version);
 
         let resp_res = match self.config.method {
-            UploadMethod::PutWithFilename | UploadMethod::PutExact => {
+            UploadMethod::PutWithFilename
+            | UploadMethod::PutDeviceScoped
+            | UploadMethod::PutExact => {
                 let mut req = agent
                     .put(&target_url)
                     .header("Content-Type", "application/gzip")
                     .header("Content-Length", &gz_bytes.len().to_string())
-                    .header("X-Greenlight-Filename", filename);
+                    .header("X-Greenlight-Filename", filename)
+                    .header("X-Greenlight-Version", &ver_header);
+                if let Some(ref dev_id) = self.config.device_id {
+                    validate_device_id_segment(dev_id)?;
+                    req = req.header("X-Greenlight-Device-Id", dev_id);
+                }
                 if let Some(tok) = bearer_token {
                     req = req.header("Authorization", &format!("Bearer {tok}"));
                 }
@@ -221,7 +249,12 @@ impl LogUploader for HttpLogUploader {
                     .post(&target_url)
                     .header("Content-Type", "application/gzip")
                     .header("Content-Length", &gz_bytes.len().to_string())
-                    .header("X-Greenlight-Filename", filename);
+                    .header("X-Greenlight-Filename", filename)
+                    .header("X-Greenlight-Version", &ver_header);
+                if let Some(ref dev_id) = self.config.device_id {
+                    validate_device_id_segment(dev_id)?;
+                    req = req.header("X-Greenlight-Device-Id", dev_id);
+                }
                 if let Some(tok) = bearer_token {
                     req = req.header("Authorization", &format!("Bearer {tok}"));
                 }
@@ -307,10 +340,64 @@ impl Resolver for SsrfGuardedResolver {
     }
 }
 
+/// Format the canonical S3-compatible bundle filename `<unix_ts>-<ver>.tar.gz`.
+pub fn format_s3_bundle_filename(unix_ts: u64, os_version: &str) -> String {
+    let clean_ver: String = os_version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(32)
+        .collect();
+    let ver = if clean_ver.is_empty() {
+        "0.0.0"
+    } else {
+        clean_ver.as_str()
+    };
+    format!("{unix_ts}-{ver}.tar.gz")
+}
+
+/// Build the unified S3-compatible public-PUT URL: `<base_url>/<device_id>/<filename>`.
+pub fn build_s3_object_url(
+    base_url: &str,
+    device_id: &str,
+    filename: &str,
+) -> Result<String, LogBundleError> {
+    validate_device_id_segment(device_id)?;
+    validate_bundle_filename(filename)?;
+    let trimmed = base_url.trim_end_matches('/');
+    Ok(format!("{trimmed}/{device_id}/{filename}"))
+}
+
+fn validate_device_id_segment(device_id: &str) -> Result<(), LogBundleError> {
+    if device_id.is_empty()
+        || device_id.len() > 64
+        || !device_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(LogBundleError::Upload(format!(
+            "invalid upload device_id segment {device_id:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn sanitize_header_value(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| (0x21..=0x7e).contains(&(*c as u32)))
+        .take(64)
+        .collect();
+    if clean.is_empty() {
+        "unknown".to_string()
+    } else {
+        clean
+    }
+}
+
 /// Build the concrete target URL for the selected [`UploadMethod`].
 pub fn build_target_url(base_url: &str, filename: &str, method: UploadMethod) -> String {
     match method {
-        UploadMethod::PutWithFilename => {
+        UploadMethod::PutWithFilename | UploadMethod::PutDeviceScoped => {
             let trimmed = base_url.trim_end_matches('/');
             format!("{trimmed}/{filename}")
         }

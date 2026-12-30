@@ -1,54 +1,68 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Parked-only iPhone Safari QR setup micro-HTTP server (`std::net::TcpListener`).
+//! Parked-only Quiet Kodo Obsidian Mobile Companion micro-HTTP server (`std::net::TcpListener`).
 //!
-//! Binds strictly to `192.168.100.1:8790` by default (configurable `SocketAddr` for tests/sim),
-//! authenticates GET and POST in constant time via a 128-bit CSPRNG token (plus optional 6-digit
-//! PIN), validates submitted [`DevSyncConfig`] fail-closed, sends it over an `mpsc::Receiver`,
-//! and shuts down immediately.
+//! Binds strictly to `192.168.100.1:80` by default (configurable `SocketAddr` for tests/sim),
+//! generates a short 8-char uppercase Alphanumeric path token (`HTTP://192.168.100.1/<TOKEN>` =
+//! 29 chars, fitting a 25x25 V2-Q QR), exchanges `GET /<TOKEN>` in constant time (with a 10-attempt
+//! brute-force lockout) into an `HttpOnly; SameSite=Strict` session cookie + CSRF token + `302 /`,
+//! and serves the quiet Kodo Obsidian Mobile UI and JSON/binary API (`/api/state`, `/api/wifi/scan`,
+//! `/api/networks`, `/api/settings`, `/api/upload-now`, `/api/logs/latest`).
 
+mod api;
+mod api_networks;
 mod http;
 mod payload;
+mod routes;
+mod wifi_scan;
+
+pub use api::{CompanionEvent, CompanionStatusSnapshot};
+pub use wifi_scan::{parse_iw_scan_ssids, scan_nearby_ssids, unescape_iw_ssid};
 
 use crate::config::{CARPLAY_AP_IP, DevSyncConfig};
 use crate::crypto::{ct_eq_bytes, encode_hex, fill_os_random, zeroize_bytes, zeroize_string};
-use http::{
-    HttpRequest, ReadReqError, json_quote, parse_form_urlencoded, read_http_request,
-    render_saved_html, render_setup_html, write_response,
-};
-use payload::{build_config_from_payload, format_safe_validation_error, parse_save_payload};
+use crate::logs::LogBundleSources;
+use http::{HttpRequest, extract_cookie, write_response};
+use routes::handle_client;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Default bind port on the isolated CarPlay AP (`192.168.100.1:8790`).
-pub const DEFAULT_SETUP_SERVER_PORT: u16 = 8790;
+/// Default bind port on the isolated CarPlay AP (`192.168.100.1:80`).
+pub const DEFAULT_SETUP_SERVER_PORT: u16 = 80;
 
-/// Default auto-shutdown timeout for the parked setup server (300 s).
+/// Default auto-shutdown timeout for the parked companion server (300 s).
 pub const DEFAULT_SETUP_SERVER_TIMEOUT_SECS: u64 = 300;
 
-/// Overall per-request wall-clock deadline defending against Slowloris trickles.
+/// Hard cap on failed path/query token guesses before locking out further token exchanges.
+pub const MAX_FAILED_TOKEN_ATTEMPTS: usize = 10;
+
+/// Length of the uppercase ISO 18004 Alphanumeric path token (`HTTP://192.168.100.1/<8-CHAR>`).
+pub const SHORT_TOKEN_LEN: usize = 8;
+
+/// 32-symbol unambiguous uppercase ISO 18004 Alphanumeric alphabet (5 bits/char, zero bias).
+const ALNUM_TOKEN_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
 const PER_REQUEST_DEADLINE: Duration = Duration::from_secs(5);
-
-/// Bounded response write timeout so a half-closed client cannot block shutdown.
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// Poll interval for checking `cancel`, `saved`, and overall `timeout`.
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
-
-/// Maximum concurrent client sockets served simultaneously (handles Safari speculative preconnect).
 const MAX_CONCURRENT_CLIENTS: usize = 8;
+const MAX_ACTIVE_SESSIONS: usize = 4;
 
-/// Default bind socket address (`192.168.100.1:8790`).
+/// Pluggable nearby Wi-Fi scanner callback (defaults to `iw dev <iface> scan` on Linux).
+pub type WifiScannerFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+/// Default bind socket address (`192.168.100.1:80`).
 pub fn default_setup_bind_addr() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(CARPLAY_AP_IP), DEFAULT_SETUP_SERVER_PORT)
 }
 
-/// Errors returned when starting the parked setup micro-HTTP server.
+/// Errors returned when starting the parked companion micro-HTTP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetupServerError {
     BindFailed(String),
@@ -74,8 +88,16 @@ pub struct SetupServerConfig {
     pub bind_addr: SocketAddr,
     pub timeout: Duration,
     pub initial_config: DevSyncConfig,
-    /// When `true`, `POST /save` requires BOTH the 128-bit URL token and the 6-digit PIN.
+    /// When `true`, legacy `POST /save` requires BOTH the URL token and the 6-digit PIN.
     pub require_pin: bool,
+    /// Optional `<state_dir>` for atomic `0600` persistence of `dev-sync.json` and 802.1X certs.
+    pub state_dir: Option<PathBuf>,
+    /// Optional RAM log bundle sources for `GET /api/logs/latest`.
+    pub log_sources: Option<LogBundleSources>,
+    /// Live status summary displayed on the Companion `System` tab.
+    pub status: CompanionStatusSnapshot,
+    /// Optional custom nearby Wi-Fi SSID scanner for `GET /api/wifi/scan`.
+    pub wifi_scanner: Option<WifiScannerFn>,
 }
 
 impl Default for SetupServerConfig {
@@ -85,6 +107,10 @@ impl Default for SetupServerConfig {
             timeout: Duration::from_secs(DEFAULT_SETUP_SERVER_TIMEOUT_SECS),
             initial_config: DevSyncConfig::default(),
             require_pin: false,
+            state_dir: None,
+            log_sources: None,
+            status: CompanionStatusSnapshot::default(),
+            wifi_scanner: None,
         }
     }
 }
@@ -96,11 +122,13 @@ impl fmt::Debug for SetupServerConfig {
             .field("timeout", &self.timeout)
             .field("initial_config", &self.initial_config)
             .field("require_pin", &self.require_pin)
+            .field("state_dir", &self.state_dir)
+            .field("status", &self.status)
             .finish()
     }
 }
 
-/// Handle to a running parked setup micro-HTTP server.
+/// Handle to a running parked Kodo Companion micro-HTTP server.
 ///
 /// Automatically cancels and joins the listener thread on [`Drop`] and zeroizes secrets.
 pub struct SetupServerHandle {
@@ -109,6 +137,7 @@ pub struct SetupServerHandle {
     pin: String,
     cancel: Arc<AtomicBool>,
     rx: Receiver<DevSyncConfig>,
+    event_rx: Receiver<CompanionEvent>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -135,16 +164,12 @@ impl fmt::Debug for SetupServerHandle {
 }
 
 impl SetupServerHandle {
-    /// Start the parked iPhone Safari QR setup server on `config.bind_addr`.
+    /// Start the parked iPhone Safari Kodo Companion server on `config.bind_addr`.
     pub fn start(
         config: SetupServerConfig,
         external_cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self, SetupServerError> {
-        let mut tok_bytes = [0u8; 16];
-        fill_os_random(&mut tok_bytes)
-            .map_err(|e| SetupServerError::RngFailed(format!("token RNG: {e}")))?;
-        let token = encode_hex(&tok_bytes);
-        zeroize_bytes(&mut tok_bytes);
+        let token = generate_alnum_token_8()?;
 
         let mut pin_bytes = [0u8; 4];
         fill_os_random(&mut pin_bytes)
@@ -164,16 +189,24 @@ impl SetupServerHandle {
 
         let cancel = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let (tx, rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
 
         let state = Arc::new(ServerState {
             token: token.clone(),
             pin: pin.clone(),
             require_pin: config.require_pin,
-            initial: config.initial_config,
+            config: Mutex::new(config.initial_config),
+            state_dir: config.state_dir,
+            log_sources: config.log_sources,
+            status: config.status,
+            wifi_scanner: config.wifi_scanner,
             timeout: config.timeout,
             cancel: Arc::clone(&cancel),
             saved: AtomicBool::new(false),
+            failed_token_attempts: AtomicUsize::new(0),
+            sessions: Mutex::new(Vec::new()),
             tx: Mutex::new(Some(tx)),
+            event_tx: Mutex::new(event_tx),
         });
 
         let thread = thread::Builder::new()
@@ -187,6 +220,7 @@ impl SetupServerHandle {
             pin,
             cancel,
             rx,
+            event_rx,
             thread: Some(thread),
         })
     }
@@ -195,9 +229,15 @@ impl SetupServerHandle {
         self.bind_addr
     }
 
-    /// URL to encode inside the Kodo QR code for iPhone Safari.
+    /// Short uppercase ISO 18004 Alphanumeric URL encoded inside the dash QR code:
+    /// `HTTP://192.168.100.1/<8-CHAR>` (29 chars -> fits 25x25 V2-Q QR) when on port 80,
+    /// or `HTTP://<ip>:<port>/<8-CHAR>` on non-80 test/simulator ports.
     pub fn setup_url(&self) -> String {
-        format!("http://{}/?token={}", self.bind_addr, self.token)
+        if self.bind_addr.port() == 80 {
+            format!("HTTP://{}/{}", self.bind_addr.ip(), self.token)
+        } else {
+            format!("HTTP://{}/{}", self.bind_addr, self.token)
+        }
     }
 
     pub fn token(&self) -> &str {
@@ -219,6 +259,17 @@ impl SetupServerHandle {
         self.rx.recv_timeout(timeout)
     }
 
+    pub fn try_recv_event(&self) -> Result<CompanionEvent, TryRecvError> {
+        self.event_rx.try_recv()
+    }
+
+    pub fn recv_event_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<CompanionEvent, RecvTimeoutError> {
+        self.event_rx.recv_timeout(timeout)
+    }
+
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
     }
@@ -235,15 +286,34 @@ impl SetupServerHandle {
     }
 }
 
+struct ActiveSession {
+    session_id: String,
+    csrf_token: String,
+}
+
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.session_id);
+        zeroize_string(&mut self.csrf_token);
+    }
+}
+
 struct ServerState {
     token: String,
     pin: String,
     require_pin: bool,
-    initial: DevSyncConfig,
+    config: Mutex<DevSyncConfig>,
+    state_dir: Option<PathBuf>,
+    log_sources: Option<LogBundleSources>,
+    status: CompanionStatusSnapshot,
+    wifi_scanner: Option<WifiScannerFn>,
     timeout: Duration,
     cancel: Arc<AtomicBool>,
     saved: AtomicBool,
+    failed_token_attempts: AtomicUsize,
+    sessions: Mutex<Vec<ActiveSession>>,
     tx: Mutex<Option<mpsc::Sender<DevSyncConfig>>>,
+    event_tx: Mutex<mpsc::Sender<CompanionEvent>>,
 }
 
 impl Drop for ServerState {
@@ -251,6 +321,79 @@ impl Drop for ServerState {
         zeroize_string(&mut self.token);
         zeroize_string(&mut self.pin);
     }
+}
+
+impl ServerState {
+    fn emit_event(&self, evt: CompanionEvent) {
+        let tx = self.event_tx.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = tx.send(evt);
+    }
+
+    fn verify_token_with_lockout(&self, candidate: &str) -> Result<(), u16> {
+        if self.failed_token_attempts.load(Ordering::Acquire) >= MAX_FAILED_TOKEN_ATTEMPTS {
+            return Err(429);
+        }
+        if ct_eq_bytes(candidate.as_bytes(), self.token.as_bytes()) {
+            return Ok(());
+        }
+        let fails = self.failed_token_attempts.fetch_add(1, Ordering::AcqRel) + 1;
+        if fails >= MAX_FAILED_TOKEN_ATTEMPTS {
+            Err(429)
+        } else {
+            Err(403)
+        }
+    }
+
+    fn issue_session(&self) -> Result<String, SetupServerError> {
+        let mut s_raw = [0u8; 16];
+        let mut c_raw = [0u8; 16];
+        fill_os_random(&mut s_raw)
+            .map_err(|e| SetupServerError::RngFailed(format!("session RNG: {e}")))?;
+        fill_os_random(&mut c_raw)
+            .map_err(|e| SetupServerError::RngFailed(format!("csrf RNG: {e}")))?;
+        let session_id = encode_hex(&s_raw);
+        let csrf_token = encode_hex(&c_raw);
+        zeroize_bytes(&mut s_raw);
+        zeroize_bytes(&mut c_raw);
+
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_ACTIVE_SESSIONS {
+            guard.remove(0);
+        }
+        guard.push(ActiveSession {
+            session_id: session_id.clone(),
+            csrf_token,
+        });
+        Ok(session_id)
+    }
+
+    fn authenticate_cookie(&self, req: &HttpRequest) -> Option<String> {
+        let cookie_val = extract_cookie(&req.headers, "gl_session")?;
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        for s in guard.iter() {
+            if ct_eq_bytes(cookie_val.as_bytes(), s.session_id.as_bytes()) {
+                return Some(s.csrf_token.clone());
+            }
+        }
+        None
+    }
+
+    fn authenticate_csrf(&self, req: &HttpRequest) -> Option<String> {
+        let expected_csrf = self.authenticate_cookie(req)?;
+        let provided = req.headers.get("x-csrf-token").map(String::as_str)?;
+        ct_eq_bytes(provided.as_bytes(), expected_csrf.as_bytes()).then_some(expected_csrf)
+    }
+}
+
+fn generate_alnum_token_8() -> Result<String, SetupServerError> {
+    let mut raw = [0u8; SHORT_TOKEN_LEN];
+    fill_os_random(&mut raw).map_err(|e| SetupServerError::RngFailed(format!("token RNG: {e}")))?;
+    let mut out = String::with_capacity(SHORT_TOKEN_LEN);
+    for &b in &raw {
+        out.push(ALNUM_TOKEN_ALPHABET[(b & 0x1f) as usize] as char);
+    }
+    zeroize_bytes(&mut raw);
+    Ok(out)
 }
 
 struct ActiveWorkerGuard(Arc<AtomicUsize>);
@@ -325,144 +468,8 @@ fn run_server_loop(listener: TcpListener, state: Arc<ServerState>) {
         }
     }
 
-    // Signal any in-flight workers (e.g. Safari preconnect or Slowloris) to exit within <= 50 ms.
     state.cancel.store(true, Ordering::Release);
     for h in workers {
         let _ = h.join();
-    }
-}
-
-fn handle_client(stream: &mut TcpStream, state: &ServerState, req_deadline: Instant) {
-    let req = match read_http_request(stream, &state.cancel, &state.saved, req_deadline) {
-        Ok(r) => r,
-        Err(ReadReqError::Cancelled) => return,
-        Err(ReadReqError::HttpStatus(status)) => {
-            let _ = write_response(
-                stream,
-                status,
-                "text/plain; charset=utf-8",
-                "Request Rejected\n",
-            );
-            return;
-        }
-    };
-
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") => {
-            let Ok(q) = parse_form_urlencoded(&req.query) else {
-                let _ = write_response(stream, 400, "text/plain; charset=utf-8", "Bad Query\n");
-                return;
-            };
-            let provided = q
-                .get("token")
-                .map(String::as_str)
-                .or_else(|| req.headers.get("x-setup-token").map(String::as_str))
-                .unwrap_or("");
-            if !ct_eq_bytes(provided.as_bytes(), state.token.as_bytes()) {
-                let _ = write_response(
-                    stream,
-                    403,
-                    "text/plain; charset=utf-8",
-                    "Forbidden: invalid setup token\n",
-                );
-                return;
-            }
-            let page = render_setup_html(&state.initial, &state.token, state.require_pin, None);
-            let _ = write_response(stream, 200, "text/html; charset=utf-8", &page);
-        }
-        ("POST", "/save") => handle_save_post(stream, &req, state),
-        _ => {
-            let _ = write_response(stream, 404, "text/plain; charset=utf-8", "Not Found\n");
-        }
-    }
-}
-
-fn handle_save_post(stream: &mut TcpStream, req: &HttpRequest, state: &ServerState) {
-    let is_json = req
-        .headers
-        .get("content-type")
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
-
-    let payload = match parse_save_payload(&req.body, is_json) {
-        Ok(p) => p,
-        Err(msg) => {
-            let _ = write_response(stream, 400, "text/plain; charset=utf-8", &msg);
-            return;
-        }
-    };
-
-    let Ok(q) = parse_form_urlencoded(&req.query) else {
-        let _ = write_response(stream, 400, "text/plain; charset=utf-8", "Bad Query\n");
-        return;
-    };
-    let provided_tok = payload
-        .token
-        .as_deref()
-        .or_else(|| req.headers.get("x-setup-token").map(String::as_str))
-        .or_else(|| q.get("token").map(String::as_str))
-        .unwrap_or("");
-    if !ct_eq_bytes(provided_tok.as_bytes(), state.token.as_bytes()) {
-        let _ = write_response(
-            stream,
-            403,
-            "text/plain; charset=utf-8",
-            "Forbidden: invalid setup token\n",
-        );
-        return;
-    }
-
-    if state.require_pin {
-        let provided_pin = payload
-            .pin
-            .as_deref()
-            .or_else(|| req.headers.get("x-setup-pin").map(String::as_str))
-            .unwrap_or("");
-        if !ct_eq_bytes(provided_pin.as_bytes(), state.pin.as_bytes()) {
-            let _ = write_response(
-                stream,
-                403,
-                "text/plain; charset=utf-8",
-                "Forbidden: invalid setup PIN\n",
-            );
-            return;
-        }
-    }
-
-    let cfg = build_config_from_payload(&payload, &state.initial);
-    if let Err(err) = cfg.validate() {
-        let msg = format_safe_validation_error(&err);
-        if is_json {
-            let body = format!("{{\"ok\":false,\"error\":{}}}\n", json_quote(&msg));
-            let _ = write_response(stream, 400, "application/json; charset=utf-8", &body);
-        } else {
-            let page =
-                render_setup_html(&state.initial, &state.token, state.require_pin, Some(&msg));
-            let _ = write_response(stream, 400, "text/html; charset=utf-8", &page);
-        }
-        return;
-    }
-
-    let tx_opt = state.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let Some(tx) = tx_opt else {
-        let _ = write_response(
-            stream,
-            409,
-            "text/plain; charset=utf-8",
-            "Configuration already saved\n",
-        );
-        return;
-    };
-    let _ = tx.send(cfg);
-    state.saved.store(true, Ordering::Release);
-    if is_json {
-        let _ = write_response(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            "{\"ok\":true,\"message\":\"Configuration saved\"}\n",
-        );
-    } else {
-        let ok_html = render_saved_html();
-        let _ = write_response(stream, 200, "text/html; charset=utf-8", &ok_html);
     }
 }

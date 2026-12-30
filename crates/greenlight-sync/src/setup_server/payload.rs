@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Request payload parsing, secret zeroization, and config merging for `POST /save`.
 
-use super::http::parse_form_urlencoded;
+use super::ServerState;
+use super::http::{
+    HttpRequest, json_quote, parse_form_urlencoded, render_saved_html, render_setup_html,
+    write_response,
+};
 use crate::config::{ConfigError, DevSyncConfig};
-use crate::crypto::zeroize_string;
+use crate::crypto::{ct_eq_bytes, zeroize_string};
 use serde::Deserialize;
+use std::net::TcpStream;
+use std::sync::atomic::Ordering;
 
 #[derive(Default, Deserialize)]
 pub(super) struct SavePayload {
@@ -96,6 +102,11 @@ pub(super) fn build_config_from_payload(p: &SavePayload, initial: &DevSyncConfig
             .developer_mode_enabled
             .unwrap_or(initial.developer_mode_enabled),
         auto_upload_on_park: p.auto_upload_on_park.unwrap_or(initial.auto_upload_on_park),
+        auto_download_updates: initial.auto_download_updates,
+        share_diagnostics: initial.share_diagnostics,
+        upload_privacy_mode: initial.upload_privacy_mode,
+        device_id: initial.device_id.clone(),
+        saved_networks: initial.saved_networks.clone(),
         wifi_ssid,
         wifi_psk,
         upload_url,
@@ -138,4 +149,104 @@ fn split_nonempty_lines(raw: Option<&str>) -> Vec<String> {
 
 fn is_truthy(v: &str) -> bool {
     matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
+}
+
+/// Backward-compatible handler for legacy single-shot `POST /save` setup submissions.
+pub(super) fn handle_legacy_save_post(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    state: &ServerState,
+) {
+    let is_json = req
+        .headers
+        .get("content-type")
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+
+    let payload = match parse_save_payload(&req.body, is_json) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = write_response(stream, 400, "text/plain; charset=utf-8", &msg);
+            return;
+        }
+    };
+
+    let Ok(q) = parse_form_urlencoded(&req.query) else {
+        let _ = write_response(stream, 400, "text/plain; charset=utf-8", "Bad Query\n");
+        return;
+    };
+    let provided_tok = payload
+        .token
+        .as_deref()
+        .or_else(|| req.headers.get("x-setup-token").map(String::as_str))
+        .or_else(|| q.get("token").map(String::as_str))
+        .unwrap_or("");
+    if let Err(code) = state.verify_token_with_lockout(provided_tok) {
+        let _ = write_response(
+            stream,
+            code,
+            "text/plain; charset=utf-8",
+            "Forbidden: invalid setup token\n",
+        );
+        return;
+    }
+
+    if state.require_pin {
+        let provided_pin = payload
+            .pin
+            .as_deref()
+            .or_else(|| req.headers.get("x-setup-pin").map(String::as_str))
+            .unwrap_or("");
+        if !ct_eq_bytes(provided_pin.as_bytes(), state.pin.as_bytes()) {
+            let _ = write_response(
+                stream,
+                403,
+                "text/plain; charset=utf-8",
+                "Forbidden: invalid setup PIN\n",
+            );
+            return;
+        }
+    }
+
+    let initial = state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let cfg = build_config_from_payload(&payload, &initial);
+    if let Err(err) = cfg.validate() {
+        let msg = format_safe_validation_error(&err);
+        if is_json {
+            let body = format!("{{\"ok\":false,\"error\":{}}}\n", json_quote(&msg));
+            let _ = write_response(stream, 400, "application/json; charset=utf-8", &body);
+        } else {
+            let page = render_setup_html(&initial, &state.token, state.require_pin, Some(&msg));
+            let _ = write_response(stream, 400, "text/html; charset=utf-8", &page);
+        }
+        return;
+    }
+
+    let tx_opt = state.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(tx) = tx_opt else {
+        let _ = write_response(
+            stream,
+            409,
+            "text/plain; charset=utf-8",
+            "Configuration already saved\n",
+        );
+        return;
+    };
+    *state.config.lock().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
+    let _ = tx.send(cfg);
+    state.saved.store(true, Ordering::Release);
+    if is_json {
+        let _ = write_response(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            "{\"ok\":true,\"message\":\"Configuration saved\"}\n",
+        );
+    } else {
+        let ok_html = render_saved_html();
+        let _ = write_response(stream, 200, "text/html; charset=utf-8", &ok_html);
+    }
 }

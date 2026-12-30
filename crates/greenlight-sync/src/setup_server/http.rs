@@ -4,14 +4,20 @@
 
 use crate::config::DevSyncConfig;
 use crate::crypto::zeroize_bytes;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Hard cap on incoming HTTP request bytes (32 KiB).
-const MAX_HTTP_REQUEST_BYTES: usize = 32 * 1024;
+/// Hard cap on incoming HTTP request bytes (320 KiB: fits up to three 64 KiB base64/multipart
+/// 802.1X certificate uploads plus JSON envelope while staying tiny in RAM).
+const MAX_HTTP_REQUEST_BYTES: usize = 320 * 1024;
+
+/// Maximum number of fields accepted in a `multipart/form-data` request.
+const MAX_MULTIPART_PARTS: usize = 32;
 
 /// Short read slice so workers observe `cancel` / `saved` within <= 50 ms.
 const READ_SLICE_TIMEOUT: Duration = Duration::from_millis(50);
@@ -194,17 +200,7 @@ pub(super) fn write_response(
     content_type: &str,
     body: &str,
 ) -> io::Result<()> {
-    let reason = match status {
-        200 => "OK",
-        400 => "Bad Request",
-        403 => "Forbidden",
-        404 => "Not Found",
-        408 => "Request Timeout",
-        409 => "Conflict",
-        413 => "Payload Too Large",
-        501 => "Not Implemented",
-        _ => "Error",
-    };
+    let reason = status_reason(status);
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
@@ -217,6 +213,216 @@ pub(super) fn write_response(
     );
     stream.write_all(resp.as_bytes())?;
     stream.flush()
+}
+
+pub(super) fn write_redirect_with_cookie(
+    stream: &mut TcpStream,
+    location: &str,
+    cookie_value: &str,
+) -> io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 302 Found\r\n\
+         Location: {location}\r\n\
+         Set-Cookie: gl_session={cookie_value}; HttpOnly; SameSite=Strict; Path=/\r\n\
+         Content-Length: 0\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Connection: close\r\n\r\n"
+    );
+    stream.write_all(resp.as_bytes())?;
+    stream.flush()
+}
+
+pub(super) fn write_companion_html_response(
+    stream: &mut TcpStream,
+    html: &str,
+    use_gzip: bool,
+) -> io::Result<()> {
+    let (body_bytes, encoding_hdr) = if use_gzip {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        if enc.write_all(html.as_bytes()).is_ok()
+            && let Ok(gz) = enc.finish()
+        {
+            (gz, "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n")
+        } else {
+            (html.as_bytes().to_vec(), "")
+        }
+    } else {
+        (html.as_bytes().to_vec(), "")
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         {encoding_hdr}\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:\r\n\
+         Connection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&body_bytes)?;
+    stream.flush()
+}
+
+pub(super) fn write_binary_download_response(
+    stream: &mut TcpStream,
+    content_type: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let safe_name: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let disp_name = if safe_name.is_empty() {
+        "greenlight-logs.tar.gz"
+    } else {
+        safe_name.as_str()
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Disposition: attachment; filename=\"{disp_name}\"\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Connection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(bytes)?;
+    stream.flush()
+}
+
+pub(super) fn extract_cookie<'a>(
+    headers: &'a BTreeMap<String, String>,
+    name: &str,
+) -> Option<&'a str> {
+    let raw = headers.get("cookie")?;
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == name
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+pub(super) fn accepts_gzip(headers: &BTreeMap<String, String>) -> bool {
+    headers.get("accept-encoding").is_some_and(|v| {
+        v.split(',').any(|tok| {
+            tok.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("gzip")
+        })
+    })
+}
+
+pub(super) fn parse_multipart_form_data(
+    content_type: &str,
+    body: &[u8],
+) -> Result<BTreeMap<String, Vec<u8>>, ()> {
+    let boundary = extract_multipart_boundary(content_type).ok_or(())?;
+    let delim = format!("--{boundary}");
+    let delim_bytes = delim.as_bytes();
+    let mut parts = BTreeMap::new();
+    let mut pos = find_subslice(body, delim_bytes).ok_or(())?;
+
+    while parts.len() < MAX_MULTIPART_PARTS {
+        pos += delim_bytes.len();
+        if body[pos..].starts_with(b"--") {
+            break;
+        }
+        if !body[pos..].starts_with(b"\r\n") {
+            return Err(());
+        }
+        pos += 2;
+        let hdr_rel = find_subslice(&body[pos..], b"\r\n\r\n").ok_or(())?;
+        let hdr_str = std::str::from_utf8(&body[pos..pos + hdr_rel]).map_err(|_| ())?;
+        let field_name = extract_disposition_name(hdr_str).ok_or(())?;
+        let data_start = pos + hdr_rel + 4;
+        let next_rel = find_subslice(&body[data_start..], delim_bytes).ok_or(())?;
+        let mut data_end = data_start + next_rel;
+        if data_end >= data_start + 2 && &body[data_end - 2..data_end] == b"\r\n" {
+            data_end -= 2;
+        }
+        parts.insert(field_name, body[data_start..data_end].to_vec());
+        pos = data_start + next_rel;
+    }
+    Ok(parts)
+}
+
+fn extract_multipart_boundary(ct: &str) -> Option<&str> {
+    for param in ct.split(';').skip(1) {
+        let p = param.trim();
+        if let Some(rest) = p
+            .strip_prefix("boundary=")
+            .or_else(|| p.strip_prefix("BOUNDARY="))
+        {
+            let b = rest.trim().trim_matches('"');
+            if !b.is_empty() && b.len() <= 70 && b.bytes().all(|c| (0x21..=0x7e).contains(&c)) {
+                return Some(b);
+            }
+        }
+    }
+    None
+}
+
+fn extract_disposition_name(headers: &str) -> Option<String> {
+    for line in headers.split("\r\n") {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case("content-disposition") {
+            continue;
+        }
+        for param in v.split(';').skip(1) {
+            let p = param.trim();
+            if let Some(rest) = p.strip_prefix("name=") {
+                let name = rest.trim().trim_matches('"');
+                if !name.is_empty()
+                    && name.len() <= 64
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        302 => "Found",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
 }
 
 pub(super) fn parse_form_urlencoded(input: &str) -> Result<BTreeMap<String, String>, ()> {

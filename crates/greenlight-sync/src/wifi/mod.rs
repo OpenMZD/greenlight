@@ -20,7 +20,8 @@ pub use linux_rules::{
 };
 pub use mock::{MockWifiPlatform, WifiOp};
 
-use crate::crypto::zeroize_string;
+use crate::config::{SavedWifiNetwork, validate_ssid_utf8, validate_wpa_psk};
+use crate::crypto::{encode_hex, zeroize_string};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
@@ -104,6 +105,23 @@ pub fn detect_wlan_ifaces_at(sys_class_net: &Path) -> Vec<String> {
     ifaces
 }
 
+/// Validate a Linux wireless network interface name (`1..=15` chars starting with ASCII letter).
+pub fn validate_iface_name(iface: &str) -> Result<(), WifiError> {
+    let iface_bytes = iface.as_bytes();
+    if iface_bytes.is_empty()
+        || iface_bytes.len() > 15
+        || !iface_bytes[0].is_ascii_alphabetic()
+        || !iface_bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(WifiError::InvalidConfig(format!(
+            "invalid wireless interface name {iface:?} (must start with ASCII letter, 1..=15 chars)"
+        )));
+    }
+    Ok(())
+}
+
 /// Validated Home Wi-Fi STA credentials and timeouts.
 ///
 /// The `psk` field is redacted in [`fmt::Debug`] and zeroized in RAM on [`Drop`].
@@ -175,19 +193,7 @@ impl HomeWifiProfile {
     }
 
     pub fn validate(&self) -> Result<(), WifiError> {
-        let iface_bytes = self.iface.as_bytes();
-        if iface_bytes.is_empty()
-            || iface_bytes.len() > 15
-            || !iface_bytes[0].is_ascii_alphabetic()
-            || !iface_bytes
-                .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Err(WifiError::InvalidConfig(format!(
-                "invalid wireless interface name {:?} (must start with ASCII letter, 1..=15 chars)",
-                self.iface
-            )));
-        }
+        validate_iface_name(&self.iface)?;
         if self.country_code.len() != 2
             || !self.country_code.bytes().all(|b| b.is_ascii_uppercase())
         {
@@ -196,37 +202,16 @@ impl HomeWifiProfile {
                 self.country_code
             )));
         }
-        if self.ssid.is_empty()
-            || self.ssid.len() > 32
-            || self
-                .ssid
-                .bytes()
-                .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\')
-        {
-            return Err(WifiError::InvalidConfig(
-                "SSID must be 1..=32 printable chars without quotes, backslashes, or control chars"
-                    .to_string(),
-            ));
-        }
-
-        let is_hex_pmk = self.psk.len() == 64 && self.psk.bytes().all(|b| b.is_ascii_hexdigit());
-        let is_passphrase = (8..=63).contains(&self.psk.len())
-            && self
-                .psk
-                .bytes()
-                .all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\');
-        if !is_hex_pmk && !is_passphrase {
-            return Err(WifiError::InvalidConfig(
-                "PSK must be an 8..=63 char printable ASCII (0x20..=0x7e, no quotes/backslashes) WPA2 passphrase or 64-hex PMK"
-                    .to_string(),
-            ));
-        }
+        validate_ssid_utf8(&self.ssid).map_err(|e| WifiError::InvalidConfig(e.to_string()))?;
+        validate_wpa_psk(&self.psk).map_err(|e| WifiError::InvalidConfig(e.to_string()))?;
         Ok(())
     }
 
-    /// Render a hardened WPA2-AES (`RSN`/`CCMP`) `wpa_supplicant.conf` after validation.
+    /// Render a hardened WPA2-AES (`RSN`/`CCMP`) `wpa_supplicant.conf` using injection-proof
+    /// unquoted hex `ssid=<hex>` so UTF-8/emoji/quote SSIDs never inject syntax.
     pub fn render_wpa_supplicant_conf(&self) -> Result<String, WifiError> {
         self.validate()?;
+        let ssid_hex = encode_hex(self.ssid.as_bytes());
         let is_hex_pmk = self.psk.len() == 64 && self.psk.bytes().all(|b| b.is_ascii_hexdigit());
         let psk_line = if is_hex_pmk {
             format!("    psk={}", self.psk)
@@ -240,7 +225,7 @@ country={}
 ap_scan=1
 
 network={{
-    ssid=\"{}\"
+    ssid={}
     scan_ssid=1
     key_mgmt=WPA-PSK
     proto=RSN
@@ -249,7 +234,7 @@ network={{
 {}
 }}
 ",
-            self.country_code, self.ssid, psk_line
+            self.country_code, ssid_hex, psk_line
         ))
     }
 }
@@ -400,6 +385,30 @@ impl<P: WifiPlatform> WifiStaController<P> {
         self.connect_sta_with_policy(profile, StaFirewallPolicy::default())
     }
 
+    /// Connect STA using a multi-slot [`SavedWifiNetwork`] (WPA-PSK, 802.1X EAP-TLS, or PEAP)
+    /// with the same fail-closed firewall-before-link-up guarantee.
+    pub fn connect_saved_network(
+        &mut self,
+        network: &SavedWifiNetwork,
+        iface: &str,
+        country_code: &str,
+        policy: StaFirewallPolicy,
+        assoc_timeout: Duration,
+        dhcp_timeout: Duration,
+    ) -> Result<StaLease, WifiError> {
+        validate_iface_name(iface)?;
+        let conf_str = network
+            .render_wpa_supplicant_conf(country_code)
+            .map_err(|e| WifiError::InvalidConfig(e.to_string()))?;
+        self.connect_with_rendered_conf(
+            iface,
+            ZeroizingString(conf_str),
+            policy,
+            assoc_timeout,
+            dhcp_timeout,
+        )
+    }
+
     /// Connect STA with an explicit [`StaFirewallPolicy`], pausing CarPlay AP strictly when
     /// `profile.iface == self.ap_iface`.
     pub fn connect_sta_with_policy(
@@ -408,7 +417,24 @@ impl<P: WifiPlatform> WifiStaController<P> {
         policy: StaFirewallPolicy,
     ) -> Result<StaLease, WifiError> {
         let wpa_conf = ZeroizingString(profile.render_wpa_supplicant_conf()?);
-        let iface = profile.iface.clone();
+        self.connect_with_rendered_conf(
+            &profile.iface,
+            wpa_conf,
+            policy,
+            Duration::from_millis(profile.assoc_timeout_ms),
+            Duration::from_millis(profile.dhcp_timeout_ms),
+        )
+    }
+
+    fn connect_with_rendered_conf(
+        &mut self,
+        iface: &str,
+        wpa_conf: ZeroizingString,
+        policy: StaFirewallPolicy,
+        assoc_timeout: Duration,
+        dhcp_timeout: Duration,
+    ) -> Result<StaLease, WifiError> {
+        let iface = iface.to_string();
         self.active_iface = Some(iface.clone());
         self.platform.set_firewall_policy(policy);
 
@@ -453,18 +479,12 @@ impl<P: WifiPlatform> WifiStaController<P> {
             return Err(e);
         }
 
-        if let Err(e) = self
-            .platform
-            .wait_sta_associated(&iface, Duration::from_millis(profile.assoc_timeout_ms))
-        {
+        if let Err(e) = self.platform.wait_sta_associated(&iface, assoc_timeout) {
             let _ = self.teardown_for_sleep();
             return Err(e);
         }
 
-        match self
-            .platform
-            .acquire_dhcp_v4(&iface, Duration::from_millis(profile.dhcp_timeout_ms))
-        {
+        match self.platform.acquire_dhcp_v4(&iface, dhcp_timeout) {
             Ok(lease) => Ok(lease),
             Err(e) => {
                 let _ = self.teardown_for_sleep();

@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Greenlight</title>
+<style>
+:root{--bg:#000;--line:rgba(255,255,255,.08);--text:#f4f7fb;--muted:#94a3b8;--dim:#64748b;--ice:#7dd3fc;--mint:#6ee7b7;--crimson:#f87171}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,sans-serif;-webkit-font-smoothing:antialiased;min-height:100vh}
+.mist{position:fixed;top:-110px;left:-40px;right:-40px;height:250px;background:radial-gradient(ellipse at 50% 40%,rgba(28,128,152,.15) 0%,rgba(16,66,86,.05) 48%,rgba(0,0,0,0) 78%);pointer-events:none;z-index:0}
+main{position:relative;z-index:1;max-width:440px;margin:0 auto;padding:24px 26px 48px}
+.title{font-size:24px;font-weight:700;letter-spacing:-.028em;color:#fff;line-height:1.15;margin:0 0 16px}
+.tabs{display:flex;gap:28px;align-items:center;padding:0 0 11px;margin-bottom:20px;position:relative}
+.tabs::after{content:'';position:absolute;left:0;right:0;bottom:0;height:1px;background:rgba(255,255,255,.09)}
+.tab{appearance:none;border:0;background:transparent;font:500 14px inherit;color:rgba(148,163,184,.72);padding:2px 0;cursor:pointer;position:relative}
+.tab.active{color:#fff;font-weight:600}
+.tab.active::after{content:'';position:absolute;left:-4px;right:-4px;bottom:-11px;height:2px;background:linear-gradient(90deg,rgba(125,211,252,0) 0%,rgba(186,230,253,.92) 50%,rgba(125,211,252,0) 100%)}
+.sub-nav{display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;min-height:30px}
+.sub-back{appearance:none;border:0;background:transparent;padding:4px 8px 4px 0;color:var(--ice);font:500 15px inherit;cursor:pointer}
+.sub-title{font-size:15px;font-weight:600;color:#fff}
+.sub-sp{width:52px}
+.sec-row{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin:22px 0 4px}
+.sec-row.first{margin-top:0}
+.sec{font-size:10.5px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:rgba(148,163,184,.68)}
+.sec-sub{margin:0 0 8px;font-size:11.5px;line-height:1.4;color:rgba(100,116,139,.92)}
+.list{display:flex;flex-direction:column}
+.row{width:100%;appearance:none;border:0;background:transparent;text-align:left;font-family:inherit;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;position:relative;color:inherit;text-decoration:none}
+button.row,a.row{cursor:pointer}
+.row::after{content:'';position:absolute;left:0;right:0;bottom:0;height:1px;background:rgba(255,255,255,.075)}
+.row.no-div::after{display:none}
+.rmain{min-width:0;flex:1}
+.rt{font-size:14.5px;font-weight:500;color:rgba(248,250,252,.96);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rs{font-size:11.5px;color:rgba(148,163,184,.72);margin-top:2px}
+.rr{display:inline-flex;align-items:center;gap:7px;flex-shrink:0}
+.mode{font-size:12px;font-weight:500;color:rgba(110,231,183,.88)}
+.mode.demand{color:rgba(148,163,184,.82)}
+.val{font-size:13px;font-weight:500;color:rgba(148,163,184,.84)}
+.val.mint{color:rgba(110,231,183,.92)}
+.val.ice{color:rgba(125,211,252,.92)}
+.chev{font-size:15px;color:rgba(148,163,184,.44);line-height:1;transition:transform .16s ease}
+.chev.open{transform:rotate(90deg);color:rgba(148,163,184,.75)}
+.add-btn{width:100%;appearance:none;border:0;background:transparent;text-align:left;font:500 14px inherit;color:var(--ice);padding:12px 0 4px;cursor:pointer}
+.add-btn:disabled{color:rgba(100,116,139,.55);cursor:default}
+.foot{margin:7px 0 0;font-size:11.5px;line-height:1.44;color:rgba(100,116,139,.92)}
+.adv{margin-top:8px}
+.tog{position:relative;width:42px;height:24px;border:0;background:transparent;cursor:pointer;padding:0;flex-shrink:0}
+.tog::before{content:'';position:absolute;left:3px;right:3px;top:50%;height:3px;border-radius:99px;transform:translateY(-50%);background:rgba(255,255,255,.24)}
+.tog.on::before{background:rgba(110,231,183,.72)}
+.tog::after{content:'';position:absolute;top:50%;left:3px;width:16px;height:16px;border-radius:50%;transform:translateY(-50%);background:#cbd5e1;transition:left .16s ease,background .16s ease}
+.tog.on::after{left:23px;background:#fff;box-shadow:0 0 8px rgba(110,231,183,.65)}
+.seg{display:grid;gap:3px;background:rgba(255,255,255,.055);border-radius:10px;padding:3px}
+.seg.two{grid-template-columns:repeat(2,1fr)}
+.seg.three{grid-template-columns:repeat(3,1fr)}
+.seg button{appearance:none;border:0;background:transparent;color:rgba(148,163,184,.82);font:600 12px inherit;padding:7px 6px;border-radius:8px;cursor:pointer}
+.seg button.active{background:rgba(255,255,255,.12);color:#fff}
+.fld{padding:11px 0 9px;position:relative}
+.fld::after{content:'';position:absolute;left:0;right:0;bottom:0;height:1px;background:rgba(255,255,255,.09)}
+.fld:focus-within::after{background:rgba(125,211,252,.65)}
+.fld-top{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:4px}
+.fld label{display:block;font-size:11px;font-weight:600;letter-spacing:.04em;color:rgba(148,163,184,.72)}
+.link-btn{appearance:none;border:0;background:transparent;padding:0;font:500 11.5px inherit;color:var(--ice);cursor:pointer}
+.fld input{width:100%;border:0;outline:0;background:transparent;color:#fff;font:400 14px inherit;padding:2px 0}
+.fld input::placeholder{color:rgba(100,116,139,.65)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.chip{appearance:none;border:1px solid rgba(255,255,255,.10);background:rgba(255,255,255,.03);color:rgba(226,232,240,.85);font:400 11.5px inherit;padding:4px 10px;border-radius:999px;cursor:pointer}
+.cta{width:100%;margin-top:20px;padding:12px 16px;border-radius:12px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.10);color:#fff;font:600 14.5px inherit;cursor:pointer}
+.cta.ok{border-color:rgba(110,231,183,.38);background:rgba(110,231,183,.14);color:#d1fae5}
+.danger{width:100%;margin-top:10px;padding:10px 12px;border:0;background:transparent;color:rgba(248,113,113,.84);font:500 13.5px inherit;cursor:pointer}
+.toast{margin-top:10px;min-height:16px;font-size:11.5px;color:rgba(110,231,183,.90);text-align:center}
+.toast.err{color:#fca5a5}
+.hidden{display:none!important}
+</style>
+</head>
+<body>
+<div class="mist"></div>
+<main>
+  <div id="chrome">
+    <h1 class="title">Greenlight</h1>
+    <div class="tabs" role="tablist">
+      <button class="tab active" data-tab="wifi" type="button">Wi-Fi</button>
+      <button class="tab" data-tab="vehicle" type="button">Vehicle</button>
+      <button class="tab" data-tab="system" type="button">System</button>
+    </div>
+  </div>
+
+  <section id="pane-wifi-list">
+    <div class="sec-row first"><span class="sec">Networks for Updates &amp; Diagnostics</span></div>
+    <p class="sec-sub">Separate from CarPlay Wi-Fi. Used only when parked or on demand.</p>
+    <div class="list" id="net-list"></div>
+    <button id="btn-add" class="add-btn" type="button">+ Add Network</button>
+
+    <div class="sec-row"><span class="sec">Updates &amp; Diagnostics</span></div>
+    <div class="list">
+      <div class="row">
+        <div class="rmain"><div class="rt">Auto-Download Updates</div></div>
+        <button id="tog-ota" class="tog" type="button" aria-label="Auto-Download Updates"></button>
+      </div>
+      <div class="row no-div">
+        <div class="rmain"><div class="rt">Auto-Upload Diagnostics</div></div>
+        <button id="tog-diag" class="tog" type="button" aria-label="Auto-Upload Diagnostics"></button>
+      </div>
+    </div>
+    <p class="foot">Uploads scrubbed drive logs when parked on an Auto Wi-Fi network to help fix bugs. GPS location, phone names, passwords, and VIN are never sent.</p>
+
+    <div class="adv">
+      <button id="btn-adv" class="row no-div" type="button">
+        <div class="rmain"><div class="rt" style="font-size:13.5px;color:rgba(148,163,184,.88)">Custom Server (Advanced)</div></div>
+        <span class="rr"><span class="val" id="adv-badge" style="font-size:12px">Default</span><span class="chev" id="adv-chev">&rsaquo;</span></span>
+      </button>
+      <div id="adv-body" class="hidden">
+        <div class="fld">
+          <div class="fld-top"><label for="in-url">Endpoint URL</label><button id="btn-url-reset" class="link-btn" type="button">Reset</button></div>
+          <input id="in-url" type="url" placeholder="https://telemetry.greenlight.harding.dev/v1/upload/" autocomplete="off">
+        </div>
+        <div class="fld">
+          <label for="in-tok">Bearer Token (Optional)</label>
+          <input id="in-tok" type="password" placeholder="Leave blank for Greenlight default" autocomplete="off">
+        </div>
+        <button id="btn-save-srv" class="cta" type="button" style="margin-top:14px">Save Server</button>
+      </div>
+    </div>
+    <div class="toast" id="list-toast"></div>
+  </section>
+
+  <section id="pane-wifi-edit" class="hidden">
+    <div class="sub-nav">
+      <button id="btn-back" class="sub-back" type="button">&lsaquo; Wi-Fi</button>
+      <span class="sub-title" id="ed-title">Add Network</span>
+      <span class="sub-sp"></span>
+    </div>
+    <div class="fld" style="padding-top:2px">
+      <div class="fld-top"><label for="ed-ssid">Network Name</label><button id="btn-scan" class="link-btn" type="button">Scan nearby</button></div>
+      <input id="ed-ssid" type="text" placeholder="SSID" autocomplete="off">
+      <div id="scan-box" class="chips hidden"></div>
+    </div>
+
+    <div class="sec-row" style="margin-top:20px"><span class="sec">When to Connect</span></div>
+    <div class="seg two" role="group">
+      <button data-mode="auto_on_park" class="active" type="button">Auto on Park</button>
+      <button data-mode="on_demand_only" type="button">On Demand</button>
+    </div>
+    <p class="foot" id="mode-hint">Connects automatically after parking for updates and diagnostics.</p>
+
+    <div class="sec-row" style="margin-top:20px"><span class="sec">Security</span></div>
+    <div class="seg three" role="group">
+      <button data-auth="wpa_psk" class="active" type="button">WPA2 / WPA3</button>
+      <button data-auth="eap_tls" type="button">802.1X TLS</button>
+      <button data-auth="eap_peap" type="button">802.1X PEAP</button>
+    </div>
+
+    <div id="auth-psk" style="margin-top:6px">
+      <div class="fld"><label for="ed-psk">Password</label><input id="ed-psk" type="password" placeholder="Enter passphrase" autocomplete="off"></div>
+    </div>
+
+    <div id="auth-tls" class="hidden" style="margin-top:6px">
+      <div class="fld"><label for="ed-tls-id">Identity</label><input id="ed-tls-id" type="text" placeholder="device@example.com" autocomplete="off"></div>
+      <button id="btn-client-cert" class="row" type="button"><div class="rmain"><div class="rt">Client Certificate (.p12 or .pem)</div><div class="rs" id="lbl-client">Not loaded</div></div><span class="rr"><span class="val" id="val-client">Choose</span><span class="chev">&rsaquo;</span></span></button>
+      <button id="btn-priv-key" class="row" type="button"><div class="rmain"><div class="rt">Private Key (.pem, optional for .p12)</div><div class="rs" id="lbl-key">Not loaded</div></div><span class="rr"><span class="val" id="val-key">Choose</span><span class="chev">&rsaquo;</span></span></button>
+      <div class="fld"><label for="ed-key-pw">Key / PKCS#12 Passphrase (Optional)</label><input id="ed-key-pw" type="password" placeholder="Leave blank if unencrypted" autocomplete="off"></div>
+      <button id="btn-tls-ca" class="row" type="button"><div class="rmain"><div class="rt">Root CA (.pem)</div><div class="rs" id="lbl-tls-ca">Not loaded</div></div><span class="rr"><span class="val" id="val-tls-ca">Choose</span><span class="chev">&rsaquo;</span></span></button>
+      <div class="fld"><label for="ed-tls-dom">RADIUS Domain</label><input id="ed-tls-dom" type="text" placeholder="radius.example.com" autocomplete="off"></div>
+    </div>
+
+    <div id="auth-peap" class="hidden" style="margin-top:6px">
+      <div class="fld"><label for="ed-peap-id">Username</label><input id="ed-peap-id" type="text" placeholder="username" autocomplete="off"></div>
+      <div class="fld"><label for="ed-peap-pw">Password</label><input id="ed-peap-pw" type="password" placeholder="password" autocomplete="off"></div>
+      <button id="btn-peap-ca" class="row" type="button"><div class="rmain"><div class="rt">Root CA (.pem)</div><div class="rs" id="lbl-peap-ca">Not loaded</div></div><span class="rr"><span class="val" id="val-peap-ca">Choose</span><span class="chev">&rsaquo;</span></span></button>
+      <div class="fld"><label for="ed-peap-dom">RADIUS Domain</label><input id="ed-peap-dom" type="text" placeholder="radius.example.com" autocomplete="off"></div>
+    </div>
+
+    <input id="file-picker" type="file" class="hidden">
+    <button id="btn-save-net" class="cta" type="button">Save Network</button>
+    <button id="btn-del-net" class="danger hidden" type="button">Remove Network</button>
+    <div class="toast" id="ed-toast"></div>
+  </section>
+
+  <section id="pane-vehicle" class="hidden">
+    <div class="sec-row first"><span class="sec">3D Model</span></div>
+    <div class="list">
+      <div class="row no-div"><div class="rmain"><div class="rt">Vehicle Profile</div><div class="rs">Managed on dash</div></div><span class="val mint">Active</span></div>
+    </div>
+    <div class="sec-row"><span class="sec">Preferences</span></div>
+    <p class="foot">Vehicle preferences sync directly from your dash while parked.</p>
+  </section>
+
+  <section id="pane-system" class="hidden">
+    <div class="sec-row first"><span class="sec">Software &amp; Diagnostics</span></div>
+    <div class="list">
+      <div class="row"><div class="rmain"><div class="rt">Queued Drive Logs</div><div class="rs" id="sys-qbytes">0 KB compressed</div></div><span class="val" id="sys-qcnt">0</span></div>
+      <div class="row"><div class="rmain"><div class="rt">Last Sync</div></div><span class="val mint" id="sys-last">Never</span></div>
+      <a class="row no-div" href="/api/logs/latest" download><div class="rmain"><div class="rt" style="color:var(--ice)">Download Latest Flight Log (.tar.gz)</div></div><span class="chev">&rsaquo;</span></a>
+    </div>
+    <button id="btn-upload" class="cta" type="button" style="margin-top:14px">Upload Diagnostics Now</button>
+    <p class="foot">Uses any saved network, including On Demand phone hotspots.</p>
+    <div class="toast" id="sys-toast"></div>
+
+    <div class="sec-row"><span class="sec">About</span></div>
+    <div class="list">
+      <div class="row"><div class="rmain"><div class="rt">Greenlight</div></div><span class="val" id="sys-ver">2.0.0</span></div>
+      <div class="row"><div class="rmain"><div class="rt">VIP Link</div></div><span class="val mint" id="sys-vip">Online</span></div>
+      <div class="row no-div"><div class="rmain"><div class="rt">Anonymous Device ID</div><div class="rs" id="sys-devid">Unassigned</div></div></div>
+    </div>
+  </section>
+</main>
+<script>
+(()=>{
+'use strict';
+const $=id=>document.getElementById(id);
+let S=null,curTab='wifi',edId=null,edMode='auto_on_park',edAuth='wpa_psk',pickTarget=null;
+let certs={ca:null,client:null,key:null,p12:null};
+
+function toast(id,msg,err){const el=$(id);el.textContent=msg||'';el.className='toast'+(err?' err':'');}
+async function api(path,opts={}){
+  const h=Object.assign({},opts.headers||{});
+  if(opts.method&&opts.method!=='GET'&&S&&S.csrf_token)h['X-CSRF-Token']=S.csrf_token;
+  const r=await fetch(path,Object.assign({credentials:'same-origin',headers:h},opts));
+  const data=await r.json().catch(()=>({error:'Request failed'}));
+  if(!r.ok)throw new Error(data.error||('HTTP '+r.status));
+  return data;
+}
+function showTab(t){
+  curTab=t;
+  document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active',b.dataset.tab===t));
+  $('chrome').classList.remove('hidden');
+  $('pane-wifi-edit').classList.add('hidden');
+  $('pane-wifi-list').classList.toggle('hidden',t!=='wifi');
+  $('pane-vehicle').classList.toggle('hidden',t!=='vehicle');
+  $('pane-system').classList.toggle('hidden',t!=='system');
+}
+function renderState(){
+  if(!S)return;
+  const list=$('net-list');list.innerHTML='';
+  S.networks.forEach((n,i)=>{
+    const btn=document.createElement('button');
+    btn.type='button';btn.className='row'+(i===S.networks.length-1?' no-div':'');
+    const isDem=n.mode==='on_demand_only';
+    btn.innerHTML='<div class="rmain"><div class="rt"></div><div class="rs"></div></div><span class="rr"><span class="mode'+(isDem?' demand':'')+'">'+(isDem?'On Demand':'Auto on Park')+'</span><span class="chev">&rsaquo;</span></span>';
+    btn.querySelector('.rt').textContent=n.ssid;
+    btn.querySelector('.rs').textContent=n.security_label;
+    btn.onclick=()=>openEditor(n);
+    list.appendChild(btn);
+  });
+  $('btn-add').disabled=S.networks.length>=S.max_networks;
+  $('tog-ota').classList.toggle('on',!!S.auto_download_updates);
+  $('tog-diag').classList.toggle('on',!!S.share_diagnostics);
+  $('adv-badge').textContent=S.is_custom_upload_url?'Custom':'Default';
+  $('in-url').value=S.upload_url||'';
+  $('in-tok').value='';
+  $('in-tok').placeholder=S.has_bearer_token?'Saved (leave blank to keep)':'Leave blank for Greenlight default';
+  $('sys-qcnt').textContent=String(S.queued_logs_count||0);
+  $('sys-qbytes').textContent=Math.round((S.queued_logs_bytes||0)/1024)+' KB compressed';
+  $('sys-last').textContent=S.last_sync_label||'Never';
+  $('sys-ver').textContent='v'+(S.os_version||'2.0.0');
+  $('sys-vip').textContent=S.vip_link_label||'Online';
+  $('sys-devid').textContent=S.device_id||'Assigned on upload';
+}
+function setMode(m){
+  edMode=m;
+  document.querySelectorAll('[data-mode]').forEach(b=>b.classList.toggle('active',b.dataset.mode===m));
+  $('mode-hint').textContent=m==='auto_on_park'?'Connects automatically after parking for updates and diagnostics.':'Used only when you tap Upload Diagnostics Now while parked.';
+}
+function setAuth(a){
+  edAuth=a;
+  document.querySelectorAll('[data-auth]').forEach(b=>b.classList.toggle('active',b.dataset.auth===a));
+  $('auth-psk').classList.toggle('hidden',a!=='wpa_psk');
+  $('auth-tls').classList.toggle('hidden',a!=='eap_tls');
+  $('auth-peap').classList.toggle('hidden',a!=='eap_peap');
+}
+function openEditor(n){
+  certs={ca:null,client:null,key:null,p12:null};
+  edId=n?n.id:null;
+  $('ed-title').textContent=n?'Edit Network':'Add Network';
+  $('ed-ssid').value=n?n.ssid:'';
+  $('ed-psk').value='';$('ed-psk').placeholder=n?'Leave blank to keep existing':'Enter passphrase';
+  $('ed-tls-id').value=(n&&n.identity)||'';
+  $('ed-key-pw').value='';
+  $('ed-tls-dom').value=(n&&n.domain_suffix_match)||'';
+  $('ed-peap-id').value=(n&&n.identity)||'';
+  $('ed-peap-pw').value='';
+  $('ed-peap-dom').value=(n&&n.domain_suffix_match)||'';
+  $('lbl-client').textContent=(n&&n.has_client_cert)?'Loaded on car':'Not loaded';
+  $('val-client').textContent=(n&&n.has_client_cert)?'Loaded':'Choose';
+  $('lbl-key').textContent=(n&&n.has_private_key)?'Loaded on car':'Not loaded';
+  $('val-key').textContent=(n&&n.has_private_key)?'Loaded':'Choose';
+  const hasCa=!!(n&&n.has_ca_cert);
+  $('lbl-tls-ca').textContent=$('lbl-peap-ca').textContent=hasCa?'Loaded on car':'Not loaded';
+  $('val-tls-ca').textContent=$('val-peap-ca').textContent=hasCa?'Loaded':'Choose';
+  $('btn-del-net').classList.toggle('hidden',!n);
+  $('scan-box').classList.add('hidden');
+  setMode(n?n.mode:'auto_on_park');
+  setAuth(n?n.auth_type:'wpa_psk');
+  toast('ed-toast','');
+  $('chrome').classList.add('hidden');
+  $('pane-wifi-list').classList.add('hidden');
+  $('pane-wifi-edit').classList.remove('hidden');
+}
+function pickCert(kind,accept){
+  pickTarget=kind;
+  const fp=$('file-picker');fp.value='';fp.accept=accept;fp.click();
+}
+$('file-picker').onchange=e=>{
+  const f=e.target.files&&e.target.files[0];if(!f)return;
+  if(f.size>65536){toast('ed-toast','Certificate exceeds 64 KB limit',true);return;}
+  const rd=new FileReader();
+  rd.onload=()=>{
+    const bytes=new Uint8Array(rd.result);let bin='';
+    for(let i=0;i<bytes.length;i++)bin+=String.fromCharCode(bytes[i]);
+    const b64=btoa(bin);
+    if(pickTarget==='client'){
+      const isP12=/\.(p12|pfx)$/i.test(f.name);
+      certs.p12=isP12?b64:null;certs.client=isP12?null:b64;
+      $('lbl-client').textContent=f.name;$('val-client').textContent='Ready';
+    }else if(pickTarget==='key'){
+      certs.key=b64;$('lbl-key').textContent=f.name;$('val-key').textContent='Ready';
+    }else if(pickTarget==='ca'){
+      certs.ca=b64;$('lbl-tls-ca').textContent=$('lbl-peap-ca').textContent=f.name;
+      $('val-tls-ca').textContent=$('val-peap-ca').textContent='Ready';
+    }
+  };
+  rd.readAsArrayBuffer(f);
+};
+document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));
+document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
+document.querySelectorAll('[data-auth]').forEach(b=>b.onclick=()=>setAuth(b.dataset.auth));
+$('btn-add').onclick=()=>openEditor(null);
+$('btn-back').onclick=()=>showTab('wifi');
+$('btn-client-cert').onclick=()=>pickCert('client','.p12,.pfx,.pem,.crt,.cer');
+$('btn-priv-key').onclick=()=>pickCert('key','.pem,.key');
+$('btn-tls-ca').onclick=()=>pickCert('ca','.pem,.crt,.cer');
+$('btn-peap-ca').onclick=()=>pickCert('ca','.pem,.crt,.cer');
+$('btn-adv').onclick=()=>{const o=$('adv-body').classList.toggle('hidden');$('adv-chev').classList.toggle('open',!o);};
+$('btn-scan').onclick=async()=>{
+  const box=$('scan-box');box.classList.remove('hidden');box.textContent='Scanning...';
+  try{
+    const d=await api('/api/wifi/scan');box.innerHTML='';
+    if(!d.ssids||!d.ssids.length){box.textContent='No nearby networks found';return;}
+    d.ssids.forEach(s=>{const c=document.createElement('button');c.type='button';c.className='chip';c.textContent=s;c.onclick=()=>{$('ed-ssid').value=s;box.classList.add('hidden');};box.appendChild(c);});
+  }catch(err){box.textContent=err.message;}
+};
+$('btn-save-net').onclick=async()=>{
+  try{
+    const body={id:edId,ssid:$('ed-ssid').value,mode:edMode,auth_type:edAuth,
+      psk:$('ed-psk').value||null,
+      identity:(edAuth==='eap_peap'?$('ed-peap-id').value:$('ed-tls-id').value)||null,
+      password:$('ed-peap-pw').value||null,
+      key_passphrase:$('ed-key-pw').value||null,
+      domain_suffix_match:(edAuth==='eap_peap'?$('ed-peap-dom').value:$('ed-tls-dom').value)||null,
+      ca_cert_b64:certs.ca,client_cert_b64:certs.client,private_key_b64:certs.key,client_pkcs12_b64:certs.p12};
+    S=await api('/api/networks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    renderState();showTab('wifi');toast('list-toast','Network saved');
+  }catch(err){toast('ed-toast',err.message,true);}
+};
+$('btn-del-net').onclick=async()=>{
+  if(!edId)return;
+  try{
+    S=await api('/api/networks/'+encodeURIComponent(edId),{method:'DELETE'});
+    renderState();showTab('wifi');toast('list-toast','Network removed');
+  }catch(err){toast('ed-toast',err.message,true);}
+};
+async function saveSettings(patch,msg){
+  try{
+    S=await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(patch)});
+    renderState();toast('list-toast',msg);
+  }catch(err){toast('list-toast',err.message,true);}
+}
+$('tog-ota').onclick=()=>S&&saveSettings({auto_download_updates:!S.auto_download_updates},'Saved');
+$('tog-diag').onclick=()=>S&&saveSettings({share_diagnostics:!S.share_diagnostics},'Saved');
+$('btn-url-reset').onclick=()=>saveSettings({upload_url:'',clear_bearer_token:true},'Reset to Greenlight default');
+$('btn-save-srv').onclick=()=>saveSettings({upload_url:$('in-url').value.trim(),upload_bearer_token:$('in-tok').value.trim()||null},'Server updated');
+$('btn-upload').onclick=async()=>{
+  try{await api('/api/upload-now',{method:'POST'});toast('sys-toast','Upload requested on car');}
+  catch(err){toast('sys-toast',err.message,true);}
+};
+api('/api/state').then(d=>{S=d;renderState();}).catch(err=>toast('list-toast',err.message,true));
+})();
+</script>
+</body>
+</html>
