@@ -157,7 +157,11 @@ fn scrub_nmea_sentences(line: &str) -> String {
             break;
         };
         let pos = search_from + rel;
-        if pos + 7 <= cur.len() && cur.as_bytes()[pos + 6] == b',' && cur.is_char_boundary(pos + 6)
+        if pos + 7 <= cur.len()
+            && cur.as_bytes()[pos + 6] == b','
+            && cur.as_bytes()[pos + 1..pos + 6]
+                .iter()
+                .all(u8::is_ascii_alphabetic)
         {
             let talker = cur[pos + 1..pos + 3].to_ascii_uppercase();
             let sentence = cur[pos + 3..pos + 6].to_ascii_uppercase();

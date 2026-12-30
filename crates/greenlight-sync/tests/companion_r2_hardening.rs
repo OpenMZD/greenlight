@@ -177,6 +177,19 @@ fn p1_1_and_p2_1_unconditional_8021x_secret_redaction_and_privacy_scrubber_harde
     // Keyword `status=ok` preserved; standalone SSID `at` scrubbed cleanly.
     assert!(scrubbed.contains("status=ok"), "corrupted log: {scrubbed}");
     assert!(scrubbed.contains("connected to <ssid-redacted> on wlan0"));
+
+    // Non-ASCII UTF-8 bytes between `$` and `,` at offset +6 must NEVER panic on char boundaries!
+    let utf8_dollar = b"$a\xe2\x80\x99b,foo $\xf0\x9f\x8d\x82x,bar\n";
+    let utf8_out = String::from_utf8(scrub_public_log_bytes(
+        utf8_dollar,
+        &PrivacyScrubConfig {
+            enabled: true,
+            known_ssids: Vec::new(),
+            mac_hash_salt: "salt".to_string(),
+        },
+    ))
+    .unwrap();
+    assert_eq!(utf8_out, "$a\u{2019}b,foo $\u{1f342}x,bar\n");
 }
 
 #[test]
