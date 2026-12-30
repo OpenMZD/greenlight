@@ -50,9 +50,34 @@ const SSID_KEYS: &[&str] = &["wifi_ssid", "home_ssid", "sta_ssid", "ap_ssid", "s
 
 const VIN_KEYS: &[&str] = &["vin", "vehicle_vin"];
 
-const NMEA_PREFIXES: &[&str] = &[
-    "$GPGGA,", "$GNGGA,", "$GPRMC,", "$GNRMC,", "$GPVTG,", "$GNVTG,", "$GPGLL,", "$GNGLL,",
-    "$GPGNS,", "$GNGNS,",
+const NMEA_TALKERS: &[&str] = &["GP", "GN", "GL", "GA", "GB", "BD", "GQ"];
+const NMEA_SENTENCES: &[&str] = &["GGA", "RMC", "VTG", "GLL", "GNS", "GSA", "GSV", "ZDA"];
+
+const OWNER_STOP_WORDS: &[&str] = &[
+    "peer",
+    "device",
+    "phone",
+    "client",
+    "name",
+    "connected",
+    "disconnected",
+    "rejoined",
+    "paired",
+    "connecting",
+    "pairing",
+    "from",
+    "to",
+    "by",
+    "for",
+    "with",
+    "on",
+    "of",
+    "at",
+    "in",
+    "via",
+    "the",
+    "and",
+    "or",
 ];
 
 /// Configuration controlling on-car public-upload privacy scrubbing.
@@ -101,17 +126,13 @@ pub fn scrub_public_log_bytes(input: &[u8], cfg: &PrivacyScrubConfig) -> Vec<u8>
             None => (segment, ""),
         };
         let mut cur = scrub_nmea_sentences(line);
-        for &ssid in &known_ssids {
-            if cur.contains(ssid) {
-                cur = cur.replace(ssid, SSID_REDACTED);
-            }
-        }
         cur = scrub_kv_group(&cur, GPS_KEYS, GPS_REDACTED, false);
         cur = scrub_kv_group(&cur, NAME_KEYS, NAME_REDACTED, false);
         cur = scrub_kv_group(&cur, SSID_KEYS, SSID_REDACTED, true);
         cur = scrub_kv_group(&cur, VIN_KEYS, VIN_REDACTED, false);
         cur = scrub_iphone_possessive_names(&cur);
         cur = hash_mac_addresses(&cur, &cfg.mac_hash_salt);
+        cur = scrub_known_ssids(&cur, &known_ssids);
         out.push_str(&cur);
         out.push_str(nl);
     }
@@ -130,21 +151,76 @@ pub fn hash_mac_address(mac_upper: &str, salt: &str) -> String {
 
 fn scrub_nmea_sentences(line: &str) -> String {
     let mut cur = line.to_string();
-    for &prefix in NMEA_PREFIXES {
-        let mut search_from = 0usize;
-        while let Some(rel) = cur[search_from..].find(prefix) {
-            let pos = search_from + rel;
-            let payload_start = pos + prefix.len();
-            let rest = &cur[payload_start..];
-            let end_rel = rest
-                .find(['\r', '\n', '"', '\'', ' '])
-                .unwrap_or(rest.len());
-            let end = payload_start + end_rel;
-            cur.replace_range(payload_start..end, GPS_REDACTED);
-            search_from = payload_start + GPS_REDACTED.len();
+    let mut search_from = 0usize;
+    while search_from < cur.len() {
+        let Some(rel) = cur[search_from..].find('$') else {
+            break;
+        };
+        let pos = search_from + rel;
+        if pos + 7 <= cur.len() && cur.as_bytes()[pos + 6] == b',' && cur.is_char_boundary(pos + 6)
+        {
+            let talker = cur[pos + 1..pos + 3].to_ascii_uppercase();
+            let sentence = cur[pos + 3..pos + 6].to_ascii_uppercase();
+            if NMEA_TALKERS.contains(&talker.as_str())
+                && NMEA_SENTENCES.contains(&sentence.as_str())
+            {
+                let payload_start = pos + 7;
+                let rest = &cur[payload_start..];
+                let end_rel = rest
+                    .find(['\r', '\n', '"', '\'', ' '])
+                    .unwrap_or(rest.len());
+                let end = payload_start + end_rel;
+                cur.replace_range(payload_start..end, GPS_REDACTED);
+                search_from = payload_start + GPS_REDACTED.len();
+                continue;
+            }
         }
+        search_from = pos + 1;
     }
     cur
+}
+
+fn scrub_known_ssids(line: &str, known_ssids: &[&str]) -> String {
+    let mut cur = line.to_string();
+    for &ssid in known_ssids {
+        if !cur.contains(ssid) {
+            continue;
+        }
+        let require_boundaries = ssid.is_ascii() && ssid.len() <= 4;
+        cur = replace_ssid_safe(&cur, ssid, require_boundaries);
+    }
+    cur
+}
+
+fn replace_ssid_safe(line: &str, ssid: &str, require_boundaries: bool) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Never corrupt existing redaction placeholders like `<gps-redacted>`.
+        if bytes[i] == b'<'
+            && let Some(rel_end) = line[i..].find('>')
+            && line[i..=i + rel_end].contains("redacted")
+        {
+            out.push_str(&line[i..=i + rel_end]);
+            i += rel_end + 1;
+            continue;
+        }
+        if line[i..].starts_with(ssid) {
+            let end = i + ssid.len();
+            let left_ok = !require_boundaries || i == 0 || !is_ident(bytes[i - 1]);
+            let right_ok = !require_boundaries || end == bytes.len() || !is_ident(bytes[end]);
+            if left_ok && right_ok {
+                out.push_str(SSID_REDACTED);
+                i = end;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn scrub_kv_group(line: &str, keys: &[&str], replacement: &str, allow_mzd_ap: bool) -> String {
@@ -185,23 +261,92 @@ fn scrub_kv_group(line: &str, keys: &[&str], replacement: &str, allow_mzd_ap: bo
 }
 
 fn scrub_iphone_possessive_names(line: &str) -> String {
+    const MARKERS: &[&str] = &[
+        "'s iphone",
+        "\u{2019}s iphone",
+        "s' iphone",
+        "s\u{2019} iphone",
+        "'s ipad",
+        "\u{2019}s ipad",
+        "s' ipad",
+        "s\u{2019} ipad",
+    ];
     let mut cur = line.to_string();
-    for marker in ["'s iPhone", "\u{2019}s iPhone", "'s iPad", "\u{2019}s iPad"] {
-        while let Some(idx) = cur.find(marker) {
-            let prefix = &cur[..idx];
-            let owner_start = prefix
-                .rfind(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
-                .map(|p| p + prefix[p..].chars().next().map_or(1, char::len_utf8))
-                .unwrap_or(0);
-            let end = idx + marker.len();
-            if owner_start < idx {
-                cur.replace_range(owner_start..end, NAME_REDACTED);
-            } else {
-                cur.replace_range(idx..end, NAME_REDACTED);
-            }
+    for &marker in MARKERS {
+        let mut search_from = 0usize;
+        while search_from < cur.len() {
+            let Some((idx, end)) = find_ascii_ci_from(&cur, marker, search_from) else {
+                break;
+            };
+            let owner_start = find_possessive_owner_start(&cur[..idx]);
+            let span_start = if owner_start < idx { owner_start } else { idx };
+            cur.replace_range(span_start..end, NAME_REDACTED);
+            search_from = span_start + NAME_REDACTED.len();
         }
     }
     cur
+}
+
+fn find_ascii_ci_from(haystack: &str, needle_lower: &str, start: usize) -> Option<(usize, usize)> {
+    let nb = needle_lower.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.is_empty() || start + nb.len() > hb.len() {
+        return None;
+    }
+    let mut i = start;
+    while i + nb.len() <= hb.len() {
+        if haystack.is_char_boundary(i)
+            && haystack.is_char_boundary(i + nb.len())
+            && hb[i..i + nb.len()]
+                .iter()
+                .zip(nb.iter())
+                .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+        {
+            return Some((i, i + nb.len()));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_possessive_owner_start(prefix: &str) -> usize {
+    let mut owner_start = prefix.len();
+    let mut words_taken = 0usize;
+    let mut cursor = prefix.len();
+
+    while cursor > 0 && words_taken < 3 {
+        let sub = &prefix[..cursor];
+        let Some(last_ch) = sub.chars().next_back() else {
+            break;
+        };
+        if words_taken > 0 {
+            if last_ch != ' ' {
+                break;
+            }
+            cursor -= 1;
+        }
+        let word_end = cursor;
+        let word_start = prefix[..word_end]
+            .rfind(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '.')
+            .map(|p| p + prefix[p..].chars().next().map_or(1, char::len_utf8))
+            .unwrap_or(0);
+        if word_start == word_end {
+            break;
+        }
+        let word = &prefix[word_start..word_end];
+        if words_taken > 0 && is_owner_stop_word(word) {
+            break;
+        }
+        owner_start = word_start;
+        cursor = word_start;
+        words_taken += 1;
+    }
+    owner_start
+}
+
+fn is_owner_stop_word(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    OWNER_STOP_WORDS.contains(&lower.as_str())
 }
 
 fn hash_mac_addresses(line: &str, salt: &str) -> String {

@@ -5,7 +5,7 @@
 
 use super::ServerState;
 use super::http::{HttpRequest, json_quote, write_binary_download_response, write_response};
-use super::wifi_scan::scan_nearby_ssids;
+use super::wifi_scan::scan_nearby_ssids_cancelable;
 use crate::config::{
     DEFAULT_TELEMETRY_UPLOAD_URL, DevSyncConfig, MAX_SAVED_WIFI_NETWORKS, SavedWifiNetwork,
     WifiAuth, WifiConnectMode,
@@ -147,7 +147,7 @@ pub(super) fn handle_api_wifi_scan(stream: &mut TcpStream, state: &ServerState) 
     let ssids = if let Some(ref scanner) = state.wifi_scanner {
         scanner()
     } else if let Some(ref iface) = state.status.wifi_scan_iface {
-        scan_nearby_ssids(iface)
+        scan_nearby_ssids_cancelable(iface, &state.cancel)
     } else {
         Vec::new()
     };
@@ -253,6 +253,8 @@ pub(super) fn handle_api_logs_latest(stream: &mut TcpStream, state: &ServerState
                 "application/gzip",
                 &bundle.filename,
                 &bundle.gz_bytes,
+                &state.cancel,
+                &state.saved,
             );
         }
         Err(e) => {

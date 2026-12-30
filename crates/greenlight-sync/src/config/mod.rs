@@ -8,9 +8,10 @@ mod ssh_keys;
 mod url;
 
 pub use certs::{
-    DEFAULT_WIFI_CERTS_SUBDIR, MAX_WIFI_CERT_BYTES, WifiCertKind, prune_unused_slot_certs,
-    remove_all_wifi_certs, remove_slot_certs, slot_cert_path, store_wifi_cert, validate_slot_id,
-    validate_wifi_cert_bytes, wifi_certs_dir,
+    DEFAULT_WIFI_CERTS_SUBDIR, MAX_WIFI_CERT_BYTES, WifiCertKind, next_slot_cert_path,
+    prune_unused_slot_certs, remove_all_wifi_certs, remove_slot_certs, slot_cert_path,
+    store_wifi_cert, store_wifi_cert_at_path, validate_slot_id, validate_wifi_cert_bytes,
+    wifi_certs_dir,
 };
 pub use networks::{
     DEFAULT_TELEMETRY_UPLOAD_URL, MAX_SAVED_WIFI_NETWORKS, SavedWifiNetwork, WifiAuth,
@@ -47,6 +48,10 @@ pub const DEV_SYNC_CONFIG_FILENAME: &str = "dev-sync.json";
 
 /// Hard upper bound on serialized `dev-sync.json` size (64 KiB).
 pub const MAX_DEV_SYNC_CONFIG_BYTES: u64 = 64 * 1024;
+
+/// Canonical slot ID used both when surfacing legacy `wifi_ssid`/`wifi_psk` via
+/// [`DevSyncConfig::effective_networks`] and when migrating it via [`DevSyncConfig::migrate_legacy_wifi`].
+pub const LEGACY_MIGRATED_SLOT_ID: &str = "slot-1";
 
 static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -256,7 +261,7 @@ impl DevSyncConfig {
         }
         if let (Some(ssid), Some(psk)) = (&self.wifi_ssid, &self.wifi_psk) {
             return vec![SavedWifiNetwork {
-                id: "legacy-1".to_string(),
+                id: LEGACY_MIGRATED_SLOT_ID.to_string(),
                 ssid: ssid.clone(),
                 mode: WifiConnectMode::AutoOnPark,
                 auth: WifiAuth::WpaPsk { psk: psk.clone() },
@@ -307,7 +312,7 @@ impl DevSyncConfig {
             && let (Some(ssid), Some(psk)) = (self.wifi_ssid.take(), self.wifi_psk.take())
         {
             self.saved_networks.push(SavedWifiNetwork {
-                id: "slot-1".to_string(),
+                id: LEGACY_MIGRATED_SLOT_ID.to_string(),
                 ssid,
                 mode: WifiConnectMode::AutoOnPark,
                 auth: WifiAuth::WpaPsk { psk },
@@ -332,21 +337,34 @@ impl DevSyncConfig {
         Ok(())
     }
 
-    /// Remove a saved network slot by `id` and clean up its `<state_dir>/wifi-certs/` files.
+    /// Remove a saved network slot by `id` in memory only (no filesystem mutation).
+    pub fn remove_network(&mut self, slot_id: &str) -> Result<bool, ConfigError> {
+        validate_slot_id(slot_id)?;
+        self.migrate_legacy_wifi();
+        let before = self.saved_networks.len();
+        self.saved_networks.retain(|n| n.id != slot_id);
+        Ok(self.saved_networks.len() < before)
+    }
+
+    /// Atomically remove a saved network slot by `id`, persist `<state_dir>/dev-sync.json` first
+    /// (when `state_dir` is `Some`), and only then scrub its `<state_dir>/wifi-certs/` files.
     pub fn remove_network_in_dir(
         &mut self,
         slot_id: &str,
         state_dir: Option<&Path>,
     ) -> Result<bool, ConfigError> {
-        validate_slot_id(slot_id)?;
-        self.migrate_legacy_wifi();
-        let before = self.saved_networks.len();
-        self.saved_networks.retain(|n| n.id != slot_id);
-        let removed = self.saved_networks.len() < before;
-        if let Some(dir) = state_dir {
-            let _ = remove_slot_certs(dir, slot_id)?;
+        let mut next = self.clone();
+        if !next.remove_network(slot_id)? {
+            return Ok(false);
         }
-        Ok(removed)
+        if let Some(dir) = state_dir {
+            next.save_to_dir(dir)?;
+            *self = next;
+            let _ = remove_slot_certs(dir, slot_id)?;
+        } else {
+            *self = next;
+        }
+        Ok(true)
     }
 
     /// Return the effective upload base URL (custom override or built-in Greenlight default).
@@ -449,11 +467,15 @@ impl DevSyncConfig {
         self.ssh_trusted_user_ca_keys.clear();
     }
 
-    /// Zeroize and clear credentials in memory, scrub `<state_dir>/wifi-certs/`, and persist atomically.
+    /// Zeroize and clear credentials, persist `<state_dir>/dev-sync.json` atomically FIRST, and
+    /// only then scrub `<state_dir>/wifi-certs/` so a save failure never destroys live certs.
     pub fn forget_wifi_and_ssh_in_dir(&mut self, state_dir: &Path) -> Result<(), ConfigError> {
-        self.forget_wifi_and_ssh();
+        let mut cleared = self.clone();
+        cleared.forget_wifi_and_ssh();
+        cleared.save_to_dir(state_dir)?;
+        *self = cleared;
         let _ = remove_all_wifi_certs(state_dir)?;
-        self.save_to_dir(state_dir)
+        Ok(())
     }
 
     /// Load and validate `<state_dir>/dev-sync.json` via `O_NOFOLLOW | O_CLOEXEC`.

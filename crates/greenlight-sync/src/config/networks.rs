@@ -187,6 +187,12 @@ impl WifiAuth {
                 }
                 if let Some(kp) = private_key_path {
                     validate_cert_path("private_key_path", kp)?;
+                    if is_pkcs12_path(client_cert_path) {
+                        return Err(ConfigError::InvalidWifi(
+                            "EAP-TLS PKCS#12 (.p12/.pfx) bundle cannot be combined with a separate private_key_path"
+                                .to_string(),
+                        ));
+                    }
                 } else if !is_pkcs12_path(client_cert_path) {
                     return Err(ConfigError::InvalidWifi(
                         "EAP-TLS client_cert_path without private_key_path must be a .p12 or .pfx bundle"

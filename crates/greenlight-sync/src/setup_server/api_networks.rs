@@ -4,16 +4,16 @@
 
 use super::ServerState;
 use super::api::{CompanionEvent, clean_opt, send_json_error, send_state_json};
-use super::http::{HttpRequest, parse_multipart_form_data};
+use super::http::HttpRequest;
+use super::multipart::{ZeroizingMultipart, parse_multipart_form_data};
 use crate::config::{
-    DevSyncConfig, MAX_SAVED_WIFI_NETWORKS, SavedWifiNetwork, WifiAuth, WifiCertKind,
-    WifiConnectMode, prune_unused_slot_certs, slot_cert_path, store_wifi_cert, validate_slot_id,
-    validate_ssid_utf8, validate_wifi_cert_bytes,
+    ConfigError, DevSyncConfig, MAX_SAVED_WIFI_NETWORKS, SavedWifiNetwork, WifiAuth, WifiCertKind,
+    WifiConnectMode, next_slot_cert_path, prune_unused_slot_certs, store_wifi_cert_at_path,
+    validate_slot_id, validate_ssid_utf8, validate_wifi_cert_bytes,
 };
 use crate::crypto::{base64_decode_strict, zeroize_bytes, zeroize_string};
 use crate::wifi::remove_wpa_config_secure;
 use serde::Deserialize;
-use std::collections::BTreeMap;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 
@@ -82,7 +82,7 @@ impl Drop for NetworkInput {
 }
 
 struct StagedCerts {
-    items: Vec<(WifiCertKind, Vec<u8>)>,
+    items: Vec<(WifiCertKind, PathBuf, Vec<u8>)>,
 }
 
 impl StagedCerts {
@@ -119,15 +119,24 @@ impl StagedCerts {
             zeroize_bytes(&mut drop_buf);
             return Err(e.to_string());
         }
-        let target_path = slot_cert_path(dir, slot_id, kind);
-        self.items.push((kind, buf));
+        // Allocate a non-existent destination path (canonical when absent, generation-suffixed
+        // when a live cert already exists) so live certs are NEVER overwritten before config save.
+        let target_path = match next_slot_cert_path(dir, slot_id, kind) {
+            Ok(p) => p,
+            Err(e) => {
+                let mut drop_buf = buf;
+                zeroize_bytes(&mut drop_buf);
+                return Err(e.to_string());
+            }
+        };
+        self.items.push((kind, target_path.clone(), buf));
         Ok(Some(target_path))
     }
 
-    fn commit(&self, state_dir: &Path, slot_id: &str) -> Result<Vec<PathBuf>, String> {
+    fn commit(&self, state_dir: &Path) -> Result<Vec<PathBuf>, String> {
         let mut written = Vec::with_capacity(self.items.len());
-        for (kind, bytes) in &self.items {
-            match store_wifi_cert(state_dir, slot_id, *kind, bytes) {
+        for (kind, dst_path, bytes) in &self.items {
+            match store_wifi_cert_at_path(state_dir, dst_path, *kind, bytes) {
                 Ok(p) => written.push(p),
                 Err(e) => {
                     for p in &written {
@@ -143,7 +152,7 @@ impl StagedCerts {
 
 impl Drop for StagedCerts {
     fn drop(&mut self) {
-        for (_, buf) in &mut self.items {
+        for (_, _, buf) in &mut self.items {
             zeroize_bytes(buf);
         }
     }
@@ -214,7 +223,7 @@ pub(super) fn handle_api_post_network(
         return;
     }
     if let Some(ref dir) = state.state_dir {
-        let written = match staged.commit(dir, &slot_id) {
+        let written = match staged.commit(dir) {
             Ok(paths) => paths,
             Err(msg) => {
                 send_json_error(stream, 500, &msg);
@@ -222,10 +231,10 @@ pub(super) fn handle_api_post_network(
             }
         };
         if let Err(e) = next_cfg.save_to_dir(dir) {
-            if existing.is_none() {
-                for p in &written {
-                    let _ = remove_wpa_config_secure(p);
-                }
+            // Every path in `written` was newly allocated (never overwriting live certs), so
+            // unconditional rollback is lossless for both new slots and updates.
+            for p in &written {
+                let _ = remove_wpa_config_secure(p);
             }
             send_json_error(stream, 500, &format!("failed saving config: {e}"));
             return;
@@ -253,9 +262,15 @@ pub(super) fn handle_api_delete_network(
 
     let mut guard = state.config.lock().unwrap_or_else(|e| e.into_inner());
     let mut next_cfg = guard.clone();
+    // `remove_network_in_dir` persists `dev-sync.json` atomically FIRST, and only removes
+    // `<state_dir>/wifi-certs/` files after save succeeds.
     match next_cfg.remove_network_in_dir(slot_id, state.state_dir.as_deref()) {
         Ok(false) => {
             send_json_error(stream, 404, "Network slot not found");
+            return;
+        }
+        Err(ConfigError::Io(e)) => {
+            send_json_error(stream, 500, &format!("failed saving config: {e}"));
             return;
         }
         Err(e) => {
@@ -263,12 +278,6 @@ pub(super) fn handle_api_delete_network(
             return;
         }
         Ok(true) => {}
-    }
-    if let Some(ref dir) = state.state_dir
-        && let Err(e) = next_cfg.save_to_dir(dir)
-    {
-        send_json_error(stream, 500, &format!("failed saving config: {e}"));
-        return;
     }
 
     *guard = next_cfg.clone();
@@ -291,16 +300,19 @@ fn parse_network_input(req: &HttpRequest) -> Result<NetworkInput, String> {
     serde_json::from_slice(&req.body).map_err(|_| "Invalid network JSON payload".to_string())
 }
 
-fn build_input_from_multipart(
-    mut parts: BTreeMap<String, Vec<u8>>,
-) -> Result<NetworkInput, String> {
-    let take_str = |map: &mut BTreeMap<String, Vec<u8>>,
-                    k: &str|
-     -> Result<Option<String>, String> {
+fn build_input_from_multipart(mut parts: ZeroizingMultipart) -> Result<NetworkInput, String> {
+    let take_str = |map: &mut ZeroizingMultipart, k: &str| -> Result<Option<String>, String> {
         let Some(raw) = map.remove(k) else {
             return Ok(None);
         };
-        let s = String::from_utf8(raw).map_err(|_| format!("field {k:?} must be valid UTF-8"))?;
+        let s = match String::from_utf8(raw) {
+            Ok(s) => s,
+            Err(e) => {
+                let mut bad = e.into_bytes();
+                zeroize_bytes(&mut bad);
+                return Err(format!("field {k:?} must be valid UTF-8"));
+            }
+        };
         Ok((!s.is_empty()).then_some(s))
     };
     let mode = match take_str(&mut parts, "mode")?.as_deref() {
@@ -403,9 +415,11 @@ fn build_eap_tls_auth(
         Some(p) => Some(p),
         None => prev.and_then(|p| p.1.clone()),
     };
-    let (client_cert_path, private_key_path) = if input.client_pkcs12_raw.is_some()
-        || clean_opt(input.client_pkcs12_b64.as_deref()).is_some()
-    {
+    let uploaded_p12 = input.client_pkcs12_raw.is_some()
+        || clean_opt(input.client_pkcs12_b64.as_deref()).is_some();
+    let uploaded_private_key =
+        input.private_key_raw.is_some() || clean_opt(input.private_key_b64.as_deref()).is_some();
+    let (client_cert_path, private_key_path) = if uploaded_p12 {
         let p12 = staged
             .stage_optional(
                 state_dir,
@@ -441,8 +455,13 @@ fn build_eap_tls_auth(
         };
         (cli, key)
     };
-    let key_passphrase =
-        clean_opt(input.key_passphrase.as_deref()).or_else(|| prev.and_then(|p| p.4.clone()));
+    // When uploading a brand-new .p12 or PEM private key, a blank passphrase intentionally clears
+    // any previous key_passphrase so users can rotate to unencrypted credentials.
+    let key_passphrase = if uploaded_p12 || uploaded_private_key {
+        clean_opt(input.key_passphrase.as_deref())
+    } else {
+        clean_opt(input.key_passphrase.as_deref()).or_else(|| prev.and_then(|p| p.4.clone()))
+    };
     let domain_suffix_match = clean_opt(input.domain_suffix_match.as_deref());
     Ok(WifiAuth::EapTls {
         identity,

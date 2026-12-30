@@ -8,6 +8,10 @@ const SECRET_KEYS: &[&str] = &[
     "wifi_psk",
     "wpa_passphrase",
     "passphrase",
+    "key_passphrase",
+    "private_key_passwd",
+    "password",
+    "passwd",
     "psk",
     "upload_bearer_token",
     "bearer_token",
@@ -19,6 +23,8 @@ const SECRET_KEYS: &[&str] = &[
     "pairing_key",
     "homekit_key",
     "private_key",
+    "private_key_b64",
+    "client_pkcs12_b64",
 ];
 
 /// Scrub secrets from a UTF-8/ASCII diagnostic log buffer while preserving normal telemetry.

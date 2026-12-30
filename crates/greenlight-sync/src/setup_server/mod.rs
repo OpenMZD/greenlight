@@ -11,12 +11,15 @@
 mod api;
 mod api_networks;
 mod http;
+mod multipart;
 mod payload;
 mod routes;
 mod wifi_scan;
 
 pub use api::{CompanionEvent, CompanionStatusSnapshot};
-pub use wifi_scan::{parse_iw_scan_ssids, scan_nearby_ssids, unescape_iw_ssid};
+pub use wifi_scan::{
+    parse_iw_scan_ssids, scan_nearby_ssids, scan_nearby_ssids_cancelable, unescape_iw_ssid,
+};
 
 use crate::config::{CARPLAY_AP_IP, DevSyncConfig};
 use crate::crypto::{ct_eq_bytes, encode_hex, fill_os_random, zeroize_bytes, zeroize_string};
@@ -336,11 +339,15 @@ impl ServerState {
         if ct_eq_bytes(candidate.as_bytes(), self.token.as_bytes()) {
             return Ok(());
         }
+        Err(self.record_failed_auth_attempt())
+    }
+
+    fn record_failed_auth_attempt(&self) -> u16 {
         let fails = self.failed_token_attempts.fetch_add(1, Ordering::AcqRel) + 1;
         if fails >= MAX_FAILED_TOKEN_ATTEMPTS {
-            Err(429)
+            429
         } else {
-            Err(403)
+            403
         }
     }
 

@@ -3,6 +3,7 @@
 //! Wi-Fi profiles inside `<state_dir>/wifi-certs/`.
 
 use super::ConfigError;
+use crate::crypto::{encode_hex, fill_os_random};
 use crate::wifi::{ensure_secure_dir, remove_wpa_config_secure};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -47,6 +48,37 @@ pub fn wifi_certs_dir(state_dir: &Path) -> PathBuf {
 /// Return the canonical file path `<state_dir>/wifi-certs/slot_<slot_id>_<kind>` for a slot cert.
 pub fn slot_cert_path(state_dir: &Path, slot_id: &str, kind: WifiCertKind) -> PathBuf {
     wifi_certs_dir(state_dir).join(format!("slot_{slot_id}_{}", kind.file_suffix()))
+}
+
+/// Allocate a non-destructive target path for storing a certificate/key belonging to `slot_id`.
+///
+/// Uses the canonical `slot_<slot_id>_<kind>` name when absent; if that file already exists on
+/// disk, allocates a fresh generation-suffixed `slot_<slot_id>.g<8-hex>.<kind>` path so live
+/// working credentials are NEVER overwritten before `dev-sync.json` commits atomically.
+pub fn next_slot_cert_path(
+    state_dir: &Path,
+    slot_id: &str,
+    kind: WifiCertKind,
+) -> Result<PathBuf, ConfigError> {
+    validate_slot_id(slot_id)?;
+    let base = slot_cert_path(state_dir, slot_id, kind);
+    if fs::symlink_metadata(&base).is_err() {
+        return Ok(base);
+    }
+    let dir = wifi_certs_dir(state_dir);
+    for _ in 0..8 {
+        let mut rnd = [0u8; 4];
+        fill_os_random(&mut rnd)
+            .map_err(|e| ConfigError::Io(format!("cert generation RNG: {e}")))?;
+        let tag = encode_hex(&rnd);
+        let cand = dir.join(format!("slot_{slot_id}.g{tag}.{}", kind.file_suffix()));
+        if fs::symlink_metadata(&cand).is_err() {
+            return Ok(cand);
+        }
+    }
+    Err(ConfigError::Io(
+        "failed allocating unique certificate generation path".to_string(),
+    ))
 }
 
 /// Validate a saved Wi-Fi slot identifier (`1..=32` ASCII `[a-zA-Z0-9_-]`).
@@ -129,19 +161,44 @@ pub fn store_wifi_cert(
     bytes: &[u8],
 ) -> Result<PathBuf, ConfigError> {
     validate_slot_id(slot_id)?;
+    let dst = slot_cert_path(state_dir, slot_id, kind);
+    store_wifi_cert_at_path(state_dir, &dst, kind, bytes)
+}
+
+/// Validate and atomically write an 802.1X certificate/key file (`0600`, `O_NOFOLLOW`) to a
+/// specific target path inside `<state_dir>/wifi-certs/`.
+pub fn store_wifi_cert_at_path(
+    state_dir: &Path,
+    dst: &Path,
+    kind: WifiCertKind,
+    bytes: &[u8],
+) -> Result<PathBuf, ConfigError> {
     validate_wifi_cert_bytes(kind, bytes)?;
 
     let dir = wifi_certs_dir(state_dir);
+    let Some(filename) = dst.file_name().and_then(|n| n.to_str()) else {
+        return Err(ConfigError::InvalidWifi(
+            "invalid certificate destination filename".to_string(),
+        ));
+    };
+    if dst.parent() != Some(dir.as_path())
+        || !filename.starts_with("slot_")
+        || filename.contains("..")
+        || filename.contains('/')
+    {
+        return Err(ConfigError::InvalidWifi(format!(
+            "certificate destination {} outside wifi-certs dir",
+            dst.display()
+        )));
+    }
     ensure_secure_dir(state_dir).map_err(|e| ConfigError::Io(format!("secure state dir: {e}")))?;
     ensure_secure_dir(&dir).map_err(|e| ConfigError::Io(format!("secure wifi-certs dir: {e}")))?;
 
-    let filename = format!("slot_{slot_id}_{}", kind.file_suffix());
-    let dst = dir.join(&filename);
     let seq = CERT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".{filename}.tmp.{}.{seq}", std::process::id()));
 
-    write_atomic_0600(&tmp, &dst, &dir, bytes)?;
-    Ok(dst)
+    write_atomic_0600(&tmp, dst, &dir, bytes)?;
+    Ok(dst.to_path_buf())
 }
 
 /// Securely zeroize and remove all certificate/key files belonging to `slot_id`.
@@ -149,8 +206,8 @@ pub fn remove_slot_certs(state_dir: &Path, slot_id: &str) -> Result<usize, Confi
     prune_unused_slot_certs(state_dir, slot_id, &[])
 }
 
-/// Securely zeroize and remove any stored certificate/key files belonging to `slot_id` that are
-/// NOT present in `keep_paths` (e.g. after switching a slot from `EapTls` to `WpaPsk` or `.p12`).
+/// Securely zeroize and remove any stored certificate/key files (canonical or generation-suffixed)
+/// belonging to `slot_id` that are NOT present in `keep_paths`.
 pub fn prune_unused_slot_certs(
     state_dir: &Path,
     slot_id: &str,
@@ -161,24 +218,46 @@ pub fn prune_unused_slot_certs(
     if !is_real_dir(&dir) {
         return Ok(0);
     }
+    let rd = fs::read_dir(&dir)
+        .map_err(|e| ConfigError::Io(format!("readdir {}: {e}", dir.display())))?;
     let mut removed = 0usize;
-    for kind in [
-        WifiCertKind::CaPem,
-        WifiCertKind::ClientCertPem,
-        WifiCertKind::PrivateKeyPem,
-        WifiCertKind::ClientPkcs12,
-    ] {
-        let p = dir.join(format!("slot_{slot_id}_{}", kind.file_suffix()));
-        if keep_paths.contains(&p.as_path()) {
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_cert_file_for_slot(name, slot_id) || keep_paths.contains(&p.as_path()) {
             continue;
         }
-        if fs::symlink_metadata(&p).is_ok() {
+        if let Ok(meta) = fs::symlink_metadata(&p)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+        {
             remove_wpa_config_secure(&p)
                 .map_err(|e| ConfigError::Io(format!("remove cert {}: {e}", p.display())))?;
             removed += 1;
         }
     }
     Ok(removed)
+}
+
+fn is_cert_file_for_slot(filename: &str, slot_id: &str) -> bool {
+    const SUFFIXES: &[&str] = &["ca.pem", "client.pem", "key.pem", "client.p12"];
+    for &suf in SUFFIXES {
+        if filename == format!("slot_{slot_id}_{suf}") {
+            return true;
+        }
+    }
+    let gen_prefix = format!("slot_{slot_id}.g");
+    if let Some(rest) = filename.strip_prefix(&gen_prefix)
+        && rest.len() > 9
+        && rest.as_bytes()[..8].iter().all(|b| b.is_ascii_hexdigit())
+        && rest.as_bytes()[8] == b'.'
+        && SUFFIXES.contains(&&rest[9..])
+    {
+        return true;
+    }
+    false
 }
 
 /// Securely zeroize and remove all stored 802.1X certificates inside `<state_dir>/wifi-certs/`.

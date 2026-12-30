@@ -310,6 +310,7 @@ $('file-picker').onchange=e=>{
     if(pickTarget==='client'){
       const isP12=/\.(p12|pfx)$/i.test(f.name);
       certs.p12=isP12?b64:null;certs.client=isP12?null:b64;
+      if(isP12){certs.key=null;$('lbl-key').textContent='Included in PKCS#12';$('val-key').textContent='Optional';}
       $('lbl-client').textContent=f.name;$('val-client').textContent='Ready';
     }else if(pickTarget==='key'){
       certs.key=b64;$('lbl-key').textContent=f.name;$('val-key').textContent='Ready';

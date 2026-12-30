@@ -197,9 +197,10 @@ pub(super) fn handle_legacy_save_post(
             .or_else(|| req.headers.get("x-setup-pin").map(String::as_str))
             .unwrap_or("");
         if !ct_eq_bytes(provided_pin.as_bytes(), state.pin.as_bytes()) {
+            let code = state.record_failed_auth_attempt();
             let _ = write_response(
                 stream,
-                403,
+                code,
                 "text/plain; charset=utf-8",
                 "Forbidden: invalid setup PIN\n",
             );

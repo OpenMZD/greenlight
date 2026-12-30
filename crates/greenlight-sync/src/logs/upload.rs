@@ -394,7 +394,9 @@ fn sanitize_header_value(raw: &str) -> String {
     }
 }
 
-/// Build the concrete target URL for the selected [`UploadMethod`].
+/// Build the concrete target URL for single-segment upload methods (`PutWithFilename`, `PutExact`,
+/// `Post`). Callers using [`UploadMethod::PutDeviceScoped`] should call [`build_s3_object_url`]
+/// directly so the `<device_id>` path prefix is included.
 pub fn build_target_url(base_url: &str, filename: &str, method: UploadMethod) -> String {
     match method {
         UploadMethod::PutWithFilename | UploadMethod::PutDeviceScoped => {

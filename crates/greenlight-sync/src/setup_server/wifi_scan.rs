@@ -85,14 +85,25 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 /// Scan nearby visible Wi-Fi SSIDs on `iface` using bounded `iw dev <iface> scan` (Linux only;
 /// returns an empty list gracefully when `iw` is absent or scanning is unavailable).
-#[cfg(target_os = "linux")]
 pub fn scan_nearby_ssids(iface: &str) -> Vec<String> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    scan_nearby_ssids_cancelable(iface, &never)
+}
+
+/// Cancel-aware nearby Wi-Fi SSID scanner aborting `iw dev <iface> scan` within `<= 25 ms` when
+/// `cancel` is asserted (e.g. car shifts out of Park while Companion UI is open).
+#[cfg(target_os = "linux")]
+pub fn scan_nearby_ssids_cancelable(
+    iface: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Vec<String> {
     use crate::wifi::validate_iface_name;
     use std::io::Read;
     use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    if validate_iface_name(iface).is_err() {
+    if cancel.load(Ordering::Acquire) || validate_iface_name(iface).is_err() {
         return Vec::new();
     }
     let Ok(mut child) = Command::new("iw")
@@ -117,6 +128,11 @@ pub fn scan_nearby_ssids(iface: &str) -> Vec<String> {
     let start = Instant::now();
     let timeout = Duration::from_secs(4);
     let exited_ok = loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break false;
+        }
         match child.try_wait() {
             Ok(Some(st)) => break st.success(),
             Ok(None) if start.elapsed() < timeout => {
@@ -137,6 +153,9 @@ pub fn scan_nearby_ssids(iface: &str) -> Vec<String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn scan_nearby_ssids(_iface: &str) -> Vec<String> {
+pub fn scan_nearby_ssids_cancelable(
+    _iface: &str,
+    _cancel: &std::sync::atomic::AtomicBool,
+) -> Vec<String> {
     Vec::new()
 }
