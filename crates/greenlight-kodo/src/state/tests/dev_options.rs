@@ -167,7 +167,7 @@ fn wifi_and_updates_visible_by_default_carplay_jump_and_toggles() {
     }
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("Car's own Wi-Fi used for Wireless CarPlay · opens Phones settings")
+        Some("Car's own Wi-Fi for Wireless CarPlay · opens Phones")
     );
 
     // Row 0: CarPlay Wi-Fi jumps straight into Settings -> Phones
@@ -184,14 +184,14 @@ fn wifi_and_updates_visible_by_default_carplay_jump_and_toggles() {
     eng.handle_input(KodoInput::CommanderRotate(1), t);
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("Home & hotspot networks used for software updates and diagnostics")
+        Some("Home & hotspot Wi-Fi for software updates and diagnostics")
     );
 
     // Row 2: Auto-Download Updates toggle emits SetAutoDownloadUpdates
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.05);
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("Downloads signed updates on Auto Wi-Fi, installs when parked in ACC")
+        Some("Downloads signed updates on Auto Wi-Fi · installs parked")
     );
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
@@ -204,7 +204,7 @@ fn wifi_and_updates_visible_by_default_carplay_jump_and_toggles() {
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.12);
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("Sends scrubbed drive logs on Auto Wi-Fi · no GPS, names, passwords, or VIN")
+        Some("Scrubbed logs on Auto Wi-Fi · no GPS, names, passwords, or VIN")
     );
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.15);
     assert_eq!(
@@ -442,7 +442,7 @@ fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
     );
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("ssh root@198.51.100.42 · tap or drive to return to CarPlay AP")
+        Some("ssh root@198.51.100.42 · tap or drive for CarPlay AP")
     );
 
     // Row 1: Authorize New SSH Key opens 60 s window and ticks down cleanly
@@ -450,7 +450,7 @@ fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
     assert_eq!(eng.frame().set_row_idx, 1);
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("Opens a 60 s ADB key-authorization window · 2 trusted keys/CAs")
+        Some("60 s ADB key-approval window · 2 trusted keys/CAs")
     );
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.18);
     assert_eq!(
@@ -461,7 +461,7 @@ fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
     );
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("Connect via ssh root@198.51.100.42 now · 2 trusted keys/CAs")
+        Some("ssh root@198.51.100.42 now · 2 trusted keys/CAs")
     );
     if let SettingKind::Action { hint, .. } = eng.active_settings_rows()[1].kind {
         assert_eq!(hint.as_str(), "Open · 60s");
@@ -478,7 +478,7 @@ fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
     assert_eq!(eng.frame().set_row_idx, 2);
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("3 compressed drives queued · uses any saved slot while parked")
+        Some("3 drives queued · uses any saved slot while parked")
     );
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
     assert_eq!(
@@ -508,7 +508,7 @@ fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
     );
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("Last uploaded 2m ago · uses any saved slot while parked")
+        Some("Uploaded 2m ago · uses any saved slot while parked")
     );
 
     // Top-left `< Developer Options` header tap returns to Settings -> System focused on Developer Options
@@ -1088,4 +1088,70 @@ fn wifi_footer_tap_safety_forget_confirm_dismissals_and_oversized_qr_clears_matr
         0,
         "Over-capacity >62 B URL must clear stale QR matrix"
     );
+    assert!(
+        eng.dev_state().qr.encode_failed,
+        "Over-capacity >62 B URL must set encode_failed so left stage shows 'QR unavailable'"
+    );
+}
+
+#[test]
+fn extract_host_port_handles_multibyte_utf8_and_strips_query_and_fragment_secrets() {
+    use super::settings::extract_host_port;
+
+    // 1. Multi-byte UTF-8 spanning byte index 7 or 8 must never panic
+    for non_ascii in [
+        "abcdef🚀",
+        "abcdeéfg",
+        "123456é8",
+        "日本語://192.168.100.1/A7K9M2P4",
+        "http:🚀//192.168.100.1",
+    ] {
+        assert_eq!(extract_host_port(non_ascii), None);
+    }
+
+    // 2. Query / fragment URLs without '/' must strip secrets cleanly
+    assert_eq!(
+        extract_host_port("http://192.168.100.1:8790?token=SECRET"),
+        Some("192.168.100.1:8790")
+    );
+    assert_eq!(
+        extract_host_port("HTTP://192.168.100.1#secret-fragment"),
+        Some("192.168.100.1")
+    );
+    assert_eq!(
+        extract_host_port("Https://192.168.100.1:8443?k=1#f"),
+        Some("192.168.100.1:8443")
+    );
+    assert_eq!(
+        extract_host_port("Http://192.168.100.1/A7K9M2P4?t=SECRET"),
+        Some("192.168.100.1")
+    );
+    assert_eq!(extract_host_port("http://?token=SECRET"), None);
+    assert_eq!(extract_host_port("https://#frag"), None);
+
+    // 3. End-to-end via KodoInput::DevWifiSetupUpdate: neither panics nor leaks token
+    let mut eng = wake_engine();
+    let t = open_wifi_and_updates(&mut eng, 2.0);
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02);
+    eng.handle_input(
+        KodoInput::DevWifiSetupUpdate(DevWifiSetupUi {
+            phase: DevQrPhase::Waiting,
+            url: StackStr::from_str_trunc("abcdef🚀123456"),
+            ..DevWifiSetupUi::default()
+        }),
+        t + 0.04,
+    );
+    assert!(eng.dev_state().qr.host_port.is_empty());
+
+    eng.handle_input(
+        KodoInput::DevWifiSetupUpdate(DevWifiSetupUi {
+            phase: DevQrPhase::Waiting,
+            url: StackStr::from_str_trunc("http://192.168.100.1:8790?token=SECRET"),
+            ..DevWifiSetupUi::default()
+        }),
+        t + 0.06,
+    );
+    assert_eq!(eng.dev_state().qr.host_port.as_str(), "192.168.100.1:8790");
+    assert!(!eng.dev_state().qr.encode_failed);
 }

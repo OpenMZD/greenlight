@@ -160,20 +160,16 @@ impl KodoEngine {
         let mut out = StackStr::<96>::new();
         match row.id {
             SettingRowId::WifiCarPlay => {
-                out.set_trunc("Car's own Wi-Fi used for Wireless CarPlay · opens Phones settings");
+                out.set_trunc("Car's own Wi-Fi for Wireless CarPlay · opens Phones");
             }
             SettingRowId::DevHomeWifiSetup => {
-                out.set_trunc("Home & hotspot networks used for software updates and diagnostics");
+                out.set_trunc("Home & hotspot Wi-Fi for software updates and diagnostics");
             }
             SettingRowId::WifiAutoDownloadUpdates => {
-                out.set_trunc(
-                    "Downloads signed updates on Auto Wi-Fi, installs when parked in ACC",
-                );
+                out.set_trunc("Downloads signed updates on Auto Wi-Fi · installs parked");
             }
             SettingRowId::WifiShareDiagnostics => {
-                out.set_trunc(
-                    "Sends scrubbed drive logs on Auto Wi-Fi · no GPS, names, passwords, or VIN",
-                );
+                out.set_trunc("Scrubbed logs on Auto Wi-Fi · no GPS, names, passwords, or VIN");
             }
             SettingRowId::DevForgetHomeWifi => {
                 out.set_trunc("Removes all saved home & hotspot networks and certificates");

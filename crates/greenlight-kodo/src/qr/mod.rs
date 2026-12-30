@@ -225,7 +225,10 @@ pub fn encode_setup_url(url: &str) -> Option<QrMatrix> {
     if bytes.len() <= QR_V3_H_MAX_ALNUM_CHARS {
         let mut normalized = [0u8; QR_V3_H_MAX_ALNUM_CHARS];
         normalized[..bytes.len()].copy_from_slice(bytes);
-        if bytes.starts_with(b"http://") {
+        if bytes
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        {
             normalized[..4].copy_from_slice(b"HTTP");
         }
         let slice = &normalized[..bytes.len()];

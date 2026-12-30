@@ -413,14 +413,194 @@ fn ssh_auth_titles_fingerprints_and_forget_detail_never_truncate_in_real_msdf_me
         "FORGET_HOME_WIFI_DETAIL must fit in <= 2 lines at {SSH_AUTH_LEFT_MAX_W} px, took {line_count}"
     );
 
-    // 4. QR right-stage instructions fit cleanly on single lines within 356 px (`410..766`)
+    // 4. QR right-stage instructions fit cleanly on single lines within QR_RIGHT_STEP_MAX_W (346 px)
+    // staying flush inside QR_RIGHT_EDGE_X (756 px)
+    use crate::renderer::settings::dev_qr::{QR_RIGHT_EDGE_X, QR_RIGHT_STEP_MAX_W};
+    assert_eq!(QR_RIGHT_EDGE_X, 756.0);
+    assert_eq!(QR_RIGHT_STEP_MAX_W, 346.0);
     for step_copy in ["Keep iPhone on CarPlay Wi-Fi", "Scan QR code with Camera"] {
         let w = text.measure_width(step_copy, FontWeight::Regular, FONT_BODY);
         assert!(
-            w <= 356.0,
-            "QR step copy '{step_copy}' width {w:.1} px exceeds 356 px"
+            w <= QR_RIGHT_STEP_MAX_W,
+            "QR step copy '{step_copy}' width {w:.1} px exceeds {QR_RIGHT_STEP_MAX_W:.1} px"
         );
     }
+}
+
+#[test]
+fn all_wifi_and_developer_footer_whispers_fit_700px_msdf_budget_without_truncation() {
+    use crate::msdf::{FontWeight, MsdfAtlas, TextBatcher};
+    use crate::renderer::settings::dev_qr::DEV_FOOTER_MAX_W;
+    use crate::state::KodoEngine;
+    use crate::tokens::FONT_MICRO;
+
+    let text = TextBatcher::new(MsdfAtlas::builtin(), 256);
+    let assert_fits = |label: &str, whisper: &str| {
+        let w = text.measure_width(whisper, FontWeight::Regular, FONT_MICRO);
+        assert!(
+            w <= DEV_FOOTER_MAX_W,
+            "Footer whisper [{label}] '{whisper}' width {w:.1} px exceeds {DEV_FOOTER_MAX_W:.1} px"
+        );
+    };
+
+    let mut eng = KodoEngine::new();
+    let t = 2.0;
+    eng.handle_input(
+        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+            developer_mode: true,
+            auto_download_updates: true,
+            auto_upload_logs: true,
+            configured_ssid: StackStr::from_str_trunc("GarageNet-5G"),
+            saved_network_count: 5,
+            ssh_configured: true,
+            trusted_ssh_count: 99,
+            queued_drives: 99,
+            ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
+        }),
+        t,
+    );
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+        t,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t);
+
+    // 1. All 5 NavRoute::SettingsWifi rows
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
+    assert_eq!(eng.active_settings_rows().len(), 5);
+    for row in 0..5 {
+        if row > 0 {
+            eng.handle_input(KodoInput::CommanderRotate(1), t);
+        }
+        let w = eng.dev_footer_whisper().expect("SettingsWifi whisper");
+        assert_fits(&format!("SettingsWifi row {row}"), w.as_str());
+    }
+
+    // 2. All NavRoute::SettingsDeveloper static + worst-case dynamic states
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t);
+    let dev_idx = eng
+        .active_settings_rows()
+        .iter()
+        .position(|r| r.id == SettingRowId::SystemDeveloperOptions)
+        .expect("SystemDeveloperOptions present");
+    eng.handle_input(KodoInput::CommanderRotate(dev_idx as i8), t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDeveloper);
+
+    // Row 0: Home Wi-Fi SSH Debug (Off unconfigured, Off configured, Connecting, Active no IP, Active 15-char IPv4, Failed)
+    let ssh_cases = [
+        (DevLiveSshState::Off, "", 0u16),
+        (DevLiveSshState::Connecting, "", 0),
+        (DevLiveSshState::Active, "", 0),
+        (DevLiveSshState::Active, "192.168.100.255", 0),
+        (DevLiveSshState::Failed, "", 0),
+    ];
+    for (st, ip, win) in ssh_cases {
+        eng.handle_input(
+            KodoInput::DevLiveSshUpdate(DevLiveSshUi {
+                state: st,
+                ip_addr: StackStr::from_str_trunc(ip),
+                error: StackStr::new(),
+                auth_window_remaining_s: win,
+                trusted_ssh_count: Some(99),
+            }),
+            t,
+        );
+        let w = eng.dev_footer_whisper().expect("DevLiveSshDebug whisper");
+        assert_fits(&format!("SSH {st:?} ip={ip}"), w.as_str());
+    }
+
+    // Row 1: Authorize New SSH Key (0 keys, 1 key, 99 keys closed, 99 keys open no IP, 99 keys open 15-char IPv4)
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    let auth_cases = [
+        (DevLiveSshState::Off, "", 0u16, 0u16),
+        (DevLiveSshState::Active, "192.168.100.255", 0, 1),
+        (DevLiveSshState::Active, "192.168.100.255", 0, 99),
+        (DevLiveSshState::Active, "", 60, 99),
+        (DevLiveSshState::Active, "192.168.100.255", 60, 99),
+    ];
+    for (st, ip, win, count) in auth_cases {
+        eng.handle_input(
+            KodoInput::DevLiveSshUpdate(DevLiveSshUi {
+                state: st,
+                ip_addr: StackStr::from_str_trunc(ip),
+                error: StackStr::new(),
+                auth_window_remaining_s: win,
+                trusted_ssh_count: Some(count),
+            }),
+            t,
+        );
+        let w = eng.dev_footer_whisper().expect("DevAuthorizeSsh whisper");
+        assert_fits(
+            &format!("AuthSSH win={win} cnt={count} ip={ip}"),
+            w.as_str(),
+        );
+    }
+
+    // Row 2: Upload Diagnostics Now (Idle 0/1/99, Connecting, Uploading, Uploaded with age, Uploaded no age, Failed)
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    let upload_cases = [
+        (DevUploadState::Idle, 0u8, ""),
+        (DevUploadState::Idle, 1, ""),
+        (DevUploadState::Idle, 99, ""),
+        (DevUploadState::Connecting, 99, ""),
+        (DevUploadState::Uploading, 99, ""),
+        (DevUploadState::Uploaded, 0, "59m ago"),
+        (DevUploadState::Uploaded, 0, ""),
+        (DevUploadState::Failed, 0, ""),
+    ];
+    for (st, queued, age) in upload_cases {
+        eng.handle_input(
+            KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
+                state: st,
+                queued_drives: queued,
+                last_upload_age: StackStr::from_str_trunc(age),
+                detail: StackStr::new(),
+            }),
+            t,
+        );
+        let w = eng.dev_footer_whisper().expect("DevUploadLogsNow whisper");
+        assert_fits(&format!("Upload {st:?} q={queued} age={age}"), w.as_str());
+    }
+
+    // Unconfigured SSH Off whisper
+    eng.handle_input(
+        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+            developer_mode: true,
+            ..DevSyncConfigUi::default()
+        }),
+        t,
+    );
+    eng.handle_input(KodoInput::CommanderRotate(-2), t);
+    let w = eng.dev_footer_whisper().expect("SSH Off unconfigured");
+    assert_fits("SSH Off unconfigured", w.as_str());
+}
+
+#[test]
+fn qr_left_stage_placeholder_reflects_waiting_failed_encode_error_and_saved() {
+    use crate::renderer::settings::dev_qr::qr_empty_placeholder;
+    use crate::state::DevQrSessionState;
+
+    let mut qr = DevQrSessionState {
+        phase: DevQrPhase::Waiting,
+        session_active: true,
+        ..DevQrSessionState::default()
+    };
+    assert_eq!(qr_empty_placeholder(&qr), "Preparing QR…");
+
+    qr.encode_failed = true;
+    assert_eq!(qr_empty_placeholder(&qr), "QR unavailable");
+
+    qr.phase = DevQrPhase::Failed;
+    assert_eq!(qr_empty_placeholder(&qr), "Setup failed");
+
+    qr.encode_failed = false;
+    assert_eq!(qr_empty_placeholder(&qr), "Setup failed");
+
+    qr.phase = DevQrPhase::Saved;
+    assert_eq!(qr_empty_placeholder(&qr), "Wi-Fi saved");
 }
 
 #[test]

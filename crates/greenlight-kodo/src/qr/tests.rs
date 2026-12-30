@@ -534,3 +534,31 @@ fn qr_round_trip_v1_through_v4_ec_m_and_real_setup_url() {
     assert!(encode_ec_m(b"").is_none());
     assert!(encode_ec_m(&[b'x'; QR_MAX_PAYLOAD_BYTES + 1]).is_none());
 }
+
+#[test]
+fn encode_setup_url_normalizes_mixed_case_http_scheme_to_v2q_and_v3h() {
+    for mixed_v2 in [
+        "Http://192.168.100.1/A7K9M2P4",
+        "hTtP://192.168.100.1/A7K9M2P4",
+        "http://192.168.100.1/A7K9M2P4",
+        "HTTP://192.168.100.1/A7K9M2P4",
+    ] {
+        let mat = encode_setup_url(mixed_v2).expect("mixed-case V2-Q URL must encode");
+        assert_eq!(mat.dim, 25, "mixed-case '{mixed_v2}' must stay V2-Q 25x25");
+        assert_eq!(mat.ec_level, QrEcLevel::Q);
+        assert_eq!(decode_and_verify(&mat), b"HTTP://192.168.100.1/A7K9M2P4");
+    }
+
+    for mixed_v3 in [
+        "Http://192.168.100.1:8790/A7K9M2P4",
+        "hTtP://192.168.100.1:8790/A7K9M2P4",
+    ] {
+        let mat = encode_setup_url(mixed_v3).expect("mixed-case V3-H URL must encode");
+        assert_eq!(mat.dim, 29, "mixed-case '{mixed_v3}' must stay V3-H 29x29");
+        assert_eq!(mat.ec_level, QrEcLevel::H);
+        assert_eq!(
+            decode_and_verify(&mat),
+            b"HTTP://192.168.100.1:8790/A7K9M2P4"
+        );
+    }
+}

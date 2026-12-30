@@ -2,6 +2,8 @@
 
 mod qr_and_sync;
 mod wifi;
+#[cfg(test)]
+pub(crate) use qr_and_sync::extract_host_port;
 
 use core::fmt::Write as _;
 
@@ -366,13 +368,11 @@ impl KodoEngine {
                 } else if !self.dev.upload_age.is_empty() {
                     let _ = write!(
                         out,
-                        "Last uploaded {} · uses any saved slot while parked",
+                        "Uploaded {} · uses any saved slot while parked",
                         self.dev.upload_age.as_str()
                     );
                 } else {
-                    out.set_trunc(
-                        "Uses any saved network including On Demand hotspots while parked",
-                    );
+                    out.set_trunc("Uses any saved Wi-Fi or On Demand hotspot while parked");
                 }
             }
             DevUploadState::Idle => {
@@ -384,13 +384,11 @@ impl KodoEngine {
                     };
                     let _ = write!(
                         out,
-                        "{} compressed {} queued · uses any saved slot while parked",
+                        "{} {} queued · uses any saved slot while parked",
                         self.dev.queued_drives, noun
                     );
                 } else {
-                    out.set_trunc(
-                        "Uses any saved network including On Demand hotspots while parked",
-                    );
+                    out.set_trunc("Uses any saved Wi-Fi or On Demand hotspot while parked");
                 }
             }
         }
@@ -404,7 +402,7 @@ impl KodoEngine {
                 } else {
                     let _ = write!(
                         out,
-                        "ssh root@{} · tap or drive to return to CarPlay AP",
+                        "ssh root@{} · tap or drive for CarPlay AP",
                         self.dev.live_ssh_ip.as_str()
                     );
                 }
@@ -423,9 +421,7 @@ impl KodoEngine {
                 if !self.dev.can_enable_live_ssh() {
                     out.set_trunc("Set up Internet Wi-Fi in Wi-Fi & Updates first");
                 } else {
-                    out.set_trunc(
-                        "Key-only SSH over Auto Wi-Fi while parked (strictly developer debug)",
-                    );
+                    out.set_trunc("Key-only SSH over Auto Wi-Fi while parked (dev debug)");
                 }
             }
         }
@@ -444,17 +440,14 @@ impl KodoEngine {
             } else {
                 let _ = write!(
                     out,
-                    "Connect via ssh root@{} now · {count} {noun}",
+                    "ssh root@{} now · {count} {noun}",
                     self.dev.live_ssh_ip.as_str()
                 );
             }
         } else if count > 0 {
-            let _ = write!(
-                out,
-                "Opens a 60 s ADB key-authorization window · {count} {noun}"
-            );
+            let _ = write!(out, "60 s ADB key-approval window · {count} {noun}");
         } else {
-            out.set_trunc("Opens a 60 s ADB key-authorization window while parked");
+            out.set_trunc("Opens a 60 s ADB key-approval window while parked");
         }
     }
 }

@@ -119,6 +119,7 @@ pub struct DevLiveSshUi {
 pub struct DevQrSessionState {
     pub phase: DevQrPhase,
     pub session_active: bool,
+    pub encode_failed: bool,
     pub remaining_s: f32,
     pub saved_hold_s: f32,
     pub ap_ssid: StackStr<32>,
@@ -133,6 +134,7 @@ impl Default for DevQrSessionState {
         Self {
             phase: DevQrPhase::Inactive,
             session_active: false,
+            encode_failed: false,
             remaining_s: DEV_WIFI_QR_TIMEOUT_SECS,
             saved_hold_s: 0.0,
             ap_ssid: StackStr::from_str_trunc(DEV_DEFAULT_AP_SSID),

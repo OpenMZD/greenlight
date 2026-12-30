@@ -1,7 +1,7 @@
 //! PASS 6: Settings category ridge and scrollable row plane (Z=2).
 
 mod actions;
-mod dev_qr;
+pub(in crate::renderer) mod dev_qr;
 pub(in crate::renderer) mod qr_art;
 mod rows;
 

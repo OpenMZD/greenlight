@@ -9,12 +9,13 @@ use super::qr_art::draw_inverted_smooth_liquid_qr;
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::BeamSpec;
 use crate::renderer::{KodoRenderer, format_mm_ss};
-use crate::state::{DEV_DEFAULT_AP_SSID, DevQrPhase, KodoEngine, KodoFrameState};
+use crate::state::{
+    DEV_DEFAULT_AP_SSID, DevQrPhase, DevQrSessionState, KodoEngine, KodoFrameState,
+};
 use crate::tokens::{
     FONT_BODY, FONT_CTA, FONT_HEADING, FONT_MICRO, RGB_AMBER_FOCUS, RGB_AMBER_WARM,
     RGB_EMERALD_DOT, RGB_FILAMENT_ICE, RGB_ICE_CYAN, RGB_MINT_CONNECTED, RGB_MINT_GLOW,
-    RGB_SLATE_LIGHT, RGB_TEXT_BODY, RGB_TEXT_HINT, RGB_WHITE, SCREEN_CENTER_X, STROKE_HAIRLINE,
-    rgba,
+    RGB_SLATE_LIGHT, RGB_TEXT_BODY, RGB_TEXT_HINT, RGB_WHITE, SCREEN_CENTER_X, rgba,
 };
 
 const QR_CENTER_X: f32 = 184.0;
@@ -25,10 +26,25 @@ const QR_DIVIDER_CY: f32 = 248.0;
 const QR_RIGHT_X: f32 = 382.0;
 const QR_RIGHT_STEP_TEXT_X: f32 = 410.0;
 const QR_RIGHT_STATUS_X: f32 = 408.0;
-const QR_RIGHT_EDGE_X: f32 = 744.0;
-const QR_RIGHT_STEP_MAX_W: f32 = 356.0;
+pub(in crate::renderer) const QR_RIGHT_EDGE_X: f32 = 756.0;
+pub(in crate::renderer) const QR_RIGHT_STEP_MAX_W: f32 = QR_RIGHT_EDGE_X - QR_RIGHT_STEP_TEXT_X;
+const QR_RIGHT_STATUS_MAX_W: f32 = QR_RIGHT_EDGE_X - QR_RIGHT_STATUS_X;
 const QR_STATUS_Y: f32 = 306.0;
 const QR_ACTION_Y: f32 = 394.0;
+pub(in crate::renderer) const DEV_FOOTER_MAX_W: f32 = 700.0;
+
+/// Calm left-stage placeholder text when `qr.matrix.dim == 0`.
+pub(in crate::renderer) fn qr_empty_placeholder(qr: &DevQrSessionState) -> &'static str {
+    if qr.phase == DevQrPhase::Failed {
+        "Setup failed"
+    } else if qr.encode_failed {
+        "QR unavailable"
+    } else if qr.phase == DevQrPhase::Saved {
+        "Wi-Fi saved"
+    } else {
+        "Preparing QR…"
+    }
+}
 
 impl KodoRenderer {
     /// Unfeathered contextual bottom whisper line (`y = 448`) for `NavRoute::SettingsWifi`
@@ -50,7 +66,7 @@ impl KodoRenderer {
         self.text.clear();
         self.text.push_truncated(
             whisper.as_str(),
-            700.0,
+            DEV_FOOTER_MAX_W,
             [SCREEN_CENTER_X, 448.0],
             FontWeight::Regular,
             FONT_MICRO,
@@ -113,14 +129,22 @@ impl KodoRenderer {
                 124.0,
                 [0.008, 0.016, 0.031, 0.94 * a],
             );
+            let placeholder = qr_empty_placeholder(qr);
+            let placeholder_col = if qr.phase == DevQrPhase::Failed {
+                rgba(RGB_AMBER_WARM, 0.88 * a)
+            } else if qr.phase == DevQrPhase::Saved {
+                rgba(RGB_MINT_CONNECTED, 0.90 * a)
+            } else {
+                rgba(RGB_TEXT_HINT, 0.85 * a)
+            };
             self.text.push_text(
-                "Preparing QR…",
+                placeholder,
                 QR_CENTER_X,
                 QR_CENTER_Y,
                 FontWeight::Medium,
                 FONT_MICRO,
                 TextAlign::Center,
-                rgba(RGB_TEXT_HINT, 0.85 * a),
+                placeholder_col,
             );
         }
 
@@ -287,7 +311,7 @@ impl KodoRenderer {
         self.ribbons.push_tapered_h_beam(BeamSpec {
             center: (434.0, QR_ACTION_Y + 28.0),
             span_radius: 62.0,
-            taper_power: STROKE_HAIRLINE,
+            taper_power: 1.4,
             half_w: 4.4,
             falloff_rate: 1.25,
             color: [0.94, 0.97, 1.0, (0.84 * a * ctx.day_boost).min(1.0)],
@@ -397,7 +421,7 @@ impl KodoRenderer {
                 }
                 self.text.push_truncated(
                     self.str_buf.as_str(),
-                    336.0,
+                    QR_RIGHT_STATUS_MAX_W,
                     [QR_RIGHT_STATUS_X, status_y],
                     FontWeight::Medium,
                     FONT_BODY,
@@ -416,7 +440,7 @@ impl KodoRenderer {
                 }
                 self.text.push_truncated(
                     self.str_buf.as_str(),
-                    336.0,
+                    QR_RIGHT_STATUS_MAX_W,
                     [QR_RIGHT_STATUS_X, status_y],
                     FontWeight::Medium,
                     FONT_BODY,

@@ -3,6 +3,8 @@
 mod actions;
 mod builders;
 mod developer;
+#[cfg(test)]
+pub(crate) use developer::extract_host_port;
 
 use super::data::{
     CARPLAY_STANDBY_PALETTE, HOME_ITEMS, KodoVehicleState, SettingCategoryId, SettingRowId,

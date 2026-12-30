@@ -9,17 +9,24 @@ use super::super::super::{
 };
 use crate::qr::{QrMatrix, encode_setup_url};
 
-/// Extract `"host"` or `"host:port"` from an HTTP(S) setup URL (case-insensitive scheme,
-/// e.g. `"HTTP://192.168.100.1/A7K9M2P4"` -> `"192.168.100.1"`).
-fn extract_host_port(url: &str) -> Option<&str> {
-    let rest = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+/// Extract `"host"` or `"host:port"` from an HTTP(S) setup URL (UTF-8-safe ASCII scheme check,
+/// stripping path, query, and fragment so setup tokens never leak into the visible host label).
+pub(crate) fn extract_host_port(url: &str) -> Option<&str> {
+    let bytes = url.as_bytes();
+    let rest = if bytes
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
         &url[7..]
-    } else if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+    } else if bytes
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
         &url[8..]
     } else {
         return None;
     };
-    let host_port = rest.split('/').next()?;
+    let host_port = rest.split(['/', '?', '#']).next()?;
     if host_port.is_empty() {
         None
     } else {
@@ -37,6 +44,7 @@ impl KodoEngine {
         }
         self.dev.qr.phase = DevQrPhase::Waiting;
         self.dev.qr.session_active = true;
+        self.dev.qr.encode_failed = false;
         self.dev.qr.remaining_s = DEV_WIFI_QR_TIMEOUT_SECS;
         self.dev.qr.saved_hold_s = 0.0;
         self.dev.qr.error.clear();
@@ -59,6 +67,7 @@ impl KodoEngine {
     pub(crate) fn close_dev_wifi_qr(&mut self, notice: Option<&'static str>) {
         let was_active = self.dev.qr.session_active;
         self.dev.qr.session_active = false;
+        self.dev.qr.encode_failed = false;
         self.dev.qr.phase = DevQrPhase::Inactive;
         self.dev.qr.saved_hold_s = 0.0;
         self.dev.qr.error.clear();
@@ -249,7 +258,16 @@ impl KodoEngine {
             self.dev.qr.short_code = upd.short_code;
         }
         if !upd.url.is_empty() {
-            self.dev.qr.matrix = encode_setup_url(upd.url.as_str()).unwrap_or_else(QrMatrix::empty);
+            match encode_setup_url(upd.url.as_str()) {
+                Some(mat) => {
+                    self.dev.qr.matrix = mat;
+                    self.dev.qr.encode_failed = false;
+                }
+                None => {
+                    self.dev.qr.matrix = QrMatrix::empty();
+                    self.dev.qr.encode_failed = true;
+                }
+            }
         }
         if let Some(rem) = upd.remaining_s {
             self.dev.qr.remaining_s = f32::from(rem);
