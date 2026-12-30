@@ -4,7 +4,9 @@
 
 use super::env::DevSyncEnv;
 use greenlight_sync::{
-    DevSyncConfig, DiagQueue, DiagQueueGate, MAX_UPLOAD_TOTAL_TIMEOUT_SECS, SavedWifiNetwork,
+    DEFAULT_SNTP_TOTAL_TIMEOUT, DevSyncConfig, DiagQueue, DiagQueueGate,
+    MAX_UPLOAD_TOTAL_TIMEOUT_SECS, SavedWifiNetwork, SetupServerHandle, SntpSyncOutcome,
+    sync_clock_if_unsynced,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,6 +73,40 @@ impl ApRestoreHandle {
         self.cancel();
         if let Some(h) = self.thread.take() {
             let _ = h.join();
+        }
+    }
+}
+
+/// Wait on a background STA worker thread for any preempted or draining `wlan0` Companion
+/// `SetupServerHandle`s to finish cancelling any in-flight transient `scan0` VIF and exit
+/// strictly before touching `iw` or `mzd-wifi-ap`.
+pub(super) fn drain_pre_sta_qr(handles: Vec<SetupServerHandle>) {
+    for handle in handles {
+        handle.shutdown();
+    }
+}
+
+/// Cold-boot 1970 RTC fallback: strictly when wall clock `< 2025-01-01`, attempt a bounded
+/// `<= 2 s` UDP SNTP sync over the active STA link before TLS verification; non-fatal on error.
+pub(super) fn maybe_sync_unsynced_clock(deadline: Instant, cancel: &AtomicBool) {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    // Preserve at least 3 s for bundle + TLS upload so SNTP never starves the hold budget.
+    let available = rem.saturating_sub(Duration::from_secs(3));
+    if available < Duration::from_millis(500) {
+        return;
+    }
+    let budget = DEFAULT_SNTP_TOTAL_TIMEOUT.min(available);
+    match sync_clock_if_unsynced(budget, cancel) {
+        Ok(SntpSyncOutcome::AlreadyValid) => {}
+        Ok(SntpSyncOutcome::Stepped(t)) => {
+            gl_log!(
+                "DEV_SYNC_SNTP_SYNCED: unix_secs={} stratum={}",
+                t.unix_secs,
+                t.stratum
+            );
+        }
+        Err(e) => {
+            gl_warn!("DEV_SYNC_SNTP_SKIP: {e}");
         }
     }
 }

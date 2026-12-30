@@ -530,6 +530,7 @@ fn companion_server_direct_http_ui_ux_and_eap_tls_upload() {
                 os_version: "2.0.0-rc7".to_string(),
                 vip_link_label: "Online".to_string(),
                 wifi_scan_iface: None,
+                ..CompanionStatusSnapshot::default()
             },
             wifi_scanner: Some(Arc::new(|| {
                 vec!["🍂".to_string(), "HomeNet-8021X".to_string()]

@@ -10,7 +10,8 @@ use super::radio_fsm::{PostDriveHoldState, QrSetupTrack, Wlan0RadioState};
 use super::{DevSyncController, DevSyncOutputs, DevSyncVehicleCtx};
 use greenlight_kodo::state::{DevQrPhase, DevWifiSetupUi, KodoInput, StackStr};
 use greenlight_sync::{
-    CompanionEvent, CompanionStatusSnapshot, SetupServerConfig, SetupServerHandle, select_sta_iface,
+    CompanionEvent, CompanionStatusSnapshot, DEFAULT_CONCURRENT_SCAN_VIF, SetupServerConfig,
+    SetupServerHandle, WifiScanMode, select_sta_iface,
 };
 use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
@@ -61,9 +62,27 @@ impl DevSyncController {
 
         let ifaces = self.env.available_wlan_ifaces();
         let scan_iface = select_sta_iface(&self.env.ap_iface, &ifaces, false);
-        // Single-radio AP mode on WL1285Q (`scan_iface == ap_iface`) cannot run concurrent
-        // `iw scan`; only expose scan capability when a dedicated non-AP STA interface exists.
-        let wifi_scan_iface = (scan_iface != self.env.ap_iface).then_some(scan_iface);
+        let (wifi_scan_iface, wifi_scan_mode) = if scan_iface != self.env.ap_iface {
+            // Dedicated non-AP STA radio (e.g. USB wlan1): scan directly without touching AP.
+            (
+                Some(scan_iface.clone()),
+                Some(WifiScanMode::DedicatedStaIface(scan_iface)),
+            )
+        } else if (self.env.wl128x_mr_detector)() {
+            // Verified WL1285Q Multi-Role (`prefer_mr=Y/1` + `wl128x-fw-5-mr.bin`): concurrent
+            // transient `scan0` managed VIF while CarPlay SoftAP stays up on `ap_iface`.
+            (
+                None,
+                Some(WifiScanMode::ConcurrentMultiRoleVif {
+                    ap_iface: self.env.ap_iface.clone(),
+                    scan_vif: DEFAULT_CONCURRENT_SCAN_VIF.to_string(),
+                }),
+            )
+        } else {
+            // Older single-role `mzd-kit <= 0.4.5` or non-Linux host: fail closed so we never
+            // add a secondary VIF onto single-role `wlcore`.
+            (None, None)
+        };
         let (queued_count, queued_bytes) = self.queued_stats();
         let last_sync = if self.last_upload_at.is_some() {
             format_upload_age(self.last_upload_at, now)
@@ -87,8 +106,11 @@ impl DevSyncController {
                     "Offline".to_string()
                 },
                 wifi_scan_iface,
+                wifi_scan_mode,
+                ap_ssid: Some(ap_ssid.clone()),
             },
             wifi_scanner: self.env.wifi_scanner.clone(),
+            wifi_scan_backend: self.env.wifi_scan_backend.clone(),
         };
 
         match SetupServerHandle::start(srv_cfg, None) {
@@ -122,6 +144,35 @@ impl DevSyncController {
         }
     }
 
+    /// Cancel any active `ApCompanion` server non-blockingly and collect it together with any
+    /// already-draining Companion handles so a preempting `wlan0` STA worker thread joins them
+    /// (completing any in-flight `scan0` VIF teardown) strictly before touching `iw` or
+    /// `mzd-wifi-ap`, without blocking the 60 Hz supervisor loop.
+    pub(super) fn take_qr_handles_for_wlan0_sta(
+        &mut self,
+        notify_kodo: bool,
+        out: &mut DevSyncOutputs,
+    ) -> Vec<SetupServerHandle> {
+        let mut handles = std::mem::take(&mut self.draining_qr);
+        if matches!(self.wlan0, Wlan0RadioState::ApCompanion(_))
+            && let Wlan0RadioState::ApCompanion(qr) =
+                std::mem::replace(&mut self.wlan0, Wlan0RadioState::ApIdle)
+        {
+            qr.handle.cancel();
+            gl_log!("DEV_SYNC_QR_STOP_REQUESTED");
+            if notify_kodo {
+                out.kodo_inputs
+                    .push(KodoInput::DevWifiSetupUpdate(DevWifiSetupUi {
+                        phase: DevQrPhase::Inactive,
+                        ap_ssid: StackStr::from_str_trunc(&qr.ap_ssid),
+                        ..DevWifiSetupUi::default()
+                    }));
+            }
+            handles.push(qr.handle);
+        }
+        handles
+    }
+
     pub(super) fn stop_qr_setup(&mut self, notify_kodo: bool, out: &mut DevSyncOutputs) {
         if !matches!(self.wlan0, Wlan0RadioState::ApCompanion(_)) {
             return;
@@ -129,8 +180,8 @@ impl DevSyncController {
         if let Wlan0RadioState::ApCompanion(qr) =
             std::mem::replace(&mut self.wlan0, Wlan0RadioState::ApIdle)
         {
-            // Non-blocking cancel: move into `draining_qr` so an active `/api/logs/latest` or
-            // slow HTTP write never stalls the 60 Hz FMVSS-111 Reverse / compositor loop.
+            // Non-blocking cancel: move into `draining_qr` so an active `/api/wifi/scan`,
+            // `/api/logs/latest`, or slow HTTP write never stalls the 60 Hz FMVSS-111 loop.
             qr.handle.cancel();
             self.draining_qr.push(qr.handle);
             gl_log!("DEV_SYNC_QR_STOP_REQUESTED");
@@ -225,8 +276,9 @@ impl DevSyncController {
         }
 
         if upload_requested && vctx.is_parked_awake() {
-            // `start_manual_upload` automatically stops `ApCompanion` on single-radio `wlan0`
-            // while leaving `ApCompanion` untouched on dual-radio `wlan1`.
+            // Reap any immediately-finished QR server before handing off to `start_manual_upload`,
+            // which drains `ApCompanion` off-thread on `wlan0` while leaving it up on `wlan1`.
+            self.reap_draining();
             self.start_manual_upload(vctx, out);
         }
     }

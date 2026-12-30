@@ -75,9 +75,11 @@ impl DevSyncController {
         }
 
         self.ensure_persisted_device_id(vctx);
-        if on_wlan0 && matches!(self.wlan0, Wlan0RadioState::ApCompanion(_)) {
-            self.stop_qr_setup(true, out);
-        }
+        let pre_sta_qr_drain = if on_wlan0 {
+            self.take_qr_handles_for_wlan0_sta(true, out)
+        } else {
+            Vec::new()
+        };
 
         match UploadWorkerHandle::spawn(UploadJobSpec {
             trigger: UploadTrigger::ManualOnDemand,
@@ -86,6 +88,7 @@ impl DevSyncController {
             config: self.config.clone(),
             live_usb: vctx.is_live_usb(),
             initial_ap_paused: false,
+            pre_sta_qr_drain,
         }) {
             Ok(handle) => {
                 if on_wlan0 {
@@ -101,7 +104,8 @@ impl DevSyncController {
                         detail: StackStr::new(),
                     }));
             }
-            Err(e) => {
+            Err((e, leftover_qr)) => {
+                self.draining_qr.extend(leftover_qr);
                 gl_warn!("DEV_SYNC_UPLOAD_SPAWN_ERR: {e}");
                 push_upload_failed(out, queued, "Unable to start upload");
             }
@@ -412,6 +416,12 @@ impl DevSyncController {
         }
     }
 
+    fn is_ready_for_power_hold_launch(&self) -> bool {
+        self.wlan0.is_ready_for_power_hold()
+            && matches!(self.aux_wlan1, AuxWlan1Job::Idle)
+            && self.draining_qr.is_empty()
+    }
+
     fn handle_power_hold_phase(
         &mut self,
         vctx: DevSyncVehicleCtx,
@@ -426,13 +436,12 @@ impl DevSyncController {
                 }
                 self.preempt_radios_for_sleep(out);
                 self.reap_draining();
-                if self.wlan0.is_ready_for_power_hold()
-                    && matches!(self.aux_wlan1, AuxWlan1Job::Idle)
-                {
+                if self.is_ready_for_power_hold_launch() {
                     self.launch_power_hold_upload(vctx, out);
                 } else {
                     // Non-blocking drain: yield back to the 60 Hz loop so FMVSS-111 Reverse /
-                    // ACC-ON wake never stalls while Live SSH or a prior upload finishes teardown.
+                    // ACC-ON wake never stalls while Companion `scan0`, Live SSH, or a prior
+                    // upload finishes teardown.
                     self.hold_state = PostDriveHoldState::WaitingDrain { started_at: now };
                     gl_log!("DEV_SYNC_POWER_HOLD_WAIT_DRAIN");
                 }
@@ -442,9 +451,7 @@ impl DevSyncController {
                     self.release_power_hold(vctx, out);
                     return;
                 }
-                if self.wlan0.is_ready_for_power_hold()
-                    && matches!(self.aux_wlan1, AuxWlan1Job::Idle)
-                {
+                if self.is_ready_for_power_hold_launch() {
                     self.launch_power_hold_upload(vctx, out);
                     return;
                 }
@@ -484,13 +491,15 @@ impl DevSyncController {
             config: self.config.clone(),
             live_usb: vctx.is_live_usb(),
             initial_ap_paused,
+            pre_sta_qr_drain: Vec::new(),
         }) {
             Ok(handle) => {
                 gl_log!("DEV_SYNC_POWER_HOLD_UPLOAD_START");
                 self.wlan0 = Wlan0RadioState::StaPowerHoldUpload(handle);
                 self.hold_state = PostDriveHoldState::Active;
             }
-            Err(e) => {
+            Err((e, leftover_qr)) => {
+                self.draining_qr.extend(leftover_qr);
                 gl_warn!("DEV_SYNC_POWER_HOLD_SPAWN_ERR: {e}");
                 self.release_power_hold(vctx, out);
             }

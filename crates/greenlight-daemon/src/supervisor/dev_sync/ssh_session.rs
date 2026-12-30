@@ -145,9 +145,11 @@ impl DevSyncController {
             self.emit_ssh_ui_update(vctx, out);
             return;
         }
-        if on_wlan0 && matches!(self.wlan0, Wlan0RadioState::ApCompanion(_)) {
-            self.stop_qr_setup(true, out);
-        }
+        let pre_sta_qr_drain = if on_wlan0 {
+            self.take_qr_handles_for_wlan0_sta(true, out)
+        } else {
+            Vec::new()
+        };
 
         self.ssh.last_sta_error = None;
         self.ssh.last_start_failure_at = None;
@@ -157,6 +159,7 @@ impl DevSyncController {
             sta_iface: target_iface,
             env: self.env.clone(),
             config: self.config.clone(),
+            pre_sta_qr_drain,
         }) {
             Ok(handle) => {
                 let track = Box::new(LiveSshTrack {
@@ -171,7 +174,8 @@ impl DevSyncController {
                 self.reconcile_standing_ssh(vctx, now, out);
                 self.emit_ssh_ui_update(vctx, out);
             }
-            Err(e) => {
+            Err((e, leftover_qr)) => {
+                self.draining_qr.extend(leftover_qr);
                 gl_warn!("DEV_SYNC_LIVE_SSH_SPAWN_ERR: {e}");
                 self.ssh.last_sta_error = Some("Unable to start Live SSH".to_string());
                 self.emit_ssh_ui_update(vctx, out);

@@ -7,18 +7,18 @@
 use super::env::DevSyncEnv;
 use super::platform::BoxedWifiPlatform;
 use super::sta_helpers::{
-    count_queued, drain_diag_queue, enqueue_bundle_logged, select_sta_candidates,
-    short_upload_error, short_wifi_error, sleep_cancelable,
+    count_queued, drain_diag_queue, drain_pre_sta_qr, enqueue_bundle_logged,
+    maybe_sync_unsynced_clock, select_sta_candidates, short_upload_error, short_wifi_error,
+    sleep_cancelable,
 };
 use greenlight_sync::{
-    DEFAULT_SNTP_TOTAL_TIMEOUT, DevSyncConfig, DiagQueue, DiagQueueGate, LogBundleError,
-    MAX_UPLOAD_TOTAL_TIMEOUT_SECS, SavedWifiNetwork, SntpSyncOutcome, StaFirewallPolicy,
-    WifiStaController, build_ram_log_bundle_cancelable, cleanup_shutdown_tail_after_upload,
-    sync_clock_if_unsynced,
+    DevSyncConfig, DiagQueue, DiagQueueGate, LogBundleError, MAX_UPLOAD_TOTAL_TIMEOUT_SECS,
+    SavedWifiNetwork, SetupServerHandle, StaFirewallPolicy, WifiStaController,
+    build_ram_log_bundle_cancelable, cleanup_shutdown_tail_after_upload,
 };
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -71,6 +71,8 @@ pub(super) struct UploadJobSpec {
     pub(super) live_usb: bool,
     /// True if `wlan0` entered this job already in `PausedForSleep` (preserved if STA never runs).
     pub(super) initial_ap_paused: bool,
+    /// Preempted/draining `wlan0` Companion handles joined off-thread before STA touches `iw`.
+    pub(super) pre_sta_qr_drain: Vec<SetupServerHandle>,
 }
 
 /// Non-blocking handle to an in-flight diagnostics upload thread.
@@ -83,12 +85,14 @@ pub(super) struct UploadWorkerHandle {
 }
 
 impl UploadWorkerHandle {
-    pub(super) fn spawn(spec: UploadJobSpec) -> Result<Self, String> {
+    pub(super) fn spawn(mut spec: UploadJobSpec) -> Result<Self, (String, Vec<SetupServerHandle>)> {
         let acc_off = spec.trigger == UploadTrigger::PostDrivePowerHold;
         let sta_iface = spec.sta_iface.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let restore_ap_on_cancel = Arc::new(AtomicBool::new(!acc_off));
         let ap_left_paused = Arc::new(AtomicBool::new(spec.initial_ap_paused));
+        let qr_slot = Arc::new(Mutex::new(std::mem::take(&mut spec.pre_sta_qr_drain)));
+        let qr_slot_bg = Arc::clone(&qr_slot);
         let (tx, rx) = mpsc::channel();
 
         let ctx = UploadRunCtx {
@@ -99,10 +103,19 @@ impl UploadWorkerHandle {
             ap_left_paused: Arc::clone(&ap_left_paused),
             tx,
         };
-        let thread = thread::Builder::new()
+        let thread = match thread::Builder::new()
             .name("gl-dev-upload".to_string())
-            .spawn(move || ctx.run())
-            .map_err(|e| format!("spawn upload worker: {e}"))?;
+            .spawn(move || {
+                let qr = std::mem::take(&mut *qr_slot_bg.lock().unwrap_or_else(|e| e.into_inner()));
+                ctx.run(qr);
+            }) {
+            Ok(t) => t,
+            Err(e) => {
+                let leftover =
+                    std::mem::take(&mut *qr_slot.lock().unwrap_or_else(|e| e.into_inner()));
+                return Err((format!("spawn upload worker: {e}"), leftover));
+            }
+        };
 
         Ok(Self {
             cancel,
@@ -173,7 +186,7 @@ impl UploadRunCtx {
         self.ap_left_paused.load(Ordering::Acquire)
     }
 
-    fn run(self) {
+    fn run(self, pre_sta_qr_drain: Vec<SetupServerHandle>) {
         let budget = if self.acc_off() {
             self.spec.env.post_drive_budget
         } else {
@@ -186,7 +199,10 @@ impl UploadRunCtx {
             live_usb: self.spec.live_usb,
         };
 
-        if self.acc_off() && !sleep_cancelable(self.spec.env.pre_pause_ap_delay, &self.cancel) {
+        drain_pre_sta_qr(pre_sta_qr_drain);
+        if self.is_cancelled()
+            || (self.acc_off() && !sleep_cancelable(self.spec.env.pre_pause_ap_delay, &self.cancel))
+        {
             self.emit_cancelled(&queue, self.current_ap_paused());
             return;
         }
@@ -272,7 +288,7 @@ impl UploadRunCtx {
             return;
         }
 
-        self.maybe_sync_unsynced_clock(deadline);
+        maybe_sync_unsynced_clock(deadline, &self.cancel);
         if self.is_cancelled() {
             let ap_left_paused = self.finish_teardown(&mut controller);
             self.emit_cancelled(&queue, ap_left_paused);
@@ -282,31 +298,6 @@ impl UploadRunCtx {
         let _ = self.tx.send(UploadWorkerEvent::Uploading);
         let report = self.upload_and_drain(&queue, gate, deadline, &mut controller);
         let _ = self.tx.send(UploadWorkerEvent::Finished(report));
-    }
-
-    /// Cold-boot 1970 RTC fallback: strictly when wall clock `< 2025-01-01`, attempt a bounded
-    /// `<= 2 s` UDP SNTP sync over the active STA link before TLS verification; non-fatal on error.
-    fn maybe_sync_unsynced_clock(&self, deadline: Instant) {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        // Preserve at least 3 s for bundle + TLS upload so SNTP never starves the hold budget.
-        let available = rem.saturating_sub(Duration::from_secs(3));
-        if available < Duration::from_millis(500) {
-            return;
-        }
-        let budget = DEFAULT_SNTP_TOTAL_TIMEOUT.min(available);
-        match sync_clock_if_unsynced(budget, &self.cancel) {
-            Ok(SntpSyncOutcome::AlreadyValid) => {}
-            Ok(SntpSyncOutcome::Stepped(t)) => {
-                gl_log!(
-                    "DEV_SYNC_SNTP_SYNCED: unix_secs={} stratum={}",
-                    t.unix_secs,
-                    t.stratum
-                );
-            }
-            Err(e) => {
-                gl_warn!("DEV_SYNC_SNTP_SKIP: {e}");
-            }
-        }
     }
 
     fn connect_first_candidate(

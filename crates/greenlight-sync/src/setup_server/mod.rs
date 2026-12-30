@@ -14,10 +14,16 @@ mod http;
 mod payload;
 mod routes;
 mod wifi_scan;
+mod wifi_scan_parse;
 
 pub use api::{CompanionEvent, CompanionStatusSnapshot};
 pub use wifi_scan::{
-    parse_iw_scan_ssids, scan_nearby_ssids, scan_nearby_ssids_cancelable, unescape_iw_ssid,
+    CONCURRENT_SCAN_TIMEOUT, DEDICATED_SCAN_TIMEOUT, DEFAULT_CONCURRENT_SCAN_VIF,
+    DEFAULT_WL128X_MR_FW_PATH, DEFAULT_WLCORE_PREFER_MR_PATH, ScannedWifiNetwork, WifiScanBackend,
+    WifiScanMode, WifiScanOutcome, WifiScanSecurity, is_wl128x_multi_role_available,
+    is_wl128x_multi_role_available_at, parse_iw_scan_networks, parse_iw_scan_networks_excluding,
+    parse_iw_scan_ssids, scan_nearby_networks, scan_nearby_networks_with_backend,
+    scan_nearby_ssids, scan_nearby_ssids_cancelable, unescape_iw_ssid,
 };
 
 use crate::config::{CARPLAY_AP_IP, DevSyncConfig};
@@ -84,6 +90,8 @@ pub struct SetupServerConfig {
     pub status: CompanionStatusSnapshot,
     /// Optional custom nearby Wi-Fi SSID scanner for `GET /api/wifi/scan`.
     pub wifi_scanner: Option<WifiScannerFn>,
+    /// Optional injectable backend for [`WifiScanMode`] (defaults to Linux `iw`/`ip`).
+    pub wifi_scan_backend: Option<Arc<dyn WifiScanBackend>>,
 }
 
 impl Default for SetupServerConfig {
@@ -96,6 +104,7 @@ impl Default for SetupServerConfig {
             log_sources: None,
             status: CompanionStatusSnapshot::default(),
             wifi_scanner: None,
+            wifi_scan_backend: None,
         }
     }
 }
@@ -167,6 +176,8 @@ impl SetupServerHandle {
             log_sources: config.log_sources,
             status: config.status,
             wifi_scanner: config.wifi_scanner,
+            wifi_scan_backend: config.wifi_scan_backend,
+            scan_lock: Mutex::new(()),
             timeout: config.timeout,
             cancel: Arc::clone(&cancel),
             saved: AtomicBool::new(false),
@@ -249,6 +260,8 @@ struct ServerState {
     log_sources: Option<LogBundleSources>,
     status: CompanionStatusSnapshot,
     wifi_scanner: Option<WifiScannerFn>,
+    wifi_scan_backend: Option<Arc<dyn WifiScanBackend>>,
+    scan_lock: Mutex<()>,
     timeout: Option<Duration>,
     cancel: Arc<AtomicBool>,
     saved: AtomicBool,
@@ -269,11 +282,24 @@ impl ServerState {
         }
     }
 
-    /// True only when a live nearby Wi-Fi scan can actually run (custom scanner or a scan-capable
-    /// non-AP Linux interface such as a secondary USB `wlan1`).
-    fn can_scan_wifi(&self) -> bool {
-        self.wifi_scanner.is_some()
-            || (cfg!(target_os = "linux") && self.status.wifi_scan_iface.is_some())
+    pub(super) fn effective_scan_mode(&self) -> Option<WifiScanMode> {
+        if let Some(ref mode) = self.status.wifi_scan_mode {
+            return Some(mode.clone());
+        }
+        self.status
+            .wifi_scan_iface
+            .clone()
+            .map(WifiScanMode::DedicatedStaIface)
+    }
+
+    /// True only when a live nearby Wi-Fi scan can actually run (custom scanner, injected
+    /// backend + scan mode, dedicated non-AP Linux interface, or verified WL1285Q Multi-Role).
+    pub(super) fn can_scan_wifi(&self) -> bool {
+        if self.wifi_scanner.is_some() {
+            return true;
+        }
+        let has_mode = self.effective_scan_mode().is_some();
+        has_mode && (cfg!(target_os = "linux") || self.wifi_scan_backend.is_some())
     }
 }
 

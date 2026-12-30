@@ -4,7 +4,10 @@
 
 use super::ServerState;
 use super::http::{HttpRequest, json_quote, write_binary_download_response, write_response};
-use super::wifi_scan::scan_nearby_ssids_cancelable;
+use super::wifi_scan::{
+    ScannedWifiNetwork, WifiScanMode, WifiScanOutcome, WifiScanSecurity, scan_nearby_networks,
+    scan_nearby_networks_with_backend,
+};
 use crate::config::{
     DEFAULT_TELEMETRY_UPLOAD_URL, DevSyncConfig, MAX_SAVED_WIFI_NETWORKS, SavedWifiNetwork,
     WifiAuth, WifiConnectMode,
@@ -24,6 +27,10 @@ pub struct CompanionStatusSnapshot {
     pub os_version: String,
     pub vip_link_label: String,
     pub wifi_scan_iface: Option<String>,
+    /// Explicit scan strategy (dedicated non-AP `wlan1` or verified WL1285Q Multi-Role `scan0`).
+    pub wifi_scan_mode: Option<WifiScanMode>,
+    /// Active CarPlay SoftAP SSID excluded from nearby scan results.
+    pub ap_ssid: Option<String>,
 }
 
 impl Default for CompanionStatusSnapshot {
@@ -35,6 +42,8 @@ impl Default for CompanionStatusSnapshot {
             os_version: env!("CARGO_PKG_VERSION").to_string(),
             vip_link_label: "Online".to_string(),
             wifi_scan_iface: None,
+            wifi_scan_mode: None,
+            ap_ssid: None,
         }
     }
 }
@@ -161,18 +170,106 @@ pub(super) fn handle_api_get_state(stream: &mut TcpStream, state: &ServerState) 
     send_state_json(stream, &cfg, &state.status, state.can_scan_wifi());
 }
 
+#[derive(Serialize)]
+struct ScannedNetworkView {
+    ssid: String,
+    rssi_dbm: i32,
+    security: WifiScanSecurity,
+    security_label: &'static str,
+    auth_type: &'static str,
+}
+
+impl From<ScannedWifiNetwork> for ScannedNetworkView {
+    fn from(n: ScannedWifiNetwork) -> Self {
+        Self {
+            ssid: n.ssid,
+            rssi_dbm: n.rssi_dbm,
+            security: n.security,
+            security_label: n.security.label(),
+            auth_type: n.security.auth_type_hint(),
+        }
+    }
+}
+
 pub(super) fn handle_api_wifi_scan(stream: &mut TcpStream, state: &ServerState) {
     let supported = state.can_scan_wifi();
-    let ssids = if !supported {
-        Vec::new()
-    } else if let Some(ref scanner) = state.wifi_scanner {
-        scanner()
-    } else if let Some(ref iface) = state.status.wifi_scan_iface {
-        scan_nearby_ssids_cancelable(iface, &state.cancel)
+    if !supported {
+        let body = serde_json::json!({
+            "supported": false,
+            "busy": false,
+            "ssids": Vec::<String>::new(),
+            "networks": Vec::<ScannedNetworkView>::new(),
+        })
+        .to_string();
+        let _ = write_response(stream, 200, "application/json; charset=utf-8", &body);
+        return;
+    }
+
+    let outcome = if let Some(ref scanner) = state.wifi_scanner {
+        let ap_excl = state.status.ap_ssid.as_deref();
+        let nets = scanner()
+            .into_iter()
+            .filter(|s| s != "MZD-AP" && ap_excl.is_none_or(|ap| ap != s))
+            .map(|ssid| ScannedWifiNetwork {
+                ssid,
+                rssi_dbm: -60,
+                security: WifiScanSecurity::Wpa2,
+            })
+            .collect();
+        WifiScanOutcome::Ok(nets)
+    } else if let Some(mode) = state.effective_scan_mode() {
+        let mut exclude: Vec<&str> = Vec::new();
+        if let Some(ref ap) = state.status.ap_ssid
+            && !ap.is_empty()
+        {
+            exclude.push(ap.as_str());
+        }
+        if let Some(ref backend) = state.wifi_scan_backend {
+            scan_nearby_networks_with_backend(
+                backend.as_ref(),
+                &mode,
+                &exclude,
+                &state.cancel,
+                &state.scan_lock,
+            )
+        } else {
+            scan_nearby_networks(&mode, &exclude, &state.cancel)
+        }
     } else {
-        Vec::new()
+        WifiScanOutcome::Ok(Vec::new())
     };
-    let body = serde_json::json!({ "ssids": ssids, "supported": supported }).to_string();
+
+    let body = match outcome {
+        WifiScanOutcome::Ok(nets) => {
+            let ssids: Vec<String> = nets.iter().map(|n| n.ssid.clone()).collect();
+            let views: Vec<ScannedNetworkView> =
+                nets.into_iter().map(ScannedNetworkView::from).collect();
+            serde_json::json!({
+                "supported": true,
+                "busy": false,
+                "ssids": ssids,
+                "networks": views,
+            })
+            .to_string()
+        }
+        WifiScanOutcome::Busy => serde_json::json!({
+            "supported": true,
+            "busy": true,
+            "ssids": Vec::<String>::new(),
+            "networks": Vec::<ScannedNetworkView>::new(),
+            "error": "Scan already in progress",
+        })
+        .to_string(),
+        WifiScanOutcome::Cancelled => return,
+        WifiScanOutcome::Failed(msg) => serde_json::json!({
+            "supported": true,
+            "busy": false,
+            "ssids": Vec::<String>::new(),
+            "networks": Vec::<ScannedNetworkView>::new(),
+            "error": msg,
+        })
+        .to_string(),
+    };
     let _ = write_response(stream, 200, "application/json; charset=utf-8", &body);
 }
 

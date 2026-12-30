@@ -58,7 +58,8 @@ button.row,a.row{cursor:pointer}
 .fld-top{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px}
 .fld label{display:block;font-size:11.5px;font-weight:600;letter-spacing:.03em;color:rgba(148,163,184,.80);margin-bottom:6px}
 .fld-top label{margin-bottom:0}
-.link-btn{appearance:none;border:0;background:transparent;padding:2px 0;font:500 12px inherit;color:var(--ice);cursor:pointer}
+.link-btn{appearance:none;border:0;background:transparent;padding:2px 0;font:500 12.5px inherit;color:var(--ice);cursor:pointer}
+.link-btn:disabled{color:rgba(148,163,184,.55);cursor:default}
 .fld input{width:100%;appearance:none;-webkit-appearance:none;border:1px solid rgba(255,255,255,.14);border-radius:11px;outline:0;background:rgba(255,255,255,.06);color:#fff;font-family:inherit;font-size:16px;line-height:1.35;padding:11px 14px;transition:border-color .16s ease,box-shadow .16s ease,background .16s ease}
 .fld input:focus{border-color:rgba(125,211,252,.78);background:rgba(255,255,255,.085);box-shadow:0 0 0 3px rgba(125,211,252,.18)}
 .fld input::placeholder{color:rgba(148,163,184,.52)}
@@ -66,8 +67,28 @@ button.row,a.row{cursor:pointer}
 .pw-wrap input{padding-right:64px}
 .pw-tog{position:absolute;right:8px;appearance:none;border:0;background:transparent;padding:6px 8px;font:600 12.5px inherit;color:var(--ice);cursor:pointer;border-radius:7px}
 .pw-tog:active{background:rgba(125,211,252,.14)}
-.scan-box{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 2px;font-size:12px;color:rgba(148,163,184,.82)}
-.chip{appearance:none;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.05);color:rgba(226,232,240,.92);font:500 12.5px inherit;padding:6px 12px;border-radius:999px;cursor:pointer}
+.scan-box{margin:10px 0 4px;border:1px solid rgba(255,255,255,.11);border-radius:12px;background:rgba(255,255,255,.04);overflow:hidden}
+.scan-hd{display:flex;align-items:center;justify-content:space-between;padding:8px 13px;border-bottom:1px solid rgba(255,255,255,.07);font-size:10.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:rgba(148,163,184,.72)}
+.scan-close{appearance:none;border:0;background:transparent;padding:2px 4px;font:600 11.5px inherit;letter-spacing:0;text-transform:none;color:var(--ice);cursor:pointer}
+.scan-state{display:flex;align-items:center;gap:10px;padding:13px 14px;font-size:13px;line-height:1.4;color:rgba(148,163,184,.88)}
+.scan-state.err{color:#fca5a5}
+.spin{width:14px;height:14px;border-radius:50%;border:2px solid rgba(125,211,252,.26);border-top-color:var(--ice);animation:glspin .8s linear infinite;flex-shrink:0}
+@keyframes glspin{to{transform:rotate(360deg)}}
+.scan-row{width:100%;appearance:none;border:0;border-bottom:1px solid rgba(255,255,255,.07);background:transparent;color:inherit;font-family:inherit;text-align:left;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:46px;padding:10px 14px;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.scan-row:last-child{border-bottom:0}
+.scan-row:active{background:rgba(125,211,252,.10)}
+.scan-ssid{min-width:0;flex:1;font-size:14.5px;font-weight:500;color:rgba(248,250,252,.96);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.scan-meta{display:inline-flex;align-items:center;gap:8px;flex-shrink:0}
+.sec-pill{font-size:11px;font-weight:600;padding:2px 7px;border-radius:999px;background:rgba(255,255,255,.08);color:rgba(226,232,240,.88)}
+.sec-pill.wpa3{background:rgba(110,231,183,.14);color:rgba(110,231,183,.95)}
+.sec-pill.enterprise{background:rgba(125,211,252,.14);color:rgba(125,211,252,.95)}
+.sec-pill.open{background:rgba(251,191,36,.14);color:rgba(253,224,71,.90)}
+.bars{display:inline-flex;align-items:flex-end;gap:2px;height:12px;width:14px}
+.bars i{display:block;width:3px;border-radius:1.5px;background:rgba(148,163,184,.28)}
+.bars i:nth-child(1){height:5px}
+.bars i:nth-child(2){height:8px}
+.bars i:nth-child(3){height:12px}
+.bars i.on{background:rgba(226,232,240,.92)}
 .cta{width:100%;margin-top:20px;padding:13px 16px;border-radius:12px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.10);color:#fff;font:600 15px inherit;cursor:pointer}
 .cta.ok{border-color:rgba(110,231,183,.38);background:rgba(110,231,183,.14);color:#d1fae5}
 .danger{width:100%;margin-top:10px;padding:10px 12px;border:0;background:transparent;color:rgba(248,113,113,.84);font:500 14px inherit;cursor:pointer}
@@ -233,7 +254,7 @@ button.row,a.row{cursor:pointer}
 'use strict';
 const $=id=>document.getElementById(id);
 const DISCONNECTED_MSG='Disconnected from car. Re-open Wi-Fi Setup on the dash.';
-let S=null,curTab='wifi',edId=null,edMode='auto_on_park',edAuth='wpa_psk',pickTarget=null;
+let S=null,curTab='wifi',edId=null,edMode='auto_on_park',edAuth='wpa_psk',pickTarget=null,scanSeq=0,scanCtrl=null;
 let certs={ca:null,client:null,key:null,p12:null};
 
 function toast(id,msg,err){const el=$(id);el.textContent=msg||'';el.className='toast'+(err?' err':'');}
@@ -257,8 +278,15 @@ async function api(path,opts={}){
   if(!r.ok)throw new Error(data.error||('HTTP '+r.status));
   return data;
 }
+function abortActiveScan(){
+  scanSeq++;
+  if(scanCtrl){try{scanCtrl.abort();}catch(_e){} scanCtrl=null;}
+  $('btn-scan').disabled=false;
+  $('btn-scan').textContent='Scan nearby';
+}
 function showTab(t){
   curTab=t;
+  abortActiveScan();
   document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active',b.dataset.tab===t));
   $('chrome').classList.remove('hidden');
   $('pane-wifi-edit').classList.add('hidden');
@@ -307,6 +335,7 @@ function setAuth(a){
   $('auth-peap').classList.toggle('hidden',a!=='eap_peap');
 }
 function openEditor(n){
+  abortActiveScan();
   certs={ca:null,client:null,key:null,p12:null};
   resetPwToggles();
   edId=n?n.id:null;
@@ -328,6 +357,8 @@ function openEditor(n){
   $('val-tls-ca').textContent=$('val-peap-ca').textContent=hasCa?'Loaded':'Choose';
   $('btn-del-net').classList.toggle('hidden',!n);
   $('btn-scan').classList.toggle('hidden',!(S&&S.can_scan_wifi));
+  $('btn-scan').disabled=false;
+  $('btn-scan').textContent='Scan nearby';
   $('scan-box').classList.add('hidden');
   $('scan-box').innerHTML='';
   setMode(n?n.mode:'auto_on_park');
@@ -381,13 +412,77 @@ $('btn-priv-key').onclick=()=>pickCert('key','.pem,.key');
 $('btn-tls-ca').onclick=()=>pickCert('ca','.pem,.crt,.cer');
 $('btn-peap-ca').onclick=()=>pickCert('ca','.pem,.crt,.cer');
 $('btn-adv').onclick=()=>{const o=$('adv-body').classList.toggle('hidden');$('adv-chev').classList.toggle('open',!o);};
+function rssiBars(dbm){
+  const n=dbm>=-60?3:dbm>=-75?2:1;
+  const wrap=document.createElement('span');
+  wrap.className='bars';
+  wrap.setAttribute('aria-label','Signal '+dbm+' dBm');
+  for(let i=1;i<=3;i++){const b=document.createElement('i');if(i<=n)b.className='on';wrap.appendChild(b);}
+  return wrap;
+}
+function renderScanState(box,msg,opts){
+  box.innerHTML='';
+  const row=document.createElement('div');
+  row.className='scan-state'+(opts&&opts.err?' err':'');
+  if(opts&&opts.spin){const sp=document.createElement('span');sp.className='spin';row.appendChild(sp);}
+  const tx=document.createElement('span');tx.textContent=msg;row.appendChild(tx);
+  box.appendChild(row);
+}
+function selectScannedNetwork(net){
+  $('ed-ssid').value=net.ssid;
+  $('scan-box').classList.add('hidden');
+  if(net.security==='enterprise'){
+    setAuth('eap_peap');
+    toast('ed-toast','');
+    $('ed-peap-id').focus();
+  }else if(net.security==='open'){
+    setAuth('wpa_psk');
+    toast('ed-toast','Open networks are not supported. Choose a WPA2/WPA3 or 802.1X network.',true);
+  }else{
+    setAuth('wpa_psk');
+    toast('ed-toast','');
+    $('ed-psk').focus();
+  }
+}
 $('btn-scan').onclick=async()=>{
-  const box=$('scan-box');box.classList.remove('hidden');box.textContent='Scanning...';
+  const btn=$('btn-scan'),box=$('scan-box');
+  if(btn.disabled)return;
+  if(scanCtrl){try{scanCtrl.abort();}catch(_e){}}
+  const ctrl=typeof AbortController!=='undefined'?new AbortController():null;
+  scanCtrl=ctrl;
+  const mySeq=++scanSeq;
+  btn.disabled=true;btn.textContent='Scanning...';
+  box.classList.remove('hidden');
+  renderScanState(box,'Scanning nearby Wi-Fi...',{spin:true});
   try{
-    const d=await api('/api/wifi/scan');box.innerHTML='';
-    if(!d.ssids||!d.ssids.length){box.textContent='No nearby networks found';return;}
-    d.ssids.forEach(s=>{const c=document.createElement('button');c.type='button';c.className='chip';c.textContent=s;c.onclick=()=>{$('ed-ssid').value=s;box.classList.add('hidden');};box.appendChild(c);});
-  }catch(err){box.textContent=err.message;}
+    const d=await api('/api/wifi/scan',ctrl?{signal:ctrl.signal}:{});
+    if(mySeq!==scanSeq)return;
+    if(d.error){renderScanState(box,d.error,{err:!d.busy});return;}
+    const nets=Array.isArray(d.networks)?d.networks:(Array.isArray(d.ssids)?d.ssids.map(s=>({ssid:s,rssi_dbm:-65,security:'wpa2',security_label:'WPA2',auth_type:'wpa_psk'})):[]);
+    if(!nets.length){renderScanState(box,'No nearby 2.4 GHz networks found. Tap Scan nearby to retry or enter the name manually.');return;}
+    box.innerHTML='';
+    const hd=document.createElement('div');hd.className='scan-hd';
+    const ht=document.createElement('span');ht.textContent='Nearby Networks';hd.appendChild(ht);
+    const cl=document.createElement('button');cl.type='button';cl.className='scan-close';cl.textContent='Close';
+    cl.onclick=()=>box.classList.add('hidden');hd.appendChild(cl);box.appendChild(hd);
+    nets.forEach(n=>{
+      const r=document.createElement('button');r.type='button';r.className='scan-row';
+      const sn=document.createElement('span');sn.className='scan-ssid';sn.textContent=n.ssid;
+      const meta=document.createElement('span');meta.className='scan-meta';
+      const pill=document.createElement('span');pill.className='sec-pill '+(n.security||'wpa2');
+      pill.textContent=n.security_label||'WPA2';
+      meta.appendChild(pill);meta.appendChild(rssiBars(typeof n.rssi_dbm==='number'?n.rssi_dbm:-70));
+      r.appendChild(sn);r.appendChild(meta);
+      r.onclick=()=>selectScannedNetwork(n);
+      box.appendChild(r);
+    });
+  }catch(err){
+    if(mySeq!==scanSeq)return;
+    renderScanState(box,err.message,{err:true});
+  }finally{
+    if(scanCtrl===ctrl)scanCtrl=null;
+    if(mySeq===scanSeq){btn.disabled=false;btn.textContent='Scan nearby';}
+  }
 };
 $('btn-save-net').onclick=async()=>{
   try{

@@ -6,12 +6,14 @@
 
 use super::env::DevSyncEnv;
 use super::platform::BoxedWifiPlatform;
-use super::sta_helpers::select_sta_candidates;
-use greenlight_sync::{DevSyncConfig, SavedWifiNetwork, StaFirewallPolicy, WifiStaController};
+use super::sta_helpers::{drain_pre_sta_qr, select_sta_candidates};
+use greenlight_sync::{
+    DevSyncConfig, SavedWifiNetwork, SetupServerHandle, StaFirewallPolicy, WifiStaController,
+};
 use std::net::Ipv4Addr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -30,6 +32,8 @@ pub(super) struct LiveSshSpec {
     pub(super) sta_iface: String,
     pub(super) env: DevSyncEnv,
     pub(super) config: DevSyncConfig,
+    /// Preempted/draining `wlan0` Companion handles joined off-thread before STA touches `iw`.
+    pub(super) pre_sta_qr_drain: Vec<SetupServerHandle>,
 }
 
 /// Non-blocking handle to an active or connecting parked Home Wi-Fi STA lease.
@@ -43,22 +47,33 @@ pub(super) struct LiveSshHandle {
 
 impl LiveSshHandle {
     /// Spawn the background `gl-live-ssh-sta` thread for parked `AutoOnPark` Home Wi-Fi STA join.
-    pub(super) fn spawn(spec: LiveSshSpec) -> Result<Self, String> {
+    pub(super) fn spawn(mut spec: LiveSshSpec) -> Result<Self, (String, Vec<SetupServerHandle>)> {
         let sta_iface = spec.sta_iface.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let restore_ap = Arc::new(AtomicBool::new(true));
         let ap_left_paused = Arc::new(AtomicBool::new(false));
+        let qr_slot = Arc::new(Mutex::new(std::mem::take(&mut spec.pre_sta_qr_drain)));
+        let qr_slot_bg = Arc::clone(&qr_slot);
         let (evt_tx, evt_rx) = mpsc::channel();
 
         let cancel_bg = Arc::clone(&cancel);
         let restore_bg = Arc::clone(&restore_ap);
         let paused_bg = Arc::clone(&ap_left_paused);
-        let thread = thread::Builder::new()
+        let thread = match thread::Builder::new()
             .name("gl-live-ssh-sta".to_string())
             .spawn(move || {
-                run_ssh_sta_worker(spec, sta_iface, cancel_bg, restore_bg, paused_bg, &evt_tx);
-            })
-            .map_err(|e| format!("spawn live ssh sta worker: {e}"))?;
+                let qr = std::mem::take(&mut *qr_slot_bg.lock().unwrap_or_else(|e| e.into_inner()));
+                run_ssh_sta_worker(
+                    spec, qr, sta_iface, cancel_bg, restore_bg, paused_bg, &evt_tx,
+                );
+            }) {
+            Ok(t) => t,
+            Err(e) => {
+                let leftover =
+                    std::mem::take(&mut *qr_slot.lock().unwrap_or_else(|e| e.into_inner()));
+                return Err((format!("spawn live ssh sta worker: {e}"), leftover));
+            }
+        };
 
         Ok(Self {
             cancel,
@@ -108,12 +123,18 @@ impl LiveSshHandle {
 
 fn run_ssh_sta_worker(
     spec: LiveSshSpec,
+    pre_sta_qr_drain: Vec<SetupServerHandle>,
     sta_iface: String,
     cancel: Arc<AtomicBool>,
     restore_ap: Arc<AtomicBool>,
     ap_left_paused: Arc<AtomicBool>,
     evt_tx: &Sender<SshWorkerEvent>,
 ) {
+    drain_pre_sta_qr(pre_sta_qr_drain);
+    if cancel.load(Ordering::Acquire) {
+        let _ = evt_tx.send(SshWorkerEvent::Stopped);
+        return;
+    }
     let eligible = spec.config.networks_for_park_auto();
     if eligible.is_empty() {
         let _ = evt_tx.send(SshWorkerEvent::Failed(

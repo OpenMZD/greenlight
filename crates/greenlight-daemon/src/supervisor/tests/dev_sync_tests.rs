@@ -10,7 +10,7 @@ use crate::supervisor::dev_sync::net_ifaces::{
 };
 use crate::supervisor::dev_sync::{
     AuxWlan1Tag, DevSyncAction, DevSyncController, DevSyncOutputs, DevSyncVehicleCtx,
-    StorageTarget, VehicleInterlock, Wlan0RadioTag,
+    PostDriveHoldState, StorageTarget, VehicleInterlock, Wlan0RadioTag,
 };
 use greenlight_kodo::state::{
     DevLiveSshState, DevQrPhase, DevUploadState, HardKey, KodoAction, KodoEngine, KodoInput,
@@ -371,6 +371,7 @@ impl TestHarness {
             dhcp_timeout: Duration::from_secs(2),
             log_sources_override: Some(log_sources),
             wifi_scanner: None,
+            wifi_scan_backend: None,
             sta_wifi_scanner: None,
             wifi_platform_factory: Arc::new(move |cancel| {
                 Box::new(SharedWifiPlatform::new(
@@ -389,6 +390,7 @@ impl TestHarness {
                 })
             }),
             iface_detector: Arc::new(move || ifaces.clone()),
+            wl128x_mr_detector: Arc::new(|| false),
             net_ipv4_detector: Arc::new(|| {
                 vec![("wlan0".to_string(), Ipv4Addr::new(192, 168, 100, 1))]
             }),
@@ -3106,5 +3108,402 @@ fn authorize_ssh_window_failure_surfaces_on_row1_without_faking_home_wifi_failur
     assert_eq!(err_upd.state, DevLiveSshState::Off);
     assert!(err_upd.error.is_empty());
     assert_eq!(err_upd.auth_window_remaining_s, 0);
+    ctrl.shutdown_all();
+}
+
+#[test]
+fn qr_companion_selects_concurrent_scan0_only_when_wl128x_multi_role_verified() {
+    struct RecordingScanBackend {
+        ops: Mutex<Vec<String>>,
+    }
+    impl greenlight_sync::WifiScanBackend for RecordingScanBackend {
+        fn del_vif(&self, vif: &str) -> Result<(), String> {
+            self.ops.lock().unwrap().push(format!("del:{vif}"));
+            Ok(())
+        }
+        fn add_managed_vif(&self, ap: &str, vif: &str) -> Result<(), String> {
+            self.ops.lock().unwrap().push(format!("add:{ap}:{vif}"));
+            Ok(())
+        }
+        fn link_up(&self, vif: &str) -> Result<(), String> {
+            self.ops.lock().unwrap().push(format!("up:{vif}"));
+            Ok(())
+        }
+        fn link_down(&self, vif: &str) -> Result<(), String> {
+            self.ops.lock().unwrap().push(format!("down:{vif}"));
+            Ok(())
+        }
+        fn run_iw_scan(
+            &self,
+            iface: &str,
+            flush: bool,
+            _timeout: Duration,
+            _cancel: &AtomicBool,
+        ) -> Result<String, String> {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(format!("scan:{iface}:{flush}"));
+            Ok(
+                "BSS aa:bb:cc:dd:ee:01(on scan0)\n\tcapability: ESS Privacy\n\tsignal: -50.00 dBm\n\tSSID: HomeWiFi\n\tRSN:\t * Version: 1\n\t\t * Authentication suites: SAE PSK\nBSS aa:bb:cc:dd:ee:02(on scan0)\n\tcapability: ESS Privacy\n\tsignal: -30.00 dBm\n\tSSID: Mazda3-Test-AP\n"
+                    .to_string(),
+            )
+        }
+    }
+
+    let vctx = parked_running();
+
+    // 1. Single-radio wlan0 with WL1285Q Multi-Role VERIFIED -> can_scan_wifi=true via scan0!
+    let be_mr = Arc::new(RecordingScanBackend {
+        ops: Mutex::new(Vec::new()),
+    });
+    let mut h_mr = TestHarness::new("qr-mr-scan0", vec!["wlan0".into()], false, false);
+    h_mr.env.wl128x_mr_detector = Arc::new(|| true);
+    h_mr.env.wifi_scan_backend =
+        Some(Arc::clone(&be_mr) as Arc<dyn greenlight_sync::WifiScanBackend>);
+    let mut ctrl_mr = h_mr.build_controller();
+    let _ = ctrl_mr.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+    let url = ctrl_mr.setup_url().expect("MR QR running");
+    let hp = url.strip_prefix("HTTP://").unwrap();
+    let addr: SocketAddr = hp.parse().unwrap();
+    let st = extract_json_body(&http_raw(
+        addr,
+        &format!("GET /api/state HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"),
+    ));
+    assert_eq!(st["can_scan_wifi"], true);
+    let scan = extract_json_body(&http_raw(
+        addr,
+        &format!("GET /api/wifi/scan HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"),
+    ));
+    assert_eq!(scan["supported"], true);
+    assert_eq!(scan["ssids"], serde_json::json!(["HomeWiFi"]));
+    assert_eq!(scan["networks"][0]["security_label"], "WPA3");
+    let ops_mr = be_mr.ops.lock().unwrap().clone();
+    assert!(ops_mr.contains(&"add:wlan0:scan0".to_string()));
+    assert!(ops_mr.contains(&"scan:scan0:true".to_string()));
+    assert_eq!(ops_mr.last().map(String::as_str), Some("del:scan0"));
+    ctrl_mr.shutdown_all();
+
+    // 2. Dual-radio (wlan0 + wlan1) STILL prefers dedicated wlan1 directly (0 scan0 VIF ops)!
+    let be_dual = Arc::new(RecordingScanBackend {
+        ops: Mutex::new(Vec::new()),
+    });
+    let mut h_dual = TestHarness::new(
+        "qr-dual-pref",
+        vec!["wlan0".into(), "wlan1".into()],
+        false,
+        false,
+    );
+    h_dual.env.wl128x_mr_detector = Arc::new(|| true);
+    h_dual.env.wifi_scan_backend =
+        Some(Arc::clone(&be_dual) as Arc<dyn greenlight_sync::WifiScanBackend>);
+    let mut ctrl_dual = h_dual.build_controller();
+    let _ = ctrl_dual.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+    let url2 = ctrl_dual.setup_url().expect("dual QR running");
+    let hp2 = url2.strip_prefix("HTTP://").unwrap();
+    let addr2: SocketAddr = hp2.parse().unwrap();
+    let scan2 = extract_json_body(&http_raw(
+        addr2,
+        &format!("GET /api/wifi/scan HTTP/1.1\r\nHost: {hp2}\r\nConnection: close\r\n\r\n"),
+    ));
+    assert_eq!(scan2["supported"], true);
+    assert_eq!(scan2["ssids"], serde_json::json!(["HomeWiFi"]));
+    let ops_dual = be_dual.ops.lock().unwrap().clone();
+    assert_eq!(ops_dual, vec!["scan:wlan1:false".to_string()]);
+    ctrl_dual.shutdown_all();
+}
+
+struct GatedScanBackend {
+    timeline: Arc<Mutex<Vec<String>>>,
+    scan_entered: Arc<AtomicBool>,
+    allow_del_vif: Arc<AtomicBool>,
+    in_post_scan_del: Arc<AtomicBool>,
+}
+
+impl greenlight_sync::WifiScanBackend for GatedScanBackend {
+    fn del_vif(&self, vif: &str) -> Result<(), String> {
+        if self.scan_entered.load(Ordering::Acquire) {
+            self.in_post_scan_del.store(true, Ordering::Release);
+            let dl = Instant::now() + Duration::from_secs(3);
+            while !self.allow_del_vif.load(Ordering::Acquire) && Instant::now() < dl {
+                thread::sleep(Duration::from_millis(5));
+            }
+            self.timeline.lock().unwrap().push(format!("del:{vif}"));
+        }
+        Ok(())
+    }
+    fn add_managed_vif(&self, ap: &str, vif: &str) -> Result<(), String> {
+        self.timeline
+            .lock()
+            .unwrap()
+            .push(format!("add:{ap}:{vif}"));
+        Ok(())
+    }
+    fn link_up(&self, _vif: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn link_down(&self, _vif: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn run_iw_scan(
+        &self,
+        _iface: &str,
+        _flush: bool,
+        _timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        self.scan_entered.store(true, Ordering::Release);
+        let dl = Instant::now() + Duration::from_secs(3);
+        while !cancel.load(Ordering::Acquire) && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Err("Scan cancelled".to_string())
+    }
+}
+
+struct GatedScanEnv {
+    harness: TestHarness,
+    timeline: Arc<Mutex<Vec<String>>>,
+    scan_entered: Arc<AtomicBool>,
+    allow_del_vif: Arc<AtomicBool>,
+    in_post_scan_del: Arc<AtomicBool>,
+}
+
+impl GatedScanEnv {
+    fn new(tag: &str) -> Self {
+        let mut cfg = DevSyncConfig::default();
+        cfg.developer_mode_enabled = true;
+        cfg.share_diagnostics = true;
+        cfg.auto_upload_on_park = true;
+        cfg.ensure_device_id().unwrap();
+        cfg.upsert_network(slot_wpa("slot-1", "HomeNet", WifiConnectMode::AutoOnPark))
+            .unwrap();
+
+        let timeline = Arc::new(Mutex::new(Vec::<String>::new()));
+        let scan_entered = Arc::new(AtomicBool::new(false));
+        let allow_del_vif = Arc::new(AtomicBool::new(false));
+        let in_post_scan_del = Arc::new(AtomicBool::new(false));
+        let be = Arc::new(GatedScanBackend {
+            timeline: Arc::clone(&timeline),
+            scan_entered: Arc::clone(&scan_entered),
+            allow_del_vif: Arc::clone(&allow_del_vif),
+            in_post_scan_del: Arc::clone(&in_post_scan_del),
+        });
+        let mut harness = TestHarness::new(tag, vec!["wlan0".into()], false, false);
+        harness.save_config(&cfg);
+        harness.env.wl128x_mr_detector = Arc::new(|| true);
+        harness.env.wifi_scan_backend = Some(be);
+        let tl_sta = Arc::clone(&timeline);
+        harness.env.sta_wifi_scanner = Some(Arc::new(move |iface, _| {
+            tl_sta.lock().unwrap().push(format!("sta_scan:{iface}"));
+            vec!["HomeNet".to_string()]
+        }));
+        Self {
+            harness,
+            timeline,
+            scan_entered,
+            allow_del_vif,
+            in_post_scan_del,
+        }
+    }
+
+    fn spawn_active_scan(&self, ctrl: &DevSyncController) -> thread::JoinHandle<()> {
+        let url = ctrl.setup_url().expect("QR running");
+        let hp = url.strip_prefix("HTTP://").unwrap().to_string();
+        let addr: SocketAddr = hp.parse().unwrap();
+        let req_thread = thread::spawn(move || {
+            let _ = http_raw(
+                addr,
+                &format!("GET /api/wifi/scan HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"),
+            );
+        });
+        let dl = Instant::now() + Duration::from_secs(2);
+        while !self.scan_entered.load(Ordering::Acquire) && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(self.scan_entered.load(Ordering::Acquire));
+        req_thread
+    }
+
+    fn wait_in_del_vif(&self) {
+        let dl = Instant::now() + Duration::from_secs(2);
+        while !self.in_post_scan_del.load(Ordering::Acquire) && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(self.in_post_scan_del.load(Ordering::Acquire));
+    }
+
+    fn assert_del_scan0_before_sta_scan(&self) {
+        let tl = self.timeline.lock().unwrap().clone();
+        let del_idx = tl.iter().position(|s| s == "del:scan0").expect("del:scan0");
+        let sta_idx = tl
+            .iter()
+            .position(|s| s == "sta_scan:wlan0")
+            .expect("sta_scan:wlan0");
+        assert!(
+            del_idx < sta_idx,
+            "del:scan0 must complete strictly before wlan0 STA scan: {tl:?}"
+        );
+    }
+}
+
+#[test]
+fn power_hold_waits_for_draining_qr_scan0_teardown_before_wlan0_sta() {
+    let g = GatedScanEnv::new("scan0-powerhold-drain");
+    let mut ctrl = g.harness.build_controller();
+    let running = parked_running();
+    let _ = ctrl.poll(running, Instant::now());
+    let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, running, Instant::now());
+    let req_t = g.spawn_active_scan(&ctrl);
+
+    let hold_ctx = DevSyncVehicleCtx {
+        interlock: VehicleInterlock::Parked,
+        awake: false,
+        storage: StorageTarget::Installed,
+        hal_connected: true,
+        power_phase: PowerPhase::PowerHold,
+    };
+    let t0 = Instant::now();
+    let _ = ctrl.poll(hold_ctx, Instant::now());
+    assert!(t0.elapsed() < Duration::from_millis(500));
+    assert!(matches!(
+        ctrl.hold_state(),
+        PostDriveHoldState::WaitingDrain { .. }
+    ));
+    assert!(!ctrl.is_upload_running());
+
+    g.wait_in_del_vif();
+    let _ = ctrl.poll(hold_ctx, Instant::now());
+    assert!(!ctrl.is_upload_running());
+    assert!(g.harness.wifi_ops.lock().unwrap().is_empty());
+
+    g.allow_del_vif.store(true, Ordering::Release);
+    let (_, cmds, _) = poll_until(&mut ctrl, hold_ctx, Duration::from_secs(3), |_, o| {
+        o.hal_cmds.contains(&HalCommand::PowerHold { hold: false })
+    });
+    assert!(cmds.contains(&HalCommand::PowerHold { hold: false }));
+    let _ = req_t.join();
+    g.assert_del_scan0_before_sta_scan();
+    ctrl.shutdown_all();
+}
+
+#[test]
+fn manual_upload_preempting_companion_drains_scan0_off_thread_before_wlan0_sta() {
+    let g = GatedScanEnv::new("scan0-manual-handoff");
+    let mut ctrl = g.harness.build_controller();
+    let running = parked_running();
+    let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, running, Instant::now());
+    let req_t = g.spawn_active_scan(&ctrl);
+
+    let t0 = Instant::now();
+    let _ = ctrl.handle_action(DevSyncAction::TriggerDevUploadNow, running, Instant::now());
+    assert!(t0.elapsed() < Duration::from_millis(500));
+    assert!(ctrl.is_upload_running());
+
+    g.wait_in_del_vif();
+    thread::sleep(Duration::from_millis(40));
+    assert!(
+        !g.timeline
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "sta_scan:wlan0")
+    );
+    assert!(g.harness.wifi_ops.lock().unwrap().is_empty());
+
+    g.allow_del_vif.store(true, Ordering::Release);
+    let (evts, _, _) = poll_until(&mut ctrl, running, Duration::from_secs(3), |c, _| {
+        !c.is_upload_running()
+    });
+    assert!(evts.iter().any(|k| matches!(
+        k,
+        KodoInput::DevUploadStatusUpdate(u) if u.state == DevUploadState::Uploaded
+    )));
+    let _ = req_t.join();
+    g.assert_del_scan0_before_sta_scan();
+    ctrl.shutdown_all();
+}
+
+#[test]
+fn prior_draining_qr_and_live_ssh_preempt_drain_scan0_off_thread_before_wlan0_sta() {
+    let g = GatedScanEnv::new("scan0-ssh-handoff");
+    let mut ctrl = g.harness.build_controller();
+    let running = parked_running();
+
+    // 1. Stop QR while scan0 is still tearing down, then immediately start Manual Upload on wlan0:
+    // the prior draining_qr handle is adopted off-thread so upload succeeds without a spurious
+    // retry error AND strictly waits for del:scan0 before touching wlan0!
+    let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, running, Instant::now());
+    let req_t1 = g.spawn_active_scan(&ctrl);
+    let _ = ctrl.handle_action(DevSyncAction::StopDevWifiSetup, running, Instant::now());
+    g.wait_in_del_vif();
+
+    let t_up = Instant::now();
+    let _ = ctrl.handle_action(DevSyncAction::TriggerDevUploadNow, running, Instant::now());
+    assert!(t_up.elapsed() < Duration::from_millis(500));
+    assert!(ctrl.is_upload_running());
+    thread::sleep(Duration::from_millis(40));
+    assert!(
+        !g.timeline
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "sta_scan:wlan0")
+    );
+    assert!(g.harness.wifi_ops.lock().unwrap().is_empty());
+
+    g.allow_del_vif.store(true, Ordering::Release);
+    let (up_evts, _, _) = poll_until(&mut ctrl, running, Duration::from_secs(3), |c, _| {
+        !c.is_upload_running()
+    });
+    assert!(up_evts.iter().any(|k| matches!(
+        k,
+        KodoInput::DevUploadStatusUpdate(u) if u.state == DevUploadState::Uploaded
+    )));
+    let _ = req_t1.join();
+    g.assert_del_scan0_before_sta_scan();
+
+    // 2. Live SSH preempting active ApCompanion drains scan0 off-thread before touching wlan0.
+    let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, running, Instant::now());
+    assert!(ctrl.is_qr_running());
+    g.timeline.lock().unwrap().clear();
+    g.scan_entered.store(false, Ordering::Release);
+    g.allow_del_vif.store(false, Ordering::Release);
+    g.in_post_scan_del.store(false, Ordering::Release);
+    let req_t2 = g.spawn_active_scan(&ctrl);
+
+    let t0 = Instant::now();
+    let _ = ctrl.handle_action(
+        DevSyncAction::SetDevLiveSshDebug { enabled: true },
+        running,
+        Instant::now(),
+    );
+    assert!(t0.elapsed() < Duration::from_millis(500));
+    assert!(ctrl.is_live_ssh_running());
+    g.wait_in_del_vif();
+    thread::sleep(Duration::from_millis(40));
+    assert!(
+        !g.timeline
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "sta_scan:wlan0")
+    );
+
+    g.allow_del_vif.store(true, Ordering::Release);
+    let (evts, _, _) = poll_until(&mut ctrl, running, Duration::from_secs(3), |_, o| {
+        o.kodo_inputs.iter().any(|k| {
+            matches!(
+                k,
+                KodoInput::DevLiveSshUpdate(u) if u.state == DevLiveSshState::Active
+            )
+        })
+    });
+    assert!(evts.iter().any(|k| matches!(
+        k,
+        KodoInput::DevLiveSshUpdate(u) if u.state == DevLiveSshState::Active
+    )));
+    let _ = req_t2.join();
+    g.assert_del_scan0_before_sta_scan();
     ctrl.shutdown_all();
 }
