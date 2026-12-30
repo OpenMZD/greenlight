@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static AUTH_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -254,7 +254,7 @@ fn ssh_auth_broker_enforces_closed_window_allow_once_always_allow_and_fast_path(
         None
     );
 
-    // 3. AllowOnce -> succeeds without persisting to dev-sync.json
+    // 3. AllowOnce -> succeeds for OpenSSH's 2-phase probe + signed auth without persisting to dev-sync.json
     let (s1, d1, k1, f1) = (sock.clone(), state_dir.clone(), key_b64.clone(), fp.clone());
     let helper_once = thread::spawn(move || {
         evaluate_ssh_auth(
@@ -276,6 +276,19 @@ fn ssh_auth_broker_enforces_closed_window_allow_once_always_allow_and_fast_path(
     assert!(persisted1.is_none());
     let line1 = helper_once.join().unwrap().unwrap();
     assert_eq!(line1, format!("ssh-ed25519 {key_b64}"));
+    // Immediate 2nd signed-auth call from the same ssh login consumes the 1-shot grace with 0 modal
+    let line1_signed = evaluate_ssh_auth(
+        "root",
+        "ssh-ed25519",
+        &key_b64,
+        &fp,
+        &state_dir,
+        &sock,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!(line1_signed, line1);
+    assert!(broker.try_recv_prompt().is_err());
     assert!(DevSyncConfig::load_from_dir(&state_dir).unwrap().is_none());
 
     // 4. AlwaysAllow -> persists atomically to 0600 dev-sync.json, closes 60 s window, returns key line!
@@ -514,4 +527,275 @@ fn ssh_auth_broker_window_close_and_explicit_deny_abort_inflight_prompts() {
             .is_none()
     );
     assert_eq!(req_deny.join().unwrap(), None);
+}
+
+fn run_prompted_decision(
+    broker: &SshAuthBroker,
+    sock: &Path,
+    state_dir: &Path,
+    key_type: &str,
+    key_b64: &str,
+    fp: &str,
+    decision: SshAuthDecision,
+) -> Option<String> {
+    let (s, d, kt, kb, f) = (
+        sock.to_path_buf(),
+        state_dir.to_path_buf(),
+        key_type.to_string(),
+        key_b64.to_string(),
+        fp.to_string(),
+    );
+    let handle = thread::spawn(move || {
+        evaluate_ssh_auth("root", &kt, &kb, &f, &d, &s, Duration::from_secs(5))
+    });
+    let prompt = broker.recv_prompt_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(prompt.fingerprint, fp);
+    broker.respond(prompt.request_id, decision).unwrap();
+    handle.join().unwrap()
+}
+
+#[test]
+fn ssh_auth_broker_allow_once_two_phase_grace_consumes_once_and_rejects_mismatch() {
+    let td = TempDir::new("grace1");
+    let sock = td.path().join("run/ssh-auth.sock");
+    let state_dir = td.path().join("state");
+
+    let broker = SshAuthBroker::start(SshAuthBrokerConfig::new(&sock, &state_dir)).unwrap();
+    broker.open_authorize_window(Some(Duration::from_secs(30)));
+
+    let key_a_wire = ed25519_wire_pubkey(0x81);
+    let key_a_b64 = base64_encode(&key_a_wire);
+    let key_a_fp = format_ssh_sha256_fingerprint(&key_a_wire);
+    let expected_a = format!("ssh-ed25519 {key_a_b64}");
+
+    let key_b_wire = ed25519_wire_pubkey(0x82);
+    let key_b_b64 = base64_encode(&key_b_wire);
+    let key_b_fp = format_ssh_sha256_fingerprint(&key_b_wire);
+
+    // 1. OpenSSH phase-1 public-key probe prompts once and driver selects AllowOnce (zero disk writes)
+    let phase1 = run_prompted_decision(
+        &broker,
+        &sock,
+        &state_dir,
+        "ssh-ed25519",
+        &key_a_b64,
+        &key_a_fp,
+        SshAuthDecision::AllowOnce,
+    );
+    assert_eq!(phase1, Some(expected_a.clone()));
+    assert!(DevSyncConfig::load_from_dir(&state_dir).unwrap().is_none());
+
+    // 2. Spoofed fingerprint for Key A fails closed and MUST NOT consume Key A's grace
+    assert_eq!(
+        evaluate_ssh_auth(
+            "root",
+            "ssh-ed25519",
+            &key_a_b64,
+            "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            &state_dir,
+            &sock,
+            Duration::from_secs(2),
+        ),
+        None
+    );
+
+    // 3. OpenSSH phase-2 signed auth with exact (root, ssh-ed25519, key_a_b64) hits grace in 0 ms
+    //    with zero modal, consuming the single-use entry
+    let t0 = Instant::now();
+    let signed = evaluate_ssh_auth(
+        "root",
+        "ssh-ed25519",
+        &key_a_b64,
+        &key_a_fp,
+        &state_dir,
+        &sock,
+        Duration::from_secs(2),
+    );
+    assert_eq!(signed, Some(expected_a.clone()));
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "phase-2 grace hit should be immediate"
+    );
+    assert!(broker.try_recv_prompt().is_err());
+
+    // 4. Separate 3rd ssh connection with Key A requires fresh approval (grace already consumed)
+    let third = run_prompted_decision(
+        &broker,
+        &sock,
+        &state_dir,
+        "ssh-ed25519",
+        &key_a_b64,
+        &key_a_fp,
+        SshAuthDecision::Deny,
+    );
+    assert_eq!(third, None);
+
+    // 5. Mismatched key_blob does NOT hit Key A's grace; explicit Deny clears unconsumed grace
+    //    even while the Authorize Window stays open, and close_authorize_window() clears it too
+    assert_eq!(
+        run_prompted_decision(
+            &broker,
+            &sock,
+            &state_dir,
+            "ssh-ed25519",
+            &key_a_b64,
+            &key_a_fp,
+            SshAuthDecision::AllowOnce,
+        ),
+        Some(expected_a.clone())
+    );
+    assert_eq!(
+        run_prompted_decision(
+            &broker,
+            &sock,
+            &state_dir,
+            "ssh-ed25519",
+            &key_b_b64,
+            &key_b_fp,
+            SshAuthDecision::Deny,
+        ),
+        None
+    );
+    // Key A must prompt fresh (grace was cleared by Deny), approve once again, then revoke via close
+    assert_eq!(
+        run_prompted_decision(
+            &broker,
+            &sock,
+            &state_dir,
+            "ssh-ed25519",
+            &key_a_b64,
+            &key_a_fp,
+            SshAuthDecision::AllowOnce,
+        ),
+        Some(expected_a)
+    );
+    broker.close_authorize_window();
+    assert_eq!(
+        evaluate_ssh_auth(
+            "root",
+            "ssh-ed25519",
+            &key_a_b64,
+            &key_a_fp,
+            &state_dir,
+            &sock,
+            Duration::from_secs(2),
+        ),
+        None
+    );
+}
+
+#[test]
+fn ssh_auth_broker_allow_once_grace_survives_window_expiry_scopes_certs_and_respects_ttl() {
+    let td = TempDir::new("grace2");
+    let sock = td.path().join("run/ssh-auth.sock");
+    let state_dir = td.path().join("state");
+
+    // 1. Natural window expiry right after AllowOnce still lets phase-2 complete within grace TTL;
+    //    OpenSSH cert grace is scoped strictly to exact cert blob (NOT another cert from same CA)
+    let broker = SshAuthBroker::start(SshAuthBrokerConfig::new(&sock, &state_dir)).unwrap();
+    let (cert1, u1_wire, ca_wire) =
+        build_synthetic_ed25519_cert(0x91, 0x99, 1, "cert-once-1", &["root"]);
+    let (cert2, u2_wire, _) = build_synthetic_ed25519_cert(0x92, 0x99, 1, "cert-once-2", &["root"]);
+    let cert1_b64 = base64_encode(&cert1);
+    let cert1_fp = format_ssh_sha256_fingerprint(&u1_wire);
+    let cert2_b64 = base64_encode(&cert2);
+    let cert2_fp = format_ssh_sha256_fingerprint(&u2_wire);
+    let expected_ca = format!(
+        "cert-authority,principals=\"root\" ssh-ed25519 {}",
+        base64_encode(&ca_wire)
+    );
+
+    broker.open_authorize_window(Some(Duration::from_millis(120)));
+    assert_eq!(
+        run_prompted_decision(
+            &broker,
+            &sock,
+            &state_dir,
+            "ssh-ed25519-cert-v01@openssh.com",
+            &cert1_b64,
+            &cert1_fp,
+            SshAuthDecision::AllowOnce,
+        ),
+        Some(expected_ca.clone())
+    );
+
+    thread::sleep(Duration::from_millis(180));
+    assert!(broker.authorize_window_remaining().is_none());
+
+    assert_eq!(
+        evaluate_ssh_auth(
+            "root",
+            "ssh-ed25519-cert-v01@openssh.com",
+            &cert2_b64,
+            &cert2_fp,
+            &state_dir,
+            &sock,
+            Duration::from_secs(2),
+        ),
+        None
+    );
+    assert_eq!(
+        evaluate_ssh_auth(
+            "root",
+            "ssh-ed25519-cert-v01@openssh.com",
+            &cert1_b64,
+            &cert1_fp,
+            &state_dir,
+            &sock,
+            Duration::from_secs(2),
+        ),
+        Some(expected_ca)
+    );
+    assert_eq!(
+        evaluate_ssh_auth(
+            "root",
+            "ssh-ed25519-cert-v01@openssh.com",
+            &cert1_b64,
+            &cert1_fp,
+            &state_dir,
+            &sock,
+            Duration::from_secs(2),
+        ),
+        None
+    );
+    drop(broker);
+
+    // 2. Short custom grace TTL expires cleanly so a late phase-2 call does NOT auto-approve
+    let key_wire = ed25519_wire_pubkey(0x83);
+    let key_b64 = base64_encode(&key_wire);
+    let key_fp = format_ssh_sha256_fingerprint(&key_wire);
+    let expected_key = format!("ssh-ed25519 {key_b64}");
+
+    let sock_ttl = td.path().join("run/ttl.sock");
+    let mut ttl_cfg = SshAuthBrokerConfig::new(&sock_ttl, &state_dir);
+    ttl_cfg.allow_once_grace = Duration::from_millis(80);
+    let broker_ttl = SshAuthBroker::start(ttl_cfg).unwrap();
+    broker_ttl.open_authorize_window(Some(Duration::from_millis(120)));
+
+    assert_eq!(
+        run_prompted_decision(
+            &broker_ttl,
+            &sock_ttl,
+            &state_dir,
+            "ssh-ed25519",
+            &key_b64,
+            &key_fp,
+            SshAuthDecision::AllowOnce,
+        ),
+        Some(expected_key)
+    );
+
+    thread::sleep(Duration::from_millis(180));
+    assert_eq!(
+        evaluate_ssh_auth(
+            "root",
+            "ssh-ed25519",
+            &key_b64,
+            &key_fp,
+            &state_dir,
+            &sock_ttl,
+            Duration::from_secs(2),
+        ),
+        None
+    );
 }
