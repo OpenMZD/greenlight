@@ -391,7 +391,6 @@ impl TestHarness {
                 })
             }),
             iface_detector: Arc::new(move || ifaces.clone()),
-            wl128x_mr_detector: Arc::new(|| false),
             net_ipv4_detector: Arc::new(|| {
                 vec![("wlan0".to_string(), Ipv4Addr::new(192, 168, 100, 1))]
             }),
@@ -576,13 +575,15 @@ fn qr_companion_end_to_end_setup_save_and_interlock_teardown() {
         KodoInput::DevWifiSetupUpdate(u) if u.phase == DevQrPhase::PageOpened
     )));
 
-    // Single-radio wlan0 AP mode exposes can_scan_wifi=false and saves via direct JSON API.
+    // Single-radio wlan0 AP mode always selects concurrent scan0 directly (mzd-kit >= 0.4.6
+    // MR-only): Linux exposes `can_scan_wifi: true`, while macOS truthfully reports `false`
+    // without an injected backend/scanner.
     let st_resp = http_raw(
         addr,
         &format!("GET /api/state HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"),
     );
     let st_json = extract_json_body(&st_resp);
-    assert_eq!(st_json["can_scan_wifi"], false);
+    assert_eq!(st_json["can_scan_wifi"], cfg!(target_os = "linux"));
     assert!(st_json.get("csrf_token").is_none());
 
     let net_body = serde_json::json!({
@@ -3301,7 +3302,7 @@ fn authorize_ssh_window_failure_surfaces_on_row1_without_faking_home_wifi_failur
 }
 
 #[test]
-fn qr_companion_selects_concurrent_scan0_only_when_wl128x_multi_role_verified() {
+fn qr_companion_selects_concurrent_scan0_for_wlan0_and_prefers_wlan1() {
     struct RecordingScanBackend {
         ops: Mutex<Vec<String>>,
     }
@@ -3343,12 +3344,11 @@ fn qr_companion_selects_concurrent_scan0_only_when_wl128x_multi_role_verified() 
 
     let vctx = parked_running();
 
-    // 1. Single-radio wlan0 with WL1285Q Multi-Role VERIFIED -> can_scan_wifi=true via scan0!
+    // 1. Single-radio wlan0 selects concurrent Multi-Role scan0 directly -> can_scan_wifi=true!
     let be_mr = Arc::new(RecordingScanBackend {
         ops: Mutex::new(Vec::new()),
     });
     let mut h_mr = TestHarness::new("qr-mr-scan0", vec!["wlan0".into()], false, false);
-    h_mr.env.wl128x_mr_detector = Arc::new(|| true);
     h_mr.env.wifi_scan_backend =
         Some(Arc::clone(&be_mr) as Arc<dyn greenlight_sync::WifiScanBackend>);
     let mut ctrl_mr = h_mr.build_controller();
@@ -3391,7 +3391,6 @@ fn qr_companion_selects_concurrent_scan0_only_when_wl128x_multi_role_verified() 
         false,
         false,
     );
-    h_dual.env.wl128x_mr_detector = Arc::new(|| true);
     h_dual.env.wifi_scan_backend =
         Some(Arc::clone(&be_dual) as Arc<dyn greenlight_sync::WifiScanBackend>);
     let mut ctrl_dual = h_dual.build_controller();
@@ -3408,6 +3407,20 @@ fn qr_companion_selects_concurrent_scan0_only_when_wl128x_multi_role_verified() 
     let ops_dual = be_dual.ops.lock().unwrap().clone();
     assert_eq!(ops_dual, vec!["scan:wlan1:0:false".to_string()]);
     ctrl_dual.shutdown_all();
+
+    // 3. No wireless interfaces at all (e.g. simulator/headless host) reports can_scan_wifi=false.
+    let h_none = TestHarness::new("qr-no-wlan", Vec::new(), false, false);
+    let mut ctrl_none = h_none.build_controller();
+    let _ = ctrl_none.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+    let url3 = ctrl_none.setup_url().expect("no-wlan QR running");
+    let hp3 = url3.strip_prefix("HTTP://").unwrap();
+    let addr3: SocketAddr = hp3.parse().unwrap();
+    let st3 = extract_json_body(&http_raw(
+        addr3,
+        &format!("GET /api/state HTTP/1.1\r\nHost: {hp3}\r\nConnection: close\r\n\r\n"),
+    ));
+    assert_eq!(st3["can_scan_wifi"], false);
+    ctrl_none.shutdown_all();
 }
 
 struct GatedScanBackend {
@@ -3489,7 +3502,6 @@ impl GatedScanEnv {
         });
         let mut harness = TestHarness::new(tag, vec!["wlan0".into()], false, false);
         harness.save_config(&cfg);
-        harness.env.wl128x_mr_detector = Arc::new(|| true);
         harness.env.wifi_scan_backend = Some(be);
         let tl_sta = Arc::clone(&timeline);
         harness.env.sta_wifi_scanner = Some(Arc::new(move |iface, _| {

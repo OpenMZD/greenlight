@@ -728,7 +728,7 @@ fn setup_server_direct_http_same_origin_json_validation_and_immediate_shutdown()
     let (st_get, body_get) =
         raw_http_exchange(addr, &format!("GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n"));
     assert_eq!(st_get, 200);
-    assert!(body_get.contains("<h1 class=\"title\">Greenlight</h1>"));
+    assert!(body_get.contains("<h1 class=\"brand-title\">Greenlight</h1>"));
     assert!(!body_get.contains("OldSecretPass123"));
 
     // 2. Non-JSON Content-Type on POST /save rejected fail-closed with 415

@@ -119,10 +119,10 @@
 
 ---
 
-### 1.15 Linux `wlcore` Single-VIF AP & STA Both Load `wl128x-fw-5-sr.bin` (NOT `wl128x-fw-5-mr.bin`)
-- **Symptom:** Removing `wl128x-fw-5-sr.bin` (`364 KiB`) while keeping `wl128x-fw-5-mr.bin` (`361 KiB`) caused `hostapd` AP startup to fail with `wlcore: ERROR could not get firmware ti-connectivity/wl128x-fw-5-sr.bin: -2` across 3 retries.
-- **Root Cause Proven in Linux `7.3.7` (`drivers/net/wireless/ti/wlcore/main.c:828-834`):** `wl12xx_fetch_firmware()` selects `wl->mr_fw_name` (`wl128x-fw-5-mr.bin`) **only** when `wl->last_vif_count > 1` (concurrent multi-VIF). For all single-interface operations (`last_vif_count <= 1`, covering both `wlan0` CarPlay AP and sequential `wlan0` post-drive STA), `wlcore` strictly requests `wl->sr_fw_name` (`wl128x-fw-5-sr.bin`, Rev `7.3.10.0.142`).
-- **Working Fix:** Always stage `wl128x-fw-5-sr.bin` in T=0 initramfs and omit `wl128x-fw-5-mr.bin` (`-361 KiB` saved, zero multi-VIF usage; verified **8/8** full `wlan0` down/up slim `hostapd` restarts with `wl128x-fw-5-sr.bin` only, `0` `wlcore: down`, `tx_failed=0`).
+### 1.15 Linux `wlcore` Single-VIF AP & STA Firmware Selection (Historical Single-Role Finding; Superseded by Always-On MR in `mzd-kit >= 0.4.6`)
+- **Historical Symptom (unpatched Linux `7.3.7`):** Removing `wl128x-fw-5-sr.bin` (`364 KiB`) while keeping `wl128x-fw-5-mr.bin` (`361 KiB`) caused `hostapd` AP startup to fail with `wlcore: ERROR could not get firmware ti-connectivity/wl128x-fw-5-sr.bin: -2` across 3 retries.
+- **Root Cause Proven in Upstream Linux `7.3.7` (`drivers/net/wireless/ti/wlcore/main.c:828-834`):** Unpatched `wl12xx_fetch_firmware()` selected `wl->mr_fw_name` (`wl128x-fw-5-mr.bin`) **only** when `wl->last_vif_count > 1` (concurrent multi-VIF). For single-interface operations (`last_vif_count <= 1`), upstream `wlcore` strictly requested `wl->sr_fw_name` (`wl128x-fw-5-sr.bin`, Rev `7.3.10.0.142`).
+- **Superseded (`mzd-kit >= 0.4.6` / MR-only):** Single-role `wl128x-fw-5-sr.bin` has been retired. `mzd-kit` now patches `wlcore` to boot multi-role `wl128x-fw-5-mr.bin` (Rev `7.5.7.0.50`) unconditionally for all VIF counts and omits `wl128x-fw-5-sr.bin` from the rootfs, enabling concurrent CarPlay AP (`wlan0`) + transient `scan0` sweeps with zero single-role fallback. Note that WL1285Q still enforces `#channels <= 1` for simultaneous AP+STA, so post-drive cross-channel STA sync continues to pause/resume `wlan0` AP cleanly via `mzd-wifi-ap`.
 
 ---
 

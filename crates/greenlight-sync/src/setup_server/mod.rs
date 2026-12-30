@@ -28,14 +28,13 @@ pub use mdns::{
 };
 pub use wifi_scan::{
     CONCURRENT_24GHZ_SCAN_FREQS_MHZ, CONCURRENT_CHANNEL_SCAN_TIMEOUT, CONCURRENT_SCAN_PASSES,
-    CONCURRENT_SCAN_TIMEOUT, DEDICATED_SCAN_TIMEOUT, DEFAULT_CONCURRENT_SCAN_VIF,
-    DEFAULT_WL128X_MR_FW_PATH, DEFAULT_WLCORE_PREFER_MR_PATH, IW_EXIT_EBUSY, IW_EXIT_ENOENT,
-    SCAN_ABORT_TIMEOUT, ScannedWifiNetwork, WifiScanBackend, WifiScanMode, WifiScanOutcome,
-    WifiScanSecurity, build_iw_scan_abort_args, build_iw_scan_args, classify_iw_scan_abort_exit,
-    is_wl128x_multi_role_available, is_wl128x_multi_role_available_at, parse_iw_scan_networks,
-    parse_iw_scan_networks_excluding, parse_iw_scan_ssids, scan_nearby_networks,
-    scan_nearby_networks_with_backend, scan_nearby_networks_with_backend_timeout,
-    scan_nearby_ssids, scan_nearby_ssids_cancelable, unescape_iw_ssid,
+    CONCURRENT_SCAN_TIMEOUT, DEDICATED_SCAN_TIMEOUT, DEFAULT_CONCURRENT_SCAN_VIF, IW_EXIT_EBUSY,
+    IW_EXIT_ENOENT, SCAN_ABORT_TIMEOUT, ScannedWifiNetwork, WifiScanBackend, WifiScanMode,
+    WifiScanOutcome, WifiScanSecurity, build_iw_scan_abort_args, build_iw_scan_args,
+    classify_iw_scan_abort_exit, parse_iw_scan_networks, parse_iw_scan_networks_excluding,
+    parse_iw_scan_ssids, scan_nearby_networks, scan_nearby_networks_with_backend,
+    scan_nearby_networks_with_backend_timeout, scan_nearby_ssids, scan_nearby_ssids_cancelable,
+    unescape_iw_ssid,
 };
 
 use crate::config::{CARPLAY_AP_IP, DevSyncConfig};
@@ -98,7 +97,7 @@ pub struct SetupServerConfig {
     pub state_dir: Option<PathBuf>,
     /// Optional RAM log bundle sources for `GET /api/logs/latest`.
     pub log_sources: Option<LogBundleSources>,
-    /// Live status summary displayed on the Companion `System` tab.
+    /// Live status summary displayed on the Companion `About` section.
     pub status: CompanionStatusSnapshot,
     /// Optional custom nearby Wi-Fi SSID scanner for `GET /api/wifi/scan`.
     pub wifi_scanner: Option<WifiScannerFn>,
@@ -354,7 +353,7 @@ impl ServerState {
     }
 
     /// True only when a live nearby Wi-Fi scan can actually run (custom scanner, injected
-    /// backend + scan mode, dedicated non-AP Linux interface, or verified WL1285Q Multi-Role).
+    /// backend + scan mode, dedicated non-AP Linux interface, or Linux WL1285Q Multi-Role `scan0`).
     pub(super) fn can_scan_wifi(&self) -> bool {
         if self.wifi_scanner.is_some() {
             return true;

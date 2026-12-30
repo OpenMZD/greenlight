@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unit and HTTP integration tests for fail-closed WL1285Q Multi-Role `scan0` detection,
+//! Unit and HTTP integration tests for WL1285Q Multi-Role `scan0` concurrent sweeping,
 //! `iw scan` RSSI/security/AP-exclusion parsing, unconditional RAII `scan0` teardown, and
 //! concurrent `/api/wifi/scan` serialization.
 
@@ -9,42 +9,16 @@ use greenlight_sync::{
     CONCURRENT_SCAN_TIMEOUT, CompanionStatusSnapshot, DEFAULT_CONCURRENT_SCAN_VIF, IW_EXIT_EBUSY,
     IW_EXIT_ENOENT, SCAN_ABORT_TIMEOUT, ScannedWifiNetwork, SetupServerConfig, SetupServerHandle,
     WifiScanBackend, WifiScanMode, WifiScanOutcome, WifiScanSecurity, build_iw_scan_abort_args,
-    build_iw_scan_args, classify_iw_scan_abort_exit, is_wl128x_multi_role_available_at,
-    parse_iw_scan_networks_excluding, parse_iw_scan_ssids, scan_nearby_networks_with_backend,
+    build_iw_scan_args, classify_iw_scan_abort_exit, parse_iw_scan_networks_excluding,
+    parse_iw_scan_ssids, scan_nearby_networks_with_backend,
     scan_nearby_networks_with_backend_timeout,
 };
-use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-
-static SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = PathBuf::from(format!("/tmp/gl-scan0-{tag}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ScanOp {
@@ -260,44 +234,6 @@ fn raw_http_bytes(addr: SocketAddr, req: &[u8]) -> (u16, String, Vec<u8>) {
         .and_then(|c| c.parse::<u16>().ok())
         .unwrap_or(0);
     (status, head, buf[sep + 4..].to_vec())
-}
-
-#[test]
-fn wl128x_multi_role_detection_is_strictly_fail_closed() {
-    let td = TempDir::new("mr-det");
-    let prefer_mr = td.path().join("prefer_mr");
-    let fw_bin = td.path().join("wl128x-fw-5-mr.bin");
-
-    // 1. Both missing -> false (older mzd-kit <= 0.4.5)
-    assert!(!is_wl128x_multi_role_available_at(&prefer_mr, &fw_bin));
-
-    // 2. Non-empty firmware without prefer_mr -> false
-    fs::write(&fw_bin, b"MR_FW_BLOB").unwrap();
-    assert!(!is_wl128x_multi_role_available_at(&prefer_mr, &fw_bin));
-
-    // 3. prefer_mr = N / 0 / empty -> false
-    for bad in ["N\n", "0\n", "", "false\n"] {
-        fs::write(&prefer_mr, bad).unwrap();
-        assert!(!is_wl128x_multi_role_available_at(&prefer_mr, &fw_bin));
-    }
-
-    // 4. prefer_mr = Y with missing, empty, or directory firmware -> false
-    fs::write(&prefer_mr, "Y\n").unwrap();
-    fs::remove_file(&fw_bin).unwrap();
-    assert!(!is_wl128x_multi_role_available_at(&prefer_mr, &fw_bin));
-    fs::write(&fw_bin, b"").unwrap();
-    assert!(!is_wl128x_multi_role_available_at(&prefer_mr, &fw_bin));
-    fs::remove_file(&fw_bin).unwrap();
-    fs::create_dir_all(&fw_bin).unwrap();
-    assert!(!is_wl128x_multi_role_available_at(&prefer_mr, &fw_bin));
-    fs::remove_dir(&fw_bin).unwrap();
-
-    // 5. Non-empty firmware + prefer_mr = Y / y / 1 -> true (mzd-kit >= 0.4.6)
-    fs::write(&fw_bin, b"MR_FW_BLOB").unwrap();
-    for good in ["Y\n", "y\n", "1\n", " 1 "] {
-        fs::write(&prefer_mr, good).unwrap();
-        assert!(is_wl128x_multi_role_available_at(&prefer_mr, &fw_bin));
-    }
 }
 
 #[test]
@@ -818,9 +754,10 @@ fn companion_http_scan0_serializes_concurrent_scans_and_serves_polished_ui() {
         .read_to_string(&mut ui_html)
         .unwrap();
     assert!(ui_html.contains("Scanning nearby 2.4 GHz networks..."));
-    assert!(ui_html.contains("scan-row"));
-    assert!(ui_html.contains("sec-pill"));
-    assert!(ui_html.contains("rssiBars"));
+    assert!(ui_html.contains("id=\"btn-refresh\""));
+    assert!(ui_html.contains("id=\"nearby-group\""));
+    assert!(ui_html.contains("rssiToBars"));
+    assert!(ui_html.contains("wifiSvg"));
     assert!(ui_html.contains("AbortController"));
     assert!(!ui_html.contains('\u{2014}'));
 
@@ -913,8 +850,9 @@ fn scan0_live_carplay_timeout_chain_agrees_across_server_and_ui() {
     let ui_html = String::from_utf8(body_ui).unwrap();
 
     let js_timeout_ms: u64 = ui_html
-        .split("const SCAN_TIMEOUT_MS=")
+        .split("const SCAN_TIMEOUT_MS")
         .nth(1)
+        .and_then(|rest| rest.trim_start().strip_prefix('='))
         .and_then(|rest| rest.split(';').next())
         .and_then(|num| num.trim().parse().ok())
         .expect("companion UI must declare numeric SCAN_TIMEOUT_MS");
@@ -1425,11 +1363,25 @@ fn companion_ui_explains_upload_diagnostics_and_gates_empty_saved_networks() {
     srv.shutdown();
     assert_eq!(st, 200);
     let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("Home Wi-Fi"));
+    assert!(html.contains("Nearby Networks"));
+    assert!(html.contains("Add Network Manually"));
     assert!(html.contains("Scanning nearby 2.4 GHz networks..."));
-    assert!(html.contains("pauses CarPlay and this Companion page"));
-    assert!(html.contains("configured telemetry server"));
-    assert!(html.contains("Add a Wi-Fi network in the Wi-Fi tab first"));
-    assert!(html.contains("$('btn-upload').disabled=!hasNets;"));
+    assert!(html.contains("Send Diagnostics"));
+    assert!(html.contains("Save Flight Log (.tar.gz)"));
+    assert!(html.contains("briefly pauses CarPlay Wi-Fi to join a saved Home Wi-Fi network"));
+    assert!(
+        html.contains("Add a saved Home Wi-Fi network above to send diagnostics from your car.")
+    );
+    assert!(html.contains("$('btn-upload').disabled = !hasNets || uploadBusy;"));
+    assert!(html.contains("id=\"nearby-err\""));
+    assert!(html.contains("Included in .p12"));
+    assert!(html.contains("preventScroll: true"));
+    assert!(html.contains("ta.style.fontSize = '17px';"));
+    assert!(html.contains("Object.assign({}, opts, { headers: h })"));
+    assert!(html.contains("prefers-color-scheme: dark"));
+    assert!(!html.contains("role=\"tablist\""));
+    assert!(!html.contains("Vehicle Profile"));
     assert!(!html.contains('\u{2014}'));
 }
 

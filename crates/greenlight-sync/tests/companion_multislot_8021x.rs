@@ -503,6 +503,26 @@ BSS cc:dd:ee:ff:00:11(on wlan0)
     assert_eq!(parse_iw_scan_ssids(iw_out), vec!["🍂", "Work-8021X"]);
 }
 
+fn assert_redesigned_companion_ui_html(ui_html: &str) {
+    assert!(ui_html.contains("<h1 class=\"brand-title\">Greenlight</h1>"));
+    assert!(ui_html.contains("Custom Server"));
+    assert!(ui_html.contains("Save Flight Log (.tar.gz)"));
+    assert!(ui_html.contains("Scrub Personal Info"));
+    assert!(ui_html.contains("Join Automatically When Parked"));
+    assert!(!ui_html.contains("role=\"tablist\""));
+    assert!(!ui_html.contains("Vehicle Profile"));
+    assert!(!ui_html.contains('\u{2014}'));
+    assert!(!ui_html.contains("csrf_token"));
+    assert!(!ui_html.contains("X-CSRF-Token"));
+    // Real-iPhone UX invariants: 17 px inputs (no Safari auto-zoom), Show/Hide password toggles,
+    // centered delete confirmation dialog, keyboard attrs, and friendly disconnect message.
+    assert!(ui_html.contains("font-size: 17px;"));
+    assert!(ui_html.contains("autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\""));
+    assert!(ui_html.contains("class=\"pw-btn\""));
+    assert!(ui_html.contains("id=\"del-modal\""));
+    assert!(ui_html.contains("Disconnected from car. Re-open Wi-Fi Setup on the dash."));
+}
+
 #[test]
 fn companion_server_direct_http_ui_ux_and_eap_tls_upload() {
     let td = TempDir::new("companion-api");
@@ -557,25 +577,7 @@ fn companion_server_direct_http_ui_ux_and_eap_tls_upload() {
     GzDecoder::new(&body_ui[..])
         .read_to_string(&mut ui_html)
         .unwrap();
-    assert!(ui_html.contains("<h1 class=\"title\">Greenlight</h1>"));
-    assert!(ui_html.contains("Custom Server (Advanced)"));
-    assert!(ui_html.contains("Download Latest Flight Log"));
-    assert!(!ui_html.contains('\u{2014}'));
-    assert!(!ui_html.contains("csrf_token"));
-    assert!(!ui_html.contains("X-CSRF-Token"));
-    // Real-iPhone UX invariants: 16 px inputs (no Safari auto-zoom), #scan-box outside .fld,
-    // Show/Hide password toggles, keyboard attrs, and friendly disconnect message.
-    assert!(ui_html.contains("font-size:16px"));
-    assert!(ui_html.contains("autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\""));
-    assert!(ui_html.contains("class=\"pw-tog\""));
-    assert!(ui_html.contains("Disconnected from car. Re-open Wi-Fi Setup on the dash."));
-    let ssid_pos = ui_html.find("id=\"ed-ssid\"").unwrap();
-    let fld_close_pos = ui_html[ssid_pos..].find("</div>").unwrap() + ssid_pos;
-    let scan_box_pos = ui_html.find("id=\"scan-box\"").unwrap();
-    assert!(
-        scan_box_pos > fld_close_pos,
-        "#scan-box must live outside the Network Name .fld container"
-    );
+    assert_redesigned_companion_ui_html(&ui_html);
     assert_eq!(
         srv.recv_event_timeout(Duration::from_secs(2)).unwrap(),
         CompanionEvent::ClientConnected

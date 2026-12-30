@@ -17,7 +17,7 @@ use greenlight_sync::{
     DEFAULT_UPLOAD_CONNECT_TIMEOUT_SECS, DEFAULT_WPA_CONF_PATH, DevSyncConfig, DiagQueue,
     DiagQueueConfig, HttpLogUploader, HttpUploadConfig, LogBundleSources, LogUploader,
     SSH_AUTH_SOCK_ENV, UploadMethod, UploadUrlPolicy, WifiPlatform, WifiScanBackend, WifiScannerFn,
-    default_setup_bind_addr, detect_wlan_ifaces_at, is_wl128x_multi_role_available,
+    default_setup_bind_addr, detect_wlan_ifaces_at,
 };
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
@@ -55,9 +55,6 @@ pub(in crate::supervisor) type UploaderFactory = Arc<
 
 /// Callback returning available `wlan*` interface names (sorted).
 pub(in crate::supervisor) type IfaceDetector = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
-
-/// Fail-closed detector verifying WL1285Q Multi-Role capability (`prefer_mr=Y/1` + `-mr.bin`).
-pub(in crate::supervisor) type MultiRoleDetector = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Callback returning active non-loopback, non-link-local `(iface, ipv4)` pairs.
 pub(in crate::supervisor) type NetIpv4Detector =
@@ -99,7 +96,6 @@ pub(in crate::supervisor) struct DevSyncEnv {
     pub(in crate::supervisor) wifi_platform_factory: WifiPlatformFactory,
     pub(in crate::supervisor) uploader_factory: UploaderFactory,
     pub(in crate::supervisor) iface_detector: IfaceDetector,
-    pub(in crate::supervisor) wl128x_mr_detector: MultiRoleDetector,
     pub(in crate::supervisor) net_ipv4_detector: NetIpv4Detector,
     pub(in crate::supervisor) eth0_dhcp_enabled: bool,
     pub(in crate::supervisor) p4_writable_check: P4WritableCheck,
@@ -146,7 +142,6 @@ impl DevSyncEnv {
             wifi_platform_factory: default_wifi_platform_factory(),
             uploader_factory: default_uploader_factory(),
             iface_detector: Arc::new(|| detect_wlan_ifaces_at(Path::new("/sys/class/net"))),
-            wl128x_mr_detector: Arc::new(is_wl128x_multi_role_available),
             net_ipv4_detector: Arc::new(list_active_ipv4_addrs),
             eth0_dhcp_enabled: default_eth0_dhcp_enabled(),
             p4_writable_check: Arc::new(is_dir_writable_unix),

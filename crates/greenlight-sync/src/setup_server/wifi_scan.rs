@@ -2,7 +2,7 @@
 //! Nearby Wi-Fi scanner for the parked Kodo Companion UI and STA away-from-home pre-filtering.
 //!
 //! Supports both direct scanning on a dedicated non-AP STA interface (e.g. USB `wlan1`) and
-//! fail-closed concurrent scanning on WL1285Q Multi-Role (`wl128x-fw-5-mr.bin` + `prefer_mr=Y/1`)
+//! concurrent scanning on WL1285Q Multi-Role (`wl128x-fw-5-mr.bin`, always-on in `mzd-kit >= 0.4.6`)
 //! via a transient managed VIF (`scan0`) with unconditional RAII teardown and serialized access.
 
 #[cfg(target_os = "linux")]
@@ -19,17 +19,9 @@ pub use super::wifi_scan_parse::{
 use super::wifi_scan_parse::{finalize_scanned_networks, merge_iw_scan_networks_excluding};
 use crate::wifi::validate_iface_name;
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
-/// Sysfs parameter proving the loaded `wlcore` driver booted with Multi-Role enabled (`Y` or `1`).
-pub const DEFAULT_WLCORE_PREFER_MR_PATH: &str = "/sys/module/wlcore/parameters/prefer_mr";
-
-/// TI WL1285Q Multi-Role firmware image required for concurrent AP + transient `scan0` managed VIF.
-pub const DEFAULT_WL128X_MR_FW_PATH: &str = "/lib/firmware/ti-connectivity/wl128x-fw-5-mr.bin";
 
 /// Transient managed VIF name created on `ap_iface`'s phy during concurrent WL1285Q scanning.
 pub const DEFAULT_CONCURRENT_SCAN_VIF: &str = "scan0";
@@ -115,37 +107,6 @@ pub trait WifiScanBackend: Send + Sync {
         timeout: Duration,
         cancel: &AtomicBool,
     ) -> Result<String, String>;
-}
-
-/// Fail-closed check verifying BOTH `wlcore.prefer_mr` (`Y` or `1`) AND a non-empty
-/// `wl128x-fw-5-mr.bin` firmware blob at the given paths.
-///
-/// Older single-role `mzd-kit <= 0.4.5` kernels return `false` so creating `scan0` is never
-/// attempted on single-role firmware (where adding a second VIF crashes `wlcore`).
-pub fn is_wl128x_multi_role_available_at(prefer_mr_path: &Path, mr_fw_path: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(prefer_mr_path) else {
-        return false;
-    };
-    let val = raw.trim();
-    if !(val.eq_ignore_ascii_case("Y") || val == "1") {
-        return false;
-    }
-    fs::metadata(mr_fw_path).is_ok_and(|m| m.is_file() && m.len() > 0)
-}
-
-/// Fail-closed production check for WL1285Q Multi-Role capability on the running Linux host.
-pub fn is_wl128x_multi_role_available() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        is_wl128x_multi_role_available_at(
-            Path::new(DEFAULT_WLCORE_PREFER_MR_PATH),
-            Path::new(DEFAULT_WL128X_MR_FW_PATH),
-        )
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
 }
 
 pub(super) fn is_scan_timeout_err(err: &str) -> bool {

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::net::TcpStream;
 use std::path::Path;
 
-/// Live status metadata surfaced on the Companion UI `System` tab.
+/// Live status metadata surfaced on the Companion page `About` section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompanionStatusSnapshot {
     pub queued_logs_count: usize,
@@ -27,7 +27,7 @@ pub struct CompanionStatusSnapshot {
     pub os_version: String,
     pub vip_link_label: String,
     pub wifi_scan_iface: Option<String>,
-    /// Explicit scan strategy (dedicated non-AP `wlan1` or verified WL1285Q Multi-Role `scan0`).
+    /// Explicit scan strategy (dedicated non-AP `wlan1` or WL1285Q Multi-Role `scan0`).
     pub wifi_scan_mode: Option<WifiScanMode>,
     /// Active CarPlay SoftAP SSID excluded from nearby scan results.
     pub ap_ssid: Option<String>,
@@ -55,7 +55,7 @@ pub enum CompanionEvent {
     ClientConnected,
     /// User added/edited/removed a Wi-Fi slot or toggled updates/diagnostics/custom server.
     ConfigUpdated(DevSyncConfig),
-    /// User tapped `Upload Diagnostics Now` on the mobile `System` tab.
+    /// User tapped `Send Diagnostics` on the parked Companion page.
     UploadNowRequested,
 }
 

@@ -68,9 +68,9 @@ impl DevSyncController {
                 Some(scan_iface.clone()),
                 Some(WifiScanMode::DedicatedStaIface(scan_iface)),
             )
-        } else if (self.env.wl128x_mr_detector)() {
-            // Verified WL1285Q Multi-Role (`prefer_mr=Y/1` + `wl128x-fw-5-mr.bin`): concurrent
-            // transient `scan0` managed VIF while CarPlay SoftAP stays up on `ap_iface`.
+        } else if ifaces.iter().any(|i| i == &self.env.ap_iface) {
+            // Built-in WL1285Q Multi-Role (always-on in mzd-kit >= 0.4.6): concurrent transient
+            // `scan0` managed VIF while CarPlay SoftAP stays up on `ap_iface`.
             (
                 None,
                 Some(WifiScanMode::ConcurrentMultiRoleVif {
@@ -79,8 +79,7 @@ impl DevSyncController {
                 }),
             )
         } else {
-            // Older single-role `mzd-kit <= 0.4.5` or non-Linux host: fail closed so we never
-            // add a secondary VIF onto single-role `wlcore`.
+            // No wireless interface present (e.g. simulator or headless host without wlan0).
             (None, None)
         };
         let (queued_count, queued_bytes) = self.queued_stats();
