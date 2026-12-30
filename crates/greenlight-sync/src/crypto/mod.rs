@@ -8,8 +8,18 @@
 //! (and cross-checked against OpenSSL `ED25519` keys).
 
 mod ed25519;
+mod openssh_cert;
+mod openssh_key;
 mod sha;
 
+pub use openssh_cert::{
+    ParsedSshCertificate, format_ssh_sha256_fingerprint, is_openssh_cert_type,
+    parse_openssh_user_cert,
+};
+pub use openssh_key::{
+    base64_decode_strict, base64_encode, fill_os_random, format_openssh_ed25519_private_pem,
+    format_openssh_ed25519_public, generate_openssh_ed25519_keypair,
+};
 pub use sha::{Sha256, Sha512};
 
 use ed25519::{ed25519_public_from_seed, ed25519_sign, ed25519_verify};
@@ -226,7 +236,7 @@ fn hex_nibble(b: u8) -> Result<u8, CryptoError> {
     }
 }
 
-fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

@@ -1,23 +1,56 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `greenlight-sync` — Layer-2 Home Wi-Fi STA Sync and Ed25519-Signed OTA Staging.
+//! `greenlight-sync`: Layer-2 Developer Sync, Pure-Rust Log Uploader, Per-Interface STA +
+//! OpenSSH CA Manager, Parked iPhone QR Setup Server, and Ed25519-Signed OTA Staging.
 //!
-//! Post-drive power-hold & 12 V battery voltage protection live canonically in Layer 1
-//! (`mzdd-core::power` in `aeharding/mzd-kit`); this crate owns strictly Guest-level Wi-Fi STA
-//! orchestration, FIPS 180-4 / RFC 8032 crypto, and Ed25519-signed OTA manifest verification:
-//! - [`crypto`]: Pure-Rust FIPS 180-4 SHA-256 / SHA-512 & RFC 8032 Ed25519 (zero external crates;
-//!   rejects small-order public keys & signature points)
-//! - [`wifi`]: Sequential AP -> STA controller with mandatory `INPUT`/`OUTPUT`/`FORWARD`
-//!   firewall, IPv6 RA/disable before link UP, IPv4-only CarPlay AP return, and PSK zeroization
-//! - [`ota`]: Ed25519-signed OTA manifest verifier, production Linux HTTPS `curl` transport,
-//!   streaming RAM-first staging, and rollback-safe A/B handoff
+//! Post-drive power-hold and 12 V battery voltage protection live canonically in Layer 1
+//! (`mzdd-core::power` in `aeharding/mzd-kit`); this crate owns Guest-level developer sync,
+//! Wi-Fi STA orchestration, OpenSSH debug supervision, FIPS 180-4 / RFC 8032 crypto, and OTA:
+//! - [`config`]: Typed `DevSyncConfig`, strict URL/SSH/CA validation, atomic `0600` persistence
+//! - [`crypto`]: Pure-Rust FIPS 180-4 SHA-256/SHA-512, RFC 8032 Ed25519, Base64, OpenSSH keygen
+//! - [`logs`]: Sanitized RAM-to-`.tar.gz` drive log bundler, bounded away-from-home `p4` queue,
+//!   and pure-Rust `ureq 3` + `rustls` HTTP/HTTPS uploader
+//! - [`ota`]: Ed25519-signed OTA manifest verifier, HTTPS transport, RAM-first A/B staging
+//! - [`setup_server`]: Parked-only iPhone Safari QR setup micro-HTTP server (`192.168.100.1:8790`)
+//! - [`ssh`]: Standard OpenSSH `sshd` debug manager bound strictly to `<sta_ip>:22`
+//! - [`wifi`]: Per-interface AP/STA controller with dual-radio USB STA support, EROFS DNS,
+//!   and strict `INPUT`/`OUTPUT`/`FORWARD` firewall
 
+pub mod config;
 pub mod crypto;
+pub mod logs;
 pub mod ota;
+pub mod setup_server;
+pub mod ssh;
+pub mod ssh_auth;
 pub mod wifi;
 
+pub use config::{
+    CARPLAY_AP_IP, ConfigError, DEFAULT_STATE_DIR, DEV_SYNC_CONFIG_FILENAME, DevSyncConfig,
+    MAX_BEARER_TOKEN_BYTES, MAX_DEV_SYNC_CONFIG_BYTES, MAX_SSH_AUTHORIZED_KEYS,
+    MAX_SSH_KEY_LINE_BYTES, MAX_SSH_TRUSTED_CA_KEYS, MAX_UPLOAD_URL_BYTES, ParsedUploadUrl,
+    UploadScheme, UploadUrlPolicy, config_path, is_rfc1918_ipv4, validate_bearer_token,
+    validate_ssh_authorized_key_line, validate_ssh_trusted_ca_key_line, validate_upload_url,
+    validate_upload_url_with_policy,
+};
 pub use crypto::{
-    CryptoError, Ed25519PublicKey, Ed25519Signature, Ed25519SigningKey, Sha256, Sha256Digest,
-    Sha512, zeroize_bytes, zeroize_string,
+    CryptoError, Ed25519PublicKey, Ed25519Signature, Ed25519SigningKey, ParsedSshCertificate,
+    Sha256, Sha256Digest, Sha512, base64_decode_strict, base64_encode, ct_eq_bytes, fill_os_random,
+    format_openssh_ed25519_private_pem, format_openssh_ed25519_public,
+    format_ssh_sha256_fingerprint, generate_openssh_ed25519_keypair, is_openssh_cert_type,
+    parse_openssh_user_cert, zeroize_bytes, zeroize_string,
+};
+pub use logs::{
+    ArchiveEntry, BuiltLogBundle, DEFAULT_CMD_TIMEOUT_MS, DEFAULT_DIAG_QUEUE_DIR,
+    DEFAULT_GUEST_LOG_DIR, DEFAULT_MAX_BUNDLE_COMPRESSED_BYTES, DEFAULT_MAX_QUEUE_TOTAL_BYTES,
+    DEFAULT_MAX_QUEUED_BUNDLES, DEFAULT_MIN_QUEUE_FREE_BYTES, DEFAULT_PER_FILE_TAIL_BYTES,
+    DEFAULT_RAM_LOG_DIR, DEFAULT_SHUTDOWN_TAIL_DIR, DEFAULT_UPLOAD_CONNECT_TIMEOUT_SECS,
+    DEFAULT_UPLOAD_TOTAL_TIMEOUT_SECS, DiagQueue, DiagQueueConfig, DiagQueueGate,
+    DriveLogSyncOutcome, HttpLogUploader, HttpUploadConfig, LogBundleError, LogBundleSources,
+    LogUploader, MAX_UPLOAD_TOTAL_TIMEOUT_SECS, MockLogUploader, QueueEnqueueResult, QueuedBundle,
+    RAM_DIAG_EXTRA_FILES, RAM_LOG_ALLOWLIST_STEMS, SHUTDOWN_TAIL_ALLOWLIST, UploadMethod,
+    UploadReceipt, build_bounded_tar_gz, build_ram_log_bundle, build_target_url,
+    cleanup_shutdown_tail_after_upload, encode_ustar_gz, load_pem_root_certs, redact_log_bytes,
+    sync_drive_logs_on_park, validate_bundle_filename,
 };
 pub use ota::{
     AbCommitResult, BootSlot, CurlOtaConfig, CurlOtaTransport, DEFAULT_CURL_BIN,
@@ -29,9 +62,29 @@ pub use ota::{
     commit_staged_release_to_cmuboot, stage_verified_release_in_ram, validate_https_url,
     validate_safe_rel_path, verify_signed_envelope,
 };
+pub use setup_server::{
+    DEFAULT_SETUP_SERVER_PORT, DEFAULT_SETUP_SERVER_TIMEOUT_SECS, SetupServerConfig,
+    SetupServerError, SetupServerHandle, default_setup_bind_addr,
+};
+pub use ssh::{
+    DEFAULT_SSH_AUTH_CMD_BIN, DEFAULT_SSH_PORT, DEFAULT_SSH_RUNTIME_DIR, DEFAULT_SSHD_BIN,
+    PreparedSshFiles, SshDebugConfig, SshDebugManager, SshError, render_sshd_config,
+    validate_ssh_listen_ip,
+};
+pub use ssh_auth::{
+    DEFAULT_AUTHORIZE_WINDOW_SECS, DEFAULT_HELPER_READ_TIMEOUT_SECS, DEFAULT_SSH_AUTH_SOCK_PATH,
+    SSH_AUTH_SOCK_ENV, SSH_AUTH_STATE_DIR_ENV, SshAuthBroker, SshAuthBrokerConfig, SshAuthDecision,
+    SshAuthError, SshAuthPrompt, evaluate_ssh_auth, find_saved_authorized_line,
+    format_cert_authority_line, run_ssh_auth_cli,
+};
+#[cfg(target_os = "linux")]
+pub use wifi::LinuxWifiPlatform;
 pub use wifi::{
-    DEFAULT_CA_BUNDLE_PATH, DEFAULT_RUNTIME_DIR, DEFAULT_WLAN_IFACE, DEFAULT_WPA_CONF_PATH,
-    HomeWifiProfile, MockWifiPlatform, StaLease, WifiError, WifiOp, WifiPlatform,
-    WifiStaController, enforce_iface_ipv4_only_at, ensure_secure_dir, remove_wpa_config_secure,
-    stop_pidfile, write_wpa_config_secure,
+    CHAIN_STA_FWD, CHAIN_STA_IN, CHAIN_STA_OUT, DEFAULT_AP_IFACE, DEFAULT_CA_BUNDLE_PATH,
+    DEFAULT_EROFS_RESOLV_CONF_PATH, DEFAULT_MZD_WIFI_AP_BIN, DEFAULT_RUNTIME_DIR,
+    DEFAULT_USB_STA_IFACE, DEFAULT_WLAN_IFACE, DEFAULT_WPA_CONF_PATH, HomeWifiProfile,
+    MockWifiPlatform, StaFirewallPolicy, StaLease, WifiError, WifiOp, WifiPlatform,
+    WifiStaController, build_sta_in_rules, build_sta_out_rules, detect_wlan_ifaces_at,
+    enforce_iface_ipv4_only_at, ensure_secure_dir, remove_wpa_config_secure,
+    render_erofs_udhcpc_script, select_sta_iface, stop_pidfile, write_wpa_config_secure,
 };

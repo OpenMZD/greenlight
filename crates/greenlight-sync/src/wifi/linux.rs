@@ -1,22 +1,31 @@
-//! Real Linux WL1285Q AP <-> STA implementation with strict `iptables` firewall and IPv6 control.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Real Linux per-interface AP <-> STA implementation with Layer-1 `mzd-wifi-ap` handoff,
+//! EROFS-safe `/run/mzd-init/resolv.conf` DHCPv4 DNS, strict `iptables` firewall, and SSH gate.
 
 use super::fs_hygiene::{
     enforce_iface_ipv4_only_at, ensure_secure_dir, remove_wpa_config_secure, stop_pidfile,
     write_sysctl_value_no_follow, write_wpa_config_secure,
 };
-use super::{DEFAULT_RUNTIME_DIR, StaLease, WifiError, WifiPlatform};
+use super::linux_rules::{
+    CHAIN_STA_FWD, CHAIN_STA_IN, CHAIN_STA_OUT, DEFAULT_EROFS_RESOLV_CONF_PATH,
+    DEFAULT_MZD_WIFI_AP_BIN, build_sta_in_rules, build_sta_out_rules, render_erofs_udhcpc_script,
+};
+use super::{DEFAULT_RUNTIME_DIR, StaFirewallPolicy, StaLease, WifiError, WifiPlatform};
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const CHAIN_STA_IN: &str = "GREENLIGHT_STA_IN";
-const CHAIN_STA_OUT: &str = "GREENLIGHT_STA_OUT";
-const CHAIN_STA_FWD: &str = "GREENLIGHT_STA_FWD";
+const HOSTAPD_PID_PATH: &str = "/run/mzd-init/hostapd.pid";
+const UDHCPD_PID_PATH: &str = "/run/mzd-init/udhcpd.pid";
 
 #[derive(Debug, Clone)]
 pub struct LinuxWifiPlatform {
     runtime_dir: PathBuf,
+    mzd_wifi_ap_bin: PathBuf,
+    resolv_conf_path: PathBuf,
+    firewall_policy: StaFirewallPolicy,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -24,6 +33,9 @@ impl Default for LinuxWifiPlatform {
     fn default() -> Self {
         Self {
             runtime_dir: PathBuf::from(DEFAULT_RUNTIME_DIR),
+            mzd_wifi_ap_bin: PathBuf::from(DEFAULT_MZD_WIFI_AP_BIN),
+            resolv_conf_path: PathBuf::from(DEFAULT_EROFS_RESOLV_CONF_PATH),
+            firewall_policy: StaFirewallPolicy::default(),
             cancel: None,
         }
     }
@@ -33,12 +45,22 @@ impl LinuxWifiPlatform {
     pub fn with_runtime_dir(runtime_dir: impl Into<PathBuf>) -> Self {
         Self {
             runtime_dir: runtime_dir.into(),
-            cancel: None,
+            ..Self::default()
         }
     }
 
+    pub fn with_mzd_wifi_ap_bin(mut self, path: impl Into<PathBuf>) -> Self {
+        self.mzd_wifi_ap_bin = path.into();
+        self
+    }
+
+    pub fn with_resolv_conf_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.resolv_conf_path = path.into();
+        self
+    }
+
     /// Attach a cooperative cancellation flag polled during `wait_sta_associated` and
-    /// `acquire_dhcp_v4` so `ACC ON` / FMVSS 111 Reverse / emergency sleep aborts within `<= 200 ms`.
+    /// `acquire_dhcp_v4` so `ACC ON` / Reverse / emergency sleep aborts within `<= 200 ms`.
     pub fn with_cancel_flag(
         mut self,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -61,6 +83,20 @@ impl LinuxWifiPlatform {
         self.runtime_dir.join(format!("sta-udhcpc-{iface}.pid"))
     }
 
+    fn udhcpc_script_path(&self) -> PathBuf {
+        self.runtime_dir.join("sta-udhcpc.script")
+    }
+
+    fn has_mzd_wifi_ap_helper(&self) -> bool {
+        fs::symlink_metadata(&self.mzd_wifi_ap_bin)
+            .map(|m| {
+                m.file_type().is_file()
+                    && !m.file_type().is_symlink()
+                    && (m.permissions().mode() & 0o111) != 0
+            })
+            .unwrap_or(false)
+    }
+
     fn run_cmd(prog: &str, args: &[&str]) -> Result<String, String> {
         let out = std::process::Command::new(prog)
             .args(args)
@@ -76,6 +112,13 @@ impl LinuxWifiPlatform {
                 String::from_utf8_lossy(&out.stderr).trim()
             ))
         }
+    }
+
+    fn run_iptables_owned(args: &[String]) -> Result<(), WifiError> {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        Self::run_cmd("iptables", &refs)
+            .map(|_| ())
+            .map_err(WifiError::FirewallFailed)
     }
 
     fn iptables_delete_all(args: &[&str]) {
@@ -124,10 +167,91 @@ impl LinuxWifiPlatform {
         Self::run_cmd("iptables", &["-F", chain]).map_err(WifiError::FirewallFailed)?;
         Ok(())
     }
+
+    fn prepare_erofs_udhcpc_script(&self) -> Result<PathBuf, WifiError> {
+        let resolv = self.resolv_conf_path.to_str().ok_or_else(|| {
+            WifiError::DhcpFailed("resolv_conf_path is not valid UTF-8".to_string())
+        })?;
+        let script = render_erofs_udhcpc_script(resolv)?;
+        let script_path = self.udhcpc_script_path();
+        write_wpa_config_secure(&script_path, &script)
+            .map_err(|e| WifiError::DhcpFailed(format!("write udhcpc script: {e}")))?;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700))
+            .map_err(|e| WifiError::DhcpFailed(format!("chmod 0700 udhcpc script: {e}")))?;
+        Ok(script_path)
+    }
+
+    fn parse_default_gateway(iface: &str) -> Option<String> {
+        let out = Self::run_cmd("ip", &["-4", "route", "show", "dev", iface]).ok()?;
+        out.lines().find_map(|ln| {
+            let mut toks = ln.split_whitespace();
+            if toks.next()? != "default" {
+                return None;
+            }
+            while let Some(tok) = toks.next() {
+                if tok == "via" {
+                    return toks.next().map(str::to_string);
+                }
+            }
+            None
+        })
+    }
 }
 
 impl WifiPlatform for LinuxWifiPlatform {
+    fn set_firewall_policy(&mut self, policy: StaFirewallPolicy) {
+        self.firewall_policy = policy;
+    }
+
+    fn set_ssh_inbound(&mut self, _iface: &str, enabled: bool) -> Result<(), WifiError> {
+        self.firewall_policy.allow_ssh_inbound = enabled;
+        Self::iptables_delete_all(&[
+            "-D",
+            CHAIN_STA_IN,
+            "-p",
+            "tcp",
+            "--dport",
+            "22",
+            "-j",
+            "ACCEPT",
+        ]);
+        if enabled {
+            Self::run_cmd(
+                "iptables",
+                &[
+                    "-I",
+                    CHAIN_STA_IN,
+                    "2",
+                    "-p",
+                    "tcp",
+                    "--dport",
+                    "22",
+                    "-j",
+                    "ACCEPT",
+                ],
+            )
+            .map_err(WifiError::FirewallFailed)?;
+        }
+        Ok(())
+    }
+
     fn stop_ap_services(&mut self, iface: &str) -> Result<(), WifiError> {
+        if self.has_mzd_wifi_ap_helper() {
+            let helper = self.mzd_wifi_ap_bin.to_string_lossy().into_owned();
+            if Self::run_cmd(&helper, &["pause", "--iface", iface]).is_ok() {
+                return Ok(());
+            }
+        }
+        let _ = stop_pidfile(
+            Path::new(HOSTAPD_PID_PATH),
+            Some("hostapd"),
+            Duration::from_millis(800),
+        );
+        let _ = stop_pidfile(
+            Path::new(UDHCPD_PID_PATH),
+            Some("udhcpd"),
+            Duration::from_millis(500),
+        );
         let _ = Self::run_cmd("killall", &["hostapd"]);
         let _ = Self::run_cmd("killall", &["udhcpd"]);
         let _ = Self::run_cmd("ip", &["addr", "flush", "dev", iface]);
@@ -135,7 +259,7 @@ impl WifiPlatform for LinuxWifiPlatform {
     }
 
     fn switch_to_managed_mode(&mut self, iface: &str) -> Result<(), WifiError> {
-        // Keep link DOWN until firewall & IPv6 disable are installed!
+        // Keep link DOWN until firewall & IPv6 disable are installed.
         Self::run_cmd("ip", &["link", "set", iface, "down"])
             .map_err(WifiError::ModeSwitchFailed)?;
         Self::run_cmd("iw", &["dev", iface, "set", "type", "managed"])
@@ -152,28 +276,12 @@ impl WifiPlatform for LinuxWifiPlatform {
         enforce_iface_ipv4_only_at(Path::new(&disable_v6))
             .map_err(|e| WifiError::FirewallFailed(format!("{disable_v6}: {e}")))?;
 
-        // 2. INPUT chain: allow only ESTABLISHED,RELATED + DHCPv4 replies (UDP sport 67 -> dport 68), DROP rest.
+        // 2. INPUT chain: ESTABLISHED,RELATED + DHCPv4 (+ optional TCP 22 when SSH active) + DROP.
         Self::ensure_fresh_chain(CHAIN_STA_IN)?;
         Self::add_established_accept(CHAIN_STA_IN)?;
-        Self::run_cmd(
-            "iptables",
-            &[
-                "-A",
-                CHAIN_STA_IN,
-                "-p",
-                "udp",
-                "--sport",
-                "67",
-                "--dport",
-                "68",
-                "-j",
-                "ACCEPT",
-            ],
-        )
-        .map_err(WifiError::FirewallFailed)?;
-        Self::run_cmd("iptables", &["-A", CHAIN_STA_IN, "-j", "DROP"])
-            .map_err(WifiError::FirewallFailed)?;
-
+        for rule in build_sta_in_rules(self.firewall_policy.allow_ssh_inbound) {
+            Self::run_iptables_owned(&rule)?;
+        }
         Self::iptables_delete_all(&["-D", "INPUT", "-i", iface, "-j", CHAIN_STA_IN]);
         Self::run_cmd(
             "iptables",
@@ -181,70 +289,13 @@ impl WifiPlatform for LinuxWifiPlatform {
         )
         .map_err(WifiError::FirewallFailed)?;
 
-        // 3. OUTPUT chain: allow only ESTABLISHED,RELATED + DHCPv4 (UDP 68->67) + DNS (UDP/TCP 53) + HTTPS (TCP 443), DROP rest.
+        // 3. OUTPUT chain: ESTABLISHED,RELATED + DHCPv4 + DNS + HTTPS 443 (+ optional exact LAN target) + DROP.
+        let out_rules = build_sta_out_rules(self.firewall_policy.lan_upload_target)?;
         Self::ensure_fresh_chain(CHAIN_STA_OUT)?;
         Self::add_established_accept(CHAIN_STA_OUT)?;
-        Self::run_cmd(
-            "iptables",
-            &[
-                "-A",
-                CHAIN_STA_OUT,
-                "-p",
-                "udp",
-                "--sport",
-                "68",
-                "--dport",
-                "67",
-                "-j",
-                "ACCEPT",
-            ],
-        )
-        .map_err(WifiError::FirewallFailed)?;
-        Self::run_cmd(
-            "iptables",
-            &[
-                "-A",
-                CHAIN_STA_OUT,
-                "-p",
-                "udp",
-                "--dport",
-                "53",
-                "-j",
-                "ACCEPT",
-            ],
-        )
-        .map_err(WifiError::FirewallFailed)?;
-        Self::run_cmd(
-            "iptables",
-            &[
-                "-A",
-                CHAIN_STA_OUT,
-                "-p",
-                "tcp",
-                "--dport",
-                "53",
-                "-j",
-                "ACCEPT",
-            ],
-        )
-        .map_err(WifiError::FirewallFailed)?;
-        Self::run_cmd(
-            "iptables",
-            &[
-                "-A",
-                CHAIN_STA_OUT,
-                "-p",
-                "tcp",
-                "--dport",
-                "443",
-                "-j",
-                "ACCEPT",
-            ],
-        )
-        .map_err(WifiError::FirewallFailed)?;
-        Self::run_cmd("iptables", &["-A", CHAIN_STA_OUT, "-j", "DROP"])
-            .map_err(WifiError::FirewallFailed)?;
-
+        for rule in out_rules {
+            Self::run_iptables_owned(&rule)?;
+        }
         Self::iptables_delete_all(&["-D", "OUTPUT", "-o", iface, "-j", CHAIN_STA_OUT]);
         Self::run_cmd(
             "iptables",
@@ -252,11 +303,10 @@ impl WifiPlatform for LinuxWifiPlatform {
         )
         .map_err(WifiError::FirewallFailed)?;
 
-        // 4. FORWARD chain: unconditionally DROP any traffic forwarded to/from STA interface.
+        // 4. FORWARD chain: unconditionally DROP traffic forwarded to/from STA interface.
         Self::ensure_fresh_chain(CHAIN_STA_FWD)?;
         Self::run_cmd("iptables", &["-A", CHAIN_STA_FWD, "-j", "DROP"])
             .map_err(WifiError::FirewallFailed)?;
-
         Self::iptables_delete_all(&["-D", "FORWARD", "-i", iface, "-j", CHAIN_STA_FWD]);
         Self::iptables_delete_all(&["-D", "FORWARD", "-o", iface, "-j", CHAIN_STA_FWD]);
         Self::run_cmd(
@@ -322,12 +372,25 @@ impl WifiPlatform for LinuxWifiPlatform {
             return Err(WifiError::DhcpFailed(format!("DHCP cancelled on {iface}")));
         }
         ensure_secure_dir(&self.runtime_dir)?;
+        let script_path = self.prepare_erofs_udhcpc_script()?;
         let pid_path = self.udhcpc_pid_path(iface);
         let _ = fs::remove_file(&pid_path);
         let pid_arg = pid_path.to_string_lossy().into_owned();
+        let script_arg = script_path.to_string_lossy().into_owned();
         let tries = (timeout.as_secs() / 2).clamp(2, 10).to_string();
         let args = [
-            "-i", iface, "-p", &pid_arg, "-n", "-q", "-t", &tries, "-T", "2",
+            "-i",
+            iface,
+            "-p",
+            &pid_arg,
+            "-s",
+            &script_arg,
+            "-n",
+            "-q",
+            "-t",
+            &tries,
+            "-T",
+            "2",
         ];
         let mut child = std::process::Command::new("udhcpc")
             .args(args)
@@ -391,10 +454,11 @@ impl WifiPlatform for LinuxWifiPlatform {
                     .map(str::to_string)
             })
             .ok_or_else(|| WifiError::DhcpFailed(format!("no IPv4 address on {iface}")))?;
+        let gateway = Self::parse_default_gateway(iface);
         Ok(StaLease {
             iface: iface.to_string(),
             ipv4_addr: ipv4,
-            gateway: None,
+            gateway,
         })
     }
 
@@ -414,6 +478,7 @@ impl WifiPlatform for LinuxWifiPlatform {
         ) {
             first_err.get_or_insert(e);
         }
+        let _ = fs::remove_file(self.udhcpc_script_path());
         let _ = Self::run_cmd("ip", &["addr", "flush", "dev", iface]);
         match first_err {
             Some(e) => Err(e),
@@ -426,6 +491,7 @@ impl WifiPlatform for LinuxWifiPlatform {
     }
 
     fn clear_sta_firewall(&mut self, iface: &str) -> Result<(), WifiError> {
+        self.firewall_policy.allow_ssh_inbound = false;
         Self::iptables_delete_all(&["-D", "INPUT", "-i", iface, "-j", CHAIN_STA_IN]);
         let _ = Self::run_cmd("iptables", &["-F", CHAIN_STA_IN]);
         let _ = Self::run_cmd("iptables", &["-X", CHAIN_STA_IN]);
@@ -438,8 +504,6 @@ impl WifiPlatform for LinuxWifiPlatform {
         Self::iptables_delete_all(&["-D", "FORWARD", "-o", iface, "-j", CHAIN_STA_FWD]);
         let _ = Self::run_cmd("iptables", &["-F", CHAIN_STA_FWD]);
         let _ = Self::run_cmd("iptables", &["-X", CHAIN_STA_FWD]);
-
-        // Keep `{iface}` strictly IPv4-only (`disable_ipv6 = 1`) so Wireless CarPlay stays on IPv4.
         Ok(())
     }
 
@@ -449,13 +513,20 @@ impl WifiPlatform for LinuxWifiPlatform {
     }
 
     fn restore_ap_mode(&mut self, iface: &str) -> Result<(), WifiError> {
-        // Switch back to `__ap` while link is DOWN, then assert `disable_ipv6 = 1` strictly on
-        // `{iface}` so Wireless CarPlay stays IPv4-only and iOS tags UDP TimeSync replies WMM
-        // AC_VO (0xC0) instead of 0x00.
+        let disable_v6 = format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6");
+        if self.has_mzd_wifi_ap_helper() {
+            let helper = self.mzd_wifi_ap_bin.to_string_lossy().into_owned();
+            let helper_res = Self::run_cmd(&helper, &["resume", "--iface", iface])
+                .map(|_| ())
+                .map_err(WifiError::RestoreApFailed);
+            let ipv6_res = enforce_iface_ipv4_only_at(Path::new(&disable_v6))
+                .map_err(|e| WifiError::RestoreApFailed(format!("{disable_v6}: {e}")));
+            return helper_res.and(ipv6_res);
+        }
+
         let iw_res = Self::run_cmd("iw", &["dev", iface, "set", "type", "__ap"])
             .map(|_| ())
             .map_err(WifiError::RestoreApFailed);
-        let disable_v6 = format!("/proc/sys/net/ipv6/conf/{iface}/disable_ipv6");
         let ipv6_res = enforce_iface_ipv4_only_at(Path::new(&disable_v6))
             .map_err(|e| WifiError::RestoreApFailed(format!("{disable_v6}: {e}")));
         iw_res.and(ipv6_res)

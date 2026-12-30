@@ -1,6 +1,8 @@
-//! Deterministic mock [`WifiPlatform`] recording every AP <-> STA transition and firewall call.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Deterministic mock [`WifiPlatform`] recording every AP <-> STA transition, firewall policy,
+//! and SSH inbound toggle.
 
-use super::{StaLease, WifiError, WifiPlatform};
+use super::{StaFirewallPolicy, StaLease, WifiError, WifiPlatform};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,6 +16,7 @@ pub enum WifiOp {
     StartWpaSupplicant { iface: String, conf_path: PathBuf },
     WaitAssociated(String),
     AcquireDhcpV4(String),
+    SetSshInbound { iface: String, enabled: bool },
     StopStaServices(String),
     RemoveWpaConfig(PathBuf),
     ClearFirewall(String),
@@ -24,6 +27,7 @@ pub enum WifiOp {
 #[derive(Debug, Default)]
 pub struct MockWifiPlatform {
     pub ops: Vec<WifiOp>,
+    pub firewall_policy: StaFirewallPolicy,
     pub fail_firewall: Option<String>,
     pub fail_link_up: Option<String>,
     pub fail_assoc: Option<String>,
@@ -34,6 +38,19 @@ pub struct MockWifiPlatform {
 }
 
 impl WifiPlatform for MockWifiPlatform {
+    fn set_firewall_policy(&mut self, policy: StaFirewallPolicy) {
+        self.firewall_policy = policy;
+    }
+
+    fn set_ssh_inbound(&mut self, iface: &str, enabled: bool) -> Result<(), WifiError> {
+        self.firewall_policy.allow_ssh_inbound = enabled;
+        self.ops.push(WifiOp::SetSshInbound {
+            iface: iface.to_string(),
+            enabled,
+        });
+        Ok(())
+    }
+
     fn stop_ap_services(&mut self, iface: &str) -> Result<(), WifiError> {
         self.ops.push(WifiOp::StopApServices(iface.to_string()));
         Ok(())
@@ -114,6 +131,7 @@ impl WifiPlatform for MockWifiPlatform {
     }
 
     fn clear_sta_firewall(&mut self, iface: &str) -> Result<(), WifiError> {
+        self.firewall_policy.allow_ssh_inbound = false;
         self.ops.push(WifiOp::ClearFirewall(iface.to_string()));
         Ok(())
     }

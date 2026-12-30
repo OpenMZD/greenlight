@@ -1,26 +1,11 @@
-//! WL1285Q sequential AP -> STA Home Wi-Fi sync controller with strict inbound/outbound/forward
-//! firewall, IPv6 RA drop, and IPv4-only CarPlay AP return (Issue #4, Milestone 2).
-//!
-//! Hardware note (Mazda Gen-1 TI WL1285Q on `usdhc2`):
-//! Switching sequentially (`stop hostapd/udhcpd` -> `ip link set wlan0 down` ->
-//! `iw dev wlan0 set type managed` -> firewall + IPv6 RA/disable -> `ip link set wlan0 up` ->
-//! `wpa_supplicant` -> `udhcpc`) reuses the already loaded `wl128x-fw-5-sr.bin` /
-//! `wl128x-fw-5-mr.bin` firmware with ZERO firmware reload.
-//!
-//! Security invariants:
-//! - `wlan0` MUST stay `DOWN` while switching to `managed` mode and applying the firewall
-//!   (`INPUT` + `OUTPUT` + `FORWARD` DROP chains) and IPv6 disable (`accept_ra=0`,
-//!   `disable_ipv6=1`). Link `UP` and `wpa_supplicant` MUST NOT run unless firewall setup succeeds.
-//! - Temporary `wpa_supplicant.conf` is written inside a `0700` non-symlink runtime directory
-//!   (`/run/greenlight/sta-wpa.conf`) using `O_CREAT | O_EXCL | O_NOFOLLOW` + `fchmod(0600)`,
-//!   scrubbed from RAM via volatile zeroization immediately after writing, and overwritten with
-//!   zeros + `fsync` before unlinking on teardown.
-//! - On AP restore (`ACC_ON`), `net.ipv6.conf.<iface>.disable_ipv6` is kept at `1` so Wireless
-//!   CarPlay stays IPv4-only and iOS tags UDP TimeSync replies WMM AC_VO (`0xC0`) instead of `0x00`.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Per-interface AP/STA Home Wi-Fi sync controller with strict `INPUT`/`OUTPUT`/`FORWARD`
+//! firewall, IPv6 RA/disable before link UP, dual-radio USB STA support, and IPv4-only CarPlay AP return.
 
 mod fs_hygiene;
 #[cfg(target_os = "linux")]
 mod linux;
+mod linux_rules;
 mod mock;
 
 pub use fs_hygiene::{
@@ -29,15 +14,23 @@ pub use fs_hygiene::{
 };
 #[cfg(target_os = "linux")]
 pub use linux::LinuxWifiPlatform;
+pub use linux_rules::{
+    CHAIN_STA_FWD, CHAIN_STA_IN, CHAIN_STA_OUT, DEFAULT_EROFS_RESOLV_CONF_PATH,
+    DEFAULT_MZD_WIFI_AP_BIN, build_sta_in_rules, build_sta_out_rules, render_erofs_udhcpc_script,
+};
 pub use mock::{MockWifiPlatform, WifiOp};
 
 use crate::crypto::zeroize_string;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::fs;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const DEFAULT_WLAN_IFACE: &str = "wlan0";
+pub const DEFAULT_AP_IFACE: &str = "wlan0";
+pub const DEFAULT_USB_STA_IFACE: &str = "wlan1";
 pub const DEFAULT_RUNTIME_DIR: &str = "/run/greenlight";
 pub const DEFAULT_WPA_CONF_PATH: &str = "/run/greenlight/sta-wpa.conf";
 pub const DEFAULT_CA_BUNDLE_PATH: &str = "/etc/ssl/certs/ca-certificates.crt";
@@ -56,6 +49,59 @@ impl Drop for ZeroizingString {
     fn drop(&mut self) {
         zeroize_string(&mut self.0);
     }
+}
+
+/// Firewall exceptions applied strictly on the active STA interface.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StaFirewallPolicy {
+    /// Explicit validated RFC1918 LAN HTTP upload target `(ip, port)` permitted in `GREENLIGHT_STA_OUT`.
+    pub lan_upload_target: Option<(Ipv4Addr, u16)>,
+    /// Permit inbound TCP 22 in `GREENLIGHT_STA_IN` ONLY while Live SSH Debug is active with keys/CA.
+    pub allow_ssh_inbound: bool,
+}
+
+/// Select the STA wireless interface cleanly:
+/// - At ACC-OFF (`acc_off == true`): ALWAYS force internal `ap_iface` (`wlan0`) because external
+///   USB hub power cuts at `0.41 s`.
+/// - While parked with ACC-ON (`acc_off == false`): prefer secondary USB Wi-Fi dongle (`wlan1`,
+///   or first sorted non-`ap_iface` `wlan*` interface), falling back to `ap_iface`.
+pub fn select_sta_iface(ap_iface: &str, available_ifaces: &[String], acc_off: bool) -> String {
+    if acc_off {
+        return ap_iface.to_string();
+    }
+    if available_ifaces
+        .iter()
+        .any(|i| i == DEFAULT_USB_STA_IFACE && i != ap_iface)
+    {
+        return DEFAULT_USB_STA_IFACE.to_string();
+    }
+    let mut secondary: Vec<&str> = available_ifaces
+        .iter()
+        .map(String::as_str)
+        .filter(|i| *i != ap_iface && i.starts_with("wlan"))
+        .collect();
+    secondary.sort_unstable();
+    secondary
+        .first()
+        .map(|s| (*s).to_string())
+        .unwrap_or_else(|| ap_iface.to_string())
+}
+
+/// Discover available wireless interfaces under `sys_class_net` (typically `/sys/class/net`).
+pub fn detect_wlan_ifaces_at(sys_class_net: &Path) -> Vec<String> {
+    let Ok(rd) = fs::read_dir(sys_class_net) else {
+        return Vec::new();
+    };
+    let mut ifaces: Vec<String> = rd
+        .flatten()
+        .filter_map(|ent| {
+            let name = ent.file_name().to_str()?.to_string();
+            let is_wlan = name.starts_with("wlan") || ent.path().join("wireless").exists();
+            is_wlan.then_some(name)
+        })
+        .collect();
+    ifaces.sort();
+    ifaces
 }
 
 /// Validated Home Wi-Fi STA credentials and timeouts.
@@ -115,6 +161,19 @@ fn default_ca_bundle() -> PathBuf {
 }
 
 impl HomeWifiProfile {
+    /// Construct a [`HomeWifiProfile`] with standard timeouts and CA bundle defaults.
+    pub fn new(ssid: impl Into<String>, psk: impl Into<String>, iface: impl Into<String>) -> Self {
+        Self {
+            ssid: ssid.into(),
+            psk: psk.into(),
+            iface: iface.into(),
+            country_code: default_country(),
+            assoc_timeout_ms: default_assoc_timeout_ms(),
+            dhcp_timeout_ms: default_dhcp_timeout_ms(),
+            ca_bundle_path: default_ca_bundle(),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), WifiError> {
         let iface_bytes = self.iface.as_bytes();
         if iface_bytes.is_empty()
@@ -166,7 +225,6 @@ impl HomeWifiProfile {
     }
 
     /// Render a hardened WPA2-AES (`RSN`/`CCMP`) `wpa_supplicant.conf` after validation.
-    /// Omits unused `ctrl_interface` to minimize local attack surface.
     pub fn render_wpa_supplicant_conf(&self) -> Result<String, WifiError> {
         self.validate()?;
         let is_hex_pmk = self.psk.len() == 64 && self.psk.bytes().all(|b| b.is_ascii_hexdigit());
@@ -225,7 +283,7 @@ impl fmt::Display for WifiError {
         match self {
             Self::InvalidConfig(s) => write!(f, "invalid Wi-Fi profile: {s}"),
             Self::StopApFailed(s) => write!(f, "failed stopping CarPlay AP services: {s}"),
-            Self::ModeSwitchFailed(s) => write!(f, "failed switching wlan0 to managed STA: {s}"),
+            Self::ModeSwitchFailed(s) => write!(f, "failed switching STA iface to managed: {s}"),
             Self::FirewallFailed(s) => {
                 write!(f, "failed applying strict STA firewall / IPv6 RA drop: {s}")
             }
@@ -244,7 +302,7 @@ impl fmt::Display for WifiError {
 
 impl std::error::Error for WifiError {}
 
-/// Testable OS interface for WL1285Q AP <-> STA transitions and firewall enforcement.
+/// Testable OS interface for AP <-> STA transitions and per-interface firewall enforcement.
 pub trait WifiPlatform: Send {
     fn stop_ap_services(&mut self, iface: &str) -> Result<(), WifiError>;
     /// Bring `iface` DOWN and switch to `managed` mode (MUST keep link DOWN until firewall succeeds).
@@ -262,14 +320,22 @@ pub trait WifiPlatform: Send {
     fn link_down(&mut self, iface: &str) -> Result<(), WifiError>;
     /// Switch `iface` back to `__ap` mode and keep `iface` IPv4-only (`disable_ipv6=1`) for CarPlay.
     fn restore_ap_mode(&mut self, iface: &str) -> Result<(), WifiError>;
+    /// Configure optional LAN upload target & SSH inbound firewall exceptions prior to link UP.
+    fn set_firewall_policy(&mut self, _policy: StaFirewallPolicy) {}
+    /// Dynamically open or close inbound TCP 22 on `iface` while Live SSH Debug is active.
+    fn set_ssh_inbound(&mut self, _iface: &str, _enabled: bool) -> Result<(), WifiError> {
+        Ok(())
+    }
 }
 
-/// Orchestrates the sequential WL1285Q AP -> STA switch with guaranteed fail-closed cleanup.
+/// Orchestrates per-interface AP/STA switching with guaranteed fail-closed cleanup.
 ///
-/// Implements [`Drop`] so early returns or panics while STA/firewall/PSK state is active
-/// always run fail-closed teardown.
+/// Decouples `ap_iface` (default `"wlan0"`) from `sta_iface`: AP services are paused/resumed
+/// ONLY when `sta_iface == ap_iface`, so a secondary USB Wi-Fi dongle (`wlan1`) leaves Wireless
+/// CarPlay AP on `wlan0` completely uninterrupted.
 pub struct WifiStaController<P: WifiPlatform> {
     platform: P,
+    ap_iface: String,
     wpa_conf_path: PathBuf,
     sta_active: bool,
     firewall_attempted: bool,
@@ -289,6 +355,7 @@ impl<P: WifiPlatform> WifiStaController<P> {
     pub fn new(platform: P) -> Self {
         Self {
             platform,
+            ap_iface: DEFAULT_AP_IFACE.to_string(),
             wpa_conf_path: PathBuf::from(DEFAULT_WPA_CONF_PATH),
             sta_active: false,
             firewall_attempted: false,
@@ -297,9 +364,22 @@ impl<P: WifiPlatform> WifiStaController<P> {
         }
     }
 
+    pub fn with_ap_iface(mut self, ap_iface: impl Into<String>) -> Self {
+        self.ap_iface = ap_iface.into();
+        self
+    }
+
     pub fn with_wpa_conf_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.wpa_conf_path = path.into();
         self
+    }
+
+    pub fn ap_iface(&self) -> &str {
+        &self.ap_iface
+    }
+
+    pub fn active_iface(&self) -> Option<&str> {
+        self.active_iface.as_deref()
     }
 
     pub fn platform(&self) -> &P {
@@ -314,22 +394,26 @@ impl<P: WifiPlatform> WifiStaController<P> {
         self.sta_active
     }
 
-    /// Execute the exact WL1285Q sequential AP -> STA switch:
-    /// 1. Validate profile & render hardened WPA2-AES config (wrapped in RAM-zeroizing guard)
-    /// 2. Stop `hostapd` & `udhcpd`
-    /// 3. Bring `wlan0` DOWN and switch to `managed` mode (zero WL1285Q firmware reload!)
-    /// 4. Install strict `INPUT` + `OUTPUT` + `FORWARD` DROP firewall + IPv6 RA/disable (fail-closed!)
-    /// 5. Bring `wlan0` UP (strictly AFTER step 4 succeeds!)
-    /// 6. Write `0600` `wpa_supplicant.conf` (scrubbing RAM copy immediately), associate, and acquire DHCPv4
-    ///
-    /// On ANY error after step 2, automatically runs fail-closed STA teardown, firewall cleanup
-    /// (including partial firewall installs), and PSK zeroization/removal.
+    /// Connect STA using the strict default firewall policy (HTTPS 443 only, zero inbound SSH).
     pub fn connect_sta(&mut self, profile: &HomeWifiProfile) -> Result<StaLease, WifiError> {
+        self.connect_sta_with_policy(profile, StaFirewallPolicy::default())
+    }
+
+    /// Connect STA with an explicit [`StaFirewallPolicy`], pausing CarPlay AP strictly when
+    /// `profile.iface == self.ap_iface`.
+    pub fn connect_sta_with_policy(
+        &mut self,
+        profile: &HomeWifiProfile,
+        policy: StaFirewallPolicy,
+    ) -> Result<StaLease, WifiError> {
         let wpa_conf = ZeroizingString(profile.render_wpa_supplicant_conf()?);
         let iface = profile.iface.clone();
         self.active_iface = Some(iface.clone());
+        self.platform.set_firewall_policy(policy);
 
-        self.platform.stop_ap_services(&iface)?;
+        if iface == self.ap_iface {
+            self.platform.stop_ap_services(&iface)?;
+        }
 
         if let Err(e) = self.platform.switch_to_managed_mode(&iface) {
             let _ = self.teardown_for_sleep();
@@ -337,7 +421,7 @@ impl<P: WifiPlatform> WifiStaController<P> {
         }
 
         // Security invariant: mark attempted BEFORE running rules so partial failures always clean up,
-        // and firewall + IPv6 disable MUST succeed BEFORE bringing link UP or starting wpa_supplicant!
+        // and firewall + IPv6 disable MUST succeed BEFORE bringing link UP or starting wpa_supplicant.
         self.firewall_attempted = true;
         if let Err(e) = self.platform.apply_sta_firewall_and_drop_ipv6_ra(&iface) {
             let _ = self.teardown_for_sleep();
@@ -353,7 +437,6 @@ impl<P: WifiPlatform> WifiStaController<P> {
         let write_res = self
             .platform
             .write_wpa_config(&self.wpa_conf_path, wpa_conf.as_str());
-        // Scrub rendered PSK config from RAM immediately after handoff to disk.
         drop(wpa_conf);
         if let Err(e) = write_res {
             let _ = self.teardown_for_sleep();
@@ -389,13 +472,31 @@ impl<P: WifiPlatform> WifiStaController<P> {
         }
     }
 
+    /// Open or close inbound TCP 22 on the active STA interface (used by `SshDebugManager`).
+    pub fn set_ssh_inbound(&mut self, enabled: bool) -> Result<(), WifiError> {
+        let Some(ref iface) = self.active_iface else {
+            if enabled {
+                return Err(WifiError::FirewallFailed(
+                    "cannot enable SSH inbound without an active STA interface".to_string(),
+                ));
+            }
+            return Ok(());
+        };
+        if enabled && !self.sta_active {
+            return Err(WifiError::FirewallFailed(
+                "cannot enable SSH inbound while STA is inactive".to_string(),
+            ));
+        }
+        self.platform.set_ssh_inbound(iface, enabled)
+    }
+
     /// Cleanly tear down STA mode, zeroize & delete temporary PSK config, remove firewall rules,
-    /// and power down `wlan0` for `0.002 A` deep sleep.
+    /// and power down the STA interface.
     pub fn teardown_for_sleep(&mut self) -> Result<(), WifiError> {
         let iface = self
             .active_iface
             .clone()
-            .unwrap_or_else(|| DEFAULT_WLAN_IFACE.to_string());
+            .unwrap_or_else(|| self.ap_iface.clone());
         let mut first_err: Option<WifiError> = None;
 
         if let Err(e) = self.platform.stop_sta_services(&iface) {
@@ -423,15 +524,19 @@ impl<P: WifiPlatform> WifiStaController<P> {
         }
     }
 
-    /// Tear down STA mode and hand `wlan0` cleanly back to CarPlay AP mode (driver returned ACC ON).
-    /// Always attempts `restore_ap_mode` (keeping `wlan0` IPv4-only) even if teardown returned an error.
+    /// Tear down STA mode and restore CarPlay AP mode ONLY when `active_iface == self.ap_iface`.
+    /// When using a secondary USB STA dongle (`wlan1`), leaves `wlan0` CarPlay AP untouched.
     pub fn teardown_and_restore_ap(&mut self) -> Result<(), WifiError> {
         let iface = self
             .active_iface
             .clone()
-            .unwrap_or_else(|| DEFAULT_WLAN_IFACE.to_string());
+            .unwrap_or_else(|| self.ap_iface.clone());
         let teardown_res = self.teardown_for_sleep();
-        let restore_res = self.platform.restore_ap_mode(&iface);
-        teardown_res.and(restore_res)
+        if iface == self.ap_iface {
+            let restore_res = self.platform.restore_ap_mode(&iface);
+            teardown_res.and(restore_res)
+        } else {
+            teardown_res
+        }
     }
 }

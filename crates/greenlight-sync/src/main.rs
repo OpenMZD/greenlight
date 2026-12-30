@@ -1,4 +1,4 @@
-//! `greenlight-sync` CLI — Layer-2 Ed25519 Signed OTA Manifest Utility.
+//! `greenlight-sync` CLI: Layer-2 Ed25519 Signed OTA Manifest & SSH Auth Utility.
 //!
 //! Board-specific Mazda Gen-1 VIP SPI ATOD calibration moved to Layer 1 (`greenlight-mazda-atod`).
 
@@ -148,6 +148,7 @@ fn main() -> ExitCode {
         "pubkey" => cmd_pubkey(&args[1..]),
         "sign-manifest" => cmd_sign_manifest(&args[1..]),
         "verify-manifest" => cmd_verify_manifest(&args[1..]),
+        "ssh-auth" => greenlight_sync::ssh_auth::run_ssh_auth_cli(&args[1..]),
         "atod-calibrate" => {
             eprintln!(
                 "error: `atod-calibrate` moved to Layer-1 board HAL CLI `greenlight-mazda-atod calibrate`"
@@ -166,12 +167,13 @@ fn main() -> ExitCode {
 fn print_usage() {
     println!(
         "\
-greenlight-sync {} — Post-Drive Sync & Ed25519 OTA Tool
+greenlight-sync {} - Post-Drive Sync, SSH Auth & Ed25519 OTA Tool
 
 USAGE:
   greenlight-sync pubkey (--seed-file <0600-PATH> | --seed-stdin)
   greenlight-sync sign-manifest --key-id <ID> (--seed-file <0600-PATH> | --seed-stdin) --in <MANIFEST.json> --out <SIGNED.json>
-  greenlight-sync verify-manifest --key-id <ID> --pubkey-hex <64-HEX> --in <SIGNED.json> [--current-version <N>] [--now-epoch <S> | --allow-unverified-clock]",
+  greenlight-sync verify-manifest --key-id <ID> --pubkey-hex <64-HEX> --in <SIGNED.json> [--current-version <N>] [--now-epoch <S> | --allow-unverified-clock]
+  greenlight-sync ssh-auth <USER> <KEY_TYPE> <BASE64_BLOB> <FINGERPRINT>",
         env!("CARGO_PKG_VERSION")
     );
 }
