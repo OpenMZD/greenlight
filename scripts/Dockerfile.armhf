@@ -4,7 +4,7 @@
 # Hub anonymous 429 rate limits) supports both linux/amd64 (GitHub Actions) and linux/arm64 hosts.
 FROM mirror.gcr.io/library/rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
 
-ARG MZD_TOOLS_VERSION=0.4.7
+ARG MZD_TOOLS_VERSION=0.4.8
 
 ENV PATH="/opt/mzd-tools/bin:${PATH}" \
     CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
