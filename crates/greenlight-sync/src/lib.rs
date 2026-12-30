@@ -74,14 +74,15 @@ pub use ota::{
     validate_safe_rel_path, verify_signed_envelope,
 };
 pub use setup_server::{
-    CONCURRENT_SCAN_TIMEOUT, CompanionEvent, CompanionStatusSnapshot, DEDICATED_SCAN_TIMEOUT,
-    DEFAULT_CONCURRENT_SCAN_VIF, DEFAULT_SETUP_SERVER_PORT, DEFAULT_WL128X_MR_FW_PATH,
-    DEFAULT_WLCORE_PREFER_MR_PATH, ScannedWifiNetwork, SetupServerConfig, SetupServerError,
-    SetupServerHandle, WifiScanBackend, WifiScanMode, WifiScanOutcome, WifiScanSecurity,
-    WifiScannerFn, default_setup_bind_addr, is_wl128x_multi_role_available,
-    is_wl128x_multi_role_available_at, parse_iw_scan_networks, parse_iw_scan_networks_excluding,
-    parse_iw_scan_ssids, scan_nearby_networks, scan_nearby_networks_with_backend,
-    scan_nearby_ssids, scan_nearby_ssids_cancelable, unescape_iw_ssid,
+    CONCURRENT_24GHZ_SCAN_FREQS_MHZ, CONCURRENT_CHANNEL_SCAN_TIMEOUT, CONCURRENT_SCAN_TIMEOUT,
+    CompanionEvent, CompanionStatusSnapshot, DEDICATED_SCAN_TIMEOUT, DEFAULT_CONCURRENT_SCAN_VIF,
+    DEFAULT_SETUP_SERVER_PORT, DEFAULT_WL128X_MR_FW_PATH, DEFAULT_WLCORE_PREFER_MR_PATH,
+    ScannedWifiNetwork, SetupServerConfig, SetupServerError, SetupServerHandle, WifiScanBackend,
+    WifiScanMode, WifiScanOutcome, WifiScanSecurity, WifiScannerFn, build_iw_scan_args,
+    default_setup_bind_addr, is_wl128x_multi_role_available, is_wl128x_multi_role_available_at,
+    parse_iw_scan_networks, parse_iw_scan_networks_excluding, parse_iw_scan_ssids,
+    scan_nearby_networks, scan_nearby_networks_with_backend, scan_nearby_ssids,
+    scan_nearby_ssids_cancelable, unescape_iw_ssid,
 };
 pub use sntp::{
     DEFAULT_SNTP_SERVERS, DEFAULT_SNTP_TOTAL_TIMEOUT, MAX_VALID_UTC_SECS, MIN_VALID_UTC_SECS,

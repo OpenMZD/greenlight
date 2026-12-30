@@ -10,7 +10,9 @@ pub use super::wifi_scan_parse::{
     parse_iw_scan_ssids, unescape_iw_ssid,
 };
 
+use super::wifi_scan_parse::{finalize_scanned_networks, merge_iw_scan_networks_excluding};
 use crate::wifi::validate_iface_name;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -26,8 +28,19 @@ pub const DEFAULT_WL128X_MR_FW_PATH: &str = "/lib/firmware/ti-connectivity/wl128
 /// Transient managed VIF name created on `ap_iface`'s phy during concurrent WL1285Q scanning.
 pub const DEFAULT_CONCURRENT_SCAN_VIF: &str = "scan0";
 
-/// Bounded timeout for concurrent `iw dev scan0 scan flush` on an active AP radio (14 s).
-pub const CONCURRENT_SCAN_TIMEOUT: Duration = Duration::from_secs(14);
+/// Explicit 2.4 GHz active-scan channel frequencies (channels 1..=11) scanned one channel per
+/// `iw dev scan0 scan freq <mhz> flush` call on concurrent WL1285Q Multi-Role so each single-channel
+/// `CMD_SCAN` (~30 ms) fits inside the 40.96 ms CarPlay AP beacon interval (`BI=40`), skips 5 GHz
+/// DFS passive channels, and works out of the box on both `mzd-kit v0.4.6` and newer kernels.
+pub const CONCURRENT_24GHZ_SCAN_FREQS_MHZ: &[u16] = &[
+    2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462,
+];
+
+/// Total scan deadline across all 11 sequential 2.4 GHz channels on an active AP radio (12 s).
+pub const CONCURRENT_SCAN_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Bounded per-channel timeout for each single-channel `iw dev scan0 scan freq <mhz> flush` (2 s).
+pub const CONCURRENT_CHANNEL_SCAN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Bounded timeout for Companion scans on a dedicated non-AP STA interface such as `wlan1` (10 s).
 pub const DEDICATED_SCAN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,7 +58,8 @@ pub enum WifiScanMode {
     /// Dedicated non-AP STA interface (e.g. USB `wlan1`): run `iw dev <iface> scan` directly.
     DedicatedStaIface(String),
     /// WL1285Q Multi-Role concurrent scan on `ap_iface` (`wlan0`): add transient `scan0` managed
-    /// VIF, run bounded `iw dev scan0 scan flush`, and unconditionally delete `scan0` on exit.
+    /// VIF, run bounded 2.4 GHz active `iw dev scan0 scan freq ... flush`, and unconditionally
+    /// delete `scan0` on exit.
     ConcurrentMultiRoleVif { ap_iface: String, scan_vif: String },
 }
 
@@ -67,6 +81,7 @@ pub trait WifiScanBackend: Send + Sync {
     fn run_iw_scan(
         &self,
         iface: &str,
+        freqs_mhz: &[u16],
         flush: bool,
         timeout: Duration,
         cancel: &AtomicBool,
@@ -191,31 +206,78 @@ pub fn scan_nearby_networks_with_backend(
         return WifiScanOutcome::Cancelled;
     }
 
-    let raw_res = match mode {
+    match mode {
         WifiScanMode::DedicatedStaIface(iface) => {
             if let Err(e) = validate_iface_name(iface) {
                 return WifiScanOutcome::Failed(format!("Invalid scan interface: {e}"));
             }
-            backend.run_iw_scan(iface, false, DEDICATED_SCAN_TIMEOUT, cancel)
+            let raw_res = backend.run_iw_scan(iface, &[], false, DEDICATED_SCAN_TIMEOUT, cancel);
+            if cancel.load(Ordering::Acquire) {
+                return WifiScanOutcome::Cancelled;
+            }
+            match raw_res {
+                Ok(raw) => {
+                    WifiScanOutcome::Ok(parse_iw_scan_networks_excluding(&raw, exclude_ssids))
+                }
+                Err(e) => WifiScanOutcome::Failed(e),
+            }
         }
         WifiScanMode::ConcurrentMultiRoleVif { ap_iface, scan_vif } => {
             let _vif_guard = match ScanVifGuard::create(backend, ap_iface, scan_vif) {
                 Ok(g) => g,
                 Err(e) => return WifiScanOutcome::Failed(e),
             };
-            if cancel.load(Ordering::Acquire) {
-                return WifiScanOutcome::Cancelled;
-            }
-            backend.run_iw_scan(scan_vif, true, CONCURRENT_SCAN_TIMEOUT, cancel)
+            scan_concurrent_24ghz_channels(backend, scan_vif, exclude_ssids, cancel)
         }
-    };
+    }
+}
+
+/// Scan all 11 active 2.4 GHz channels sequentially (`1 channel per CMD_SCAN`) on `scan_vif`,
+/// parsing and merging each channel incrementally into a deduplicated network map within a bounded
+/// per-channel timeout and total scan deadline.
+fn scan_concurrent_24ghz_channels(
+    backend: &dyn WifiScanBackend,
+    scan_vif: &str,
+    exclude_ssids: &[&str],
+    cancel: &AtomicBool,
+) -> WifiScanOutcome {
+    let deadline = Instant::now() + CONCURRENT_SCAN_TIMEOUT;
+    let mut best: BTreeMap<String, (i32, WifiScanSecurity)> = BTreeMap::new();
+    let mut succeeded = 0usize;
+    let mut last_err: Option<String> = None;
+
+    for &freq_mhz in CONCURRENT_24GHZ_SCAN_FREQS_MHZ {
+        if cancel.load(Ordering::Acquire) {
+            return WifiScanOutcome::Cancelled;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let ch_timeout = CONCURRENT_CHANNEL_SCAN_TIMEOUT.min(remaining);
+        match backend.run_iw_scan(scan_vif, &[freq_mhz], true, ch_timeout, cancel) {
+            Ok(raw) => {
+                succeeded += 1;
+                merge_iw_scan_networks_excluding(&mut best, &raw, exclude_ssids);
+            }
+            Err(e) => {
+                if cancel.load(Ordering::Acquire) {
+                    return WifiScanOutcome::Cancelled;
+                }
+                last_err = Some(e);
+            }
+        }
+    }
 
     if cancel.load(Ordering::Acquire) {
         return WifiScanOutcome::Cancelled;
     }
-    match raw_res {
-        Ok(raw) => WifiScanOutcome::Ok(parse_iw_scan_networks_excluding(&raw, exclude_ssids)),
-        Err(e) => WifiScanOutcome::Failed(e),
+    if succeeded > 0 {
+        WifiScanOutcome::Ok(finalize_scanned_networks(best))
+    } else {
+        WifiScanOutcome::Failed(last_err.unwrap_or_else(|| "Wi-Fi scan timed out".to_string()))
     }
 }
 
@@ -265,11 +327,12 @@ impl WifiScanBackend for LinuxWifiScanBackend {
     fn run_iw_scan(
         &self,
         iface: &str,
+        freqs_mhz: &[u16],
         flush: bool,
         timeout: Duration,
         cancel: &AtomicBool,
     ) -> Result<String, String> {
-        run_iw_scan_linux(iface, flush, timeout, cancel)
+        run_iw_scan_linux(iface, freqs_mhz, flush, timeout, cancel)
     }
 }
 
@@ -310,7 +373,7 @@ pub fn scan_nearby_ssids_cancelable(iface: &str, cancel: &AtomicBool) -> Vec<Str
     if cancel.load(Ordering::Acquire) || validate_iface_name(iface).is_err() {
         return Vec::new();
     }
-    match run_iw_scan_linux(iface, false, Duration::from_secs(4), cancel) {
+    match run_iw_scan_linux(iface, &[], false, Duration::from_secs(4), cancel) {
         Ok(raw) => parse_iw_scan_ssids(&raw),
         Err(_) => Vec::new(),
     }
@@ -350,9 +413,28 @@ fn run_short_cmd_bounded(bin: &str, args: &[&str], timeout: Duration) -> Result<
     }
 }
 
+/// Construct exact `iw` CLI arguments for `iw dev <iface> scan [freq <mhz>...] [flush]`.
+pub fn build_iw_scan_args(iface: &str, freqs_mhz: &[u16], flush: bool) -> Vec<String> {
+    let mut args = Vec::with_capacity(3 + usize::from(!freqs_mhz.is_empty()) + freqs_mhz.len() + 1);
+    args.push("dev".to_string());
+    args.push(iface.to_string());
+    args.push("scan".to_string());
+    if !freqs_mhz.is_empty() {
+        args.push("freq".to_string());
+        for &mhz in freqs_mhz {
+            args.push(mhz.to_string());
+        }
+    }
+    if flush {
+        args.push("flush".to_string());
+    }
+    args
+}
+
 #[cfg(target_os = "linux")]
 fn run_iw_scan_linux(
     iface: &str,
+    freqs_mhz: &[u16],
     flush: bool,
     timeout: Duration,
     cancel: &AtomicBool,
@@ -366,10 +448,7 @@ fn run_iw_scan_linux(
     validate_iface_name(iface).map_err(|e| format!("Invalid scan interface: {e}"))?;
 
     let mut cmd = Command::new("iw");
-    cmd.args(["dev", iface, "scan"]);
-    if flush {
-        cmd.arg("flush");
-    }
+    cmd.args(build_iw_scan_args(iface, freqs_mhz, flush));
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

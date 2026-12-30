@@ -18,9 +18,10 @@ mod wifi_scan_parse;
 
 pub use api::{CompanionEvent, CompanionStatusSnapshot};
 pub use wifi_scan::{
-    CONCURRENT_SCAN_TIMEOUT, DEDICATED_SCAN_TIMEOUT, DEFAULT_CONCURRENT_SCAN_VIF,
-    DEFAULT_WL128X_MR_FW_PATH, DEFAULT_WLCORE_PREFER_MR_PATH, ScannedWifiNetwork, WifiScanBackend,
-    WifiScanMode, WifiScanOutcome, WifiScanSecurity, is_wl128x_multi_role_available,
+    CONCURRENT_24GHZ_SCAN_FREQS_MHZ, CONCURRENT_CHANNEL_SCAN_TIMEOUT, CONCURRENT_SCAN_TIMEOUT,
+    DEDICATED_SCAN_TIMEOUT, DEFAULT_CONCURRENT_SCAN_VIF, DEFAULT_WL128X_MR_FW_PATH,
+    DEFAULT_WLCORE_PREFER_MR_PATH, ScannedWifiNetwork, WifiScanBackend, WifiScanMode,
+    WifiScanOutcome, WifiScanSecurity, build_iw_scan_args, is_wl128x_multi_role_available,
     is_wl128x_multi_role_available_at, parse_iw_scan_networks, parse_iw_scan_networks_excluding,
     parse_iw_scan_ssids, scan_nearby_networks, scan_nearby_networks_with_backend,
     scan_nearby_ssids, scan_nearby_ssids_cancelable, unescape_iw_ssid,

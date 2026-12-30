@@ -128,14 +128,14 @@ impl BssAcc {
     }
 }
 
-/// Parse raw `iw dev <iface> scan` output into deduplicated nearby networks ordered by strongest
-/// RSSI (descending dBm), classifying WPA3 / WPA2 / 802.1X / Open and excluding `MZD-AP` plus any
-/// caller-specified `exclude_ssids` (such as the car's live CarPlay SoftAP SSID).
-pub fn parse_iw_scan_networks_excluding(
+/// Parse one raw `iw dev <iface> scan` output chunk and merge its BSS records into `best`,
+/// deduplicating by strongest RSSI (and strongest security on tie) while excluding `MZD-AP` and
+/// caller-specified `exclude_ssids`.
+pub(super) fn merge_iw_scan_networks_excluding(
+    best: &mut BTreeMap<String, (i32, WifiScanSecurity)>,
     raw: &str,
     exclude_ssids: &[&str],
-) -> Vec<ScannedWifiNetwork> {
-    let mut best: BTreeMap<String, (i32, WifiScanSecurity)> = BTreeMap::new();
+) {
     let mut cur = BssAcc::default();
     let mut in_sec_ie = false;
 
@@ -144,7 +144,7 @@ pub fn parse_iw_scan_networks_excluding(
         // Real `iw scan` BSS headers start strictly at column 0 (`BSS xx:xx:...`), whereas
         // child IEs like `\tBSS Load:` (IE 11) and `\tBSS Max Idle Period:` (IE 90) are indented.
         if line.starts_with("BSS ") {
-            cur.flush_into(&mut best, exclude_ssids);
+            cur.flush_into(best, exclude_ssids);
             cur.reset();
             in_sec_ie = false;
             continue;
@@ -210,8 +210,14 @@ pub fn parse_iw_scan_networks_excluding(
         }
         in_sec_ie = false;
     }
-    cur.flush_into(&mut best, exclude_ssids);
+    cur.flush_into(best, exclude_ssids);
+}
 
+/// Finalize a deduplicated network map into the top 24 networks sorted by strongest RSSI (descending)
+/// and SSID (ascending).
+pub(super) fn finalize_scanned_networks(
+    best: BTreeMap<String, (i32, WifiScanSecurity)>,
+) -> Vec<ScannedWifiNetwork> {
     let mut items: Vec<ScannedWifiNetwork> = best
         .into_iter()
         .map(|(ssid, (rssi_dbm, security))| ScannedWifiNetwork {
@@ -227,6 +233,18 @@ pub fn parse_iw_scan_networks_excluding(
     });
     items.truncate(24);
     items
+}
+
+/// Parse raw `iw dev <iface> scan` output into deduplicated nearby networks ordered by strongest
+/// RSSI (descending dBm), classifying WPA3 / WPA2 / 802.1X / Open and excluding `MZD-AP` plus any
+/// caller-specified `exclude_ssids` (such as the car's live CarPlay SoftAP SSID).
+pub fn parse_iw_scan_networks_excluding(
+    raw: &str,
+    exclude_ssids: &[&str],
+) -> Vec<ScannedWifiNetwork> {
+    let mut best: BTreeMap<String, (i32, WifiScanSecurity)> = BTreeMap::new();
+    merge_iw_scan_networks_excluding(&mut best, raw, exclude_ssids);
+    finalize_scanned_networks(best)
 }
 
 /// Parse raw `iw dev <iface> scan` output into deduplicated nearby networks (excluding `MZD-AP`).

@@ -5,10 +5,10 @@
 
 use flate2::read::GzDecoder;
 use greenlight_sync::{
-    CompanionStatusSnapshot, DEFAULT_CONCURRENT_SCAN_VIF, ScannedWifiNetwork, SetupServerConfig,
-    SetupServerHandle, WifiScanBackend, WifiScanMode, WifiScanOutcome, WifiScanSecurity,
-    is_wl128x_multi_role_available_at, parse_iw_scan_networks_excluding, parse_iw_scan_ssids,
-    scan_nearby_networks_with_backend,
+    CONCURRENT_24GHZ_SCAN_FREQS_MHZ, CompanionStatusSnapshot, DEFAULT_CONCURRENT_SCAN_VIF,
+    ScannedWifiNetwork, SetupServerConfig, SetupServerHandle, WifiScanBackend, WifiScanMode,
+    WifiScanOutcome, WifiScanSecurity, build_iw_scan_args, is_wl128x_multi_role_available_at,
+    parse_iw_scan_networks_excluding, parse_iw_scan_ssids, scan_nearby_networks_with_backend,
 };
 use std::fs;
 use std::io::{Read, Write};
@@ -49,7 +49,11 @@ enum ScanOp {
     AddManagedVif(String, String),
     LinkUp(String),
     LinkDown(String),
-    IwScan { iface: String, flush: bool },
+    IwScan {
+        iface: String,
+        freqs_mhz: Vec<u16>,
+        flush: bool,
+    },
 }
 
 struct MockScanBackend {
@@ -126,12 +130,14 @@ impl WifiScanBackend for MockScanBackend {
     fn run_iw_scan(
         &self,
         iface: &str,
+        freqs_mhz: &[u16],
         flush: bool,
         _timeout: Duration,
         cancel: &AtomicBool,
     ) -> Result<String, String> {
         self.ops.lock().unwrap().push(ScanOp::IwScan {
             iface: iface.to_string(),
+            freqs_mhz: freqs_mhz.to_vec(),
             flush,
         });
         if let Some(ref entered) = self.scan_entered {
@@ -463,27 +469,39 @@ fn scan0_raii_teardown_runs_unconditionally_on_success_errors_cancel_and_panic()
     let cancel = AtomicBool::new(false);
     let lock = Mutex::new(());
 
-    // 1. Success path: cleans stale scan0, adds scan0, brings up, scans with flush, tears down scan0
+    // 1. Success path: cleans stale scan0, adds scan0, brings up, runs 11 single-channel 2.4 GHz
+    //    active scans with flush (2412..=2462 step 5), and tears down scan0 once on exit.
     let ok_be = MockScanBackend {
         scan_output: SAMPLE_IW_SCAN.to_string(),
         ..MockScanBackend::default()
     };
     let res = scan_nearby_networks_with_backend(&ok_be, &mode, &["Mazda3-Live-AP"], &cancel, &lock);
     assert!(matches!(res, WifiScanOutcome::Ok(ref v) if v.len() == 5));
+    let mut expected_ops = vec![
+        ScanOp::LinkDown("scan0".into()),
+        ScanOp::DelVif("scan0".into()),
+        ScanOp::AddManagedVif("wlan0".into(), "scan0".into()),
+        ScanOp::LinkUp("scan0".into()),
+    ];
+    for &freq in CONCURRENT_24GHZ_SCAN_FREQS_MHZ {
+        expected_ops.push(ScanOp::IwScan {
+            iface: "scan0".into(),
+            freqs_mhz: vec![freq],
+            flush: true,
+        });
+    }
+    expected_ops.push(ScanOp::LinkDown("scan0".into()));
+    expected_ops.push(ScanOp::DelVif("scan0".into()));
+    assert_eq!(ok_be.ops(), expected_ops);
+
+    // Exact iw argv order: single-channel `dev scan0 scan freq <mhz> flush` vs full-band `dev wlan1 scan`
     assert_eq!(
-        ok_be.ops(),
-        vec![
-            ScanOp::LinkDown("scan0".into()),
-            ScanOp::DelVif("scan0".into()),
-            ScanOp::AddManagedVif("wlan0".into(), "scan0".into()),
-            ScanOp::LinkUp("scan0".into()),
-            ScanOp::IwScan {
-                iface: "scan0".into(),
-                flush: true,
-            },
-            ScanOp::LinkDown("scan0".into()),
-            ScanOp::DelVif("scan0".into()),
-        ]
+        build_iw_scan_args("scan0", &[2437], true),
+        vec!["dev", "scan0", "scan", "freq", "2437", "flush"]
+    );
+    assert_eq!(
+        build_iw_scan_args("wlan1", &[], false),
+        vec!["dev", "wlan1", "scan"]
     );
 
     // 2. Failure on link_up STILL deletes scan0 via RAII Drop guard (never touches wlan0!)
@@ -533,6 +551,206 @@ fn scan0_raii_teardown_runs_unconditionally_on_success_errors_cancel_and_panic()
     let res_same = scan_nearby_networks_with_backend(&guard_be, &same_mode, &[], &cancel, &lock);
     assert!(matches!(res_same, WifiScanOutcome::Failed(_)));
     assert!(guard_be.ops().is_empty());
+}
+
+#[test]
+fn scan0_per_channel_loop_merges_dedups_tolerates_partial_error_and_aborts_on_cancel() {
+    struct PerChannelBackend {
+        ops: Mutex<Vec<u16>>,
+        cancel_after_ch: Option<(u16, Arc<AtomicBool>)>,
+        fail_ch: Option<u16>,
+    }
+    impl WifiScanBackend for PerChannelBackend {
+        fn del_vif(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn add_managed_vif(&self, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn link_up(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn link_down(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn run_iw_scan(
+            &self,
+            _: &str,
+            freqs_mhz: &[u16],
+            flush: bool,
+            timeout: Duration,
+            _cancel: &AtomicBool,
+        ) -> Result<String, String> {
+            assert_eq!(freqs_mhz.len(), 1);
+            assert!(flush);
+            assert!(timeout <= greenlight_sync::CONCURRENT_CHANNEL_SCAN_TIMEOUT);
+            let f = freqs_mhz[0];
+            self.ops.lock().unwrap().push(f);
+            if let Some((stop_f, ref flag)) = self.cancel_after_ch
+                && f == stop_f
+            {
+                flag.store(true, Ordering::Release);
+            }
+            if self.fail_ch == Some(f) {
+                return Err("transient channel EBUSY".to_string());
+            }
+            // Deliberately omit trailing newline on 2412 to prove channel join inserts '\n'.
+            let out = match f {
+                2412 => {
+                    "BSS aa:00:00:00:00:01(on scan0)\n\tcapability: ESS Privacy\n\tsignal: -65.00 dBm\n\tSSID: MeshNet\n\tRSN:\t * Version: 1\n\t\t * Authentication suites: PSK"
+                }
+                2437 => {
+                    "BSS aa:00:00:00:00:02(on scan0)\n\tcapability: ESS Privacy\n\tsignal: -48.00 dBm\n\tSSID: MeshNet\n\tRSN:\t * Version: 1\n\t\t * Authentication suites: SAE PSK\n"
+                }
+                2462 => {
+                    "BSS aa:00:00:00:00:03(on scan0)\n\tcapability: ESS\n\tsignal: -55.00 dBm\n\tSSID: GuestOpen\n"
+                }
+                _ => "",
+            };
+            Ok(out.to_string())
+        }
+    }
+
+    let mode = WifiScanMode::ConcurrentMultiRoleVif {
+        ap_iface: "wlan0".to_string(),
+        scan_vif: DEFAULT_CONCURRENT_SCAN_VIF.to_string(),
+    };
+    let lock = Mutex::new(());
+
+    // 1. Merges APs across channels 1..=11, dedups MeshNet keeping strongest RSSI + WPA3,
+    //    and tolerates a single transient channel error (2442) without dropping discovered APs.
+    let cancel = AtomicBool::new(false);
+    let be = PerChannelBackend {
+        ops: Mutex::new(Vec::new()),
+        cancel_after_ch: None,
+        fail_ch: Some(2442),
+    };
+    let res = scan_nearby_networks_with_backend(&be, &mode, &[], &cancel, &lock);
+    assert_eq!(
+        be.ops.lock().unwrap().as_slice(),
+        CONCURRENT_24GHZ_SCAN_FREQS_MHZ
+    );
+    assert_eq!(
+        res,
+        WifiScanOutcome::Ok(vec![
+            ScannedWifiNetwork {
+                ssid: "MeshNet".to_string(),
+                rssi_dbm: -48,
+                security: WifiScanSecurity::Wpa3,
+            },
+            ScannedWifiNetwork {
+                ssid: "GuestOpen".to_string(),
+                rssi_dbm: -55,
+                security: WifiScanSecurity::Open,
+            },
+        ])
+    );
+
+    // 2. Cancelling after channel 2 (2417) aborts immediately without scanning channels 3..=11.
+    let cancel2 = Arc::new(AtomicBool::new(false));
+    let be_cancel = PerChannelBackend {
+        ops: Mutex::new(Vec::new()),
+        cancel_after_ch: Some((2417, Arc::clone(&cancel2))),
+        fail_ch: None,
+    };
+    let res_cancel = scan_nearby_networks_with_backend(&be_cancel, &mode, &[], &cancel2, &lock);
+    assert_eq!(res_cancel, WifiScanOutcome::Cancelled);
+    assert_eq!(be_cancel.ops.lock().unwrap().as_slice(), &[2412, 2417]);
+}
+
+#[test]
+fn scan0_incremental_merge_preserves_high_channel_wpa3_and_8021x_in_dense_rf() {
+    struct DenseRfBackend;
+    impl WifiScanBackend for DenseRfBackend {
+        fn del_vif(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn add_managed_vif(&self, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn link_up(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn link_down(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn run_iw_scan(
+            &self,
+            _: &str,
+            freqs_mhz: &[u16],
+            _: bool,
+            _: Duration,
+            _: &AtomicBool,
+        ) -> Result<String, String> {
+            let f = freqs_mhz[0];
+            if f == 2462 {
+                // Channel 11 strong WPA3 + 802.1X APs MUST survive dense earlier channels
+                // with zero mid-BSS truncation or security downgrade!
+                return Ok(concat!(
+                    "BSS cc:00:00:00:00:01(on scan0)\n",
+                    "\tcapability: ESS Privacy\n",
+                    "\tsignal: -38.00 dBm\n",
+                    "\tSSID: Ch11-WPA3\n",
+                    "\tRSN:\t * Version: 1\n",
+                    "\t\t * Authentication suites: SAE PSK\n",
+                    "BSS cc:00:00:00:00:02(on scan0)\n",
+                    "\tcapability: ESS Privacy\n",
+                    "\tsignal: -41.00 dBm\n",
+                    "\tSSID: Ch11-Corp8021X\n",
+                    "\tRSN:\t * Version: 1\n",
+                    "\t\t * Authentication suites: IEEE 802.1X\n",
+                )
+                .to_string());
+            }
+            // Channels 1..=10 each emit > 60 KiB of dense neighbor BSSes (> 600 KiB combined)
+            let mut out = String::with_capacity(64 * 1024);
+            for i in 0..420u16 {
+                out.push_str(&format!(
+                    "BSS aa:{:02x}:{:02x}:00:{:02x}:{:02x}(on scan0)\n\tcapability: ESS Privacy\n\tsignal: -85.00 dBm\n\tSSID: Dense-{f}-{i:03}\n\tRSN:\t * Version: 1\n\t\t * Authentication suites: IEEE 802.1X\n",
+                    (f & 0xff),
+                    (f >> 8),
+                    (i >> 8),
+                    (i & 0xff),
+                ));
+            }
+            Ok(out)
+        }
+    }
+
+    let mode = WifiScanMode::ConcurrentMultiRoleVif {
+        ap_iface: "wlan0".to_string(),
+        scan_vif: DEFAULT_CONCURRENT_SCAN_VIF.to_string(),
+    };
+    let cancel = AtomicBool::new(false);
+    let lock = Mutex::new(());
+    let WifiScanOutcome::Ok(nets) =
+        scan_nearby_networks_with_backend(&DenseRfBackend, &mode, &[], &cancel, &lock)
+    else {
+        panic!("expected Ok outcome in dense RF");
+    };
+    assert_eq!(nets.len(), 24);
+    assert_eq!(
+        nets[0],
+        ScannedWifiNetwork {
+            ssid: "Ch11-WPA3".to_string(),
+            rssi_dbm: -38,
+            security: WifiScanSecurity::Wpa3,
+        }
+    );
+    assert_eq!(
+        nets[1],
+        ScannedWifiNetwork {
+            ssid: "Ch11-Corp8021X".to_string(),
+            rssi_dbm: -41,
+            security: WifiScanSecurity::Enterprise,
+        }
+    );
+    assert!(
+        nets[2..]
+            .iter()
+            .all(|n| n.security == WifiScanSecurity::Enterprise),
+        "no dense neighbor BSS may be security-downgraded by truncation"
+    );
 }
 
 #[test]

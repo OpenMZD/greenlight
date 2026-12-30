@@ -3158,6 +3158,7 @@ fn qr_companion_selects_concurrent_scan0_only_when_wl128x_multi_role_verified() 
         fn run_iw_scan(
             &self,
             iface: &str,
+            freqs_mhz: &[u16],
             flush: bool,
             _timeout: Duration,
             _cancel: &AtomicBool,
@@ -3165,7 +3166,7 @@ fn qr_companion_selects_concurrent_scan0_only_when_wl128x_multi_role_verified() 
             self.ops
                 .lock()
                 .unwrap()
-                .push(format!("scan:{iface}:{flush}"));
+                .push(format!("scan:{iface}:{}:{flush}", freqs_mhz.len()));
             Ok(
                 "BSS aa:bb:cc:dd:ee:01(on scan0)\n\tcapability: ESS Privacy\n\tsignal: -50.00 dBm\n\tSSID: HomeWiFi\n\tRSN:\t * Version: 1\n\t\t * Authentication suites: SAE PSK\nBSS aa:bb:cc:dd:ee:02(on scan0)\n\tcapability: ESS Privacy\n\tsignal: -30.00 dBm\n\tSSID: Mazda3-Test-AP\n"
                     .to_string(),
@@ -3202,7 +3203,13 @@ fn qr_companion_selects_concurrent_scan0_only_when_wl128x_multi_role_verified() 
     assert_eq!(scan["networks"][0]["security_label"], "WPA3");
     let ops_mr = be_mr.ops.lock().unwrap().clone();
     assert!(ops_mr.contains(&"add:wlan0:scan0".to_string()));
-    assert!(ops_mr.contains(&"scan:scan0:true".to_string()));
+    assert_eq!(
+        ops_mr
+            .iter()
+            .filter(|op| op.as_str() == "scan:scan0:1:true")
+            .count(),
+        11
+    );
     assert_eq!(ops_mr.last().map(String::as_str), Some("del:scan0"));
     ctrl_mr.shutdown_all();
 
@@ -3231,7 +3238,7 @@ fn qr_companion_selects_concurrent_scan0_only_when_wl128x_multi_role_verified() 
     assert_eq!(scan2["supported"], true);
     assert_eq!(scan2["ssids"], serde_json::json!(["HomeWiFi"]));
     let ops_dual = be_dual.ops.lock().unwrap().clone();
-    assert_eq!(ops_dual, vec!["scan:wlan1:false".to_string()]);
+    assert_eq!(ops_dual, vec!["scan:wlan1:0:false".to_string()]);
     ctrl_dual.shutdown_all();
 }
 
@@ -3270,6 +3277,7 @@ impl greenlight_sync::WifiScanBackend for GatedScanBackend {
     fn run_iw_scan(
         &self,
         _iface: &str,
+        _freqs_mhz: &[u16],
         _flush: bool,
         _timeout: Duration,
         cancel: &AtomicBool,
