@@ -2227,9 +2227,9 @@ fn continuity_time_observation_ndjson_wire_roundtrip_and_teardown() {
 }
 
 #[test]
-fn continuity_session_state_bt_mac_ndjson_roundtrip_and_backward_compat() {
-    // 1. Wireless session with optional receiver-provided bt_mac round-trips cleanly.
-    let raw_with_mac = r#"{"v":1,"ts_ms":2100,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true,"bt_mac":"AA:BB:CC:DD:EE:FF"}}"#;
+fn continuity_session_state_wire_contract_requires_session_id() {
+    // 1. Wireless session with optional bt_mac and required monotonic session_id round-trips cleanly.
+    let raw_with_mac = r#"{"v":1,"ts_ms":2100,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true,"bt_mac":"AA:BB:CC:DD:EE:FF","session_id":7}}"#;
     let parsed_with_mac = ContinuityEnvelope::from_ndjson_line(raw_with_mac).unwrap();
     let expected_with_mac = ContinuityEnvelope::event(
         2100,
@@ -2239,6 +2239,7 @@ fn continuity_session_state_bt_mac_ndjson_roundtrip_and_backward_compat() {
             wireless: true,
             peer_ip: None,
             bt_mac: Some("AA:BB:CC:DD:EE:FF".into()),
+            session_id: 7,
         },
     );
     assert_eq!(parsed_with_mac, expected_with_mac);
@@ -2247,10 +2248,10 @@ fn continuity_session_state_bt_mac_ndjson_roundtrip_and_backward_compat() {
         raw_with_mac
     );
 
-    // 2. Older receivers omitting `bt_mac` parse cleanly with `bt_mac: None` and skip serializing it.
-    let raw_legacy = r#"{"v":1,"ts_ms":2101,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true}}"#;
-    let parsed_legacy = ContinuityEnvelope::from_ndjson_line(raw_legacy).unwrap();
-    let expected_legacy = ContinuityEnvelope::event(
+    // 2. Session without optional bt_mac omits bt_mac on wire while preserving required session_id.
+    let raw_no_mac = r#"{"v":1,"ts_ms":2101,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true,"session_id":8}}"#;
+    let parsed_no_mac = ContinuityEnvelope::from_ndjson_line(raw_no_mac).unwrap();
+    let expected_no_mac = ContinuityEnvelope::event(
         2101,
         ContinuityEvent::SessionState {
             connected: true,
@@ -2258,18 +2259,70 @@ fn continuity_session_state_bt_mac_ndjson_roundtrip_and_backward_compat() {
             wireless: true,
             peer_ip: None,
             bt_mac: None,
+            session_id: 8,
         },
     );
-    assert_eq!(parsed_legacy, expected_legacy);
-    let ser_legacy = parsed_legacy.to_ndjson_line().unwrap();
-    assert_eq!(ser_legacy.trim(), raw_legacy);
-    assert!(!ser_legacy.contains("bt_mac"));
-    assert!(!ser_legacy.contains("peer_ip"));
+    assert_eq!(parsed_no_mac, expected_no_mac);
+    let ser_no_mac = parsed_no_mac.to_ndjson_line().unwrap();
+    assert_eq!(ser_no_mac.trim(), raw_no_mac);
+    assert!(!ser_no_mac.contains("bt_mac"));
+    assert!(!ser_no_mac.contains("peer_ip"));
+
+    // 3. Disconnected event with monotonic session_id round-trips cleanly.
+    let raw_disc = r#"{"v":1,"ts_ms":2201,"event":{"type":"session_state","connected":false,"wireless":true,"session_id":8}}"#;
+    let parsed_disc = ContinuityEnvelope::from_ndjson_line(raw_disc).unwrap();
+    let expected_disc = ContinuityEnvelope::event(
+        2201,
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: true,
+            peer_ip: None,
+            bt_mac: None,
+            session_id: 8,
+        },
+    );
+    assert_eq!(parsed_disc, expected_disc);
+    assert_eq!(parsed_disc.to_ndjson_line().unwrap().trim(), raw_disc);
+
+    // 4. Idle/no-session attach replay (`connected: false, session_id: 0`) round-trips cleanly.
+    let raw_idle = r#"{"v":1,"ts_ms":2202,"event":{"type":"session_state","connected":false,"wireless":false,"session_id":0}}"#;
+    let parsed_idle = ContinuityEnvelope::from_ndjson_line(raw_idle).unwrap();
+    let expected_idle = ContinuityEnvelope::event(
+        2202,
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: false,
+            peer_ip: None,
+            bt_mac: None,
+            session_id: 0,
+        },
+    );
+    assert_eq!(parsed_idle, expected_idle);
+    assert_eq!(parsed_idle.to_ndjson_line().unwrap().trim(), raw_idle);
+
+    // 5. Latest-only strict ABI: missing `session_id` fails deserialization loudly.
+    let raw_missing_id = r#"{"v":1,"ts_ms":2203,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true}}"#;
+    assert!(matches!(
+        ContinuityEnvelope::from_ndjson_line(raw_missing_id),
+        Err(ContinuityIpcError::Json(_))
+    ));
+
+    // 6. Connected session with `session_id: 0` fails field validation loudly.
+    let raw_zero_connected = r#"{"v":1,"ts_ms":2204,"event":{"type":"session_state","connected":true,"wireless":false,"session_id":0}}"#;
+    assert!(matches!(
+        ContinuityEnvelope::from_ndjson_line(raw_zero_connected),
+        Err(ContinuityIpcError::InvalidField {
+            field: "session_id",
+            ..
+        })
+    ));
 }
 
 #[test]
-fn continuity_session_state_peer_ip_ndjson_roundtrip_and_backward_compat() {
-    let raw_with_peer_ip = r#"{"v":1,"ts_ms":2200,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true,"peer_ip":"192.168.100.105","bt_mac":"E4:53:41:B8:C2:05"}}"#;
+fn continuity_session_state_peer_ip_ndjson_roundtrip() {
+    let raw_with_peer_ip = r#"{"v":1,"ts_ms":2200,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true,"peer_ip":"192.168.100.105","bt_mac":"E4:53:41:B8:C2:05","session_id":9}}"#;
     let parsed = ContinuityEnvelope::from_ndjson_line(raw_with_peer_ip).unwrap();
     let expected = ContinuityEnvelope::event(
         2200,
@@ -2279,12 +2332,13 @@ fn continuity_session_state_peer_ip_ndjson_roundtrip_and_backward_compat() {
             wireless: true,
             peer_ip: Some("192.168.100.105".into()),
             bt_mac: Some("E4:53:41:B8:C2:05".into()),
+            session_id: 9,
         },
     );
     assert_eq!(parsed, expected);
     assert_eq!(parsed.to_ndjson_line().unwrap().trim(), raw_with_peer_ip);
 
-    let raw_peer_only = r#"{"v":1,"ts_ms":2201,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true,"peer_ip":"192.168.100.105"}}"#;
+    let raw_peer_only = r#"{"v":1,"ts_ms":2201,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true,"peer_ip":"192.168.100.105","session_id":10}}"#;
     let parsed_only = ContinuityEnvelope::from_ndjson_line(raw_peer_only).unwrap();
     assert_eq!(
         parsed_only,
@@ -2296,6 +2350,7 @@ fn continuity_session_state_peer_ip_ndjson_roundtrip_and_backward_compat() {
                 wireless: true,
                 peer_ip: Some("192.168.100.105".into()),
                 bt_mac: None,
+                session_id: 10,
             }
         )
     );

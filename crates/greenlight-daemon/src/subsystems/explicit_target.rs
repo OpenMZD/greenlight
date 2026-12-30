@@ -34,32 +34,6 @@ pub struct ConnectCarPlayRequest {
     pub force_local_teardown: bool,
 }
 
-/// Active CarPlay session transport and wireless peer Bluetooth MAC reported by `cprxd`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum ActiveCarPlayTransport {
-    #[default]
-    None,
-    /// Wired USB CarPlay (`SessionState { connected: true, wireless: false }`).
-    WiredUsb,
-    /// Wireless CarPlay (`SessionState { connected: true, wireless: true, bt_mac }`).
-    Wireless { bt_mac: Option<String> },
-}
-
-impl ActiveCarPlayTransport {
-    #[inline]
-    pub fn wireless_bt_mac(&self) -> Option<&str> {
-        match self {
-            Self::Wireless { bt_mac } => bt_mac.as_deref(),
-            Self::None | Self::WiredUsb => None,
-        }
-    }
-
-    #[inline]
-    pub const fn is_wired_usb(&self) -> bool {
-        matches!(self, Self::WiredUsb)
-    }
-}
-
 /// Relationship between a candidate Bluetooth phone and an in-flight connect/handoff target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingTargetState {
@@ -80,136 +54,6 @@ pub enum ForgetCarPlayScope {
     /// Forgotten phone is unrelated to any active or connecting CarPlay session: forward
     /// `ForgetDevice` to `cprxd` without disturbing live CarPlay or pending connects.
     Unrelated,
-}
-
-/// Classification of an incoming `ContinuityEvent::SessionState { connected: true }` relative to
-/// any currently active Continuity session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ConnectedSessionUpdate {
-    /// No Continuity session was active; this is a fresh connect edge.
-    FreshConnect,
-    /// The same live session enriched or repeated its metadata (for example `bt_mac: None -> Some`
-    /// after encrypted `disableBluetooth` verifies the peer MAC).
-    SameSessionRefresh,
-    /// A different phone or different transport (`WiredUsb` <-> `Wireless`) replaced the active
-    /// session without an intervening `SessionState { connected: false }`.
-    DistinctSession,
-}
-
-/// Authoritative identity of the currently connected Continuity CarPlay session.
-///
-/// Couples transport (`ActiveCarPlayTransport`) and normalized per-session display name under one
-/// private owner so disconnect/teardown always clears both atomically and in-session identity
-/// enrichment (`bt_mac: None -> Some(mac)`) stays strictly monotonic.
-#[derive(Debug, Default)]
-pub(super) struct ActiveSessionIdentity {
-    transport: ActiveCarPlayTransport,
-    device_name_norm: Option<String>,
-}
-
-impl ActiveSessionIdentity {
-    #[inline]
-    pub(super) const fn transport(&self) -> &ActiveCarPlayTransport {
-        &self.transport
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.transport = ActiveCarPlayTransport::None;
-        self.device_name_norm = None;
-    }
-
-    /// Classify an incoming `SessionState { connected: true }` against the active session.
-    pub(super) fn classify_incoming(
-        &self,
-        was_session_active: bool,
-        wireless: bool,
-        valid_wireless_mac: Option<&str>,
-        incoming_name: Option<&str>,
-    ) -> ConnectedSessionUpdate {
-        if !was_session_active || matches!(self.transport, ActiveCarPlayTransport::None) {
-            return ConnectedSessionUpdate::FreshConnect;
-        }
-        let next_name_norm = incoming_name.and_then(normalize_device_name);
-        match (&self.transport, wireless) {
-            (ActiveCarPlayTransport::WiredUsb, false) => {
-                if let (Some(prev), Some(next)) =
-                    (self.device_name_norm.as_deref(), next_name_norm.as_deref())
-                    && prev != next
-                {
-                    ConnectedSessionUpdate::DistinctSession
-                } else {
-                    ConnectedSessionUpdate::SameSessionRefresh
-                }
-            }
-            (ActiveCarPlayTransport::Wireless { bt_mac: prev_mac }, true) => {
-                match (prev_mac.as_deref(), valid_wireless_mac) {
-                    (Some(prev), Some(next)) => {
-                        if prev.eq_ignore_ascii_case(next) {
-                            ConnectedSessionUpdate::SameSessionRefresh
-                        } else {
-                            ConnectedSessionUpdate::DistinctSession
-                        }
-                    }
-                    _ => {
-                        if let (Some(prev), Some(next)) =
-                            (self.device_name_norm.as_deref(), next_name_norm.as_deref())
-                            && prev != next
-                        {
-                            ConnectedSessionUpdate::DistinctSession
-                        } else {
-                            ConnectedSessionUpdate::SameSessionRefresh
-                        }
-                    }
-                }
-            }
-            // WiredUsb <-> Wireless transport switch without an intervening disconnect.
-            _ => ConnectedSessionUpdate::DistinctSession,
-        }
-    }
-
-    /// Replace active session identity for a fresh or distinct-device connect.
-    pub(super) fn set_new(
-        &mut self,
-        wireless: bool,
-        valid_wireless_mac: Option<String>,
-        incoming_name: Option<&str>,
-    ) {
-        self.transport = if wireless {
-            ActiveCarPlayTransport::Wireless {
-                bt_mac: valid_wireless_mac,
-            }
-        } else {
-            ActiveCarPlayTransport::WiredUsb
-        };
-        self.device_name_norm = incoming_name.and_then(normalize_device_name);
-    }
-
-    /// Monotonically enrich/refresh the active session's identity without downgrading a
-    /// verified `bt_mac: Some(..)` to `None` or erasing a known session display name.
-    /// Returns `true` when any tracked identity field actually changed.
-    pub(super) fn enrich_same_session(
-        &mut self,
-        valid_wireless_mac: Option<String>,
-        incoming_name: Option<&str>,
-    ) -> bool {
-        let mut changed = false;
-        if let ActiveCarPlayTransport::Wireless { bt_mac } = &mut self.transport
-            && let Some(new_mac) = valid_wireless_mac
-            && bt_mac
-                .as_deref()
-                .is_none_or(|prev| !prev.eq_ignore_ascii_case(&new_mac))
-        {
-            *bt_mac = Some(new_mac);
-            changed = true;
-        }
-        if let Some(next_norm) = incoming_name.and_then(normalize_device_name)
-            && self.device_name_norm.as_deref() != Some(next_norm.as_str())
-        {
-            self.device_name_norm = Some(next_norm);
-            changed = true;
-        }
-        changed
-    }
 }
 
 /// Target binding for an explicit user connect (`ConnectPairedDevice` or newly bonded phone) so
@@ -339,6 +183,7 @@ impl ExplicitTargetTracker {
         incoming_name: Option<&str>,
         incoming_bt_mac: Option<&str>,
         wired_usb: bool,
+        session_replaced: bool,
         now_ms: u64,
     ) -> IncomingDeviceEval {
         let target_match = self.evaluate_target(incoming_name, incoming_bt_mac, now_ms);
@@ -378,7 +223,7 @@ impl ExplicitTargetTracker {
         let distinct_device = if same_authoritative_mac {
             false
         } else {
-            mac_differs || name_differs
+            session_replaced || mac_differs || name_differs
         };
 
         if let Some(trimmed) = incoming_trimmed {

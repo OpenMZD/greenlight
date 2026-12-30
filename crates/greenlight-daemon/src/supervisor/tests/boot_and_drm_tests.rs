@@ -1159,6 +1159,7 @@ fn post_drm_reclaim_refreshes_snapshot_so_reverse_toggle_during_claim_is_never_r
             wireless: true,
             peer_ip: None,
             bt_mac: None,
+            session_id: 1,
         },
         100,
         &mut eng,

@@ -12,10 +12,37 @@ use greenlight_carplay::{
 };
 use greenlight_kodo::state::{HOME_STOP_CARPLAY, KodoEngine, KodoInput, LifecycleOpState, Screen};
 
+/// How an incoming `SessionState(true)` relates to any previously live session and peer identity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::subsystems) enum SessionAttachKind {
+    /// Normal connect or disconnect edge (no live session was replaced in place).
+    #[default]
+    Standard,
+    /// A strictly newer `session_id` replaced a live session for the same phone (matching
+    /// authoritative `bt_mac`): re-syncs fresh session state (`SetNightMode`, `SetOemIcons`, and
+    /// `ChangeModes(Take Accessory)` when backgrounded) without overriding user backgrounding.
+    SamePhoneEpochReplaced,
+    /// A distinct phone or transport attached (either replacing a live session or reconnecting
+    /// after another phone disconnected), eligible to take foreground focus.
+    DistinctDevice,
+}
+
+impl SessionAttachKind {
+    #[inline]
+    pub(in crate::subsystems) const fn requires_fresh_sync(self) -> bool {
+        !matches!(self, Self::Standard)
+    }
+
+    #[inline]
+    pub(in crate::subsystems) const fn is_distinct_device(self) -> bool {
+        matches!(self, Self::DistinctDevice)
+    }
+}
+
 /// Context passed when CarPlay attaches (`SessionState(true)` or DMABUF live fallback).
 #[derive(Debug, Clone, Copy)]
 pub(in crate::subsystems) struct SessionConnectContext {
-    pub(in crate::subsystems) distinct_device: bool,
+    pub(in crate::subsystems) attach_kind: SessionAttachKind,
     pub(in crate::subsystems) target_mismatch: bool,
     pub(in crate::subsystems) bt_pairing_active: bool,
     pub(in crate::subsystems) clock: FocusClock,
@@ -172,7 +199,8 @@ impl CarPlayFocusController {
     ) -> (bool, bool) {
         let was = modes.carplay_connected();
         let prev_focus = self.focus;
-        let was_backgrounded = prev_focus.is_backgrounded() && !ctx.distinct_device;
+        let was_backgrounded =
+            prev_focus.is_backgrounded() && !ctx.attach_kind.is_distinct_device();
         let was_foreground_carplay = was
             && !prev_focus.is_backgrounded()
             && (matches!(prev_focus, CarPlayFocus::Foreground { .. })
@@ -237,7 +265,7 @@ impl CarPlayFocusController {
             engine.handle_input(KodoInput::GoScreen(restore), ctx.clock.now_s);
         }
 
-        let fresh_connect = connected && (!was || ctx.distinct_device);
+        let fresh_connect = connected && (!was || ctx.attach_kind.requires_fresh_sync());
         if fresh_connect {
             let intent = PrevConnectIntent {
                 was_backgrounded,
@@ -321,7 +349,7 @@ impl CarPlayFocusController {
             && frame.home_idx == HOME_STOP_CARPLAY
             && !frame.pairing.horizon.is_device_horizon_open();
         let can_foreground_new_or_explicit = !ctx.target_mismatch
-            && (ctx.distinct_device || intent.explicit_connect_requested)
+            && (ctx.attach_kind.is_distinct_device() || intent.explicit_connect_requested)
             && !frame.pairing.horizon.is_device_horizon_open();
         let should_foreground = !intent.was_backgrounded
             && !ctx.target_mismatch

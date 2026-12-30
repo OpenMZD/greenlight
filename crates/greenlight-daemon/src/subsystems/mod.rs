@@ -19,6 +19,7 @@ mod link_video;
 mod location;
 mod oem_icons;
 mod reconnect;
+mod session_identity;
 #[cfg(unix)]
 pub mod unix_ipc;
 mod wifi_sta_evict;
@@ -32,8 +33,8 @@ pub use buttons::{
     car_key_to_hard_key, is_logged_hard_button,
 };
 pub use explicit_target::{
-    ActiveCarPlayTransport, ConnectCarPlayRequest, EXPLICIT_CONNECT_TARGET_TIMEOUT_MS,
-    ForgetCarPlayScope, PendingTargetState, normalize_device_name,
+    ConnectCarPlayRequest, EXPLICIT_CONNECT_TARGET_TIMEOUT_MS, ForgetCarPlayScope,
+    PendingTargetState, normalize_device_name,
 };
 pub use focus::{CARPLAY_FOCUS_GRACE_MS, CarPlayFocus, PENDING_CARPLAY_VIDEO_TIMEOUT_MS};
 pub use link_video::VIDEO_DISCONNECT_GRACE_MS;
@@ -50,16 +51,18 @@ pub use reconnect::{
     CarPlayReconnectPolicy, PairingCoexState, PairingHandoffState, RecoveryDeferReason,
     RecoveryPowerReadiness, is_valid_bt_mac,
 };
+pub use session_identity::ActiveCarPlayTransport;
 pub use wifi_sta_evict::{EVICT_ALL_NON_SERVICE_IPV4, parse_ap_client_ipv4};
 
 use audio_nav::AudioNavController;
 use buttons::ButtonTimingState;
-use explicit_target::{ActiveSessionIdentity, ExplicitTargetTracker};
+use explicit_target::ExplicitTargetTracker;
 use focus::{CarPlayFocusController, FocusClock, FocusOutboxes};
 use hud_nav::CarPlayHudNavController;
 use link_video::{CarPlayVideoWatchdog, ContinuityLinkState, VideoWatchdogStep};
 use location::LocationFeedController;
 use oem_icons::OemIconStore;
+use session_identity::ActiveSessionIdentity;
 use wifi_sta_evict::WifiStaEvictionController;
 
 use crate::clock_sync::PhoneTimeUpdate;
@@ -188,6 +191,21 @@ impl GuestSubsystems {
 
     pub const fn reconnect_policy(&self) -> &CarPlayReconnectPolicy {
         &self.reconnect_policy
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn active_session_id(&self) -> Option<u64> {
+        self.active_session.active_session_id()
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn latest_seen_session_id(&self) -> Option<u64> {
+        self.active_session.latest_seen_session_id()
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn tearing_down_session_id(&self) -> Option<u64> {
+        self.active_session.tearing_down_session_id()
     }
 
     pub fn is_call_active(&self) -> bool {

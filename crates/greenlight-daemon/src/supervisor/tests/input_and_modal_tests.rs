@@ -71,6 +71,7 @@ impl InputHarness {
                 wireless: true,
                 peer_ip: None,
                 bt_mac: None,
+                session_id: 1,
             },
             1_000,
             &mut engine,

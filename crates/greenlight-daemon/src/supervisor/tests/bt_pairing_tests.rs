@@ -43,6 +43,7 @@ struct BtHarness {
     subsys: GuestSubsystems,
     pairing: BtPairingSync,
     t0: Instant,
+    next_session_id: u64,
 }
 
 impl BtHarness {
@@ -52,6 +53,7 @@ impl BtHarness {
             subsys: GuestSubsystems::new(ButtonRouterConfig::default(), None),
             pairing: BtPairingSync::default(),
             t0: Instant::now(),
+            next_session_id: 1,
         }
     }
 
@@ -145,6 +147,8 @@ impl BtHarness {
     }
 
     fn connect_session(&mut self, name: &str, now_ms: u64) {
+        let session_id = self.next_session_id;
+        self.next_session_id += 1;
         self.subsys.on_continuity_event(
             ContinuityEvent::SessionState {
                 connected: true,
@@ -152,6 +156,7 @@ impl BtHarness {
                 wireless: true,
                 peer_ip: None,
                 bt_mac: None,
+                session_id,
             },
             now_ms,
             &mut self.engine,
@@ -1232,6 +1237,7 @@ fn bt_disk_cache_sync_disambiguates_duplicate_macs_folds_apostrophes_and_isolate
             wireless: true,
             peer_ip: None,
             bt_mac: Some("58:E2:00:00:00:01".to_string()),
+            session_id: 1,
         },
         1500,
         &mut h.engine,
@@ -1761,6 +1767,7 @@ fn persistent_bt_hw_fault_surfaces_loudly_shields_live_carplay_and_preserves_ext
             wireless: true,
             peer_ip: None,
             bt_mac: None,
+            session_id: h.next_session_id.saturating_sub(1),
         },
         1_500,
         &mut h.engine,

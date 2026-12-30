@@ -6,7 +6,7 @@
 mod modes_sync;
 mod session_sync;
 
-pub(super) use session_sync::SessionConnectContext;
+pub(super) use session_sync::{SessionAttachKind, SessionConnectContext};
 
 use super::buttons::DaemonDirective;
 use super::push_bounded;

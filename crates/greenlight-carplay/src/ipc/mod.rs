@@ -183,8 +183,19 @@ impl ContinuityEnvelope {
     }
 
     fn validate_fields(&self) -> Result<(), ContinuityIpcError> {
-        if let ContinuityMessage::Command(cmd) = &self.body {
-            match cmd {
+        match &self.body {
+            ContinuityMessage::Event(ContinuityEvent::SessionState {
+                connected: true,
+                session_id: 0,
+                ..
+            }) => {
+                return Err(ContinuityIpcError::InvalidField {
+                    field: "session_id",
+                    reason: "connected session_state requires monotonic session_id >= 1",
+                });
+            }
+            ContinuityMessage::Event(_) => {}
+            ContinuityMessage::Command(cmd) => match cmd {
                 ContinuityCommand::RequestUi { url } => {
                     if url.len() > MAX_REQUEST_UI_URL_BYTES {
                         return Err(ContinuityIpcError::InvalidField {
@@ -261,7 +272,7 @@ impl ContinuityEnvelope {
                     }
                 }
                 _ => {}
-            }
+            },
         }
         Ok(())
     }
@@ -399,6 +410,9 @@ pub enum ContinuityEvent {
         /// Optional receiver-provided Bluetooth MAC for wireless sessions (`IPC_V1.md` §3.4).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bt_mac: Option<String>,
+        /// Strictly required monotonic per-`cprxd`-process session ID (`0` = idle/no-session
+        /// attach replay with `connected: false`, `>= 1` = monotonic session epoch).
+        session_id: u64,
     },
     /// CarPlay reported a resource / mode state update.
     ModesChanged { snapshot: ModeStateSnapshot },

@@ -28,9 +28,23 @@ fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wi
     let mut engine = KodoEngine::new_live();
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
 
+    let wireless_session = |name: &str, session_id: u64| ContinuityEvent::SessionState {
+        connected: true,
+        device_name: Some(name.into()),
+        wireless: true,
+        peer_ip: None,
+        bt_mac: None,
+        session_id,
+    };
+
     // 1. Existing paired phone is live in CarPlay (SessionState + live video IDR)
     engine.handle_input(KodoInput::CarPlayVideoReady(true), 0.9);
-    subsys.on_continuity_event(wireless_driver_session(), 1_000, &mut engine, 1.0);
+    subsys.on_continuity_event(
+        wireless_session("Driver iPhone", 1),
+        1_000,
+        &mut engine,
+        1.0,
+    );
     assert!(subsys.modes.carplay_connected());
     assert_eq!(engine.frame().screen, Screen::CarPlay);
     subsys.outbox_continuity.clear();
@@ -71,7 +85,12 @@ fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wi
 
     // 3. Simulate +1.92 s already-paired phone bounce: SessionState, ModesChanged,
     //    RadioPriority(wifi=true), live video frames, and cprxd Hello reconnect!
-    subsys.on_continuity_event(wireless_driver_session(), 3_920, &mut engine, 3.92);
+    subsys.on_continuity_event(
+        wireless_session("Driver iPhone", 2),
+        3_920,
+        &mut engine,
+        3.92,
+    );
     subsys.on_continuity_event(
         ContinuityEvent::ModesChanged {
             snapshot: ModeStateSnapshot {
@@ -148,18 +167,7 @@ fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wi
     //    and sweeps unbroken into CarPlay once first IDR binds!
     subsys.on_set_pairing_mode(false);
     engine.set_pairing_state(false, 0.0, false, "Mazda Greenlight");
-    subsys.on_continuity_event(
-        ContinuityEvent::SessionState {
-            connected: true,
-            device_name: Some("New iPhone".into()),
-            wireless: true,
-            peer_ip: None,
-            bt_mac: None,
-        },
-        6_000,
-        &mut engine,
-        6.0,
-    );
+    subsys.on_continuity_event(wireless_session("New iPhone", 3), 6_000, &mut engine, 6.0);
     assert!(!subsys.is_bt_pairing_active());
     assert!(subsys.modes.carplay_connected());
     assert!(subsys.is_pending_carplay_foreground());
@@ -183,6 +191,7 @@ fn usb_os_modal_over_carplay_routes_commander_to_kodo_and_preserves_carplay_audi
             wireless: true,
             peer_ip: None,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -327,6 +336,7 @@ fn walkup3_hold_home_on_greenlight_home_enters_and_stays_in_carplay_and_hold_ret
             wireless: true,
             peer_ip: None,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -467,6 +477,7 @@ fn wave8_stateful_long_press_home_and_short_press_home_rules() {
             wireless: true,
             peer_ip: None,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng,
@@ -580,6 +591,7 @@ fn wave17a_modes_changed_syncs_main_audio_unlocking_carplay_swc_tracks_and_music
             wireless: true,
             peer_ip: None,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng,
@@ -802,6 +814,7 @@ fn forget_unrelated_carplay_device_preserves_active_wireless_and_wired_sessions(
             wireless: true,
             peer_ip: None,
             bt_mac: Some("02:00:00:00:00:AA".into()),
+            session_id: 1,
         },
         1_000,
         &mut eng,
@@ -873,6 +886,7 @@ fn forget_unrelated_carplay_device_preserves_active_wireless_and_wired_sessions(
             wireless: false,
             peer_ip: None,
             bt_mac: None,
+            session_id: 2,
         },
         2_600,
         &mut eng,
@@ -992,6 +1006,7 @@ fn music_nav_and_plain_enter_carplay_preserve_request_ui_deeplink_in_one_press()
             wireless: true,
             peer_ip: None,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng,
@@ -1108,6 +1123,7 @@ fn focus_carplay_explicit_deeplink_not_suppressed_by_same_ms_dedup_or_pending_fo
             wireless: true,
             peer_ip: None,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng,
