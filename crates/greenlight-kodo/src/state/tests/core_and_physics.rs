@@ -52,7 +52,7 @@ fn assert_audio_and_settings_tables(eng: &KodoEngine) {
     assert_eq!(eng.settings_cats()[CAT_CARPLAY].name, "Phones");
     assert_eq!(eng.settings_cats()[CAT_CARPLAY].rows.len(), 5); // Pair New Phone + 1 default paired + Commander Home + Status + Clear Pairings
     assert_eq!(eng.settings_cats()[CAT_SYSTEM].name, "System");
-    assert_eq!(eng.settings_cats()[CAT_SYSTEM].rows.len(), 4);
+    assert_eq!(eng.settings_cats()[CAT_SYSTEM].rows.len(), 5);
 }
 
 fn assert_formatters_and_vol_colors() {

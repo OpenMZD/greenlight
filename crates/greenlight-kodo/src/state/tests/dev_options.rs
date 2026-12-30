@@ -1,11 +1,13 @@
-//! Unit tests for Settings -> Developer Options 7-tap unlock, 5/6-row sub-page,
-//! ADB-style SSH Key/CA approval modal & 60 s window, parked/driving/Reverse fail-closed
-//! interlocks, QR Wi-Fi setup lifecycle, and daemon hydration.
+//! Unit tests for user-facing Settings -> System -> Wi-Fi & Updates (`NavRoute::SettingsWifi`),
+//! strictly dev-only 7-tap Developer Options (`NavRoute::SettingsDeveloper`),
+//! Zero-Box V2-Q/V3-H QR setup lifecycle, ADB-style SSH Key/CA approval modal & 60 s window,
+//! parked/driving/Reverse fail-closed interlocks, and daemon hydration.
 
 use mzd_protocol::VehicleGear;
 
 use super::*;
 use crate::layout::{HIT_DEV_QR_ACTION, HIT_TOP_BACK_GROUP_TITLE};
+use crate::qr::QrEcLevel;
 
 fn open_system_pane(eng: &mut KodoEngine, t: f64) -> usize {
     eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
@@ -20,6 +22,19 @@ fn open_system_pane(eng: &mut KodoEngine, t: f64) -> usize {
         .iter()
         .position(|r| r.id == SettingRowId::SystemOsVersion)
         .expect("SystemOsVersion row must exist in Settings -> System")
+}
+
+fn open_wifi_and_updates(eng: &mut KodoEngine, start_t: f64) -> f64 {
+    let _ = open_system_pane(eng, start_t);
+    let t = start_t + 0.15;
+    assert_eq!(
+        eng.active_settings_rows()[0].id,
+        SettingRowId::SystemWifiAndUpdates
+    );
+    assert_eq!(eng.frame().set_row_idx, 0);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
+    t + 0.10
 }
 
 fn unlock_and_open_dev_options(eng: &mut KodoEngine, start_t: f64) -> f64 {
@@ -50,7 +65,35 @@ fn unlock_and_open_dev_options(eng: &mut KodoEngine, start_t: f64) -> f64 {
     t + 0.10
 }
 
-fn sample_qr_waiting() -> DevWifiSetupUi {
+fn sample_qr_v2q_waiting() -> DevWifiSetupUi {
+    DevWifiSetupUi {
+        phase: DevQrPhase::Waiting,
+        url: StackStr::from_str_trunc("HTTP://192.168.100.1/A7K9M2P4"),
+        ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
+        host_port: StackStr::new(),
+        short_code: StackStr::from_str_trunc("A7K9M2P4"),
+        remaining_s: Some(300),
+        saved_ssid: StackStr::new(),
+        ssh_configured: false,
+        error: StackStr::new(),
+    }
+}
+
+fn sample_qr_v3h_waiting() -> DevWifiSetupUi {
+    DevWifiSetupUi {
+        phase: DevQrPhase::Waiting,
+        url: StackStr::from_str_trunc("http://192.168.100.1:8790/A7K9M2P4"),
+        ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
+        host_port: StackStr::new(),
+        short_code: StackStr::from_str_trunc("A7K9M2P4"),
+        remaining_s: Some(295),
+        saved_ssid: StackStr::new(),
+        ssh_configured: false,
+        error: StackStr::new(),
+    }
+}
+
+fn sample_qr_legacy_waiting() -> DevWifiSetupUi {
     DevWifiSetupUi {
         phase: DevQrPhase::Waiting,
         url: StackStr::from_str_trunc("http://192.168.100.1:8790/?t=A7K9M2P4X3Q8"),
@@ -84,6 +127,161 @@ fn sample_ssh_key_prompt(request_id: u64, is_ca_cert: bool) -> KodoInput {
 
 fn notice_str(eng: &KodoEngine) -> &str {
     eng.frame().status_notice.as_str()
+}
+
+#[test]
+fn wifi_and_updates_visible_by_default_carplay_jump_and_toggles() {
+    let mut eng = wake_engine();
+    assert!(!eng.dev_state().enabled);
+    assert!(
+        eng.settings_cats()[CAT_SYSTEM]
+            .rows
+            .iter()
+            .any(|r| r.id == SettingRowId::SystemWifiAndUpdates),
+        "Wi-Fi & Updates must be visible in System for all owners by default"
+    );
+
+    let t = open_wifi_and_updates(&mut eng, 2.0);
+    assert_eq!(eng.nav_stack().depth(), 3);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
+    let layout = eng.settings_list_layout();
+    assert_eq!(layout.row_top, 114.0);
+    assert_eq!(layout.row_pitch, 70.0);
+
+    // Unconfigured: 4 zero-scroll rows (Forget Saved Wi-Fi hidden until >= 1 network saved)
+    let rows = eng.active_settings_rows();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].id, SettingRowId::WifiCarPlay);
+    assert_eq!(rows[1].id, SettingRowId::DevHomeWifiSetup);
+    assert_eq!(rows[2].id, SettingRowId::WifiAutoDownloadUpdates);
+    assert_eq!(rows[3].id, SettingRowId::WifiShareDiagnostics);
+    if let SettingKind::Action { hint, .. } = rows[0].kind {
+        assert_eq!(hint.as_str(), "Phones  ›");
+    } else {
+        panic!("Row 0 CarPlay Wi-Fi must be SettingKind::Action");
+    }
+    if let SettingKind::Action { hint, .. } = rows[1].kind {
+        assert_eq!(hint.as_str(), "›");
+    } else {
+        panic!("Row 1 Internet Wi-Fi Setup must be SettingKind::Action");
+    }
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("Car's own Wi-Fi used for Wireless CarPlay · opens Phones settings")
+    );
+
+    // Row 0: CarPlay Wi-Fi jumps straight into Settings -> Phones
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(
+        eng.nav_stack().top(),
+        NavRoute::Settings(SettingCategoryId::CarPlay)
+    );
+    assert_eq!(eng.frame().set_cat_idx, CAT_CARPLAY);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+
+    // Return to System -> Wi-Fi & Updates
+    let t = open_wifi_and_updates(&mut eng, t + 0.2);
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("Home & hotspot networks used for software updates and diagnostics")
+    );
+
+    // Row 2: Auto-Download Updates toggle emits SetAutoDownloadUpdates
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.05);
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("Downloads signed updates on Auto Wi-Fi, installs when parked in ACC")
+    );
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::SetAutoDownloadUpdates { enabled: true }]
+    );
+
+    // Row 3: Share Diagnostics toggle emits SetDevAutoUploadLogs
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.12);
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("Sends scrubbed drive logs on Auto Wi-Fi · no GPS, names, passwords, or VIN")
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.15);
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::SetDevAutoUploadLogs { enabled: true }]
+    );
+}
+
+#[test]
+fn wifi_and_updates_forget_saved_wifi_works_without_dev_mode_and_restores_focus() {
+    let mut eng = wake_engine();
+    let t = open_wifi_and_updates(&mut eng, 2.0);
+
+    // Hydrate 2 saved networks while developer_mode == false -> Row 4 Forget Saved Wi-Fi appears
+    // and Row 1 stays clean chevron-only (NO saved network count badge!)
+    eng.handle_input(
+        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+            developer_mode: false,
+            auto_download_updates: true,
+            auto_upload_logs: true,
+            configured_ssid: StackStr::from_str_trunc("GarageNet"),
+            saved_network_count: 2,
+            ssh_configured: false,
+            trusted_ssh_count: 0,
+            queued_drives: 0,
+            ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
+        }),
+        t,
+    );
+    assert!(!eng.dev_state().enabled);
+    assert_eq!(eng.active_settings_rows().len(), 5);
+    assert_eq!(
+        eng.active_settings_rows()[4].id,
+        SettingRowId::DevForgetHomeWifi
+    );
+    if let SettingKind::Action { hint, .. } = eng.active_settings_rows()[1].kind {
+        assert_eq!(hint.as_str(), "›");
+    }
+
+    // Row 4: Forget Saved Wi-Fi opens destructive confirm defaulting to Cancel even with dev off
+    eng.handle_input(KodoInput::CommanderRotate(4), t + 0.05);
+    assert_eq!(eng.frame().set_row_idx, 4);
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("Removes all saved home & hotspot networks and certificates")
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
+    assert_eq!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::ForgetHomeWifi)
+    );
+    assert!(!eng.frame().confirm.focus_right);
+    assert!(!ConfirmKind::ForgetHomeWifi.is_destructive_action(0));
+    assert!(ConfirmKind::ForgetHomeWifi.is_destructive_action(1));
+
+    // Confirm Forget -> emits ForgetDevHomeWifi, drops Row 4 cleanly, clamps focus to Row 3
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.10);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::ForgetDevHomeWifi]
+    );
+    assert_eq!(eng.active_settings_rows().len(), 4);
+    assert_eq!(eng.frame().set_row_idx, 3);
+
+    // Top-left `< Wi-Fi & Updates` header tap returns to Settings -> System focused on row 0
+    let hx = 0.5 * (HIT_TOP_BACK_GROUP_TITLE.x0 + HIT_TOP_BACK_GROUP_TITLE.x1);
+    let hy = 0.5 * (HIT_TOP_BACK_GROUP_TITLE.y0 + HIT_TOP_BACK_GROUP_TITLE.y1);
+    tap_at(&mut eng, hx, hy, t + 0.20, t + 0.25);
+    assert_eq!(
+        eng.nav_stack().top(),
+        NavRoute::Settings(SettingCategoryId::System)
+    );
+    assert_eq!(
+        eng.active_settings_rows()[eng.frame().set_row_idx].id,
+        SettingRowId::SystemWifiAndUpdates
+    );
 }
 
 #[test]
@@ -181,122 +379,49 @@ fn dev_options_hidden_by_default_and_7_tap_unlock_with_rolling_window() {
 }
 
 #[test]
-fn dev_options_subpage_rows_and_upload_hints() {
+fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
     let mut eng = wake_engine();
     let mut t = unlock_and_open_dev_options(&mut eng, 2.0);
 
-    // NavStack hierarchy & layout metrics
     assert_eq!(eng.nav_stack().depth(), 3);
     assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDeveloper);
-    let layout = eng.settings_list_layout();
-    assert_eq!(layout.row_top, 114.0);
-    assert_eq!(layout.row_pitch, 70.0);
+    let rows = eng.active_settings_rows();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].id, SettingRowId::DevLiveSshDebug);
+    assert_eq!(rows[1].id, SettingRowId::DevAuthorizeSsh);
+    assert_eq!(rows[2].id, SettingRowId::DevUploadLogsNow);
 
-    // Unconfigured: 4 rows (Forget Home Wi-Fi hidden until configured)
-    assert_eq!(eng.active_settings_rows().len(), 4);
+    // Row 1 (Authorize New SSH Key) is dimmed with "Enable SSH first" while SSH Debug is off
     assert_eq!(
-        eng.dev_footer_whisper().as_deref(),
-        Some("Uploads from RAM at home · queues up to 5 drives away")
+        eng.setting_row_disabled_badge(SettingRowId::DevAuthorizeSsh),
+        Some("Enable SSH first")
     );
-
-    // Row 0: Auto-Upload Logs toggle emits SetDevAutoUploadLogs
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
-    assert_eq!(
-        eng.drain_actions().collect::<Vec<_>>(),
-        vec![KodoAction::SetDevAutoUploadLogs { enabled: true }]
-    );
-    t += 0.1;
-
-    // Row 1: Home Wi-Fi Setup shows "Not Configured  ›"
     eng.handle_input(KodoInput::CommanderRotate(1), t);
-    assert_eq!(
-        eng.active_settings_rows()[1].id,
-        SettingRowId::DevHomeWifiSetup
-    );
-    assert_eq!(
-        eng.dev_footer_whisper().as_deref(),
-        Some("Configure home Wi-Fi and log upload URL via iPhone")
-    );
-
-    // Hydrate configured Home Wi-Fi (0 trusted SSH keys yet -> SSH Debug still connectable!)
-    eng.handle_input(
-        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
-            developer_mode: true,
-            auto_upload_logs: true,
-            configured_ssid: StackStr::from_str_trunc("GarageNet"),
-            ssh_configured: false,
-            trusted_ssh_count: 0,
-            queued_drives: 3,
-            ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
-        }),
-        t + 0.1,
-    );
-    assert_eq!(eng.active_settings_rows().len(), 5);
-    assert_eq!(
-        eng.active_settings_rows()[4].id,
-        SettingRowId::DevForgetHomeWifi
-    );
-
-    // Row 2: Upload Logs Now live hints & footer across all upload states
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.2);
-    assert_eq!(eng.frame().set_row_idx, 2);
-    assert_eq!(
-        eng.dev_footer_whisper().as_deref(),
-        Some("3 compressed drives queued · press to upload")
-    );
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.25);
-    assert_eq!(
-        eng.drain_actions().collect::<Vec<_>>(),
-        vec![KodoAction::TriggerDevUploadNow]
-    );
-    eng.handle_input(
-        KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
-            state: DevUploadState::Uploading,
-            queued_drives: 3,
-            last_upload_age: StackStr::new(),
-            detail: StackStr::new(),
-        }),
-        t + 0.30,
-    );
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.32);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02);
     assert!(eng.drain_actions().next().is_none());
+    assert_eq!(notice_str(&eng), "Enable Home Wi-Fi SSH Debug first");
 
-    eng.handle_input(
-        KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
-            state: DevUploadState::Uploaded,
-            queued_drives: 0,
-            last_upload_age: StackStr::from_str_trunc("2m ago"),
-            detail: StackStr::new(),
-        }),
-        t + 0.35,
-    );
-    assert_eq!(
-        eng.dev_footer_whisper().as_deref(),
-        Some("Last uploaded 2m ago · press to upload RAM log")
-    );
-}
-
-#[test]
-fn dev_options_ssh_authorize_window_forget_confirm_and_header_back() {
-    let mut eng = wake_engine();
-    let mut t = unlock_and_open_dev_options(&mut eng, 2.0);
+    // Hydrate configured Wi-Fi + 3 queued drives
     eng.handle_input(
         KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
             developer_mode: true,
+            auto_download_updates: false,
             auto_upload_logs: true,
             configured_ssid: StackStr::from_str_trunc("GarageNet"),
+            saved_network_count: 1,
             ssh_configured: false,
             trusted_ssh_count: 0,
-            queued_drives: 0,
+            queued_drives: 3,
             ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
         }),
-        t,
+        t + 0.05,
     );
+    assert_eq!(eng.active_settings_rows().len(), 3);
 
-    // Row 3: Live SSH Debug works even with 0 pre-configured keys -> inserts Row 4 Authorize SSH!
-    eng.handle_input(KodoInput::CommanderRotate(3), t + 0.10);
-    assert_eq!(eng.frame().set_row_idx, 3);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
+    // Row 0: Enable Home Wi-Fi SSH Debug
+    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.08);
+    assert_eq!(eng.frame().set_row_idx, 0);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
         vec![KodoAction::SetDevLiveSshDebug { enabled: true }]
@@ -309,30 +434,25 @@ fn dev_options_ssh_authorize_window_forget_confirm_and_header_back() {
             auth_window_remaining_s: 0,
             trusted_ssh_count: Some(2),
         }),
-        t + 0.15,
-    );
-    assert_eq!(eng.active_settings_rows().len(), 6);
-    assert_eq!(
-        eng.active_settings_rows()[4].id,
-        SettingRowId::DevAuthorizeSsh
+        t + 0.12,
     );
     assert_eq!(
-        eng.active_settings_rows()[5].id,
-        SettingRowId::DevForgetHomeWifi
+        eng.setting_row_disabled_badge(SettingRowId::DevAuthorizeSsh),
+        None
     );
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
         Some("ssh root@198.51.100.42 · tap or drive to return to CarPlay AP")
     );
 
-    // Row 4: Authorize New SSH Key opens 60 s window and ticks down cleanly
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.18);
-    assert_eq!(eng.frame().set_row_idx, 4);
+    // Row 1: Authorize New SSH Key opens 60 s window and ticks down cleanly
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.15);
+    assert_eq!(eng.frame().set_row_idx, 1);
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("Opens 60 s approval window · 2 trusted keys/CAs")
+        Some("Opens a 60 s ADB key-authorization window · 2 trusted keys/CAs")
     );
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.20);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.18);
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
         vec![KodoAction::OpenDevSshAuthWindow {
@@ -343,37 +463,53 @@ fn dev_options_ssh_authorize_window_forget_confirm_and_header_back() {
         eng.dev_footer_whisper().as_deref(),
         Some("Connect via ssh root@198.51.100.42 now · 2 trusted keys/CAs")
     );
-    if let SettingKind::Action { hint, .. } = eng.active_settings_rows()[4].kind {
+    if let SettingKind::Action { hint, .. } = eng.active_settings_rows()[1].kind {
         assert_eq!(hint.as_str(), "Open · 60s");
     } else {
         panic!("DevAuthorizeSsh must be SettingKind::Action");
     }
-    t = step_frames(&mut eng, 121, 1.0 / 60.0, t + 0.25);
-    if let SettingKind::Action { hint, .. } = eng.active_settings_rows()[4].kind {
+    t = step_frames(&mut eng, 121, 1.0 / 60.0, t + 0.20);
+    if let SettingKind::Action { hint, .. } = eng.active_settings_rows()[1].kind {
         assert_eq!(hint.as_str(), "Open · 58s");
     }
 
-    // Row 5: Forget Home Wi-Fi opens destructive crimson confirm defaulting to Cancel
+    // Row 2: Upload Diagnostics Now live hints & footer across all upload states
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.05);
-    assert_eq!(eng.frame().set_row_idx, 5);
+    assert_eq!(eng.frame().set_row_idx, 2);
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("3 compressed drives queued · uses any saved slot while parked")
+    );
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
     assert_eq!(
-        eng.frame().confirm.active,
-        Some(ConfirmKind::ForgetHomeWifi)
-    );
-    assert!(!eng.frame().confirm.focus_right);
-    assert!(!ConfirmKind::ForgetHomeWifi.is_destructive_action(0));
-    assert!(ConfirmKind::ForgetHomeWifi.is_destructive_action(1));
-
-    // Confirm Forget -> emits ForgetDevHomeWifi, removes Authorize + Forget rows, clamps focus
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.12);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.15);
-    assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
-        vec![KodoAction::ForgetDevHomeWifi]
+        vec![KodoAction::TriggerDevUploadNow]
     );
-    assert_eq!(eng.active_settings_rows().len(), 4);
-    assert_eq!(eng.frame().set_row_idx, 3);
+    eng.handle_input(
+        KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
+            state: DevUploadState::Uploading,
+            queued_drives: 3,
+            last_upload_age: StackStr::new(),
+            detail: StackStr::new(),
+        }),
+        t + 0.10,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
+    assert!(eng.drain_actions().next().is_none());
+
+    eng.handle_input(
+        KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
+            state: DevUploadState::Uploaded,
+            queued_drives: 0,
+            last_upload_age: StackStr::from_str_trunc("2m ago"),
+            detail: StackStr::new(),
+        }),
+        t + 0.15,
+    );
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("Last uploaded 2m ago · uses any saved slot while parked")
+    );
 
     // Top-left `< Developer Options` header tap returns to Settings -> System focused on Developer Options
     let hx = 0.5 * (HIT_TOP_BACK_GROUP_TITLE.x0 + HIT_TOP_BACK_GROUP_TITLE.x1);
@@ -447,13 +583,11 @@ fn dev_adb_ssh_approval_modal_decisions_ca_cert_and_fail_closed_interlocks() {
             decision: SshAuthDecision::Deny,
         }]
     );
-    // Mismatched request_id dismissal is ignored
     eng.handle_input(
         KodoInput::DevSshAuthPromptDismissed { request_id: 999 },
         t + 0.30,
     );
     assert!(eng.frame().confirm.active.is_some());
-    // Matching request_id dismisses without echoing RespondDevSshAuth
     eng.handle_input(
         KodoInput::DevSshAuthPromptDismissed { request_id: 104 },
         t + 0.32,
@@ -543,41 +677,72 @@ fn dev_adb_ssh_approval_modal_decisions_ca_cert_and_fail_closed_interlocks() {
 }
 
 #[test]
-fn dev_qr_setup_lifecycle_saved_auto_return_and_cancel_paths() {
+fn wifi_qr_setup_v2q_v3h_fallback_saved_auto_return_and_cancel_paths() {
     let mut eng = wake_engine();
-    let mut t = unlock_and_open_dev_options(&mut eng, 2.0);
+    assert!(!eng.dev_state().enabled);
+    let mut t = open_wifi_and_updates(&mut eng, 2.0);
 
-    // Open QR setup from Row 1
+    // Open Internet Wi-Fi Setup QR from Wi-Fi & Updates Row 1 (no developer mode required!)
     eng.handle_input(KodoInput::CommanderRotate(1), t);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.05);
     assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDevWifiQr);
     assert_eq!(eng.nav_stack().depth(), 4);
+    assert!(
+        eng.dev_state().qr.host_port.is_empty(),
+        "QR host_port must start empty instead of hardcoding an IP"
+    );
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
         vec![KodoAction::StartDevWifiSetup]
     );
 
-    // Receive live QR URL -> matrix encoded as V3 29x29 and host:port extracted
-    eng.handle_input(KodoInput::DevWifiSetupUpdate(sample_qr_waiting()), t + 0.10);
-    assert_eq!(eng.dev_state().qr.matrix.dim, 29);
-    assert_eq!(eng.dev_state().qr.host_port.as_str(), "192.168.100.1:8790");
+    // 1. Compact Port-80 Alphanumeric URL -> V2-Q (25x25) + dynamic host extraction
+    eng.handle_input(
+        KodoInput::DevWifiSetupUpdate(sample_qr_v2q_waiting()),
+        t + 0.10,
+    );
+    assert_eq!(eng.dev_state().qr.matrix.dim, 25);
+    assert_eq!(eng.dev_state().qr.matrix.ec_level, QrEcLevel::Q);
+    assert_eq!(eng.dev_state().qr.host_port.as_str(), "192.168.100.1");
     assert_eq!(eng.dev_state().qr.ap_ssid.as_str(), "Mazda-Greenlight-8F3A");
 
-    // Touch tap on Cancel action closes cleanly with single StopDevWifiSetup
+    // 2. 34-char Alphanumeric URL with lowercase scheme -> normalized V3-H (29x29)
+    eng.handle_input(
+        KodoInput::DevWifiSetupUpdate(sample_qr_v3h_waiting()),
+        t + 0.12,
+    );
+    assert_eq!(eng.dev_state().qr.matrix.dim, 29);
+    assert_eq!(eng.dev_state().qr.matrix.ec_level, QrEcLevel::H);
+    assert_eq!(eng.dev_state().qr.host_port.as_str(), "192.168.100.1:8790");
+
+    // 3. Legacy query-string URL -> byte-mode V3-M fallback (29x29, EC-M)
+    eng.handle_input(
+        KodoInput::DevWifiSetupUpdate(sample_qr_legacy_waiting()),
+        t + 0.14,
+    );
+    assert_eq!(eng.dev_state().qr.matrix.dim, 29);
+    assert_eq!(eng.dev_state().qr.matrix.ec_level, QrEcLevel::M);
+    assert_eq!(eng.dev_state().qr.host_port.as_str(), "192.168.100.1:8790");
+
+    // Touch tap on Cancel closes cleanly back to SettingsWifi Row 1 with single StopDevWifiSetup
     let cx = 0.5 * (HIT_DEV_QR_ACTION.x0 + HIT_DEV_QR_ACTION.x1);
     let cy = 0.5 * (HIT_DEV_QR_ACTION.y0 + HIT_DEV_QR_ACTION.y1);
     tap_at(&mut eng, cx, cy, t + 0.20, t + 0.25);
-    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDeveloper);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
+    assert_eq!(eng.frame().set_row_idx, 1);
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
         vec![KodoAction::StopDevWifiSetup]
     );
 
     // Stale Waiting packet after Cancel is ignored (phase remains Inactive)
-    eng.handle_input(KodoInput::DevWifiSetupUpdate(sample_qr_waiting()), t + 0.30);
+    eng.handle_input(
+        KodoInput::DevWifiSetupUpdate(sample_qr_v2q_waiting()),
+        t + 0.30,
+    );
     assert_eq!(eng.dev_state().qr.phase, DevQrPhase::Inactive);
 
-    // Re-open, receive Saved -> updates configured_ssid/ssh_configured, holds 1.6 s, auto-returns
+    // Re-open, receive Saved -> updates configured_ssid/saved_network_count, holds 1.6 s, auto-returns
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.40);
     assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDevWifiQr);
     let _ = eng.drain_actions().count();
@@ -591,12 +756,13 @@ fn dev_qr_setup_lifecycle_saved_auto_return_and_cancel_paths() {
         t + 0.45,
     );
     assert_eq!(eng.dev_state().configured_ssid.as_str(), "HomeLab-5G");
+    assert_eq!(eng.dev_state().saved_network_count, 1);
     assert!(eng.dev_state().ssh_configured);
     assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDevWifiQr);
 
-    // Advance 1.7 s -> auto-returns to SettingsDeveloper with single StopDevWifiSetup
+    // Advance 1.7 s -> auto-returns to SettingsWifi with single StopDevWifiSetup
     t = step_frames(&mut eng, 105, 1.0 / 60.0, t + 0.50);
-    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDeveloper);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
         vec![KodoAction::StopDevWifiSetup]
@@ -606,7 +772,7 @@ fn dev_qr_setup_lifecycle_saved_auto_return_and_cancel_paths() {
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
     let _ = eng.drain_actions().count();
     let _ = step_frames(&mut eng, 8_600, 0.035, t + 0.15);
-    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDeveloper);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
     assert_eq!(notice_str(&eng), "Wi-Fi setup timed out");
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
@@ -615,15 +781,17 @@ fn dev_qr_setup_lifecycle_saved_auto_return_and_cancel_paths() {
 }
 
 #[test]
-fn dev_qr_and_ssh_fail_closed_on_driving_reverse_sleep_and_departure() {
+fn wifi_qr_and_ssh_fail_closed_on_driving_reverse_sleep_and_departure() {
     let mut eng = wake_engine();
-    let t = unlock_and_open_dev_options(&mut eng, 2.0);
+    let t = open_wifi_and_updates(&mut eng, 2.0);
 
     eng.handle_input(
         KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
             developer_mode: true,
+            auto_download_updates: false,
             auto_upload_logs: false,
             configured_ssid: StackStr::from_str_trunc("HomeNet"),
+            saved_network_count: 1,
             ssh_configured: true,
             trusted_ssh_count: 1,
             queued_drives: 0,
@@ -656,7 +824,7 @@ fn dev_qr_and_ssh_fail_closed_on_driving_reverse_sleep_and_departure() {
         },
         t + 0.20,
     );
-    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDeveloper);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
     assert_eq!(eng.dev_state().live_ssh_state, DevLiveSshState::Off);
     assert_eq!(eng.dev_state().ssh_auth_window_s, 0.0);
     assert_eq!(notice_str(&eng), "Wi-Fi setup closed while driving");
@@ -668,7 +836,7 @@ fn dev_qr_and_ssh_fail_closed_on_driving_reverse_sleep_and_departure() {
         ]
     );
 
-    // While unparked, rows 1/2/3/Authorize show "Park Required" and block activation
+    // While unparked, all parked-only rows show "Park Required" and block activation
     assert_eq!(
         eng.setting_row_disabled_badge(SettingRowId::DevHomeWifiSetup),
         Some("Park Required")
@@ -686,7 +854,7 @@ fn dev_qr_and_ssh_fail_closed_on_driving_reverse_sleep_and_departure() {
         Some("Park Required")
     );
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.25);
-    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDeveloper);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
     assert!(eng.drain_actions().next().is_none());
 
     // Shift back to Park -> open QR + active SSH -> FMVSS 111 Reverse tears both down at 0 ms
@@ -723,10 +891,10 @@ fn dev_qr_and_ssh_fail_closed_on_driving_reverse_sleep_and_departure() {
         ]
     );
 
-    // Exiting Reverse returns to SettingsDeveloper (never back to closed QR screen)
+    // Exiting Reverse returns to SettingsWifi (never back to closed QR screen)
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.50);
     assert_eq!(eng.screen, Screen::Settings);
-    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDeveloper);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
 
     // Re-open QR then go Home -> single StopDevWifiSetup emitted and QR dismissed
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.55);
@@ -739,10 +907,10 @@ fn dev_qr_and_ssh_fail_closed_on_driving_reverse_sleep_and_departure() {
         vec![KodoAction::StopDevWifiSetup]
     );
 
-    // Re-enter Developer Options + QR then ACC sleep -> tears down QR cleanly
+    // Re-enter Wi-Fi & Updates + QR then ACC sleep -> tears down QR cleanly
     eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.65);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.70);
-    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDeveloper);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.72);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.75);
     assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDevWifiQr);
@@ -755,35 +923,31 @@ fn dev_qr_and_ssh_fail_closed_on_driving_reverse_sleep_and_departure() {
 }
 
 #[test]
-fn dev_sync_snapshot_disabling_dev_mode_closes_open_subpages_and_confirm() {
+fn dev_sync_snapshot_disabling_dev_mode_closes_dev_only_but_preserves_wifi_and_updates() {
     let mut eng = wake_engine();
     let t = unlock_and_open_dev_options(&mut eng, 2.0);
     eng.handle_input(
-        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
-            developer_mode: true,
-            auto_upload_logs: true,
-            configured_ssid: StackStr::from_str_trunc("GarageNet"),
-            ssh_configured: true,
-            trusted_ssh_count: 1,
-            queued_drives: 1,
-            ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight"),
+        KodoInput::DevLiveSshUpdate(DevLiveSshUi {
+            state: DevLiveSshState::Active,
+            ip_addr: StackStr::from_str_trunc("198.51.100.42"),
+            error: StackStr::new(),
+            auth_window_remaining_s: 60,
+            trusted_ssh_count: Some(1),
         }),
         t,
     );
-    eng.handle_input(KodoInput::CommanderRotate(4), t + 0.05);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
-    assert_eq!(
-        eng.frame().confirm.active,
-        Some(ConfirmKind::ForgetHomeWifi)
-    );
+    eng.handle_input(sample_ssh_key_prompt(201, false), t + 0.02);
+    let _ = eng.drain_actions().count();
 
-    // Daemon snapshot turns developer_mode off -> closes modal + Developer Options cleanly
+    // Disabling developer_mode closes Developer Options, denies SSH prompt, stops Live SSH
     eng.handle_input(
         KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
             developer_mode: false,
+            configured_ssid: StackStr::from_str_trunc("GarageNet"),
+            saved_network_count: 1,
             ..DevSyncConfigUi::default()
         }),
-        t + 0.12,
+        t + 0.05,
     );
     assert!(!eng.dev_state().enabled);
     assert!(eng.frame().confirm.active.is_none());
@@ -796,40 +960,61 @@ fn dev_sync_snapshot_disabling_dev_mode_closes_open_subpages_and_confirm() {
             .iter()
             .all(|r| r.id != SettingRowId::SystemDeveloperOptions)
     );
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![
+            KodoAction::RespondDevSshAuth {
+                request_id: 201,
+                decision: SshAuthDecision::Deny,
+            },
+            KodoAction::SetDevLiveSshDebug { enabled: false },
+        ]
+    );
+
+    // User-facing Wi-Fi & Updates + Forget Saved Wi-Fi remain open when developer_mode == false
+    let t2 = open_wifi_and_updates(&mut eng, t + 0.2);
+    eng.handle_input(KodoInput::CommanderRotate(4), t2);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t2 + 0.02);
+    assert_eq!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::ForgetHomeWifi)
+    );
+    eng.handle_input(
+        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+            developer_mode: false,
+            configured_ssid: StackStr::from_str_trunc("GarageNet"),
+            saved_network_count: 1,
+            ..DevSyncConfigUi::default()
+        }),
+        t2 + 0.05,
+    );
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
+    assert_eq!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::ForgetHomeWifi)
+    );
 }
 
 #[test]
-fn dev_footer_tap_never_triggers_culled_forget_row_and_countdown_preserves_scroll() {
+fn wifi_footer_tap_safety_forget_confirm_dismissals_and_oversized_qr_clears_matrix() {
     let mut eng = wake_engine();
-    let mut t = unlock_and_open_dev_options(&mut eng, 2.0);
-    eng.handle_input(
-        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
-            developer_mode: true,
-            auto_upload_logs: true,
-            configured_ssid: StackStr::from_str_trunc("GarageNet"),
-            ssh_configured: true,
-            trusted_ssh_count: 1,
-            queued_drives: 0,
-            ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight"),
-        }),
-        t,
-    );
-    eng.handle_input(
-        KodoInput::DevLiveSshUpdate(DevLiveSshUi {
-            state: DevLiveSshState::Active,
-            ip_addr: StackStr::from_str_trunc("198.51.100.42"),
-            error: StackStr::new(),
-            auth_window_remaining_s: 60,
-            trusted_ssh_count: Some(1),
-        }),
-        t + 0.05,
-    );
-    assert_eq!(eng.active_settings_rows().len(), 6);
-    assert_eq!(eng.frame().set_row_idx, 0);
-    t = step_frames(&mut eng, 10, 1.0 / 60.0, t + 0.10);
+    let mut t = open_wifi_and_updates(&mut eng, 2.0);
+    let configured = DevSyncConfigUi {
+        developer_mode: false,
+        auto_download_updates: true,
+        auto_upload_logs: true,
+        configured_ssid: StackStr::from_str_trunc("GarageNet"),
+        saved_network_count: 1,
+        ssh_configured: false,
+        trusted_ssh_count: 0,
+        queued_drives: 0,
+        ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight"),
+    };
+    eng.handle_input(KodoInput::DevSyncConfigSnapshot(configured), t);
+    t = step_frames(&mut eng, 10, 1.0 / 60.0, t + 0.05);
+    assert_eq!(eng.active_settings_rows().len(), 5);
 
-    // P1-2: At scroll=0, Row 5 (Forget Home Wi-Fi) is culled at y=464 below feather_bot_end=436.
-    // Tapping the contextual footer whisper at (400, 448) or feather edge (400, 438) MUST NOT open ForgetHomeWifi!
+    // Tapping contextual footer whisper at (400, 448) or feather edge (400, 438) never activates Row 4
     tap_at(&mut eng, 400.0, 448.0, t + 0.02, t + 0.06);
     assert!(eng.frame().confirm.active.is_none());
     assert_eq!(eng.frame().set_row_idx, 0);
@@ -837,115 +1022,34 @@ fn dev_footer_tap_never_triggers_culled_forget_row_and_countdown_preserves_scrol
     assert!(eng.frame().confirm.active.is_none());
     assert_eq!(eng.frame().set_row_idx, 0);
 
-    // P2-1: Drag-scrolling the 6-row list down while focused on Row 0 must NOT snap back
-    // when the 1 Hz `Open · 60s -> 59s` countdown ticks!
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Down,
-            x: 400.0,
-            y: 360.0,
-        },
-        t + 0.20,
-    );
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Move,
-            x: 400.0,
-            y: 290.0,
-        },
-        t + 0.24,
-    );
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Up,
-            x: 400.0,
-            y: 290.0,
-        },
-        t + 0.26,
-    );
-    t = step_frames(&mut eng, 5, 1.0 / 60.0, t + 0.28);
-    let scroll_before_tick = eng.frame().set_scroll_y;
-    assert!(
-        scroll_before_tick > 40.0,
-        "Touch swipe must scroll 6-row list down, got {scroll_before_tick}"
-    );
-    // Step 1.1 s across the 60s -> 59s 1 Hz countdown tick
-    t = step_frames(&mut eng, 66, 1.0 / 60.0, t);
-    if let SettingKind::Action { hint, .. } = eng.active_settings_rows()[4].kind {
-        assert_eq!(hint.as_str(), "Open · 59s");
-    } else {
-        panic!("DevAuthorizeSsh must remain SettingKind::Action");
-    }
-    assert!(
-        eng.frame().set_scroll_y > 40.0,
-        "1 Hz SSH countdown tick must preserve scrolled position instead of snapping back to row 0 (got {})",
-        eng.frame().set_scroll_y
-    );
-
-    // Once scrolled down so Row 5 is visible inside the pane (y ~ 394 <= 428), tapping it opens ForgetHomeWifi!
-    tap_at(&mut eng, 400.0, 394.0, t + 0.02, t + 0.06);
-    assert_eq!(
-        eng.frame().confirm.active,
-        Some(ConfirmKind::ForgetHomeWifi)
-    );
-}
-
-#[test]
-fn dev_forget_confirm_dismisses_on_departure_category_focus_and_clear_and_oversized_qr_clears_matrix()
- {
-    let mut eng = wake_engine();
-    let t = unlock_and_open_dev_options(&mut eng, 2.0);
-    let configured = DevSyncConfigUi {
-        developer_mode: true,
-        auto_upload_logs: true,
-        configured_ssid: StackStr::from_str_trunc("GarageNet"),
-        ssh_configured: true,
-        trusted_ssh_count: 1,
-        queued_drives: 0,
-        ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight"),
-    };
-    eng.handle_input(KodoInput::DevSyncConfigSnapshot(configured), t);
-
     // 1. Leaving Settings dismisses ForgetHomeWifi
-    eng.handle_input(KodoInput::CommanderRotate(4), t + 0.05);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
+    eng.handle_input(KodoInput::CommanderRotate(4), t + 0.20);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.22);
     assert_eq!(
         eng.frame().confirm.active,
         Some(ConfirmKind::ForgetHomeWifi)
     );
-    eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.12);
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.26);
     assert!(eng.frame().confirm.active.is_none());
 
     // 2. FocusSettingsCategory dismisses ForgetHomeWifi
-    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.20);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.22); // open Developer Options
-    eng.handle_input(KodoInput::CommanderRotate(4), t + 0.24);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.26);
+    let t = open_wifi_and_updates(&mut eng, t + 0.35);
+    eng.handle_input(KodoInput::CommanderRotate(4), t + 0.02);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
     assert_eq!(
         eng.frame().confirm.active,
         Some(ConfirmKind::ForgetHomeWifi)
     );
     eng.handle_input(
         KodoInput::FocusSettingsCategory(SettingCategoryId::Audio),
-        t + 0.30,
+        t + 0.08,
     );
     assert!(eng.frame().confirm.active.is_none());
 
-    // 3. DevSyncConfigSnapshot clearing configured_ssid dismisses ForgetHomeWifi
-    eng.handle_input(
-        KodoInput::FocusSettingsCategory(SettingCategoryId::System),
-        t + 0.35,
-    );
-    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.37);
-    let dev_idx = eng
-        .active_settings_rows()
-        .iter()
-        .position(|r| r.id == SettingRowId::SystemDeveloperOptions)
-        .expect("SystemDeveloperOptions present");
-    eng.handle_input(KodoInput::CommanderRotate(dev_idx as i8), t + 0.39);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.41);
-    eng.handle_input(KodoInput::CommanderRotate(4), t + 0.43);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.45);
+    // 3. DevSyncConfigSnapshot clearing saved networks dismisses ForgetHomeWifi
+    let t = open_wifi_and_updates(&mut eng, t + 0.15);
+    eng.handle_input(KodoInput::CommanderRotate(4), t + 0.02);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
     assert_eq!(
         eng.frame().confirm.active,
         Some(ConfirmKind::ForgetHomeWifi)
@@ -953,18 +1057,22 @@ fn dev_forget_confirm_dismisses_on_departure_category_focus_and_clear_and_oversi
     eng.handle_input(
         KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
             configured_ssid: StackStr::new(),
+            saved_network_count: 0,
             ..configured
         }),
-        t + 0.48,
+        t + 0.08,
     );
     assert!(eng.frame().confirm.active.is_none());
 
-    // 4. Nit: Over-capacity (>62 B) URL clears any previously encoded QR matrix instead of leaving stale QR
-    eng.handle_input(KodoInput::CommanderRotate(-2), t + 0.52); // Row 1 Home Wi-Fi Setup
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.54);
+    // 4. Over-capacity (>62 B) URL clears any previously encoded QR matrix instead of leaving stale QR
+    eng.handle_input(KodoInput::CommanderRotate(-2), t + 0.12); // Row 1 Internet Wi-Fi Setup
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.14);
     assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDevWifiQr);
-    eng.handle_input(KodoInput::DevWifiSetupUpdate(sample_qr_waiting()), t + 0.56);
-    assert_eq!(eng.dev_state().qr.matrix.dim, 29);
+    eng.handle_input(
+        KodoInput::DevWifiSetupUpdate(sample_qr_v2q_waiting()),
+        t + 0.16,
+    );
+    assert_eq!(eng.dev_state().qr.matrix.dim, 25);
     eng.handle_input(
         KodoInput::DevWifiSetupUpdate(DevWifiSetupUi {
             phase: DevQrPhase::Waiting,
@@ -973,7 +1081,7 @@ fn dev_forget_confirm_dismisses_on_departure_category_focus_and_clear_and_oversi
             ),
             ..DevWifiSetupUi::default()
         }),
-        t + 0.58,
+        t + 0.18,
     );
     assert_eq!(
         eng.dev_state().qr.matrix.dim,

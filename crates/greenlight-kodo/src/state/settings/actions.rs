@@ -67,6 +67,12 @@ impl KodoEngine {
             SettingsRowAction::ClearPairings => {
                 self.open_confirm(ConfirmKind::ClearPairings);
             }
+            SettingsRowAction::OpenWifiAndUpdates => {
+                self.open_wifi_and_updates();
+            }
+            SettingsRowAction::OpenPhonesSettings => {
+                self.open_phones_from_wifi();
+            }
             SettingsRowAction::OpenDeveloperOptions => {
                 self.open_developer_options();
             }
@@ -225,12 +231,16 @@ impl KodoEngine {
         if let Some(row_id) = changed_id {
             let fallback_cat = match target {
                 SettingsRowTarget::Category(c) => c,
-                SettingsRowTarget::VehicleGroup(_) | SettingsRowTarget::Developer => {
-                    self.set_cat_idx
-                }
+                SettingsRowTarget::VehicleGroup(_)
+                | SettingsRowTarget::Wifi
+                | SettingsRowTarget::Developer => self.set_cat_idx,
             };
             match row_id {
-                SettingRowId::DevAutoUploadLogs => {
+                SettingRowId::WifiAutoDownloadUpdates => {
+                    self.dev.auto_download_updates = new_on;
+                    self.push_action(KodoAction::SetAutoDownloadUpdates { enabled: new_on });
+                }
+                SettingRowId::WifiShareDiagnostics => {
                     self.dev.auto_upload = new_on;
                     self.push_action(KodoAction::SetDevAutoUploadLogs { enabled: new_on });
                 }
@@ -299,9 +309,9 @@ impl KodoEngine {
         if let Some(row_id) = changed_id {
             let fallback_cat = match target {
                 SettingsRowTarget::Category(c) => c,
-                SettingsRowTarget::VehicleGroup(_) | SettingsRowTarget::Developer => {
-                    self.set_cat_idx
-                }
+                SettingsRowTarget::VehicleGroup(_)
+                | SettingsRowTarget::Wifi
+                | SettingsRowTarget::Developer => self.set_cat_idx,
             };
             match row_id {
                 SettingRowId::AudioEq(param) => {
@@ -385,9 +395,9 @@ impl KodoEngine {
         if let Some(row_id) = changed_id {
             let fallback_cat = match target {
                 SettingsRowTarget::Category(c) => c,
-                SettingsRowTarget::VehicleGroup(_) | SettingsRowTarget::Developer => {
-                    self.set_cat_idx
-                }
+                SettingsRowTarget::VehicleGroup(_)
+                | SettingsRowTarget::Wifi
+                | SettingsRowTarget::Developer => self.set_cat_idx,
             };
             match row_id {
                 SettingRowId::VehicleSetting(key) => {

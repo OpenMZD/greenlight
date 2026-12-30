@@ -143,6 +143,7 @@ impl KodoRenderer {
         } else if matches!(
             row.id,
             SettingRowId::DevHomeWifiSetup
+                | SettingRowId::DevForgetHomeWifi
                 | SettingRowId::DevUploadLogsNow
                 | SettingRowId::DevLiveSshDebug
                 | SettingRowId::DevAuthorizeSsh
@@ -195,14 +196,16 @@ impl KodoRenderer {
         let dev = engine.dev_state();
         match id {
             SettingRowId::DevHomeWifiSetup => {
-                if !dev.is_wifi_configured() {
-                    rgba(RGB_ICE_CYAN, style.row_alpha)
-                } else if style.is_foc {
+                if style.is_foc {
                     rgba(RGB_WHITE, style.row_alpha)
                 } else {
-                    rgba(RGB_MINT_CONNECTED, style.row_alpha)
+                    rgba(
+                        RGB_TEXT_BODY,
+                        day_mix(0.84, 0.94, f.day_w) * style.row_alpha,
+                    )
                 }
             }
+            SettingRowId::DevForgetHomeWifi => rgba(RGB_AMBER_WARM, 0.90 * style.row_alpha),
             SettingRowId::DevUploadLogsNow => match dev.upload_state {
                 DevUploadState::Idle if dev.queued_drives > 0 => {
                     rgba(RGB_ICE_CYAN, style.row_alpha)
@@ -230,7 +233,7 @@ impl KodoRenderer {
             },
             SettingRowId::DevAuthorizeSsh => {
                 if dev.ssh_auth_window_s > 0.0 {
-                    rgba(RGB_MINT_GLOW, style.row_alpha)
+                    rgba(RGB_AMBER_WARM, style.row_alpha)
                 } else if style.is_foc {
                     rgba(RGB_WHITE, style.row_alpha)
                 } else {

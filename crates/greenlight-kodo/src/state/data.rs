@@ -458,6 +458,7 @@ pub enum SettingRowId {
     CarPlayStatus,
     CarPlayClearPairings,
     // System (core v1.0 + capability-gated USB Key & Amplifier rows, #31/#55)
+    SystemWifiAndUpdates,
     SystemUsbKey,
     SystemBootOptions,
     SystemRebootStock,
@@ -466,13 +467,16 @@ pub enum SettingRowId {
     SystemOsVersion,
     SystemVipLink,
     SystemDeveloperOptions,
-    // Developer Options sub-page (NavRoute::SettingsDeveloper)
-    DevAutoUploadLogs,
+    // User-facing Wi-Fi & Updates sub-page (NavRoute::SettingsWifi)
+    WifiCarPlay,
     DevHomeWifiSetup,
-    DevUploadLogsNow,
+    WifiAutoDownloadUpdates,
+    WifiShareDiagnostics,
+    DevForgetHomeWifi,
+    // Strictly dev-only Developer Options sub-page (NavRoute::SettingsDeveloper)
     DevLiveSshDebug,
     DevAuthorizeSsh,
-    DevForgetHomeWifi,
+    DevUploadLogsNow,
 }
 
 impl SettingRowId {
@@ -491,6 +495,7 @@ impl SettingRowId {
             (CAT_CARPLAY, CARPLAY_ROW_PAIR_NEW) => Some(Self::CarPlayPairNew),
             (CAT_CARPLAY, CARPLAY_ROW_COMMANDER_HOME) => Some(Self::CarPlayCommanderHome),
             (CAT_CARPLAY, CARPLAY_ROW_CLEAR_PAIRINGS) => Some(Self::CarPlayClearPairings),
+            (CAT_SYSTEM, SYSTEM_ROW_WIFI_AND_UPDATES) => Some(Self::SystemWifiAndUpdates),
             (CAT_SYSTEM, SYSTEM_ROW_BOOT_OPTIONS) => Some(Self::SystemBootOptions),
             (CAT_SYSTEM, SYSTEM_ROW_STORAGE) => Some(Self::SystemStorage),
             (CAT_SYSTEM, SYSTEM_ROW_OS_VERSION) => Some(Self::SystemOsVersion),
@@ -515,6 +520,7 @@ impl SettingRowId {
             Self::CarPlayPairNew => Some((CAT_CARPLAY, CARPLAY_ROW_PAIR_NEW)),
             Self::CarPlayCommanderHome => Some((CAT_CARPLAY, CARPLAY_ROW_COMMANDER_HOME)),
             Self::CarPlayClearPairings => Some((CAT_CARPLAY, CARPLAY_ROW_CLEAR_PAIRINGS)),
+            Self::SystemWifiAndUpdates => Some((CAT_SYSTEM, SYSTEM_ROW_WIFI_AND_UPDATES)),
             Self::SystemBootOptions | Self::SystemRebootStock => {
                 Some((CAT_SYSTEM, SYSTEM_ROW_BOOT_OPTIONS))
             }
@@ -1428,11 +1434,12 @@ pub const CARPLAY_PAIRED_START: usize = 1;
 
 /// System category row indices (`CAT_SYSTEM = 3`).
 /// `Boot Options…` / `Return to Mazda Connect` sits cleanly at the bottom of System.
-pub const SYSTEM_ROW_STORAGE: usize = 0;
-pub const SYSTEM_ROW_OS_VERSION: usize = 1;
-pub const SYSTEM_ROW_VIP_LINK: usize = 2;
-pub const SYSTEM_ROW_BOOT_OPTIONS: usize = 3;
-pub const SYSTEM_ROW_REBOOT_STOCK: usize = 3;
+pub const SYSTEM_ROW_WIFI_AND_UPDATES: usize = 0;
+pub const SYSTEM_ROW_STORAGE: usize = 1;
+pub const SYSTEM_ROW_OS_VERSION: usize = 2;
+pub const SYSTEM_ROW_VIP_LINK: usize = 3;
+pub const SYSTEM_ROW_BOOT_OPTIONS: usize = 4;
+pub const SYSTEM_ROW_REBOOT_STOCK: usize = 4;
 
 const AUDIO_ROWS: &[SettingRow] = &[
     SettingRow {
@@ -1569,6 +1576,14 @@ pub fn format_os_version_label(ver: &str) -> StackStr<48> {
 }
 
 const SYSTEM_ROWS: &[SettingRow] = &[
+    SettingRow {
+        id: SettingRowId::SystemWifiAndUpdates,
+        label: RowText::Static("Wi-Fi & Updates"),
+        kind: SettingKind::Action {
+            hint: RowText::Static("›"),
+            action: SettingsRowAction::OpenWifiAndUpdates,
+        },
+    },
     SettingRow {
         id: SettingRowId::SystemStorage,
         label: RowText::Static("Storage"),

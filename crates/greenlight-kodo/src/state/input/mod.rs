@@ -376,6 +376,7 @@ impl KodoEngine {
                     self.nav_stack.top(),
                     super::NavRoute::Settings(_)
                         | super::NavRoute::SettingsGroup(_)
+                        | super::NavRoute::SettingsWifi
                         | super::NavRoute::SettingsDeveloper
                         | super::NavRoute::SettingsDevWifiQr
                 )

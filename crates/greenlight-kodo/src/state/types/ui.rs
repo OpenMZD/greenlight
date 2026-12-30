@@ -133,6 +133,8 @@ pub enum SettingsRowAction {
     BootOptions,
     RebootToStock,
     ClearPairings,
+    OpenWifiAndUpdates,
+    OpenPhonesSettings,
     OpenDeveloperOptions,
     OpenDevHomeWifiSetup,
     DevUploadLogsNow,

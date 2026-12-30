@@ -79,8 +79,9 @@ impl KodoRenderer {
         // 3c. Single flush-left `< <Title>` header for drilled-in Settings sub-pages
         let settings_subpage_title = match f.nav_route {
             NavRoute::SettingsGroup(raw) => VehicleSettingsGroup::from_u8(raw).map(|g| g.title()),
+            NavRoute::SettingsWifi => Some("Wi-Fi & Updates"),
             NavRoute::SettingsDeveloper => Some("Developer Options"),
-            NavRoute::SettingsDevWifiQr => Some("Home Wi-Fi Setup"),
+            NavRoute::SettingsDevWifiQr => Some("Internet Wi-Fi Setup"),
             _ => None,
         };
         if sw > 0.02

@@ -1,20 +1,60 @@
-//! GC2000 renderer budget, row-RLE QR vertex-budget, ADB SSH approval modal,
-//! Home Stop 0 SSH IP hint, and zero-VBO-growth tests for Settings -> Developer Options.
+//! GC2000 renderer budget, Zero-Box Smooth Liquid QR + Mazda Flying-M vertex-budget,
+//! Wi-Fi & Updates / Developer Options IA, ADB SSH approval modal, Home Stop 0 SSH IP hint,
+//! and zero-VBO-growth tests.
 
 use super::{Gc2000TestHarness, assert_gc2000_frame_budget, mock_gl};
+use crate::qr::QrEcLevel;
+use crate::renderer::vbo_ring::INIT_PRIMARY_RIBBON_VBO_VERTS;
 use crate::state::{
     ConfirmKind, DevLiveSshState, DevLiveSshUi, DevQrPhase, DevSyncConfigUi, DevUploadState,
     DevUploadStatusUi, DevWifiSetupUi, HardKey, KodoInput, NavRoute, PairedDeviceUi, Screen,
     SettingCategoryId, SettingRowId, StackStr,
 };
 
+fn open_wifi_and_updates_in_harness(h: &mut Gc2000TestHarness, dev_mode: bool) {
+    h.step_only(75);
+    h.engine.handle_input(
+        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+            developer_mode: dev_mode,
+            auto_download_updates: true,
+            auto_upload_logs: true,
+            configured_ssid: StackStr::from_str_trunc("GarageNet-5G"),
+            saved_network_count: 2,
+            ssh_configured: true,
+            trusted_ssh_count: 2,
+            queued_drives: 2,
+            ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
+        }),
+        h.now,
+    );
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Settings), h.now);
+    h.engine.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+        h.now,
+    );
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::Down), h.now);
+    assert_eq!(
+        h.engine.active_settings_rows()[0].id,
+        SettingRowId::SystemWifiAndUpdates
+    );
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    assert_eq!(h.engine.nav_stack().top(), NavRoute::SettingsWifi);
+    h.warm_all();
+    h.step_render(30);
+}
+
 fn open_dev_options_in_harness(h: &mut Gc2000TestHarness) {
     h.step_only(75);
     h.engine.handle_input(
         KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
             developer_mode: true,
+            auto_download_updates: true,
             auto_upload_logs: true,
             configured_ssid: StackStr::from_str_trunc("GarageNet-5G"),
+            saved_network_count: 2,
             ssh_configured: true,
             trusted_ssh_count: 2,
             queued_drives: 2,
@@ -48,12 +88,52 @@ fn open_dev_options_in_harness(h: &mut Gc2000TestHarness) {
 }
 
 #[test]
-fn dev_options_subpage_and_forget_confirm_meet_gc2000_budget_with_zero_vbo_growth() {
+fn wifi_and_updates_subpage_and_forget_confirm_meet_gc2000_budget_with_zero_vbo_growth() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = Gc2000TestHarness::new();
+    open_wifi_and_updates_in_harness(&mut h, false);
+
+    assert_eq!(h.engine.active_settings_rows().len(), 5);
+    h.step_render_budget(6, "wifi-updates-row0");
+
+    // Step focus across all 5 zero-scroll rows and assert GC2000 budget + 0 VBO growth
+    for row in 1..5 {
+        h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+        assert_eq!(h.engine.frame().set_row_idx, row);
+        h.step_render_budget(4, "wifi-updates-row");
+        h.step_assert_zero_vbo_grow("wifi-updates-row", 3);
+        let st = h.renderer.last_stats();
+        assert!(st.ribbon_verts > 0 && st.text_verts > 120);
+    }
+
+    // Open ConfirmKind::ForgetHomeWifi from Row 4 (Cancel focus then destructive Forget focus)
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    assert_eq!(
+        h.engine.frame().confirm.active,
+        Some(ConfirmKind::ForgetHomeWifi)
+    );
+    h.step_render_budget(12, "forget-saved-wifi-cancel");
+    h.step_assert_zero_vbo_grow("forget-saved-wifi-cancel", 4);
+
+    h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+    assert!(h.engine.frame().confirm.focus_right);
+    h.step_render_budget(12, "forget-saved-wifi-confirm");
+    h.step_assert_zero_vbo_grow("forget-saved-wifi-confirm", 4);
+}
+
+#[test]
+fn dev_options_three_row_subpage_meets_gc2000_budget_with_zero_vbo_growth() {
     let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = Gc2000TestHarness::new();
     open_dev_options_in_harness(&mut h);
 
-    // Activate Live SSH IP + open 48 s Authorize SSH window (6 rows scrollable) + Uploaded status
+    // 1. SSH Off: 3 rows with dimmed "Enable SSH first" badge on Row 1
+    assert_eq!(h.engine.active_settings_rows().len(), 3);
+    h.step_render_budget(6, "dev-options-ssh-off");
+    h.step_assert_zero_vbo_grow("dev-options-ssh-off", 3);
+
+    // 2. SSH Active + open 48 s Authorize window + Uploaded status across all 3 rows
     h.engine.handle_input(
         KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
             state: DevUploadState::Uploaded,
@@ -73,33 +153,17 @@ fn dev_options_subpage_and_forget_confirm_meet_gc2000_budget_with_zero_vbo_growt
         }),
         h.now,
     );
-    assert_eq!(h.engine.active_settings_rows().len(), 6);
-    h.step_render_budget(6, "dev-options-row0");
-
-    // Step focus across all 6 rows and assert GC2000 budget + 0 VBO growth
-    for row in 1..6 {
-        h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+    assert_eq!(h.engine.active_settings_rows().len(), 3);
+    for row in 0..3 {
+        if row > 0 {
+            h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+        }
         assert_eq!(h.engine.frame().set_row_idx, row);
-        h.step_render_budget(4, "dev-options-scroll");
-        h.step_assert_zero_vbo_grow("dev-options-row", 3);
+        h.step_render_budget(4, "dev-options-ssh-active");
+        h.step_assert_zero_vbo_grow("dev-options-ssh-active", 3);
         let st = h.renderer.last_stats();
         assert!(st.ribbon_verts > 0 && st.text_verts > 120);
     }
-
-    // Open ConfirmKind::ForgetHomeWifi from Row 5 (Cancel focus then destructive Forget focus)
-    h.engine
-        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
-    assert_eq!(
-        h.engine.frame().confirm.active,
-        Some(ConfirmKind::ForgetHomeWifi)
-    );
-    h.step_render_budget(12, "forget-home-wifi-cancel");
-    h.step_assert_zero_vbo_grow("forget-home-wifi-cancel", 4);
-
-    h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
-    assert!(h.engine.frame().confirm.focus_right);
-    h.step_render_budget(12, "forget-home-wifi-confirm");
-    h.step_assert_zero_vbo_grow("forget-home-wifi-confirm", 4);
 }
 
 #[test]
@@ -121,17 +185,15 @@ fn dev_adb_ssh_approval_modals_and_home_wifi_hint_meet_gc2000_budget() {
         }),
         h.now,
     );
-    // 0 paired phones -> Pair Phone + Home Wi-Fi SSH IP hint
     h.step_render_budget(6, "home-stop0-ssh-no-phones");
     h.step_assert_zero_vbo_grow("home-stop0-ssh-no-phones", 4);
 
-    // 1 paired phone disconnected -> phone name + Home Wi-Fi SSH IP hint
     h.engine
         .set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", false, false)]);
     h.step_render_budget(6, "home-stop0-ssh-paired-phone");
     h.step_assert_zero_vbo_grow("home-stop0-ssh-paired-phone", 4);
 
-    // Regular Ed25519 SSH approval modal across all 3 stops (Deny / Allow Once / Always Allow)
+    // Regular Ed25519 SSH approval modal across all 3 stops
     h.engine.handle_input(
         KodoInput::DevSshAuthPrompt {
             request_id: 1,
@@ -157,7 +219,7 @@ fn dev_adb_ssh_approval_modals_and_home_wifi_hint_meet_gc2000_budget() {
         h.step_assert_zero_vbo_grow("ssh-approve-key", 3);
     }
 
-    // OpenSSH CA certificate approval modal across all 3 stops (Deny / Allow Once / Trust This CA)
+    // OpenSSH CA certificate approval modal across all 3 stops
     h.engine.handle_input(
         KodoInput::DevSshAuthPrompt {
             request_id: 2,
@@ -181,28 +243,28 @@ fn dev_adb_ssh_approval_modals_and_home_wifi_hint_meet_gc2000_budget() {
 }
 
 #[test]
-fn dev_wifi_qr_v3_and_v4_row_rle_stay_under_vertex_budget_across_all_phases() {
+fn smooth_liquid_inverted_qr_v2q_v3h_and_v4m_stay_under_vbo_budget_across_all_phases() {
     let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = Gc2000TestHarness::new();
-    open_dev_options_in_harness(&mut h);
+    open_wifi_and_updates_in_harness(&mut h, false);
 
-    // Open SettingsDevWifiQr from Row 1
+    // Open SettingsDevWifiQr from Wi-Fi & Updates Row 1
     h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
     h.engine
         .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
     assert_eq!(h.engine.nav_stack().top(), NavRoute::SettingsDevWifiQr);
 
     // 1. Empty matrix ("Preparing QR…") renders cleanly within budget
-    h.step_render_budget(8, "dev-qr-preparing");
+    h.step_render_budget(8, "qr-preparing");
 
-    // 2. Real V3 29x29 SoftAP URL ('http://192.168.100.1:8790/?t=A7K9M2P4X3Q8')
+    // 2. Default compact V2-Q (25x25) with 32% OEM Mazda Flying-M crest + CarPlay active copy
     h.engine.handle_input(
         KodoInput::DevWifiSetupUpdate(DevWifiSetupUi {
             phase: DevQrPhase::Waiting,
-            url: StackStr::from_str_trunc("http://192.168.100.1:8790/?t=A7K9M2P4X3Q8"),
+            url: StackStr::from_str_trunc("HTTP://192.168.100.1/A7K9M2P4"),
             ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
             host_port: StackStr::new(),
-            short_code: StackStr::from_str_trunc("A7K9-M2P4"),
+            short_code: StackStr::from_str_trunc("A7K9M2P4"),
             remaining_s: Some(298),
             saved_ssid: StackStr::new(),
             ssh_configured: false,
@@ -210,22 +272,50 @@ fn dev_wifi_qr_v3_and_v4_row_rle_stay_under_vertex_budget_across_all_phases() {
         }),
         h.now,
     );
-    assert_eq!(h.engine.dev_state().qr.matrix.dim, 29);
-    h.step_render_budget(6, "dev-qr-v3-waiting");
-    let v3_stats = h.renderer.last_stats();
-    assert_gc2000_frame_budget("dev-qr-v3-waiting", v3_stats);
+    assert_eq!(h.engine.dev_state().qr.matrix.dim, 25);
+    assert_eq!(h.engine.dev_state().qr.matrix.ec_level, QrEcLevel::Q);
+    h.step_render_budget(6, "qr-v2q-waiting");
+    let v2q_stats = h.renderer.last_stats();
+    assert_gc2000_frame_budget("qr-v2q-waiting", v2q_stats);
     assert!(
-        v3_stats.ribbon_verts < 2_500,
-        "Row-RLE V3 QR must stay well below 2,500 ribbon verts, got {}",
-        v3_stats.ribbon_verts
+        v2q_stats.ribbon_verts <= INIT_PRIMARY_RIBBON_VBO_VERTS,
+        "Smooth Liquid V2-Q QR must fit INIT_PRIMARY_RIBBON_VBO_VERTS ({INIT_PRIMARY_RIBBON_VBO_VERTS}), got {}",
+        v2q_stats.ribbon_verts
     );
-    assert!(v3_stats.text_verts > 120);
-    h.step_assert_zero_vbo_grow("dev-qr-v3-steady", 6);
+    assert!(v2q_stats.text_verts > 120);
+    h.step_assert_zero_vbo_grow("qr-v2q-steady", 6);
 
-    // 3. Longer V4 33x33 URL + PageOpened, Failed, and Saved phases
+    // 3. V3-H (29x29, 30% max ECC) with 34% OEM Mazda Flying-M crest + non-CarPlay Step 1 copy
+    h.engine
+        .handle_input(KodoInput::CarPlayConnected(false), h.now);
+    h.engine.handle_input(
+        KodoInput::DevWifiSetupUpdate(DevWifiSetupUi {
+            phase: DevQrPhase::PageOpened,
+            url: StackStr::from_str_trunc("HTTP://192.168.100.1:8790/A7K9M2P4"),
+            ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
+            host_port: StackStr::new(),
+            short_code: StackStr::from_str_trunc("A7K9M2P4"),
+            remaining_s: Some(240),
+            saved_ssid: StackStr::new(),
+            ssh_configured: false,
+            error: StackStr::new(),
+        }),
+        h.now,
+    );
+    assert_eq!(h.engine.dev_state().qr.matrix.dim, 29);
+    assert_eq!(h.engine.dev_state().qr.matrix.ec_level, QrEcLevel::H);
+    h.step_render_budget(6, "qr-v3h-connected");
+    let v3h_stats = h.renderer.last_stats();
+    assert!(
+        v3h_stats.ribbon_verts <= INIT_PRIMARY_RIBBON_VBO_VERTS,
+        "Smooth Liquid V3-H QR must fit INIT_PRIMARY_RIBBON_VBO_VERTS ({INIT_PRIMARY_RIBBON_VBO_VERTS}), got {}",
+        v3h_stats.ribbon_verts
+    );
+    h.step_assert_zero_vbo_grow("qr-v3h-steady", 6);
+
+    // 4. Dense V4-M (33x33) byte-mode fallback across Failed and Saved phases
     let v4_url = "http://192.168.100.1:8790/?t=A7K9M2P4X3Q8Z9W1B2C3";
     for (phase, saved_ssid, err) in [
-        (DevQrPhase::PageOpened, "", ""),
         (DevQrPhase::Failed, "", "Home Wi-Fi auth failed"),
         (DevQrPhase::Saved, "GarageNet-5G", ""),
     ] {
@@ -244,14 +334,15 @@ fn dev_wifi_qr_v3_and_v4_row_rle_stay_under_vertex_budget_across_all_phases() {
             h.now,
         );
         assert_eq!(h.engine.dev_state().qr.matrix.dim, 33);
-        h.step_render_budget(4, "dev-qr-v4-phase");
+        assert_eq!(h.engine.dev_state().qr.matrix.ec_level, QrEcLevel::M);
+        h.step_render_budget(4, "qr-v4m-phase");
         let st = h.renderer.last_stats();
         assert!(
-            st.ribbon_verts < 3_000,
-            "Row-RLE V4 QR must stay well below 3,000 ribbon verts, got {}",
+            st.ribbon_verts <= INIT_PRIMARY_RIBBON_VBO_VERTS,
+            "Smooth Liquid V4-M fallback QR must fit INIT_PRIMARY_RIBBON_VBO_VERTS ({INIT_PRIMARY_RIBBON_VBO_VERTS}), got {}",
             st.ribbon_verts
         );
-        h.step_assert_zero_vbo_grow("dev-qr-v4-phase", 3);
+        h.step_assert_zero_vbo_grow("qr-v4m-phase", 3);
     }
 }
 
@@ -262,7 +353,7 @@ fn ssh_auth_titles_fingerprints_and_forget_detail_never_truncate_in_real_msdf_me
         FORGET_HOME_WIFI_DETAIL, SSH_AUTH_LEFT_MAX_W, fit_ssh_auth_title_px,
         split_fingerprint_lines,
     };
-    use crate::tokens::{FONT_ACTION, FONT_CONFIRM_TITLE, FONT_MICRO};
+    use crate::tokens::{FONT_ACTION, FONT_BODY, FONT_CONFIRM_TITLE, FONT_MICRO};
 
     let text = TextBatcher::new(MsdfAtlas::builtin(), 256);
 
@@ -280,8 +371,7 @@ fn ssh_auth_titles_fingerprints_and_forget_detail_never_truncate_in_real_msdf_me
         );
     }
 
-    // 2. Realistic AND worst-case wide 50-char OpenSSH SHA256 fingerprints wrap across <= 3 lines
-    // with 100% character conservation (zero truncation / zero ellipsis)
+    // 2. Realistic AND worst-case wide 50-char OpenSSH SHA256 fingerprints wrap cleanly
     for fp in [
         "SHA256:xY9kLmNoPqRsTuVwXyZ0123456789AbCdEfGhIjKlMn",
         "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789xY9kLmN",
@@ -322,4 +412,92 @@ fn ssh_auth_titles_fingerprints_and_forget_detail_never_truncate_in_real_msdf_me
         line_count <= 2,
         "FORGET_HOME_WIFI_DETAIL must fit in <= 2 lines at {SSH_AUTH_LEFT_MAX_W} px, took {line_count}"
     );
+
+    // 4. QR right-stage instructions fit cleanly on single lines within 356 px (`410..766`)
+    for step_copy in ["Keep iPhone on CarPlay Wi-Fi", "Scan QR code with Camera"] {
+        let w = text.measure_width(step_copy, FontWeight::Regular, FONT_BODY);
+        assert!(
+            w <= 356.0,
+            "QR step copy '{step_copy}' width {w:.1} px exceeds 356 px"
+        );
+    }
+}
+
+#[test]
+fn mazda_flying_m_crest_ear_clips_exact_oem_silhouette_with_zero_hole_fill() {
+    use crate::renderer::geometry::RibbonBatcher;
+    use crate::renderer::settings::qr_art::push_mazda_flying_m_crest;
+
+    let mut ribbons = RibbonBatcher::new(2_048);
+    let (cx, cy, rx) = (184.0f32, 232.0f32, 26.56f32);
+    push_mazda_flying_m_crest(&mut ribbons, cx, cy, rx, [0.95, 0.97, 0.99, 1.0]);
+    let verts = ribbons.vertices();
+    assert_eq!(verts.len() % 3, 0);
+    // 52 points per half -> 50 triangles per half -> 300 vertices total (zero fallback loss)
+    assert_eq!(
+        verts.len(),
+        300,
+        "Expected exact 2x50 ear-clipped triangles (300 verts), got {}",
+        verts.len()
+    );
+
+    // Point-in-mesh hit counter across all emitted triangles (must be 1 inside metal, 0 in holes!)
+    let s = rx / 0.728;
+    let hits_at_sdf = |nx: f32, ny: f32| -> usize {
+        let px = cx + nx * s;
+        let py = cy - ny * s;
+        let mut hits = 0usize;
+        for base in (0..verts.len()).step_by(3) {
+            let (ax, ay) = (verts[base].x, verts[base].y);
+            let (bx, by) = (verts[base + 1].x, verts[base + 1].y);
+            let (cx_, cy_) = (verts[base + 2].x, verts[base + 2].y);
+            let c1 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+            let c2 = (cx_ - bx) * (py - by) - (cy_ - by) * (px - bx);
+            let c3 = (ax - cx_) * (py - cy_) - (ay - cy_) * (px - cx_);
+            if (c1 >= 0.0 && c2 >= 0.0 && c3 >= 0.0) || (c1 <= 0.0 && c2 <= 0.0 && c3 <= 0.0) {
+                hits += 1;
+            }
+        }
+        hits
+    };
+
+    // Metal interior points: top rim, bottom rim, center V join, left/right outer shield walls, wings
+    for (nx, ny) in [
+        (0.02, 0.53),
+        (-0.02, 0.53),
+        (0.02, -0.53),
+        (-0.02, -0.53),
+        (0.02, -0.18),
+        (-0.02, -0.18),
+        (0.67, 0.12),
+        (-0.67, 0.12),
+        (0.32, 0.23),
+        (-0.32, 0.23),
+    ] {
+        assert_eq!(
+            hits_at_sdf(nx, ny),
+            1,
+            "Metal point ({nx}, {ny}) must be covered by exactly 1 triangle (zero gap, zero overdraw)"
+        );
+    }
+
+    // Cutout hole points: upper gull-wing V-bowl, lower left/right horseshoe voids, exterior
+    for (nx, ny) in [
+        (0.05, 0.30),
+        (-0.05, 0.30),
+        (0.35, -0.20),
+        (-0.35, -0.20),
+        (0.05, -0.38),
+        (-0.05, -0.38),
+        (0.80, 0.00),
+        (-0.80, 0.00),
+        (0.00, 0.65),
+        (0.00, -0.65),
+    ] {
+        assert_eq!(
+            hits_at_sdf(nx, ny),
+            0,
+            "Hole/exterior point ({nx}, {ny}) must have 0 triangle hits"
+        );
+    }
 }

@@ -396,7 +396,7 @@ impl KodoEngine {
                 self.screen == Screen::Settings && self.is_auto_screen_off_disabled()
             }
             ConfirmKind::ForgetHomeWifi => {
-                self.screen == Screen::Settings && self.dev.enabled && self.dev.is_wifi_configured()
+                self.screen == Screen::Settings && self.dev.is_wifi_configured()
             }
             ConfirmKind::ApproveSshKey(_) => {
                 !self.is_dev_parked_interlock_blocked()

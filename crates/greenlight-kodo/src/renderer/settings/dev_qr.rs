@@ -1,17 +1,15 @@
-//! PASS 6b: Developer Options contextual footer whisper and iPhone QR Home Wi-Fi Setup view.
-//!
-//! Zero new GLES2 shaders, zero per-frame allocations, and row-run-length quad merging so a
-//! 29x29 V3 (or 33x33 V4) QR matrix draws in ~200-260 quads (< 1,600 verts, 1 draw call).
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! PASS 6b: Wi-Fi & Updates / Developer Options contextual footer whisper and
+//! Zero-Box Inverted Obsidian Glass iPhone QR Internet Wi-Fi Setup view.
 
 use core::fmt::Write;
 
 use super::SettingsPaneContext;
+use super::qr_art::draw_inverted_smooth_liquid_qr;
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::BeamSpec;
 use crate::renderer::{KodoRenderer, format_mm_ss};
-use crate::state::{
-    DEV_DEFAULT_AP_SSID, DEV_DEFAULT_HOST_PORT, DevQrPhase, KodoEngine, KodoFrameState,
-};
+use crate::state::{DEV_DEFAULT_AP_SSID, DevQrPhase, KodoEngine, KodoFrameState};
 use crate::tokens::{
     FONT_BODY, FONT_CTA, FONT_HEADING, FONT_MICRO, RGB_AMBER_FOCUS, RGB_AMBER_WARM,
     RGB_EMERALD_DOT, RGB_FILAMENT_ICE, RGB_ICE_CYAN, RGB_MINT_CONNECTED, RGB_MINT_GLOW,
@@ -19,24 +17,22 @@ use crate::tokens::{
     rgba,
 };
 
-const QR_CARD_X0: f32 = 73.0;
-const QR_CARD_Y0: f32 = 137.0;
-const QR_CARD_X1: f32 = 295.0;
-const QR_CARD_Y1: f32 = 359.0;
-const QR_CARD_CX: f32 = 184.0;
-const QR_CARD_CY: f32 = 248.0;
-const QR_CARD_RADIUS: f32 = 14.0;
-const QR_CARD_SIDE_PX: usize = 222;
-const QR_QUIET_MODULES_BOTH_SIDES: usize = 8; // >= 4.0-module ISO/IEC 18004 quiet zone per side
+const QR_CENTER_X: f32 = 184.0;
+const QR_CENTER_Y: f32 = 232.0;
+const QR_TARGET_PX: usize = 204;
 const QR_DIVIDER_X: f32 = 342.0;
+const QR_DIVIDER_CY: f32 = 248.0;
 const QR_RIGHT_X: f32 = 382.0;
 const QR_RIGHT_STEP_TEXT_X: f32 = 410.0;
 const QR_RIGHT_STATUS_X: f32 = 408.0;
 const QR_RIGHT_EDGE_X: f32 = 744.0;
-const QR_RIGHT_STEP_MAX_W: f32 = 340.0;
+const QR_RIGHT_STEP_MAX_W: f32 = 356.0;
+const QR_STATUS_Y: f32 = 306.0;
+const QR_ACTION_Y: f32 = 394.0;
 
 impl KodoRenderer {
-    /// Unfeathered contextual bottom whisper line (`y = 448`) for `NavRoute::SettingsDeveloper`.
+    /// Unfeathered contextual bottom whisper line (`y = 448`) for `NavRoute::SettingsWifi`
+    /// and `NavRoute::SettingsDeveloper`.
     pub(super) fn draw_dev_footer_whisper(
         &mut self,
         engine: &KodoEngine,
@@ -64,7 +60,7 @@ impl KodoRenderer {
         self.flush_text(&pane_mvp, false);
     }
 
-    /// Spatial split iPhone QR Wi-Fi & SSH setup view (`NavRoute::SettingsDevWifiQr`).
+    /// Spatial split iPhone QR Internet Wi-Fi setup view (`NavRoute::SettingsDevWifiQr`).
     pub(super) fn draw_settings_dev_qr(
         &mut self,
         engine: &KodoEngine,
@@ -79,16 +75,16 @@ impl KodoRenderer {
         self.ribbons.clear();
         self.text.clear();
 
-        self.draw_dev_qr_left_card(engine, a);
+        self.draw_dev_qr_left_stage(engine, a);
 
         // Tapered vertical spatial divider (`x = 342, y = 248`)
         self.ribbons.push_tapered_v_beam(BeamSpec {
-            center: (QR_DIVIDER_X, QR_CARD_CY),
+            center: (QR_DIVIDER_X, QR_DIVIDER_CY),
             span_radius: 128.0,
             taper_power: 1.65,
             half_w: 1.8,
             falloff_rate: 1.55,
-            color: rgba(RGB_FILAMENT_ICE, (0.18 * a * ctx.day_boost).min(1.0)),
+            color: rgba(RGB_FILAMENT_ICE, (0.20 * a * ctx.day_boost).min(1.0)),
             steps: 20,
         });
 
@@ -98,84 +94,59 @@ impl KodoRenderer {
         self.flush_text(&pane_mvp, false);
     }
 
-    fn draw_dev_qr_left_card(&mut self, engine: &KodoEngine, a: f32) {
+    fn draw_dev_qr_left_stage(&mut self, engine: &KodoEngine, a: f32) {
         let qr = &engine.dev_state().qr;
-        // High-contrast off-white quiet-zone card (prevents TN-LVDS bloom bleed into finder rings)
-        self.ribbons.push_rounded_rect_fill(
-            QR_CARD_X0,
-            QR_CARD_Y0,
-            QR_CARD_X1,
-            QR_CARD_Y1,
-            QR_CARD_RADIUS,
-            [0.965, 0.975, 0.985, a],
-        );
-
-        let dim = qr.matrix.dim as usize;
-        if dim > 0
-            && let Some(raw_pitch) = QR_CARD_SIDE_PX.checked_div(dim + QR_QUIET_MODULES_BOTH_SIDES)
-        {
-            let pitch = raw_pitch.max(4) as f32;
-            let mat_px = pitch * (dim as f32);
-            let qx0 = (QR_CARD_CX - mat_px * 0.5).round();
-            let qy0 = (QR_CARD_CY - mat_px * 0.5).round();
-            let dark_col = [0.020, 0.027, 0.039, a]; // #05070A (> 18:1 contrast on #F6F9FB)
-            for row in 0..dim {
-                let y0 = qy0 + (row as f32) * pitch;
-                let y1 = y0 + pitch;
-                let mut col = 0usize;
-                while col < dim {
-                    if !qr.matrix.module(row, col) {
-                        col += 1;
-                        continue;
-                    }
-                    let start = col;
-                    while col < dim && qr.matrix.module(row, col) {
-                        col += 1;
-                    }
-                    let x0 = qx0 + (start as f32) * pitch;
-                    let x1 = qx0 + (col as f32) * pitch;
-                    self.ribbons
-                        .push_gradient_rect(x0, y0, x1, y1, dark_col, dark_col);
-                }
-            }
+        if qr.matrix.dim > 0 {
+            draw_inverted_smooth_liquid_qr(
+                &mut self.ribbons,
+                &qr.matrix,
+                QR_CENTER_X,
+                QR_CENTER_Y,
+                QR_TARGET_PX,
+                a,
+            );
         } else {
+            self.ribbons.push_gaussian_aura(
+                QR_CENTER_X,
+                QR_CENTER_Y,
+                124.0,
+                124.0,
+                [0.008, 0.016, 0.031, 0.94 * a],
+            );
             self.text.push_text(
                 "Preparing QR…",
-                QR_CARD_CX,
-                QR_CARD_CY,
+                QR_CENTER_X,
+                QR_CENTER_Y,
                 FontWeight::Medium,
                 FONT_MICRO,
                 TextAlign::Center,
-                [0.14, 0.19, 0.25, 0.85 * a],
+                rgba(RGB_TEXT_HINT, 0.85 * a),
             );
         }
 
-        // Readable manual fallback below card (host:port + optional short code)
-        let host_port = if qr.host_port.is_empty() {
-            DEV_DEFAULT_HOST_PORT
-        } else {
-            qr.host_port.as_str()
-        };
-        self.text.push_truncated(
-            host_port,
-            276.0,
-            [QR_CARD_CX, 392.0],
-            FontWeight::Regular,
-            FONT_MICRO,
-            TextAlign::Center,
-            rgba(RGB_TEXT_HINT, 0.88 * a),
-        );
+        // Dynamic manual fallback below QR (never hardcoded IP; omitted until daemon sends URL/host)
+        if !qr.host_port.is_empty() {
+            self.text.push_truncated(
+                qr.host_port.as_str(),
+                276.0,
+                [QR_CENTER_X, 392.0],
+                FontWeight::Regular,
+                FONT_MICRO,
+                TextAlign::Center,
+                rgba(RGB_TEXT_HINT, 0.84 * a),
+            );
+        }
         if !qr.short_code.is_empty() {
             self.str_buf.clear();
             let _ = write!(self.str_buf, "Code: {}", qr.short_code.as_str());
             self.text.push_truncated(
                 self.str_buf.as_str(),
                 276.0,
-                [QR_CARD_CX, 422.0],
+                [QR_CENTER_X, 424.0],
                 FontWeight::Medium,
                 FONT_MICRO,
                 TextAlign::Center,
-                rgba(RGB_SLATE_LIGHT, 0.92 * a),
+                rgba(RGB_SLATE_LIGHT, 0.90 * a),
             );
         }
     }
@@ -197,93 +168,107 @@ impl KodoRenderer {
 
         // Heading
         self.text.push_text(
-            "Set Up Home Wi-Fi",
+            "Set Up on iPhone",
             QR_RIGHT_X,
-            128.0,
+            124.0,
             FontWeight::Medium,
             FONT_HEADING,
             TextAlign::Left,
             rgba(RGB_WHITE, a),
         );
 
-        // Step 1: Join car's SoftAP SSID (wraps cleanly to 2 lines when SSID is long)
+        // Step 1: Dynamic CarPlay-aware instruction
         self.text.push_text(
             "1.",
             QR_RIGHT_X,
-            184.0,
+            182.0,
             FontWeight::Medium,
             FONT_BODY,
             TextAlign::Left,
             rgba(RGB_ICE_CYAN, a),
         );
-        let has_wifi_suffix = ap_ssid.ends_with("Wi-Fi");
-        self.str_buf.clear();
-        if has_wifi_suffix {
-            let _ = write!(self.str_buf, "Join {ap_ssid}");
-        } else {
-            let _ = write!(self.str_buf, "Join {ap_ssid} Wi-Fi");
-        }
-        let step1_one_line_w =
-            self.text
-                .measure_width(self.str_buf.as_str(), FontWeight::Medium, FONT_BODY);
-        if step1_one_line_w <= QR_RIGHT_STEP_MAX_W {
-            self.text.push_text(
-                self.str_buf.as_str(),
-                QR_RIGHT_STEP_TEXT_X,
-                184.0,
-                FontWeight::Medium,
-                FONT_BODY,
-                TextAlign::Left,
-                rgba(RGB_WHITE, a),
-            );
-        } else {
-            self.str_buf.clear();
-            let _ = write!(self.str_buf, "Join {ap_ssid}");
+        let mut step2_y = 236.0;
+        if f.carplay.live {
             self.text.push_truncated(
-                self.str_buf.as_str(),
+                "Keep iPhone on CarPlay Wi-Fi",
                 QR_RIGHT_STEP_MAX_W,
-                [QR_RIGHT_STEP_TEXT_X, 184.0],
-                FontWeight::Medium,
+                [QR_RIGHT_STEP_TEXT_X, 182.0],
+                FontWeight::Regular,
                 FONT_BODY,
                 TextAlign::Left,
-                rgba(RGB_WHITE, a),
+                rgba(RGB_TEXT_BODY, 0.94 * a),
             );
-            self.text.push_text(
-                if has_wifi_suffix {
-                    "on your iPhone"
-                } else {
-                    "Wi-Fi on your iPhone"
-                },
-                QR_RIGHT_STEP_TEXT_X,
-                212.0,
-                FontWeight::Regular,
-                FONT_MICRO,
-                TextAlign::Left,
-                rgba(RGB_TEXT_BODY, 0.88 * a),
-            );
+        } else {
+            let has_wifi_suffix = ap_ssid.ends_with("Wi-Fi");
+            self.str_buf.clear();
+            if has_wifi_suffix {
+                let _ = write!(self.str_buf, "Join {ap_ssid}");
+            } else {
+                let _ = write!(self.str_buf, "Join {ap_ssid} Wi-Fi");
+            }
+            let step1_w =
+                self.text
+                    .measure_width(self.str_buf.as_str(), FontWeight::Regular, FONT_BODY);
+            if step1_w <= QR_RIGHT_STEP_MAX_W {
+                self.text.push_text(
+                    self.str_buf.as_str(),
+                    QR_RIGHT_STEP_TEXT_X,
+                    182.0,
+                    FontWeight::Regular,
+                    FONT_BODY,
+                    TextAlign::Left,
+                    rgba(RGB_TEXT_BODY, 0.94 * a),
+                );
+            } else {
+                self.str_buf.clear();
+                let _ = write!(self.str_buf, "Join {ap_ssid}");
+                self.text.push_truncated(
+                    self.str_buf.as_str(),
+                    QR_RIGHT_STEP_MAX_W,
+                    [QR_RIGHT_STEP_TEXT_X, 182.0],
+                    FontWeight::Regular,
+                    FONT_BODY,
+                    TextAlign::Left,
+                    rgba(RGB_TEXT_BODY, 0.94 * a),
+                );
+                self.text.push_text(
+                    if has_wifi_suffix {
+                        "on your iPhone"
+                    } else {
+                        "Wi-Fi on your iPhone"
+                    },
+                    QR_RIGHT_STEP_TEXT_X,
+                    208.0,
+                    FontWeight::Regular,
+                    FONT_MICRO,
+                    TextAlign::Left,
+                    rgba(RGB_TEXT_BODY, 0.86 * a),
+                );
+                step2_y = 248.0;
+            }
         }
 
-        // Step 2: Scan QR code
+        // Step 2: Scan QR code with Camera
         self.text.push_text(
             "2.",
             QR_RIGHT_X,
-            252.0,
+            step2_y,
             FontWeight::Medium,
             FONT_BODY,
             TextAlign::Left,
             rgba(RGB_ICE_CYAN, a),
         );
         self.text.push_text(
-            "Scan QR code with iPhone",
+            "Scan QR code with Camera",
             QR_RIGHT_STEP_TEXT_X,
-            252.0,
+            step2_y,
             FontWeight::Regular,
             FONT_BODY,
             TextAlign::Left,
-            rgba(RGB_TEXT_BODY, a),
+            rgba(RGB_TEXT_BODY, 0.94 * a),
         );
 
-        // Live status row (`y = 316`)
+        // Live status row (`y = 306`)
         self.draw_dev_qr_status_row(dev, f, a);
 
         // Bottom focused unboxed action (`Cancel` or `Done` on Saved)
@@ -294,13 +279,13 @@ impl KodoRenderer {
         };
         self.ribbons.push_gaussian_aura(
             434.0,
-            398.0,
+            QR_ACTION_Y,
             72.0,
             24.0,
             rgba(RGB_FILAMENT_ICE, (0.14 * a * ctx.day_boost).min(1.0)),
         );
         self.ribbons.push_tapered_h_beam(BeamSpec {
-            center: (434.0, 426.0),
+            center: (434.0, QR_ACTION_Y + 28.0),
             span_radius: 62.0,
             taper_power: STROKE_HAIRLINE,
             half_w: 4.4,
@@ -311,7 +296,7 @@ impl KodoRenderer {
         self.text.push_text(
             action_label,
             QR_RIGHT_X,
-            398.0,
+            QR_ACTION_Y,
             FontWeight::Medium,
             FONT_CTA,
             TextAlign::Left,
@@ -326,16 +311,23 @@ impl KodoRenderer {
         a: f32,
     ) {
         let qr = &dev.qr;
-        let status_y = 316.0;
+        let status_y = QR_STATUS_Y;
         let disc_x = 390.0;
+        let breath = 0.55 + 0.45 * (f.time_s * 3.8).sin();
         match qr.phase {
             DevQrPhase::Waiting | DevQrPhase::Inactive => {
-                let breath = 0.5 + 0.5 * (f.time_s * 3.8).sin();
+                self.ribbons.push_radial_glow(
+                    disc_x,
+                    status_y,
+                    13.0,
+                    0.22,
+                    rgba(RGB_MINT_GLOW, 0.34 * breath * a),
+                );
                 self.ribbons.push_disc(
                     disc_x,
                     status_y,
                     5.0,
-                    rgba(RGB_MINT_GLOW, (0.56 + 0.40 * breath) * a),
+                    rgba(RGB_MINT_GLOW, (0.72 + 0.28 * breath) * a),
                 );
                 self.text.push_text(
                     "Waiting for iPhone…",
@@ -354,12 +346,19 @@ impl KodoRenderer {
                     FontWeight::Regular,
                     FONT_MICRO,
                     TextAlign::Right,
-                    rgba(RGB_TEXT_HINT, 0.88 * a),
+                    rgba(RGB_TEXT_HINT, 0.80 * a),
                 );
             }
             DevQrPhase::PageOpened => {
+                self.ribbons.push_radial_glow(
+                    disc_x,
+                    status_y,
+                    13.0,
+                    0.22,
+                    rgba(RGB_ICE_CYAN, 0.34 * breath * a),
+                );
                 self.ribbons
-                    .push_disc(disc_x, status_y, 5.0, rgba(RGB_ICE_CYAN, a));
+                    .push_disc(disc_x, status_y, 5.2, rgba(RGB_ICE_CYAN, a));
                 self.text.push_text(
                     "iPhone connected",
                     QR_RIGHT_STATUS_X,
@@ -377,12 +376,19 @@ impl KodoRenderer {
                     FontWeight::Regular,
                     FONT_MICRO,
                     TextAlign::Right,
-                    rgba(RGB_TEXT_HINT, 0.88 * a),
+                    rgba(RGB_TEXT_HINT, 0.80 * a),
                 );
             }
             DevQrPhase::Saved => {
+                self.ribbons.push_radial_glow(
+                    disc_x,
+                    status_y,
+                    14.0,
+                    0.20,
+                    rgba(RGB_MINT_CONNECTED, 0.42 * a),
+                );
                 self.ribbons
-                    .push_disc(disc_x, status_y, 5.0, rgba(RGB_EMERALD_DOT, a));
+                    .push_disc(disc_x, status_y, 5.5, rgba(RGB_EMERALD_DOT, a));
                 self.str_buf.clear();
                 if dev.configured_ssid.is_empty() {
                     let _ = write!(self.str_buf, "Saved");

@@ -303,15 +303,19 @@ pub enum KodoAction {
     SetDeveloperMode {
         enabled: bool,
     },
-    /// Driver toggled `Auto-Upload Logs` inside `Settings -> Developer Options`.
+    /// Driver toggled `Auto-Download Updates` inside `Settings -> System -> Wi-Fi & Updates`.
+    SetAutoDownloadUpdates {
+        enabled: bool,
+    },
+    /// Driver toggled `Share Diagnostics` inside `Settings -> System -> Wi-Fi & Updates`.
     SetDevAutoUploadLogs {
         enabled: bool,
     },
-    /// Driver opened parked-only `Home Wi-Fi & SSH Setup` QR view.
+    /// Driver opened parked-only `Internet Wi-Fi Setup` QR view.
     StartDevWifiSetup,
-    /// Driver exited or fail-closed interlock aborted `Home Wi-Fi & SSH Setup` QR view.
+    /// Driver exited or fail-closed interlock aborted `Internet Wi-Fi Setup` QR view.
     StopDevWifiSetup,
-    /// Driver pressed parked-only `Upload Logs Now`.
+    /// Driver pressed parked-only `Upload Diagnostics Now`.
     TriggerDevUploadNow,
     /// Driver toggled (or driving interlock disabled) parked-only `Home Wi-Fi SSH Debug`.
     SetDevLiveSshDebug {
@@ -326,7 +330,7 @@ pub enum KodoAction {
         request_id: u64,
         decision: SshAuthDecision,
     },
-    /// Driver confirmed `Forget Home Wi-Fi` destructive modal.
+    /// Driver confirmed `Forget Saved Wi-Fi` destructive modal.
     ForgetDevHomeWifi,
     RequestDeepSleep,
 }

@@ -448,6 +448,7 @@ impl KodoEngine {
             SettingsRowTarget::VehicleGroup(group) => {
                 self.vehicle_group_rows[group.index()].get(row_idx).copied()
             }
+            SettingsRowTarget::Wifi => self.wifi_rows.get(row_idx).copied(),
             SettingsRowTarget::Developer => self.dev_rows.get(row_idx).copied(),
         };
         let Some(row) = row else {

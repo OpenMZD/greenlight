@@ -226,6 +226,7 @@ impl SupervisorCtx {
             | KodoAction::DismissFirstBootNotice
             | KodoAction::DismissLifecycleFailure
             | KodoAction::SetDeveloperMode { .. }
+            | KodoAction::SetAutoDownloadUpdates { .. }
             | KodoAction::SetDevAutoUploadLogs { .. }
             | KodoAction::StartDevWifiSetup
             | KodoAction::StopDevWifiSetup

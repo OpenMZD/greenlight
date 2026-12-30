@@ -1,20 +1,24 @@
-//! Ephemeral iPhone QR Wi-Fi setup lifecycle, fail-closed timers/interlocks, and daemon hydration.
+//! Ephemeral iPhone QR Internet Wi-Fi setup lifecycle, fail-closed timers/interlocks, and hydration.
 
 use super::super::super::data::{SettingCategoryId, SettingRowId};
 use super::super::super::nav::NavRoute;
 use super::super::super::{
-    ConfirmKind, DEV_DEFAULT_AP_SSID, DEV_DEFAULT_HOST_PORT, DEV_WIFI_QR_SAVED_HOLD_SECS,
-    DEV_WIFI_QR_TIMEOUT_SECS, DevLiveSshState, DevLiveSshUi, DevQrPhase, DevSshAuthPromptUi,
-    DevSyncConfigUi, DevUploadStatusUi, DevWifiSetupUi, KodoAction, KodoEngine, SettingsZone,
-    SshAuthDecision,
+    ConfirmKind, DEV_DEFAULT_AP_SSID, DEV_WIFI_QR_SAVED_HOLD_SECS, DEV_WIFI_QR_TIMEOUT_SECS,
+    DevLiveSshState, DevLiveSshUi, DevQrPhase, DevSshAuthPromptUi, DevSyncConfigUi,
+    DevUploadStatusUi, DevWifiSetupUi, KodoAction, KodoEngine, SettingsZone, SshAuthDecision,
 };
-use crate::qr::{QrMatrix, encode_url_ec_m};
+use crate::qr::{QrMatrix, encode_setup_url};
 
-/// Extract `"host:port"` from an HTTP(S) setup URL (e.g. `"http://192.168.100.1:8790/?t=..."`).
+/// Extract `"host"` or `"host:port"` from an HTTP(S) setup URL (case-insensitive scheme,
+/// e.g. `"HTTP://192.168.100.1/A7K9M2P4"` -> `"192.168.100.1"`).
 fn extract_host_port(url: &str) -> Option<&str> {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))?;
+    let rest = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        &url[7..]
+    } else if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        &url[8..]
+    } else {
+        return None;
+    };
     let host_port = rest.split('/').next()?;
     if host_port.is_empty() {
         None
@@ -24,10 +28,11 @@ fn extract_host_port(url: &str) -> Option<&str> {
 }
 
 impl KodoEngine {
-    /// Open parked-only `NavRoute::SettingsDevWifiQr` and emit `KodoAction::StartDevWifiSetup`.
+    /// Open parked-only `NavRoute::SettingsDevWifiQr` under `NavRoute::SettingsWifi` and emit
+    /// `KodoAction::StartDevWifiSetup`.
     pub(crate) fn open_dev_wifi_qr(&mut self) {
         if self.is_dev_parked_interlock_blocked() {
-            self.set_status_notice_for("Shift to Park to set up Home Wi-Fi", 3.0);
+            self.set_status_notice_for("Shift to Park to set up Internet Wi-Fi", 3.0);
             return;
         }
         self.dev.qr.phase = DevQrPhase::Waiting;
@@ -35,23 +40,21 @@ impl KodoEngine {
         self.dev.qr.remaining_s = DEV_WIFI_QR_TIMEOUT_SECS;
         self.dev.qr.saved_hold_s = 0.0;
         self.dev.qr.error.clear();
+        self.dev.qr.host_port.clear();
         self.dev.qr.short_code.clear();
         self.dev.qr.matrix = QrMatrix::empty();
         if self.dev.qr.ap_ssid.is_empty() {
             self.dev.qr.ap_ssid.set_trunc(DEV_DEFAULT_AP_SSID);
         }
-        if self.dev.qr.host_port.is_empty() {
-            self.dev.qr.host_port.set_trunc(DEV_DEFAULT_HOST_PORT);
-        }
         self.nav_stack.reset_three_under_home(
             NavRoute::Settings(SettingCategoryId::System),
-            NavRoute::SettingsDeveloper,
+            NavRoute::SettingsWifi,
             NavRoute::SettingsDevWifiQr,
         );
         self.push_action(KodoAction::StartDevWifiSetup);
     }
 
-    /// Close `NavRoute::SettingsDevWifiQr` cleanly back to `SettingsDeveloper`, emitting a single
+    /// Close `NavRoute::SettingsDevWifiQr` cleanly back to `SettingsWifi`, emitting a single
     /// `KodoAction::StopDevWifiSetup` if a setup session was active.
     pub(crate) fn close_dev_wifi_qr(&mut self, notice: Option<&'static str>) {
         let was_active = self.dev.qr.session_active;
@@ -62,14 +65,14 @@ impl KodoEngine {
         if self.nav_stack.top() == NavRoute::SettingsDevWifiQr {
             let _ = self.nav_stack.pop();
         }
-        if self.nav_stack.top() == NavRoute::SettingsDeveloper {
-            self.rebuild_dev_settings_rows();
+        if self.nav_stack.top() == NavRoute::SettingsWifi {
+            self.rebuild_wifi_settings_rows();
             self.set_zone = SettingsZone::Pane;
             self.set_row_idx = self
-                .dev_rows
+                .wifi_rows
                 .iter()
                 .position(|r| r.id == SettingRowId::DevHomeWifiSetup)
-                .unwrap_or(0);
+                .unwrap_or(1);
             self.sync_settings_scroll(true);
         }
         if was_active {
@@ -182,29 +185,37 @@ impl KodoEngine {
     pub(crate) fn handle_dev_sync_config_snapshot(&mut self, snap: DevSyncConfigUi) {
         let prev_enabled = self.dev.enabled;
         self.dev.enabled = snap.developer_mode;
+        self.dev.auto_download_updates = snap.auto_download_updates;
         self.dev.auto_upload = snap.auto_upload_logs;
         self.dev.configured_ssid = snap.configured_ssid;
+        self.dev.saved_network_count = if snap.saved_network_count > 0 {
+            snap.saved_network_count
+        } else {
+            u8::from(!snap.configured_ssid.is_empty())
+        };
         self.dev.ssh_configured = snap.ssh_configured || snap.trusted_ssh_count > 0;
         self.dev.trusted_ssh_count = snap.trusted_ssh_count;
         self.dev.queued_drives = snap.queued_drives;
         if !snap.ap_ssid.is_empty() {
             self.dev.qr.ap_ssid = snap.ap_ssid;
         }
+        // Disabling Developer Options closes only dev-only screens/SSH; user-facing Wi-Fi &
+        // Updates and Internet Wi-Fi QR setup remain available to all owners.
         if !self.dev.enabled {
-            self.abort_dev_wifi_qr_if_active(None);
+            self.deny_ssh_auth_if_open();
             self.stop_dev_live_ssh_if_active();
             if self.nav_stack.top() == NavRoute::SettingsDeveloper {
                 self.close_developer_options();
             }
-            self.modals
-                .dismiss_matching(|k| matches!(k, ConfirmKind::ForgetHomeWifi));
-        } else if !self.dev.is_wifi_configured() {
+        }
+        if !self.dev.is_wifi_configured() {
             self.modals
                 .dismiss_matching(|k| matches!(k, ConfirmKind::ForgetHomeWifi));
         }
         if prev_enabled != self.dev.enabled {
             self.rebuild_system_settings_rows_preserving_focus();
         }
+        self.rebuild_wifi_settings_rows();
         self.rebuild_dev_settings_rows();
     }
 
@@ -217,12 +228,14 @@ impl KodoEngine {
         let qr_open = self.dev.qr.session_active || on_qr;
         if !qr_open {
             // Ignore stale in-flight daemon status packets after Cancel/driving/timeout, while
-            // still capturing a late `Saved` credential completion so Developer rows stay synced.
+            // still capturing a late `Saved` credential completion so Wi-Fi/Developer rows stay synced.
             if upd.phase == DevQrPhase::Saved {
                 if !upd.saved_ssid.is_empty() {
                     self.dev.configured_ssid = upd.saved_ssid;
+                    self.dev.saved_network_count = self.dev.saved_network_count.max(1);
                 }
                 self.dev.ssh_configured = upd.ssh_configured;
+                self.rebuild_wifi_settings_rows();
                 self.rebuild_dev_settings_rows();
             }
             return;
@@ -236,7 +249,7 @@ impl KodoEngine {
             self.dev.qr.short_code = upd.short_code;
         }
         if !upd.url.is_empty() {
-            self.dev.qr.matrix = encode_url_ec_m(upd.url.as_str()).unwrap_or_else(QrMatrix::empty);
+            self.dev.qr.matrix = encode_setup_url(upd.url.as_str()).unwrap_or_else(QrMatrix::empty);
         }
         if let Some(rem) = upd.remaining_s {
             self.dev.qr.remaining_s = f32::from(rem);
@@ -257,8 +270,10 @@ impl KodoEngine {
                 self.dev.qr.saved_hold_s = DEV_WIFI_QR_SAVED_HOLD_SECS;
                 if !upd.saved_ssid.is_empty() {
                     self.dev.configured_ssid = upd.saved_ssid;
+                    self.dev.saved_network_count = self.dev.saved_network_count.max(1);
                 }
                 self.dev.ssh_configured = upd.ssh_configured;
+                self.rebuild_wifi_settings_rows();
                 self.rebuild_dev_settings_rows();
             }
             DevQrPhase::Failed => {

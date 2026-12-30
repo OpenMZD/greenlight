@@ -73,6 +73,10 @@ impl KodoEngine {
             NavRoute::SettingsDevWifiQr => {
                 self.close_dev_wifi_qr(None);
             }
+            NavRoute::SettingsWifi => {
+                self.set_scroll_inertia_vy = 0.0;
+                self.close_wifi_and_updates();
+            }
             NavRoute::SettingsDeveloper => {
                 self.set_scroll_inertia_vy = 0.0;
                 self.close_developer_options();

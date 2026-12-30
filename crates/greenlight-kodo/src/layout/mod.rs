@@ -356,9 +356,9 @@ pub const SETTINGS_LIST_GROUP_SUBPAGE: SettingsListLayout = SettingsListLayout {
     feather_bot_end: 476.0,
 };
 
-/// Drilled-in `NavRoute::SettingsDeveloper` layout (`5` rows fit zero-scroll; when a 6th row
-/// `Authorize New SSH Key` appears while Live SSH Debug is active, bottom feather clips cleanly
-/// at `y = 436` above the contextual footer whisper at `y = 448`).
+/// Drilled-in `NavRoute::SettingsWifi` (`<= 5` zero-scroll rows) and `NavRoute::SettingsDeveloper`
+/// (`3` zero-scroll rows) layout with bottom feather clipping cleanly at `y = 436` above the
+/// contextual footer whisper at `y = 448`.
 pub const SETTINGS_LIST_DEVELOPER: SettingsListLayout = SettingsListLayout {
     feather_bot0: 420.0,
     feather_bot_mid: 428.0,

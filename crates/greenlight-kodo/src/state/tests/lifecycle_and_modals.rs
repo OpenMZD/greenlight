@@ -9,10 +9,13 @@ fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
         eng.handle_input(KodoInput::CommanderRotate(1), 2.05);
     }
     assert_eq!(eng.frame().set_cat_idx, CAT_SYSTEM);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.10); // Rail -> Pane (row 0 = Storage)
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.10); // Rail -> Pane (row 0 = Wi-Fi & Updates)
 
-    // Scroll to bottom row (row 3 = "Boot Options…" in installed mode -> hands off directly to `mzd-boot`).
-    eng.handle_input(KodoInput::CommanderRotate(3), 2.12);
+    // Scroll to bottom row (row 4 = "Boot Options…" in installed mode -> hands off directly to `mzd-boot`).
+    eng.handle_input(
+        KodoInput::CommanderRotate(SYSTEM_ROW_BOOT_OPTIONS as i8),
+        2.12,
+    );
     assert_eq!(eng.frame().set_row_idx, SYSTEM_ROW_BOOT_OPTIONS);
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.15);
@@ -241,7 +244,8 @@ fn assert_system_row_interlock_badges(
     );
 
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
-    eng.handle_input(KodoInput::CommanderRotate(5), t + 0.09);
+    let last_idx = (eng.active_settings_rows().len() - 1) as i8;
+    eng.handle_input(KodoInput::CommanderRotate(last_idx), t + 0.09);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
     assert!(eng.frame().confirm.active.is_none());
     assert_eq!(
@@ -249,7 +253,7 @@ fn assert_system_row_interlock_badges(
         "Shift to Park for Boot Options"
     );
 
-    eng.handle_input(KodoInput::CommanderRotate(-5), t + 0.11);
+    eng.handle_input(KodoInput::CommanderRotate(-last_idx), t + 0.11);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
     assert!(eng.frame().confirm.active.is_none());
     assert_eq!(
@@ -335,6 +339,7 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
     assert_eq!(
         sd_ids,
         vec![
+            SettingRowId::SystemWifiAndUpdates,
             SettingRowId::SystemStorage,
             SettingRowId::SystemOsVersion,
             SettingRowId::SystemVipLink,
@@ -378,6 +383,7 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         ids,
         vec![
             SettingRowId::SystemUsbKey,
+            SettingRowId::SystemWifiAndUpdates,
             SettingRowId::SystemAmplifier,
             SettingRowId::SystemStorage,
             SettingRowId::SystemOsVersion,

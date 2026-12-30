@@ -20,11 +20,13 @@ use crate::layout::{
 };
 
 /// Internal target selector for mutating a Settings row either on a top-level category tab,
-/// inside an open OEM `VehicleSettingsGroup` sub-page, or inside `Settings -> Developer Options`.
+/// inside an open OEM `VehicleSettingsGroup` sub-page, inside `Settings -> System -> Wi-Fi & Updates`,
+/// or inside `Settings -> System -> Developer Options`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsRowTarget {
     Category(usize),
     VehicleGroup(VehicleSettingsGroup),
+    Wifi,
     Developer,
 }
 
@@ -118,24 +120,29 @@ impl KodoEngine {
     }
 
     /// True when `NavStack` top is any drilled-in Settings sub-page (`SettingsGroup`,
-    /// `SettingsDeveloper`, or `SettingsDevWifiQr`) where the top category ridge is hidden.
+    /// `SettingsWifi`, `SettingsDeveloper`, or `SettingsDevWifiQr`) where the top category ridge is hidden.
     #[inline]
     pub fn is_settings_subpage(&self) -> bool {
         matches!(
             self.nav_stack.top(),
-            NavRoute::SettingsGroup(_) | NavRoute::SettingsDeveloper | NavRoute::SettingsDevWifiQr
+            NavRoute::SettingsGroup(_)
+                | NavRoute::SettingsWifi
+                | NavRoute::SettingsDeveloper
+                | NavRoute::SettingsDevWifiQr
         )
     }
 
     /// Currently visible Settings row slice: the drilled-in `VehicleSettingsGroup`'s rows when
-    /// inside `NavRoute::SettingsGroup(g)`, Developer Options rows when inside
-    /// `NavRoute::SettingsDeveloper`, otherwise the selected top-level category's rows.
+    /// inside `NavRoute::SettingsGroup(g)`, Wi-Fi & Updates rows when inside
+    /// `NavRoute::SettingsWifi`, Developer Options rows when inside `NavRoute::SettingsDeveloper`,
+    /// otherwise the selected top-level category's rows.
     #[inline]
     pub fn active_settings_rows(&self) -> &[SettingRow] {
         match self.nav_stack.top() {
             NavRoute::SettingsGroup(raw) => VehicleSettingsGroup::from_u8(raw)
                 .map(|g| self.vehicle_group_rows[g.index()].as_slice())
                 .unwrap_or(&[]),
+            NavRoute::SettingsWifi => &self.wifi_rows,
             NavRoute::SettingsDeveloper => &self.dev_rows,
             NavRoute::SettingsDevWifiQr => &[],
             _ => self
@@ -152,6 +159,7 @@ impl KodoEngine {
             NavRoute::SettingsGroup(raw) => VehicleSettingsGroup::from_u8(raw)
                 .map(SettingsRowTarget::VehicleGroup)
                 .unwrap_or(SettingsRowTarget::Category(self.set_cat_idx)),
+            NavRoute::SettingsWifi => SettingsRowTarget::Wifi,
             NavRoute::SettingsDeveloper => SettingsRowTarget::Developer,
             _ => SettingsRowTarget::Category(self.set_cat_idx),
         }
@@ -166,6 +174,7 @@ impl KodoEngine {
                 .map(|c| c.rows.as_slice())
                 .unwrap_or(&[]),
             SettingsRowTarget::VehicleGroup(group) => &self.vehicle_group_rows[group.index()],
+            SettingsRowTarget::Wifi => &self.wifi_rows,
             SettingsRowTarget::Developer => &self.dev_rows,
         }
     }
@@ -179,6 +188,7 @@ impl KodoEngine {
                 .map(|c| c.rows.as_mut_slice())
                 .unwrap_or(&mut []),
             SettingsRowTarget::VehicleGroup(group) => &mut self.vehicle_group_rows[group.index()],
+            SettingsRowTarget::Wifi => &mut self.wifi_rows,
             SettingsRowTarget::Developer => &mut self.dev_rows,
         }
     }
@@ -186,7 +196,10 @@ impl KodoEngine {
     /// Active vertical layout metrics for the currently displayed Settings list.
     #[inline]
     pub fn settings_list_layout(&self) -> SettingsListLayout {
-        if self.nav_stack.top() == NavRoute::SettingsDeveloper {
+        if matches!(
+            self.nav_stack.top(),
+            NavRoute::SettingsWifi | NavRoute::SettingsDeveloper
+        ) {
             SETTINGS_LIST_DEVELOPER
         } else if self.is_settings_subpage() {
             SETTINGS_LIST_GROUP_SUBPAGE
@@ -254,12 +267,14 @@ impl KodoEngine {
     }
 
     /// Look up any Settings row by its stable [`SettingRowId`] across top-level tabs,
-    /// grouped `Settings -> Vehicle` sub-pages, and `Settings -> Developer Options`.
+    /// grouped `Settings -> Vehicle` sub-pages, `Settings -> System -> Wi-Fi & Updates`,
+    /// and `Settings -> System -> Developer Options`.
     pub fn find_setting_row(&self, id: SettingRowId) -> Option<&SettingRow> {
         self.settings
             .iter()
             .flat_map(|c| c.rows.iter())
             .chain(self.vehicle_group_rows.iter().flat_map(|g| g.iter()))
+            .chain(self.wifi_rows.iter())
             .chain(self.dev_rows.iter())
             .find(|r| r.id == id)
     }
@@ -273,6 +288,7 @@ impl KodoEngine {
                     .iter_mut()
                     .flat_map(|g| g.iter_mut()),
             )
+            .chain(self.wifi_rows.iter_mut())
             .chain(self.dev_rows.iter_mut())
             .find(|r| r.id == id)
     }

@@ -1,6 +1,7 @@
-//! Developer Options 7-tap unlock, 5-row sub-page builder, row actions, and footer copy.
+//! Developer Options 7-tap unlock, 3-row dev-only sub-page builder, row actions, and footer copy.
 
 mod qr_and_sync;
+mod wifi;
 
 use core::fmt::Write as _;
 
@@ -13,14 +14,14 @@ use super::super::{
 };
 
 impl KodoEngine {
-    /// Read-only view of Developer Options, QR Wi-Fi setup, log upload, and live SSH debug state.
+    /// Read-only view of Wi-Fi, Updates, QR setup, diagnostics upload, and live SSH debug state.
     #[inline]
     pub fn dev_state(&self) -> &DevSettingsState {
         &self.dev
     }
 
-    /// True when parked-only Developer Options actions (Wi-Fi Setup, Upload Now, SSH Debug)
-    /// must be inhibited (hardware Reverse, Reverse screen, speed > 0, or non-Park gear).
+    /// True when parked-only Wi-Fi / Developer actions (Internet Wi-Fi Setup, Upload Diagnostics,
+    /// SSH Debug, Authorize SSH Key) must be inhibited.
     #[inline]
     pub(crate) fn is_dev_parked_interlock_blocked(&self) -> bool {
         self.reverse.hw_engaged
@@ -28,16 +29,25 @@ impl KodoEngine {
             || self.is_vehicle_unparked_for_interlock()
     }
 
-    /// Right-aligned disabled badge for Developer Options rows (`"Park Required"` when unparked).
+    /// Right-aligned disabled badge for parked-only Wi-Fi & Developer rows
+    /// (`"Park Required"` when unparked; `"Enable SSH first"` on `DevAuthorizeSsh` when SSH is off).
     pub(crate) fn dev_row_disabled_badge(&self, id: SettingRowId) -> Option<&'static str> {
         match id {
             SettingRowId::DevHomeWifiSetup
             | SettingRowId::DevUploadLogsNow
             | SettingRowId::DevLiveSshDebug
-            | SettingRowId::DevAuthorizeSsh
                 if self.is_dev_parked_interlock_blocked() =>
             {
                 Some("Park Required")
+            }
+            SettingRowId::DevAuthorizeSsh => {
+                if self.is_dev_parked_interlock_blocked() {
+                    Some("Park Required")
+                } else if self.dev.live_ssh_state != DevLiveSshState::Active {
+                    Some("Enable SSH first")
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -69,8 +79,8 @@ impl KodoEngine {
         }
     }
 
-    /// Rebuild the 4-to-6-row `NavRoute::SettingsDeveloper` buffer in-place
-    /// (zero heap allocations; `dev_rows` is pre-allocated to capacity 6).
+    /// Rebuild the 3-row zero-scroll dev-only `NavRoute::SettingsDeveloper` buffer in-place
+    /// (zero heap allocations; `dev_rows` is pre-allocated to capacity 3).
     pub(crate) fn rebuild_dev_settings_rows(&mut self) {
         let on_dev = self.nav_stack.top() == NavRoute::SettingsDeveloper;
         let prev_len = self.dev_rows.len();
@@ -82,44 +92,7 @@ impl KodoEngine {
         };
         self.dev_rows.clear();
 
-        // Row 0: Auto-Upload Logs (Toggle)
-        self.dev_rows.push(SettingRow {
-            id: SettingRowId::DevAutoUploadLogs,
-            label: RowText::Static("Auto-Upload Logs"),
-            kind: SettingKind::Toggle {
-                on: self.dev.auto_upload,
-            },
-        });
-
-        // Row 1: Home Wi-Fi Setup (Action)
-        let wifi_hint = if self.dev.is_wifi_configured() {
-            let mut h = StackStr::<48>::new();
-            let _ = write!(h, "{}  ›", self.dev.configured_ssid.as_str());
-            RowText::Dynamic(h)
-        } else {
-            RowText::Static("Not Configured  ›")
-        };
-        self.dev_rows.push(SettingRow {
-            id: SettingRowId::DevHomeWifiSetup,
-            label: RowText::Static("Home Wi-Fi Setup"),
-            kind: SettingKind::Action {
-                hint: wifi_hint,
-                action: SettingsRowAction::OpenDevHomeWifiSetup,
-            },
-        });
-
-        // Row 2: Upload Logs Now (Action with live right status hint)
-        let upload_hint = self.format_dev_upload_hint();
-        self.dev_rows.push(SettingRow {
-            id: SettingRowId::DevUploadLogsNow,
-            label: RowText::Static("Upload Logs Now"),
-            kind: SettingKind::Action {
-                hint: upload_hint,
-                action: SettingsRowAction::DevUploadLogsNow,
-            },
-        });
-
-        // Row 3: Home Wi-Fi SSH Debug (Action with live right status hint)
+        // Row 0: Home Wi-Fi SSH Debug (Action with live right status hint)
         let ssh_hint = self.format_dev_ssh_hint();
         self.dev_rows.push(SettingRow {
             id: SettingRowId::DevLiveSshDebug,
@@ -130,30 +103,27 @@ impl KodoEngine {
             },
         });
 
-        // Optional Row 4 (shown ONLY while Home Wi-Fi SSH Debug is connected): ADB-style 60 s approval window
-        if self.dev.live_ssh_state == DevLiveSshState::Active {
-            let auth_hint = self.format_dev_ssh_auth_hint();
-            self.dev_rows.push(SettingRow {
-                id: SettingRowId::DevAuthorizeSsh,
-                label: RowText::Static("Authorize New SSH Key"),
-                kind: SettingKind::Action {
-                    hint: auth_hint,
-                    action: SettingsRowAction::OpenDevSshAuthWindow,
-                },
-            });
-        }
+        // Row 1: Authorize New SSH Key (60 s ADB window when SSH active; dimmed "Enable SSH first" when off)
+        let auth_hint = self.format_dev_ssh_auth_hint();
+        self.dev_rows.push(SettingRow {
+            id: SettingRowId::DevAuthorizeSsh,
+            label: RowText::Static("Authorize New SSH Key"),
+            kind: SettingKind::Action {
+                hint: auth_hint,
+                action: SettingsRowAction::OpenDevSshAuthWindow,
+            },
+        });
 
-        // Trailing Row: Forget Home Wi-Fi (Action, shown strictly when configured)
-        if self.dev.is_wifi_configured() {
-            self.dev_rows.push(SettingRow {
-                id: SettingRowId::DevForgetHomeWifi,
-                label: RowText::Static("Forget Home Wi-Fi"),
-                kind: SettingKind::Action {
-                    hint: RowText::Static("›"),
-                    action: SettingsRowAction::DevForgetHomeWifi,
-                },
-            });
-        }
+        // Row 2: Upload Diagnostics Now (uses any saved slot including On Demand hotspots while parked)
+        let upload_hint = self.format_dev_upload_hint();
+        self.dev_rows.push(SettingRow {
+            id: SettingRowId::DevUploadLogsNow,
+            label: RowText::Static("Upload Diagnostics Now"),
+            kind: SettingKind::Action {
+                hint: upload_hint,
+                action: SettingsRowAction::DevUploadLogsNow,
+            },
+        });
 
         if on_dev {
             let row_count = self.dev_rows.len();
@@ -233,7 +203,7 @@ impl KodoEngine {
             let _ = write!(h, "Open · {secs}s");
             RowText::Dynamic(h)
         } else {
-            RowText::Static("Authorize  ›")
+            RowText::Static("Start 60s Window  ›")
         }
     }
 
@@ -261,9 +231,6 @@ impl KodoEngine {
     /// Pop `NavRoute::SettingsDeveloper` back to `NavRoute::Settings(System)` with focus restored
     /// onto `SettingRowId::SystemDeveloperOptions`.
     pub(crate) fn close_developer_options(&mut self) {
-        if self.nav_stack.top() == NavRoute::SettingsDevWifiQr {
-            self.close_dev_wifi_qr(None);
-        }
         if self.nav_stack.top() == NavRoute::SettingsDeveloper {
             let _ = self.nav_stack.pop();
         }
@@ -290,11 +257,11 @@ impl KodoEngine {
     /// Trigger parked-only `KodoAction::TriggerDevUploadNow` with fail-closed validation.
     pub(crate) fn trigger_dev_upload_now(&mut self) {
         if self.is_dev_parked_interlock_blocked() {
-            self.set_status_notice_for("Shift to Park to upload logs", 3.0);
+            self.set_status_notice_for("Shift to Park to upload diagnostics", 3.0);
             return;
         }
         if !self.dev.is_wifi_configured() {
-            self.set_status_notice_for("Set up Home Wi-Fi first", 3.0);
+            self.set_status_notice_for("Set up Internet Wi-Fi first", 3.0);
             return;
         }
         if matches!(
@@ -307,7 +274,7 @@ impl KodoEngine {
     }
 
     /// Toggle parked-only Home Wi-Fi SSH Debug (always permits turning Off; turning On requires
-    /// Parked + Home Wi-Fi configured; SSH keys/CAs are approved on-screen once connected).
+    /// Parked + Internet Wi-Fi configured; SSH keys/CAs are approved on-screen once connected).
     pub(crate) fn toggle_dev_live_ssh_debug(&mut self) {
         if matches!(
             self.dev.live_ssh_state,
@@ -323,7 +290,7 @@ impl KodoEngine {
             return;
         }
         if !self.dev.is_wifi_configured() {
-            self.set_status_notice_for("Set up Home Wi-Fi first", 3.0);
+            self.set_status_notice_for("Set up Internet Wi-Fi first", 3.0);
             return;
         }
         self.push_action(KodoAction::SetDevLiveSshDebug { enabled: true });
@@ -336,6 +303,7 @@ impl KodoEngine {
             return;
         }
         if self.dev.live_ssh_state != DevLiveSshState::Active {
+            self.set_status_notice_for("Enable Home Wi-Fi SSH Debug first", 3.0);
             return;
         }
         self.dev.ssh_auth_window_s = f32::from(DEV_SSH_AUTH_WINDOW_DEFAULT_SECS);
@@ -345,9 +313,10 @@ impl KodoEngine {
         self.rebuild_dev_settings_rows();
     }
 
-    /// Execute confirmed `ConfirmKind::ForgetHomeWifi`: emit action, clear cached creds, rebuild rows.
+    /// Execute confirmed `ConfirmKind::ForgetHomeWifi`: emit action, clear saved Wi-Fi slots, rebuild rows.
     pub(crate) fn confirm_forget_home_wifi(&mut self) {
         self.dev.configured_ssid.clear();
+        self.dev.saved_network_count = 0;
         self.dev.ssh_configured = false;
         self.dev.trusted_ssh_count = 0;
         self.dev.live_ssh_state = DevLiveSshState::Off;
@@ -356,32 +325,28 @@ impl KodoEngine {
         self.dev.ssh_auth_window_s = 0.0;
         self.deny_ssh_auth_if_open();
         self.push_action(KodoAction::ForgetDevHomeWifi);
+        self.rebuild_wifi_settings_rows();
         self.rebuild_dev_settings_rows();
     }
 
-    /// Zero-allocation contextual bottom whisper line (`y = 448`) for the focused Developer row.
+    /// Zero-allocation contextual bottom whisper line (`y = 448`) for `NavRoute::SettingsWifi`
+    /// and `NavRoute::SettingsDeveloper`.
     pub fn dev_footer_whisper(&self) -> Option<StackStr<96>> {
-        if self.nav_stack.top() != NavRoute::SettingsDeveloper {
-            return None;
+        match self.nav_stack.top() {
+            NavRoute::SettingsWifi => self.wifi_footer_whisper(),
+            NavRoute::SettingsDeveloper => {
+                let row = self.dev_rows.get(self.set_row_idx)?;
+                let mut out = StackStr::<96>::new();
+                match row.id {
+                    SettingRowId::DevLiveSshDebug => self.write_ssh_footer_whisper(&mut out),
+                    SettingRowId::DevAuthorizeSsh => self.write_ssh_auth_footer_whisper(&mut out),
+                    SettingRowId::DevUploadLogsNow => self.write_upload_footer_whisper(&mut out),
+                    _ => return None,
+                }
+                Some(out)
+            }
+            _ => None,
         }
-        let row = self.dev_rows.get(self.set_row_idx)?;
-        let mut out = StackStr::<96>::new();
-        match row.id {
-            SettingRowId::DevAutoUploadLogs => {
-                out.set_trunc("Uploads from RAM at home · queues up to 5 drives away");
-            }
-            SettingRowId::DevHomeWifiSetup => {
-                out.set_trunc("Configure home Wi-Fi and log upload URL via iPhone");
-            }
-            SettingRowId::DevUploadLogsNow => self.write_upload_footer_whisper(&mut out),
-            SettingRowId::DevLiveSshDebug => self.write_ssh_footer_whisper(&mut out),
-            SettingRowId::DevAuthorizeSsh => self.write_ssh_auth_footer_whisper(&mut out),
-            SettingRowId::DevForgetHomeWifi => {
-                out.set_trunc("Removes saved home Wi-Fi, upload URL, and trusted SSH keys");
-            }
-            _ => return None,
-        }
-        Some(out)
     }
 
     fn write_upload_footer_whisper(&self, out: &mut StackStr<96>) {
@@ -393,19 +358,21 @@ impl KodoEngine {
                     let _ = write!(out, "{}", self.dev.upload_detail.as_str());
                 }
             }
-            DevUploadState::Connecting => out.set_trunc("Connecting to home Wi-Fi…"),
-            DevUploadState::Uploading => out.set_trunc("Uploading drive logs to home server…"),
+            DevUploadState::Connecting => out.set_trunc("Connecting to saved Wi-Fi…"),
+            DevUploadState::Uploading => out.set_trunc("Uploading scrubbed drive diagnostics…"),
             DevUploadState::Uploaded => {
                 if !self.dev.upload_detail.is_empty() {
                     let _ = write!(out, "{}", self.dev.upload_detail.as_str());
                 } else if !self.dev.upload_age.is_empty() {
                     let _ = write!(
                         out,
-                        "Last uploaded {} · press to upload RAM log",
+                        "Last uploaded {} · uses any saved slot while parked",
                         self.dev.upload_age.as_str()
                     );
                 } else {
-                    out.set_trunc("Uploads current RAM log to your home server");
+                    out.set_trunc(
+                        "Uses any saved network including On Demand hotspots while parked",
+                    );
                 }
             }
             DevUploadState::Idle => {
@@ -417,11 +384,13 @@ impl KodoEngine {
                     };
                     let _ = write!(
                         out,
-                        "{} compressed {} queued · press to upload",
+                        "{} compressed {} queued · uses any saved slot while parked",
                         self.dev.queued_drives, noun
                     );
                 } else {
-                    out.set_trunc("Uploads current RAM log to your home server");
+                    out.set_trunc(
+                        "Uses any saved network including On Demand hotspots while parked",
+                    );
                 }
             }
         }
@@ -452,9 +421,11 @@ impl KodoEngine {
             }
             DevLiveSshState::Off => {
                 if !self.dev.can_enable_live_ssh() {
-                    out.set_trunc("Requires Home Wi-Fi Setup first");
+                    out.set_trunc("Set up Internet Wi-Fi in Wi-Fi & Updates first");
                 } else {
-                    out.set_trunc("Joins home Wi-Fi for live SSH while parked");
+                    out.set_trunc(
+                        "Key-only SSH over Auto Wi-Fi while parked (strictly developer debug)",
+                    );
                 }
             }
         }
@@ -467,7 +438,7 @@ impl KodoEngine {
         } else {
             "trusted keys/CAs"
         };
-        if self.dev.ssh_auth_window_s > 0.0 {
+        if self.dev.live_ssh_state == DevLiveSshState::Active && self.dev.ssh_auth_window_s > 0.0 {
             if self.dev.live_ssh_ip.is_empty() {
                 let _ = write!(out, "Connect via SSH now to approve · {count} {noun}");
             } else {
@@ -477,8 +448,13 @@ impl KodoEngine {
                     self.dev.live_ssh_ip.as_str()
                 );
             }
+        } else if count > 0 {
+            let _ = write!(
+                out,
+                "Opens a 60 s ADB key-authorization window · {count} {noun}"
+            );
         } else {
-            let _ = write!(out, "Opens 60 s approval window · {count} {noun}");
+            out.set_trunc("Opens a 60 s ADB key-authorization window while parked");
         }
     }
 }

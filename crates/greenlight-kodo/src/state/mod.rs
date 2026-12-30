@@ -49,15 +49,16 @@ pub use data::{
     HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, HOME_STOP_VEHICLE, KodoVehicleState,
     LdwsSensitivityMode, SETTINGS_CATS, SYSTEM_BCM_UI_ORDER, SYSTEM_ROW_BOOT_OPTIONS,
     SYSTEM_ROW_OS_VERSION, SYSTEM_ROW_REBOOT_STOCK, SYSTEM_ROW_STORAGE, SYSTEM_ROW_VIP_LINK,
-    SettingCategoryId, SettingCategorySpec, SettingRowId, SliderFormat, StackStr, TONE_OBSIDIAN,
-    TONE_TAKUMI, TONES, TonePalette, USB_AUDIO_PALETTE, USB_TRACKS, UsbTrackSpec,
-    VEHICLE_BCM_COUNT, VEHICLE_BCM_UI_ORDER, VehicleSettingsGroup, audio_eq_bounds,
-    audio_eq_param_slot, audio_eq_ui_label, build_os_version, compute_map_scale_bar,
-    default_settings_cats, format_map_distance_imperial, format_mm_ss, format_os_version_label,
-    format_slider_row, format_slider_val, format_slider_value, format_ssp_passkey, freq_to_x,
-    get_vol_stream_colors, preset_center_x, settings_cat_index_at_x, settings_cat_span,
-    settings_cat_x, settings_cat_y, station_for_freq, tone_palette, vehicle_setting_cycle_to_value,
-    vehicle_setting_default_i32, vehicle_setting_key_slot, vehicle_setting_ui_label,
+    SYSTEM_ROW_WIFI_AND_UPDATES, SettingCategoryId, SettingCategorySpec, SettingRowId,
+    SliderFormat, StackStr, TONE_OBSIDIAN, TONE_TAKUMI, TONES, TonePalette, USB_AUDIO_PALETTE,
+    USB_TRACKS, UsbTrackSpec, VEHICLE_BCM_COUNT, VEHICLE_BCM_UI_ORDER, VehicleSettingsGroup,
+    audio_eq_bounds, audio_eq_param_slot, audio_eq_ui_label, build_os_version,
+    compute_map_scale_bar, default_settings_cats, format_map_distance_imperial, format_mm_ss,
+    format_os_version_label, format_slider_row, format_slider_val, format_slider_value,
+    format_ssp_passkey, freq_to_x, get_vol_stream_colors, preset_center_x, settings_cat_index_at_x,
+    settings_cat_span, settings_cat_x, settings_cat_y, station_for_freq, tone_palette,
+    vehicle_setting_cycle_to_value, vehicle_setting_default_i32, vehicle_setting_key_slot,
+    vehicle_setting_ui_label,
 };
 pub use glyph::{GlyphShape, morph_glyph_into, sample_all_glyphs, sample_glyph};
 pub use greenlight_maps::{
@@ -153,6 +154,7 @@ pub struct KodoEngine {
     vehicle_rows_scratch: Vec<SettingRow>,
     pub(crate) vehicle_group_rows: [Vec<SettingRow>; VehicleSettingsGroup::COUNT],
     pub(crate) dev: DevSettingsState,
+    pub(crate) wifi_rows: Vec<SettingRow>,
     pub(crate) dev_rows: Vec<SettingRow>,
 
     // Cohesive domain sub-controllers (all `Copy`, zero per-frame allocation)
@@ -238,7 +240,8 @@ impl KodoEngine {
                 Vec::with_capacity(12),
             ],
             dev: DevSettingsState::default(),
-            dev_rows: Vec::with_capacity(6),
+            wifi_rows: Vec::with_capacity(5),
+            dev_rows: Vec::with_capacity(3),
             reverse: ReverseSessionState::default(),
             cp_launch: CarPlayLaunchState::default(),
             bt: BtStandbyState::default(),
@@ -259,6 +262,7 @@ impl KodoEngine {
             };
         }
         engine.rebuild_carplay_settings_rows();
+        engine.rebuild_wifi_settings_rows();
         engine.rebuild_dev_settings_rows();
         let poses = compute_3d_poses(&engine.springs);
         engine.sync_frame_from_state(poses, 0.0);
@@ -303,6 +307,7 @@ impl KodoEngine {
             };
         }
         engine.rebuild_carplay_settings_rows();
+        engine.rebuild_wifi_settings_rows();
         engine.rebuild_dev_settings_rows();
         let poses = compute_3d_poses(&engine.springs);
         engine.sync_frame_from_state(poses, 0.0);

@@ -2,6 +2,7 @@
 
 mod actions;
 mod dev_qr;
+pub(in crate::renderer) mod qr_art;
 mod rows;
 
 use super::{KodoRenderer, day_mix};
@@ -91,7 +92,10 @@ impl KodoRenderer {
         let inline_s = f.takeover_w.clamp(0.0, 1.0);
         let in_subpage = matches!(
             f.nav_route,
-            NavRoute::SettingsGroup(_) | NavRoute::SettingsDeveloper | NavRoute::SettingsDevWifiQr
+            NavRoute::SettingsGroup(_)
+                | NavRoute::SettingsWifi
+                | NavRoute::SettingsDeveloper
+                | NavRoute::SettingsDevWifiQr
         );
         let in_rail = !in_subpage && f.set_zone == SettingsZone::Rail;
         let exp_e = ease_out_cubic_01(f.phone_expand_s.clamp(0.0, 1.0));
@@ -132,7 +136,10 @@ impl KodoRenderer {
         self.flush_ribbons_with_feather(&pane_mvp, feather);
         self.flush_text_with_feather(&pane_mvp, feather);
 
-        if f.nav_route == NavRoute::SettingsDeveloper {
+        if matches!(
+            f.nav_route,
+            NavRoute::SettingsWifi | NavRoute::SettingsDeveloper
+        ) {
             self.draw_dev_footer_whisper(engine, f, &ctx);
         }
     }

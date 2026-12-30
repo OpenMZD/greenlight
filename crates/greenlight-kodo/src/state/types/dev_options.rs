@@ -6,8 +6,6 @@ use crate::qr::QrMatrix;
 /// Default CarPlay SoftAP fallback SSID displayed when the daemon has not supplied the car's
 /// derived SoftAP SSID yet.
 pub const DEV_DEFAULT_AP_SSID: &str = "Mazda Greenlight Wi-Fi";
-/// Default SoftAP host:port printed below the Home Wi-Fi setup QR card.
-pub const DEV_DEFAULT_HOST_PORT: &str = "192.168.100.1:8790";
 /// Automatic fail-closed timeout (`5 min`) for the ephemeral iPhone QR Wi-Fi setup server.
 pub const DEV_WIFI_QR_TIMEOUT_SECS: f32 = 300.0;
 /// Brief confirmation hold (`1.6 s`) after `DevQrPhase::Saved` before returning to Developer Options.
@@ -69,11 +67,13 @@ pub enum DevLiveSshState {
     Failed,
 }
 
-/// Hydrated Developer Options configuration snapshot pushed from `greenlight-daemon`.
+/// Hydrated Wi-Fi, Updates, and Developer Options configuration snapshot from `greenlight-daemon`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DevSyncConfigUi {
     pub developer_mode: bool,
+    pub auto_download_updates: bool,
     pub auto_upload_logs: bool,
+    pub saved_network_count: u8,
     pub configured_ssid: StackStr<48>,
     pub ssh_configured: bool,
     pub trusted_ssh_count: u16,
@@ -136,7 +136,7 @@ impl Default for DevQrSessionState {
             remaining_s: DEV_WIFI_QR_TIMEOUT_SECS,
             saved_hold_s: 0.0,
             ap_ssid: StackStr::from_str_trunc(DEV_DEFAULT_AP_SSID),
-            host_port: StackStr::from_str_trunc(DEV_DEFAULT_HOST_PORT),
+            host_port: StackStr::new(),
             short_code: StackStr::new(),
             error: StackStr::new(),
             matrix: QrMatrix::empty(),
@@ -144,11 +144,13 @@ impl Default for DevQrSessionState {
     }
 }
 
-/// Zero-allocation Developer Options state owned by [`super::super::KodoEngine`].
+/// Zero-allocation Wi-Fi, Updates, and Developer Options state owned by [`super::super::KodoEngine`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DevSettingsState {
     pub enabled: bool,
+    pub auto_download_updates: bool,
     pub auto_upload: bool,
+    pub saved_network_count: u8,
     pub ssh_configured: bool,
     pub trusted_ssh_count: u16,
     pub version_tap_count: u8,
@@ -166,10 +168,10 @@ pub struct DevSettingsState {
 }
 
 impl DevSettingsState {
-    /// True when a Home Wi-Fi network SSID has been saved.
+    /// True when at least one saved Internet Wi-Fi network is configured.
     #[inline]
     pub fn is_wifi_configured(&self) -> bool {
-        !self.configured_ssid.is_empty()
+        self.saved_network_count > 0 || !self.configured_ssid.is_empty()
     }
 
     /// True when Home Wi-Fi is configured so parked Live SSH Debug can connect (SSH keys/CAs

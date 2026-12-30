@@ -426,6 +426,16 @@ impl KodoEngine {
             });
         }
 
+        // User-facing Wi-Fi & Updates sub-page (always visible to all owners).
+        rows.push(SettingRow {
+            id: SettingRowId::SystemWifiAndUpdates,
+            label: RowText::Static("Wi-Fi & Updates"),
+            kind: SettingKind::Action {
+                hint: RowText::Static("›"),
+                action: SettingsRowAction::OpenWifiAndUpdates,
+            },
+        });
+
         if self.vehicle_state.has_any_eq() {
             rows.push(SettingRow {
                 id: SettingRowId::SystemAmplifier,

@@ -277,6 +277,8 @@ impl KodoEngine {
                     self.set_row_idx = 0;
                 }
                 self.set_scroll_idx = 0;
+            } else if self.nav_stack.top() == NavRoute::SettingsWifi {
+                self.close_wifi_and_updates();
             } else if self.nav_stack.top() == NavRoute::SettingsDeveloper {
                 self.close_developer_options();
             }
@@ -461,7 +463,9 @@ impl KodoEngine {
             Screen::Settings => {
                 if !matches!(
                     self.nav_stack.top(),
-                    NavRoute::SettingsDeveloper | NavRoute::SettingsDevWifiQr
+                    NavRoute::SettingsWifi
+                        | NavRoute::SettingsDeveloper
+                        | NavRoute::SettingsDevWifiQr
                 ) {
                     let cat_id = self.current_settings_cat_id();
                     self.nav_stack.reset_to(NavRoute::Settings(cat_id));
