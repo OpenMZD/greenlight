@@ -13,6 +13,16 @@ use greenlight_kodo::state::{
 };
 use mzd_protocol::{CarKey, HalCommand};
 
+fn wireless_driver_session() -> ContinuityEvent {
+    ContinuityEvent::SessionState {
+        connected: true,
+        device_name: Some("Driver iPhone".into()),
+        wireless: true,
+        peer_ip: None,
+        bt_mac: None,
+    }
+}
+
 #[test]
 fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wifi_coex() {
     let mut engine = KodoEngine::new_live();
@@ -20,17 +30,7 @@ fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wi
 
     // 1. Existing paired phone is live in CarPlay (SessionState + live video IDR)
     engine.handle_input(KodoInput::CarPlayVideoReady(true), 0.9);
-    subsys.on_continuity_event(
-        ContinuityEvent::SessionState {
-            connected: true,
-            device_name: Some("Driver iPhone".into()),
-            wireless: true,
-            bt_mac: None,
-        },
-        1_000,
-        &mut engine,
-        1.0,
-    );
+    subsys.on_continuity_event(wireless_driver_session(), 1_000, &mut engine, 1.0);
     assert!(subsys.modes.carplay_connected());
     assert_eq!(engine.frame().screen, Screen::CarPlay);
     subsys.outbox_continuity.clear();
@@ -71,17 +71,7 @@ fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wi
 
     // 3. Simulate +1.92 s already-paired phone bounce: SessionState, ModesChanged,
     //    RadioPriority(wifi=true), live video frames, and cprxd Hello reconnect!
-    subsys.on_continuity_event(
-        ContinuityEvent::SessionState {
-            connected: true,
-            device_name: Some("Driver iPhone".into()),
-            wireless: true,
-            bt_mac: None,
-        },
-        3_920,
-        &mut engine,
-        3.92,
-    );
+    subsys.on_continuity_event(wireless_driver_session(), 3_920, &mut engine, 3.92);
     subsys.on_continuity_event(
         ContinuityEvent::ModesChanged {
             snapshot: ModeStateSnapshot {
@@ -163,6 +153,7 @@ fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wi
             connected: true,
             device_name: Some("New iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         6_000,
@@ -190,6 +181,7 @@ fn usb_os_modal_over_carplay_routes_commander_to_kodo_and_preserves_carplay_audi
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         1_000,
@@ -333,6 +325,7 @@ fn walkup3_hold_home_on_greenlight_home_enters_and_stays_in_carplay_and_hold_ret
             connected: true,
             device_name: Some("Alex's iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         1_000,
@@ -472,6 +465,7 @@ fn wave8_stateful_long_press_home_and_short_press_home_rules() {
             connected: true,
             device_name: Some("Alex's iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         1_000,
@@ -584,6 +578,7 @@ fn wave17a_modes_changed_syncs_main_audio_unlocking_carplay_swc_tracks_and_music
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         1_000,
@@ -805,6 +800,7 @@ fn forget_unrelated_carplay_device_preserves_active_wireless_and_wired_sessions(
             connected: true,
             device_name: Some("Alex's iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some("02:00:00:00:00:AA".into()),
         },
         1_000,
@@ -875,6 +871,7 @@ fn forget_unrelated_carplay_device_preserves_active_wireless_and_wired_sessions(
             connected: true,
             device_name: Some("Work USB iPhone".into()),
             wireless: false,
+            peer_ip: None,
             bt_mac: None,
         },
         2_600,
@@ -993,6 +990,7 @@ fn music_nav_and_plain_enter_carplay_preserve_request_ui_deeplink_in_one_press()
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         1_000,
@@ -1108,6 +1106,7 @@ fn focus_carplay_explicit_deeplink_not_suppressed_by_same_ms_dedup_or_pending_fo
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         1_000,

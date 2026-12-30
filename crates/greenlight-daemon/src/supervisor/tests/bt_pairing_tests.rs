@@ -150,6 +150,7 @@ impl BtHarness {
                 connected: true,
                 device_name: Some(name.into()),
                 wireless: true,
+                peer_ip: None,
                 bt_mac: None,
             },
             now_ms,
@@ -1229,6 +1230,7 @@ fn bt_disk_cache_sync_disambiguates_duplicate_macs_folds_apostrophes_and_isolate
             connected: true,
             device_name: Some("iPhone SE".to_string()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some("58:E2:00:00:00:01".to_string()),
         },
         1500,
@@ -1757,6 +1759,7 @@ fn persistent_bt_hw_fault_surfaces_loudly_shields_live_carplay_and_preserves_ext
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         1_500,
@@ -2088,4 +2091,23 @@ fn apply_session_edge_to_bt_state_preserves_or_clears_active_connect_mac() {
     );
     assert_eq!(last_active_mac.as_deref(), Some("E4:53:41:B8:C2:05"));
     assert_eq!(active_connect_mac, None);
+}
+
+#[test]
+fn ap_companion_guard_suppresses_evict_wifi_sta_strictly_while_active() {
+    use crate::supervisor::kodo_actions::should_suppress_hal_cmd_for_ap_companion;
+
+    let evict_one = HalCommand::EvictWifiSta {
+        ipv4: [192, 168, 100, 105],
+    };
+    let evict_all = HalCommand::EvictWifiSta { ipv4: [0, 0, 0, 0] };
+    let coex = HalCommand::SetRadioCoex {
+        wifi_priority: true,
+    };
+
+    assert!(should_suppress_hal_cmd_for_ap_companion(true, &evict_one));
+    assert!(should_suppress_hal_cmd_for_ap_companion(true, &evict_all));
+    assert!(!should_suppress_hal_cmd_for_ap_companion(true, &coex));
+    assert!(!should_suppress_hal_cmd_for_ap_companion(false, &evict_one));
+    assert!(!should_suppress_hal_cmd_for_ap_companion(false, &evict_all));
 }

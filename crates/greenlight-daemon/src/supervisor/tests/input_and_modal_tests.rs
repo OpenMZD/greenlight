@@ -69,6 +69,7 @@ impl InputHarness {
                 connected: true,
                 device_name: Some("Test iPhone".into()),
                 wireless: true,
+                peer_ip: None,
                 bt_mac: None,
             },
             1_000,

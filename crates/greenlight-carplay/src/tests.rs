@@ -2237,6 +2237,7 @@ fn continuity_session_state_bt_mac_ndjson_roundtrip_and_backward_compat() {
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some("AA:BB:CC:DD:EE:FF".into()),
         },
     );
@@ -2255,6 +2256,7 @@ fn continuity_session_state_bt_mac_ndjson_roundtrip_and_backward_compat() {
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
     );
@@ -2262,4 +2264,42 @@ fn continuity_session_state_bt_mac_ndjson_roundtrip_and_backward_compat() {
     let ser_legacy = parsed_legacy.to_ndjson_line().unwrap();
     assert_eq!(ser_legacy.trim(), raw_legacy);
     assert!(!ser_legacy.contains("bt_mac"));
+    assert!(!ser_legacy.contains("peer_ip"));
+}
+
+#[test]
+fn continuity_session_state_peer_ip_ndjson_roundtrip_and_backward_compat() {
+    let raw_with_peer_ip = r#"{"v":1,"ts_ms":2200,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true,"peer_ip":"192.168.100.105","bt_mac":"E4:53:41:B8:C2:05"}}"#;
+    let parsed = ContinuityEnvelope::from_ndjson_line(raw_with_peer_ip).unwrap();
+    let expected = ContinuityEnvelope::event(
+        2200,
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            peer_ip: Some("192.168.100.105".into()),
+            bt_mac: Some("E4:53:41:B8:C2:05".into()),
+        },
+    );
+    assert_eq!(parsed, expected);
+    assert_eq!(parsed.to_ndjson_line().unwrap().trim(), raw_with_peer_ip);
+
+    let raw_peer_only = r#"{"v":1,"ts_ms":2201,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true,"peer_ip":"192.168.100.105"}}"#;
+    let parsed_only = ContinuityEnvelope::from_ndjson_line(raw_peer_only).unwrap();
+    assert_eq!(
+        parsed_only,
+        ContinuityEnvelope::event(
+            2201,
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Driver iPhone".into()),
+                wireless: true,
+                peer_ip: Some("192.168.100.105".into()),
+                bt_mac: None,
+            }
+        )
+    );
+    let ser_only = parsed_only.to_ndjson_line().unwrap();
+    assert_eq!(ser_only.trim(), raw_peer_only);
+    assert!(!ser_only.contains("bt_mac"));
 }

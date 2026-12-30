@@ -19,6 +19,7 @@ impl GuestSubsystems {
         now_ms: u64,
     ) {
         self.reconnect_policy.on_explicit_connect_or_pair();
+        self.wifi_evict.on_new_phone_paired();
         if !self.link.is_connected() {
             self.video_watchdog.clear_suppression();
         }
@@ -53,7 +54,24 @@ impl GuestSubsystems {
         self.pairing_coex.clear_handoff();
         self.reconnect_policy.on_explicit_connect_or_pair();
         let target_mac = req.target_bt_mac;
+        self.wifi_evict
+            .cancel_pending_for_target(target_mac.as_deref());
         if req.force_local_teardown || self.modes.carplay_connected() {
+            let await_session_end = self.link.is_connected()
+                && (self.link.is_session_active() || self.modes.carplay_connected());
+            let active_mac = self
+                .active_session
+                .transport()
+                .wireless_bt_mac()
+                .map(str::to_string);
+            if let Some(ipv4) = self.wifi_evict.request_evict_preempted_peer(
+                active_mac.as_deref(),
+                req.active_bt_mac_to_preempt.as_deref(),
+                target_mac.as_deref(),
+                await_session_end,
+            ) {
+                self.push_hal(HalCommand::EvictWifiSta { ipv4 });
+            }
             self.push_continuity(ContinuityCommand::DisconnectSession {
                 clear_bt_last: false,
                 bt_mac: req.active_bt_mac_to_preempt,
@@ -102,6 +120,7 @@ impl GuestSubsystems {
             .transport()
             .wireless_bt_mac()
             .map(str::to_string);
+        self.wifi_evict.cancel_on_shutdown();
         self.reconnect_policy
             .on_shutdown_disconnect_sent(sent_disconnect, target_bt_mac);
     }
@@ -126,6 +145,22 @@ impl GuestSubsystems {
             .mark_backgrounded_after_disconnect_intent(self.modes.carplay_connected(), !mark_bg);
         if mark_bg {
             engine.disarm_boot_auto_launch();
+        }
+        if !self.is_active_session_wired_usb() {
+            let await_session_end = self.link.is_connected()
+                && (self.link.is_session_active() || self.modes.carplay_connected());
+            let active_mac = self
+                .active_session
+                .transport()
+                .wireless_bt_mac()
+                .map(str::to_string);
+            if let Some(ipv4) = self.wifi_evict.request_evict_on_disconnect(
+                active_mac.as_deref(),
+                bt_mac.as_deref(),
+                await_session_end,
+            ) {
+                self.push_hal(HalCommand::EvictWifiSta { ipv4 });
+            }
         }
         self.push_continuity(ContinuityCommand::DisconnectSession {
             clear_bt_last,
@@ -203,8 +238,23 @@ impl GuestSubsystems {
                 }
             }
         };
+        let await_session_end = self.link.is_connected()
+            && (self.link.is_session_active() || self.modes.carplay_connected());
+        let active_mac = self
+            .active_session
+            .transport()
+            .wireless_bt_mac()
+            .map(str::to_string);
         match effective_scope {
             ForgetCarPlayScope::ActiveSession => {
+                if let Some(ipv4) = self.wifi_evict.request_evict_on_forget(
+                    active_mac.as_deref(),
+                    bt_mac.as_deref(),
+                    true,
+                    await_session_end,
+                ) {
+                    self.push_hal(HalCommand::EvictWifiSta { ipv4 });
+                }
                 self.prepare_forget_or_clear(engine);
                 self.push_continuity(ContinuityCommand::ForgetDevice {
                     bt_mac,
@@ -213,6 +263,14 @@ impl GuestSubsystems {
                 self.force_local_carplay_teardown(now_ms, engine, now_s);
             }
             ForgetCarPlayScope::PendingConnect => {
+                if let Some(ipv4) = self.wifi_evict.request_evict_on_forget(
+                    active_mac.as_deref(),
+                    bt_mac.as_deref(),
+                    false,
+                    false,
+                ) {
+                    self.push_hal(HalCommand::EvictWifiSta { ipv4 });
+                }
                 self.clear_pending_connect_on_forget(engine);
                 self.push_continuity(ContinuityCommand::ForgetDevice {
                     bt_mac,
@@ -220,6 +278,14 @@ impl GuestSubsystems {
                 });
             }
             ForgetCarPlayScope::Unrelated => {
+                if let Some(ipv4) = self.wifi_evict.request_evict_on_forget(
+                    active_mac.as_deref(),
+                    bt_mac.as_deref(),
+                    false,
+                    false,
+                ) {
+                    self.push_hal(HalCommand::EvictWifiSta { ipv4 });
+                }
                 if let Some(mac) = bt_mac.as_deref() {
                     self.reconnect_policy.on_unrelated_device_forgotten(mac);
                 }
@@ -238,6 +304,11 @@ impl GuestSubsystems {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
+        let await_session_end = self.link.is_connected()
+            && (self.link.is_session_active() || self.modes.carplay_connected());
+        if let Some(ipv4) = self.wifi_evict.request_evict_clear_all(await_session_end) {
+            self.push_hal(HalCommand::EvictWifiSta { ipv4 });
+        }
         self.prepare_forget_or_clear(engine);
         self.push_continuity(ContinuityCommand::ClearPairings);
         if force_local_teardown {

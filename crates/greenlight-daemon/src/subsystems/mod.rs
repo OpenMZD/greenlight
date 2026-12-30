@@ -21,6 +21,7 @@ mod oem_icons;
 mod reconnect;
 #[cfg(unix)]
 pub mod unix_ipc;
+mod wifi_sta_evict;
 
 #[cfg(test)]
 mod tests;
@@ -49,6 +50,7 @@ pub use reconnect::{
     CarPlayReconnectPolicy, PairingCoexState, PairingHandoffState, RecoveryDeferReason,
     RecoveryPowerReadiness, is_valid_bt_mac,
 };
+pub use wifi_sta_evict::{EVICT_ALL_NON_SERVICE_IPV4, parse_ap_client_ipv4};
 
 use audio_nav::AudioNavController;
 use buttons::ButtonTimingState;
@@ -58,6 +60,7 @@ use hud_nav::CarPlayHudNavController;
 use link_video::{CarPlayVideoWatchdog, ContinuityLinkState, VideoWatchdogStep};
 use location::LocationFeedController;
 use oem_icons::OemIconStore;
+use wifi_sta_evict::WifiStaEvictionController;
 
 use crate::clock_sync::PhoneTimeUpdate;
 use greenlight_carplay::{
@@ -98,6 +101,7 @@ pub struct GuestSubsystems {
     pairing_coex: PairingCoexState,
     reconnect_policy: CarPlayReconnectPolicy,
     active_session: ActiveSessionIdentity,
+    wifi_evict: WifiStaEvictionController,
     explicit_target: ExplicitTargetTracker,
     focus: CarPlayFocusController,
     button_timing: ButtonTimingState,
@@ -124,6 +128,7 @@ impl GuestSubsystems {
             pairing_coex: PairingCoexState::Idle,
             reconnect_policy: CarPlayReconnectPolicy::Auto,
             active_session: ActiveSessionIdentity::default(),
+            wifi_evict: WifiStaEvictionController::default(),
             explicit_target: ExplicitTargetTracker::default(),
             focus: CarPlayFocusController::default(),
             button_timing: ButtonTimingState::default(),
@@ -263,6 +268,14 @@ impl GuestSubsystems {
 
     pub const fn is_active_session_wired_usb(&self) -> bool {
         self.active_session.transport().is_wired_usb()
+    }
+
+    pub const fn active_wireless_peer_ip(&self) -> Option<std::net::Ipv4Addr> {
+        self.wifi_evict.active_peer_ip()
+    }
+
+    pub fn known_peer_ip_for_mac(&self, bt_mac: &str) -> Option<std::net::Ipv4Addr> {
+        self.wifi_evict.known_ip_for_mac(bt_mac)
     }
 
     pub fn explicit_target_relation(

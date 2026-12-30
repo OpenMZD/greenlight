@@ -1157,6 +1157,7 @@ fn post_drm_reclaim_refreshes_snapshot_so_reverse_toggle_during_claim_is_never_r
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         100,

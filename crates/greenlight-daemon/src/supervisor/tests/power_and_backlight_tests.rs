@@ -698,6 +698,7 @@ fn setup_prewake_carplay_session(
             connected: true,
             device_name: Some("Alexander’s iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         5_800,
@@ -1173,6 +1174,7 @@ fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         10_110,
@@ -1184,6 +1186,7 @@ fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         10_150,
@@ -1244,6 +1247,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         1_000,
@@ -1271,6 +1275,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         2_010,
@@ -1282,6 +1287,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         2_050,
@@ -1444,6 +1450,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some(mac.into()),
         },
         1_000,
@@ -1457,6 +1464,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         1_050,
@@ -1519,6 +1527,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some(mac.into()),
         },
         4_000,
@@ -1532,6 +1541,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         4_050,
@@ -1579,6 +1589,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some(mac.into()),
         },
         1_000,
@@ -1614,6 +1625,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         2_050,
@@ -1643,6 +1655,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some(mac.into()),
         },
         3_100,
@@ -1654,6 +1667,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
         },
         3_500,
@@ -1731,6 +1745,16 @@ fn typed_power_display_state_tracks_prewake_awake_crank_quiescing_and_screen_off
     assert!(!sync.is_screen_blanked());
 }
 
+fn bench_wireless_session(connected: bool, mac: Option<&str>) -> ContinuityEvent {
+    ContinuityEvent::SessionState {
+        connected,
+        device_name: connected.then(|| "Bench iPhone".into()),
+        wireless: true,
+        peer_ip: None,
+        bt_mac: mac.map(String::from),
+    }
+}
+
 #[test]
 fn bare_no_tau_bench_cancelled_quiesce_recovers_carplay_while_keeping_audio_unready() {
     // 1. Snapshot extractor respects HAS_AUDIO_OUTPUT_READY and preserves pre-0.4.9 fallback.
@@ -1790,12 +1814,7 @@ fn bare_no_tau_bench_cancelled_quiesce_recovers_carplay_while_keeping_audio_unre
     let mac = "AA:BB:CC:DD:EE:FF";
     let paired = [make_bt_device(mac, "Bench iPhone", false, false)];
     subsys.on_continuity_event(
-        ContinuityEvent::SessionState {
-            connected: true,
-            device_name: Some("Bench iPhone".into()),
-            wireless: true,
-            bt_mac: Some(mac.into()),
-        },
+        bench_wireless_session(true, Some(mac)),
         1_000,
         &mut engine,
         1.0,
@@ -1805,12 +1824,7 @@ fn bare_no_tau_bench_cancelled_quiesce_recovers_carplay_while_keeping_audio_unre
     engine.handle_input(KodoInput::WakeSleep { awake: false }, 2.0);
     subsys.on_shutdown_carplay_disconnect_sent(true);
     subsys.on_continuity_event(
-        ContinuityEvent::SessionState {
-            connected: false,
-            device_name: None,
-            wireless: true,
-            bt_mac: None,
-        },
+        bench_wireless_session(false, None),
         2_050,
         &mut engine,
         2.05,
@@ -1864,27 +1878,12 @@ fn bare_no_tau_bench_cancelled_quiesce_recovers_carplay_while_keeping_audio_unre
     subsys.set_power_awake(true);
     assert!(!subsys.is_audio_output_ready());
     subsys.on_continuity_event(
-        ContinuityEvent::SessionState {
-            connected: true,
-            device_name: Some("Bench iPhone".into()),
-            wireless: true,
-            bt_mac: Some(mac.into()),
-        },
+        bench_wireless_session(true, Some(mac)),
         5_000,
         &mut engine,
         5.0,
     );
-    subsys.on_continuity_event(
-        ContinuityEvent::SessionState {
-            connected: false,
-            device_name: None,
-            wireless: true,
-            bt_mac: None,
-        },
-        5_100,
-        &mut engine,
-        5.1,
-    );
+    subsys.on_continuity_event(bench_wireless_session(false, None), 5_100, &mut engine, 5.1);
     subsys.outbox_continuity.clear();
     assert!(!subsys.tick_cancelled_quiesce_recovery(
         7_000,

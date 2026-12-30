@@ -6,6 +6,7 @@ mod buttons_and_pairing_tests;
 mod focus_and_modes_tests;
 mod location_and_icons_tests;
 mod reverse_and_wake_tests;
+mod wifi_sta_evict_tests;
 
 use greenlight_carplay::{
     CarPlayManeuverType, CarPlayRouteGuidance, CarPlayRouteState, Entity, ModeStateSnapshot,

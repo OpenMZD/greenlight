@@ -411,7 +411,7 @@ impl DevSyncController {
 
     #[cfg(test)]
     pub(super) fn is_qr_running(&self) -> bool {
-        matches!(self.wlan0, Wlan0RadioState::ApCompanion(_))
+        self.is_ap_companion_active()
     }
 
     #[cfg(test)]

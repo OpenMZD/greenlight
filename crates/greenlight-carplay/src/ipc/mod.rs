@@ -392,6 +392,10 @@ pub enum ContinuityEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         device_name: Option<String>,
         wireless: bool,
+        /// Optional normalized peer IP address of the active CarPlay Wi-Fi session
+        /// (`cprxd` `IPC_V1.md` §3.4; omitted when disconnected or on older receivers).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_ip: Option<String>,
         /// Optional receiver-provided Bluetooth MAC for wireless sessions (`IPC_V1.md` §3.4).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bt_mac: Option<String>,

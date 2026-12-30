@@ -419,9 +419,22 @@ impl SupervisorCtx {
                 let _ = self.hal.send_hal(acmd);
             }
         }
+        let companion_active = self.dev_sync.is_ap_companion_active();
         while let Some(cmd) = self.subsys.outbox_hal.pop_front() {
             if rev_hw && matches!(cmd, HalCommand::SetHudNav { .. }) {
                 self.subsys.defer_hud_nav_while_reverse(cmd);
+                continue;
+            }
+            if should_suppress_hal_cmd_for_ap_companion(companion_active, &cmd) {
+                if let HalCommand::EvictWifiSta { ipv4 } = cmd {
+                    gl_log!(
+                        "WIFI_STA_EVICT_SUPPRESSED_AP_COMPANION: ipv4={}.{}.{}.{}",
+                        ipv4[0],
+                        ipv4[1],
+                        ipv4[2],
+                        ipv4[3]
+                    );
+                }
                 continue;
             }
             let _ = self.hal.send_hal(cmd);
@@ -494,6 +507,15 @@ impl SupervisorCtx {
             let _ = self.hal.send_hal(HalCommand::SyncGuestStorage);
         }
     }
+}
+
+/// Guard outbound `HalCommand::EvictWifiSta` while `DevSyncController` owns `wlan0` in
+/// `ApCompanion` mode so Companion QR Wi-Fi setup clients on `192.168.100.x` are never evicted.
+pub(super) const fn should_suppress_hal_cmd_for_ap_companion(
+    ap_companion_active: bool,
+    cmd: &HalCommand,
+) -> bool {
+    ap_companion_active && matches!(cmd, HalCommand::EvictWifiSta { .. })
 }
 
 fn map_dev_sync_action(act: KodoAction) -> Option<DevSyncAction> {

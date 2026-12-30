@@ -383,6 +383,11 @@ impl DevSyncController {
         }
     }
 
+    /// True while the Quiet Kodo Companion HTTP server is actively listening on `wlan0` SoftAP.
+    pub(in crate::supervisor) fn is_ap_companion_active(&self) -> bool {
+        matches!(self.wlan0, Wlan0RadioState::ApCompanion(_))
+    }
+
     fn update_install_policy(&self, vctx: DevSyncVehicleCtx) -> (bool, Option<String>) {
         if vctx.is_live_usb() {
             return (
