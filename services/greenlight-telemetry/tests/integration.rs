@@ -1,0 +1,527 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! End-to-end HTTP integration and security regression tests for `greenlight-telemetry`.
+
+use std::fs;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use greenlight_telemetry::build_app;
+use greenlight_telemetry::config::Config;
+use greenlight_telemetry::storage::BundleMeta;
+use greenlight_telemetry::validate::{
+    day_to_epoch_days, is_valid_bundle_file, is_valid_day, is_valid_uuid_v4,
+    unix_secs_to_day_string,
+};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const VALID_UUID_A: &str = "11111111-2222-4333-8444-555555555555";
+const VALID_UUID_B: &str = "aaaaaaaa-bbbb-4ccc-9ddd-eeeeeeeeeeee";
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "gl-telemetry-test-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).expect("create temp dir");
+        Self(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut tar = Vec::new();
+    for (name, data) in entries {
+        let mut hdr = [0u8; 512];
+        let nb = name.as_bytes();
+        hdr[..nb.len()].copy_from_slice(nb);
+        hdr[100..107].copy_from_slice(b"0000644");
+        hdr[108..115].copy_from_slice(b"0000000");
+        hdr[116..123].copy_from_slice(b"0000000");
+        let size_oct = format!("{:011o}", data.len());
+        hdr[124..135].copy_from_slice(size_oct.as_bytes());
+        hdr[136..147].copy_from_slice(b"00000000000");
+        hdr[148..156].fill(b' ');
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+        let sum_oct = format!("{sum:06o}\0 ");
+        hdr[148..156].copy_from_slice(sum_oct.as_bytes());
+        tar.extend_from_slice(&hdr);
+        tar.extend_from_slice(data);
+        let pad = (512 - (data.len() % 512)) % 512;
+        tar.resize(tar.len() + pad, 0);
+    }
+    tar.resize(tar.len() + 1024, 0);
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&tar).expect("gzip write");
+    enc.finish().expect("gzip finish")
+}
+
+async fn spawn_server(config: Config) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let (router, _state) = build_app(config);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    (addr, handle)
+}
+
+async fn send_http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.expect("write req");
+    if !body.is_empty() {
+        let _ = stream.write_all(body).await;
+    }
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) if !raw.is_empty() && e.kind() == std::io::ErrorKind::ConnectionReset => {
+                // Early HTTP 413/401 closes socket without draining unread request body.
+                break;
+            }
+            Err(e) => panic!("read resp: {e}"),
+        }
+    }
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("http header separator");
+    let head_str = String::from_utf8_lossy(&raw[..split]).to_string();
+    let status: u16 = head_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .expect("status code");
+    (status, head_str, raw[split + 4..].to_vec())
+}
+
+fn base_config(dir: &TempDir) -> Config {
+    Config {
+        listen_addr: "127.0.0.1:0".parse().expect("addr"),
+        data_dir: dir.0.clone(),
+        max_upload_bytes: 16 * 1024,
+        max_storage_bytes: 1024 * 1024,
+        retention_days: 30,
+        rate_limit_per_hour: 10,
+        rate_limit_per_day: 30,
+        read_token: Some("secret-read-token-123".to_string()),
+        ingest_token: Some("secret-ingest-token-456".to_string()),
+    }
+}
+
+#[test]
+fn validators_and_calendar_date_math_reject_traversal_and_bad_dates() {
+    assert!(is_valid_uuid_v4(VALID_UUID_A));
+    assert!(!is_valid_uuid_v4("11111111-2222-4333-8444-55555555555G"));
+    assert!(!is_valid_uuid_v4("11111111-2222-1333-8444-555555555555")); // not v4
+    assert!(!is_valid_uuid_v4("11111111-2222-4333-0444-555555555555")); // bad variant
+    assert!(!is_valid_uuid_v4("11111111-2222-4333-8444-55555555555A")); // uppercase
+    assert!(!is_valid_uuid_v4("../../etc/passwd"));
+
+    assert!(is_valid_day("2026-12-29"));
+    assert!(is_valid_day("2024-02-29"));
+    assert!(!is_valid_day("2025-02-29"));
+    assert!(!is_valid_day("../2026-12"));
+    assert_eq!(unix_secs_to_day_string(0), "1970-01-01");
+    assert_eq!(day_to_epoch_days("1970-01-01"), Some(0));
+    assert_eq!(day_to_epoch_days("2024-03-01"), Some(19_783));
+    assert_eq!(unix_secs_to_day_string(19_783 * 86_400), "2024-03-01");
+
+    assert!(is_valid_bundle_file("1735491234-0123456789ab.tar.gz"));
+    assert!(is_valid_bundle_file("1735491234-abcdef012345.meta.json"));
+    assert!(!is_valid_bundle_file("1735491234-ABCDEF012345.tar.gz"));
+    assert!(!is_valid_bundle_file("../1735491234-0123456789ab.tar.gz"));
+    assert!(!is_valid_bundle_file("1735491234-0123456789ab.txt"));
+}
+
+#[tokio::test]
+async fn upload_validation_and_rate_limiting_enforce_exact_status_codes() {
+    let dir = TempDir::new("upload");
+    let mut cfg = base_config(&dir);
+    cfg.rate_limit_per_hour = 2;
+    cfg.max_upload_bytes = 2048;
+    assert!(
+        !format!("{cfg:?}").contains("secret-read-token-123")
+            && !format!("{cfg:?}").contains("secret-ingest-token-456"),
+        "Config Debug must redact tokens"
+    );
+    let (addr, server) = spawn_server(cfg).await;
+
+    // 1. /healthz -> 200 {"ok":true}
+    let (st, _, body) = send_http(addr, "GET", "/healthz", &[], &[]).await;
+    assert_eq!(st, 200);
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["ok"], true);
+
+    // 2. Missing/wrong INGEST_TOKEN -> 401
+    let (st, _, _) = send_http(
+        addr,
+        "POST",
+        "/v1/upload",
+        &[("X-Greenlight-Device-Id", VALID_UUID_A)],
+        b"nope",
+    )
+    .await;
+    assert_eq!(st, 401);
+
+    let auth = ("Authorization", "Bearer secret-ingest-token-456");
+
+    // 3. Invalid device ID / traversal -> 400
+    let (st, _, _) = send_http(
+        addr,
+        "POST",
+        "/v1/upload",
+        &[auth, ("X-Greenlight-Device-Id", "../../etc/passwd")],
+        b"nope",
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // 4. Oversized payload -> 413
+    let big = vec![0x1f; 4096];
+    let (st, _, _) = send_http(
+        addr,
+        "POST",
+        "/v1/upload",
+        &[auth, ("X-Greenlight-Device-Id", VALID_UUID_A)],
+        &big,
+    )
+    .await;
+    assert_eq!(st, 413);
+
+    // 5. Non-gzip magic -> 415
+    let (st, _, _) = send_http(
+        addr,
+        "POST",
+        "/v1/upload",
+        &[auth, ("X-Greenlight-Device-Id", VALID_UUID_A)],
+        b"not-a-gzip-stream",
+    )
+    .await;
+    assert_eq!(st, 415);
+
+    // 6. Corrupt gzip (valid magic, broken deflate) -> 400
+    let (st, _, _) = send_http(
+        addr,
+        "POST",
+        "/v1/upload",
+        &[auth, ("X-Greenlight-Device-Id", VALID_UUID_A)],
+        &[0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef],
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // 7. Valid POST + PUT exhaust 2/hour limit; 3rd returns 429
+    let gz_a = make_tar_gz(&[("daemon.log", b"drive 1\n")]);
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/upload",
+        &[
+            auth,
+            ("X-Greenlight-Device-Id", VALID_UUID_A),
+            ("X-Real-IP", "198.51.100.7"),
+        ],
+        &gz_a,
+    )
+    .await;
+    assert_eq!(st, 201);
+    let resp_a: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(resp_a["ok"], true);
+    assert_eq!(resp_a["bytes"].as_u64(), Some(gz_a.len() as u64));
+
+    let gz_b = make_tar_gz(&[("daemon.log", b"drive 2\n")]);
+    let (st, _, _) = send_http(
+        addr,
+        "PUT",
+        "/v1/upload/drive-02.tar.gz",
+        &[
+            auth,
+            ("X-Greenlight-Device-Id", VALID_UUID_A),
+            ("X-Real-IP", "198.51.100.7"),
+        ],
+        &gz_b,
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let (st, _, _) = send_http(
+        addr,
+        "POST",
+        "/v1/upload",
+        &[
+            auth,
+            ("X-Greenlight-Device-Id", VALID_UUID_A),
+            ("X-Real-IP", "198.51.100.7"),
+        ],
+        &gz_b,
+    )
+    .await;
+    assert_eq!(st, 429);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn authenticated_bundle_listing_download_summary_and_symlink_rejection() {
+    let dir = TempDir::new("read");
+    let cfg = base_config(&dir);
+    let (addr, server) = spawn_server(cfg).await;
+    let auth = ("Authorization", "Bearer secret-ingest-token-456");
+    let read_auth = ("Authorization", "Bearer secret-read-token-123");
+
+    let gz_a = make_tar_gz(&[
+        ("summary.json", br#"{"drive_s":612,"fps_avg":60.0}"#),
+        ("daemon.log", b"GREENLIGHT_BOOT ok\n"),
+    ]);
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/upload",
+        &[
+            auth,
+            ("X-Greenlight-Device-Id", VALID_UUID_A),
+            ("X-Greenlight-Version", "2.0.0-rc7"),
+        ],
+        &gz_a,
+    )
+    .await;
+    assert_eq!(st, 201);
+    let resp_a: Value = serde_json::from_slice(&body).expect("json");
+    let id_a = resp_a["id"].as_str().expect("id").to_string();
+    let day_a = resp_a["day"].as_str().expect("day").to_string();
+
+    // S3-compatible PUT /v1/upload/{device_id}/{filename} works with NO X-Greenlight-Device-Id header
+    // and returns ETag + 201 Created; rejects invalid path device_id, traversal filename, and mismatched header.
+    let gz_s3 = make_tar_gz(&[("daemon.log", b"s3-parity drive\n")]);
+    let (st, hdrs, body) = send_http(
+        addr,
+        "PUT",
+        &format!("/v1/upload/{VALID_UUID_B}/1735491234-2.0.0-rc7.tar.gz"),
+        &[auth],
+        &gz_s3,
+    )
+    .await;
+    assert_eq!(st, 201);
+    assert!(
+        hdrs.to_ascii_lowercase().contains("\netag: \""),
+        "201 response must include quoted ETag header, got:\n{hdrs}"
+    );
+    let resp_s3: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(resp_s3["ok"], true);
+
+    // Header/path device_id mismatch -> 400; dot-prefixed/traversal filename -> 400; bad path UUID -> 400
+    let (st, _, _) = send_http(
+        addr,
+        "PUT",
+        &format!("/v1/upload/{VALID_UUID_B}/drive.tar.gz"),
+        &[auth, ("X-Greenlight-Device-Id", VALID_UUID_A)],
+        &gz_s3,
+    )
+    .await;
+    assert_eq!(st, 400);
+    let (st, _, _) = send_http(
+        addr,
+        "PUT",
+        &format!("/v1/upload/{VALID_UUID_B}/.hidden.tar.gz"),
+        &[auth],
+        &gz_s3,
+    )
+    .await;
+    assert_eq!(st, 400);
+    let (st, _, _) = send_http(
+        addr,
+        "PUT",
+        "/v1/upload/not-a-uuid/drive.tar.gz",
+        &[auth],
+        &gz_s3,
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // Missing/wrong READ_TOKEN -> 401
+    let (st, _, _) = send_http(addr, "GET", "/v1/bundles", &[], &[]).await;
+    assert_eq!(st, 401);
+
+    // GET /v1/bundles returns metadata including extracted summary.json
+    let (st, _, body) = send_http(
+        addr,
+        "GET",
+        &format!("/v1/bundles?device_id={VALID_UUID_A}&limit=10"),
+        &[read_auth],
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200);
+    let list: Vec<BundleMeta> = serde_json::from_slice(&body).expect("list json");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, id_a);
+    assert_eq!(list[0].version.as_deref(), Some("2.0.0-rc7"));
+    assert_eq!(
+        list[0].summary.as_ref().and_then(|s| s["drive_s"].as_u64()),
+        Some(612)
+    );
+
+    // Download exact .tar.gz and .meta.json (verify Content-Type and byte identity)
+    let (st, hdrs, dl_gz) = send_http(
+        addr,
+        "GET",
+        &format!("/v1/bundles/{day_a}/{VALID_UUID_A}/{id_a}.tar.gz"),
+        &[read_auth],
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(hdrs.to_ascii_lowercase().contains("application/gzip"));
+    assert_eq!(dl_gz, gz_a);
+
+    let (st, hdrs, dl_meta) = send_http(
+        addr,
+        "GET",
+        &format!("/v1/bundles/{day_a}/{VALID_UUID_A}/{id_a}.meta.json"),
+        &[read_auth],
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(hdrs.to_ascii_lowercase().contains("application/json"));
+    let parsed_meta: BundleMeta = serde_json::from_slice(&dl_meta).expect("meta");
+    assert_eq!(parsed_meta.id, id_a);
+
+    // Invalid path params -> 400; symlink rejected (O_NOFOLLOW -> 404)
+    let (st, _, _) = send_http(
+        addr,
+        "GET",
+        &format!("/v1/bundles/{day_a}/{VALID_UUID_A}/evil.txt"),
+        &[read_auth],
+        &[],
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    let sym_name = "1700000000-abcdef012345.tar.gz";
+    let sym_path = dir.0.join(&day_a).join(VALID_UUID_A).join(sym_name);
+    symlink("/etc/hosts", &sym_path).expect("create symlink");
+    let (st, _, _) = send_http(
+        addr,
+        "GET",
+        &format!("/v1/bundles/{day_a}/{VALID_UUID_A}/{sym_name}"),
+        &[read_auth],
+        &[],
+    )
+    .await;
+    assert_eq!(st, 404, "O_NOFOLLOW must reject symlinks cleanly");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn read_token_unset_fails_closed_with_404_and_quota_and_reaper_enforce_limits() {
+    let dir = TempDir::new("quota");
+    let mut cfg = base_config(&dir);
+    cfg.read_token = None;
+    cfg.ingest_token = None;
+    let (addr, server) = spawn_server(cfg.clone()).await;
+
+    // READ_TOKEN unset -> GET /v1/bundles* fails closed with 404
+    let (st, _, _) = send_http(addr, "GET", "/v1/bundles", &[], &[]).await;
+    assert_eq!(st, 404);
+    let (st, _, _) = send_http(
+        addr,
+        "GET",
+        &format!("/v1/bundles/2026-12-29/{VALID_UUID_A}/1700000000-0123456789ab.tar.gz"),
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(st, 404);
+    server.abort();
+
+    // Direct storage quota FIFO eviction + TTL reaper test
+    let gz = make_tar_gz(&[("a.log", &[b'X'; 512])]);
+    let single_budget = gz.len() as u64 + 260; // fits 1 bundle (~gz + ~210 B meta), NOT 2
+    let store = greenlight_telemetry::storage::Storage::new(dir.0.clone(), single_budget, 30);
+    let b1 = store
+        .commit_bundle(
+            VALID_UUID_A,
+            1_700_000_000,
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            None,
+            None,
+            &gz,
+        )
+        .await
+        .expect("commit 1");
+    let b2 = store
+        .commit_bundle(
+            VALID_UUID_B,
+            1_700_100_000,
+            "2222222222222222222222222222222222222222222222222222222222222222",
+            None,
+            None,
+            &gz,
+        )
+        .await
+        .expect("commit 2");
+    let listed = store.list_bundles(None, None, 10).await.expect("list");
+    assert_eq!(listed.len(), 1, "FIFO quota eviction must prune oldest");
+    assert_eq!(listed[0].id, b2.id);
+    assert_ne!(listed[0].id, b1.id);
+
+    // TTL reaper removes day folder older than 30 days
+    let pruned = store
+        .reap_expired(1_700_100_000 + 35 * 86_400)
+        .await
+        .expect("reap");
+    assert_eq!(pruned, 1);
+    assert!(
+        store
+            .list_bundles(None, None, 10)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+}

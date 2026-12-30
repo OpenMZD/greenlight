@@ -9,6 +9,7 @@ members = [
     "crates/greenlight-sync",
     "crates/greenlight-daemon",
 ]
+exclude = ["services/greenlight-telemetry"]
 
 [workspace.package]
 version = "2.0.0"
