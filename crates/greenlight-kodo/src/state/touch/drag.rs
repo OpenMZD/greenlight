@@ -203,15 +203,22 @@ impl KodoEngine {
         if self.screen == Screen::Settings
             && self.nav_stack.top() != NavRoute::SettingsDevWifiQr
             && drag.y0 >= self.settings_list_layout().pane_top_y
+            && drag.y0 <= self.settings_list_layout().feather_bot_end
             && self.bt.expanded_phone_idx.is_none()
         {
             let layout = self.settings_list_layout();
             let hit_i = ((drag.y0 + self.springs.set_scroll_y.v - layout.row_top)
                 / layout.row_pitch)
                 .round() as isize;
+            let hit_row_y =
+                layout.row_top + (hit_i as f32) * layout.row_pitch - self.springs.set_scroll_y.v;
             let active_rows = self.active_settings_rows();
             let row_len = active_rows.len() as isize;
-            let hit_is_slider = if hit_i >= 0 && hit_i < row_len {
+            let hit_is_slider = if hit_i >= 0
+                && hit_i < row_len
+                && hit_row_y >= layout.feather_top0
+                && hit_row_y <= layout.feather_bot_end - 8.0
+            {
                 let hit_row = active_rows[hit_i as usize];
                 matches!(hit_row.kind, SettingKind::Slider { .. })
                     && self.setting_row_disabled_badge(hit_row.id).is_none()

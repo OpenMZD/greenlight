@@ -19,6 +19,11 @@ pub(crate) const AUTO_SCREEN_OFF_INFO_LINES: [&str; 3] = [
     "Touch, Commander, or Reverse wakes it instantly (first input wakes only).",
     "Wake for Nav wakes only within 0.3 mi of a turn.",
 ];
+pub(crate) const FORGET_HOME_WIFI_DETAIL: &str =
+    "Removes saved home Wi-Fi, upload URL, and SSH keys.";
+/// Expanded left-column text width (`336 px`, leaving `12 px` clear of the `x = 412` divider)
+/// used by wrapped confirmation details and ADB-style SSH Key/CA approval prompts.
+pub(crate) const SSH_AUTH_LEFT_MAX_W: f32 = CONFIRM_B3_LEFT_MAX_W + 16.0;
 
 /// Fit long confirmation titles cleanly between `FONT_CONFIRM_TITLE` (40 px) and
 /// `FONT_HEADING` (32 px) before falling back to ellipsis truncation.
@@ -32,6 +37,58 @@ fn fit_confirm_title_px(text: &TextBatcher, title: &str) -> f32 {
             .floor()
             .clamp(FONT_HEADING, FONT_CONFIRM_TITLE)
     }
+}
+
+/// Fit SSH Key/CA approval titles cleanly down to `FONT_ACTION` (26 px) within `max_w` (`336 px`)
+/// so `"Allow SSH Certificate?"` renders untruncated at `30 px` (`328.8 px <= 336 px`).
+#[inline]
+pub(crate) fn fit_ssh_auth_title_px(text: &TextBatcher, title: &str, max_w: f32) -> f32 {
+    let full_w = text.measure_width(title, FontWeight::Medium, FONT_CONFIRM_TITLE);
+    if full_w <= max_w {
+        FONT_CONFIRM_TITLE
+    } else {
+        (FONT_CONFIRM_TITLE * (max_w / full_w))
+            .floor()
+            .clamp(FONT_ACTION, FONT_CONFIRM_TITLE)
+    }
+}
+
+/// Split an unbroken `SHA256:...` fingerprint across up to 4 UTF-8-safe lines fitting `max_w`
+/// (normal 50-char base64 fingerprints use 3 lines; pathological all-`W` worst cases use 4).
+pub(crate) fn split_fingerprint_lines<'a>(
+    text: &TextBatcher,
+    fp: &'a str,
+    max_w: f32,
+) -> [&'a str; 4] {
+    let mut lines = [""; 4];
+    let mut rem = fp;
+    for line_slot in lines.iter_mut().take(3) {
+        if rem.is_empty() {
+            break;
+        }
+        if text.measure_width(rem, FontWeight::Regular, FONT_MICRO) <= max_w {
+            *line_slot = rem;
+            rem = "";
+            break;
+        }
+        let mut split_at = 0usize;
+        for (byte_idx, ch) in rem.char_indices() {
+            let next_end = byte_idx + ch.len_utf8();
+            if text.measure_width(&rem[..next_end], FontWeight::Regular, FONT_MICRO) > max_w {
+                break;
+            }
+            split_at = next_end;
+        }
+        if split_at == 0 {
+            // Guarantee forward progress even if a single glyph somehow exceeded `max_w`.
+            split_at = rem.chars().next().map_or(rem.len(), char::len_utf8);
+        }
+        let (head, tail) = rem.split_at(split_at);
+        *line_slot = head;
+        rem = tail;
+    }
+    lines[3] = rem;
+    lines
 }
 
 impl KodoRenderer {
@@ -171,7 +228,7 @@ impl KodoRenderer {
             ConfirmKind::ForgetHomeWifi => {
                 self.push_confirm_wrapped_detail(
                     "Forget Home Wi-Fi?",
-                    "Removes saved home Wi-Fi, upload URL, and trusted SSH keys.",
+                    FORGET_HOME_WIFI_DETAIL,
                     a,
                     meta_col,
                 );
@@ -183,15 +240,16 @@ impl KodoRenderer {
     }
 
     fn draw_confirm_ssh_auth(&mut self, prompt: DevSshAuthPromptUi, a: f32, meta_col: [f32; 4]) {
+        let max_w = SSH_AUTH_LEFT_MAX_W;
         let title = if prompt.is_ca_cert {
             "Allow SSH Certificate?"
         } else {
             "Allow SSH Access?"
         };
-        let title_px = fit_confirm_title_px(&self.text, title);
+        let title_px = fit_ssh_auth_title_px(&self.text, title, max_w);
         self.text.push_truncated(
             title,
-            CONFIRM_B3_LEFT_MAX_W,
+            max_w,
             [CONFIRM_B3_LEFT_X, 164.0],
             FontWeight::Medium,
             title_px,
@@ -220,7 +278,7 @@ impl KodoRenderer {
         }
         self.text.push_truncated(
             self.str_buf.as_str(),
-            CONFIRM_B3_LEFT_MAX_W,
+            max_w,
             [CONFIRM_B3_LEFT_X, 224.0],
             FontWeight::Medium,
             FONT_CAPTION,
@@ -231,52 +289,27 @@ impl KodoRenderer {
         let fp = prompt.fingerprint.as_str();
         if !fp.is_empty() {
             let fp_col = [0.92, 0.95, 0.98, 0.92 * a];
-            let max_w = CONFIRM_B3_LEFT_MAX_W;
-            if self.text.measure_width(fp, FontWeight::Regular, FONT_MICRO) <= max_w {
-                self.text.push_text(
-                    fp,
-                    CONFIRM_B3_LEFT_X,
-                    264.0,
-                    FontWeight::Regular,
-                    FONT_MICRO,
-                    TextAlign::Left,
-                    fp_col,
-                );
-            } else {
-                // Split unbroken `SHA256:...` base64 fingerprint cleanly across two UTF-8 lines.
-                let mut split_at = 0usize;
-                for (byte_idx, ch) in fp.char_indices() {
-                    let next_end = byte_idx + ch.len_utf8();
-                    if self
-                        .text
-                        .measure_width(&fp[..next_end], FontWeight::Regular, FONT_MICRO)
-                        > max_w
-                    {
-                        break;
-                    }
-                    split_at = next_end;
+            let lines = split_fingerprint_lines(&self.text, fp, max_w);
+            for (idx, line) in lines.iter().enumerate() {
+                if line.is_empty() {
+                    continue;
                 }
-                if split_at == 0 {
-                    split_at = fp
-                        .char_indices()
-                        .nth(fp.chars().count() / 2)
-                        .map_or(fp.len(), |(idx, _)| idx);
-                }
-                let (line1, line2) = fp.split_at(split_at);
-                self.text.push_text(
-                    line1,
-                    CONFIRM_B3_LEFT_X,
-                    264.0,
-                    FontWeight::Regular,
-                    FONT_MICRO,
-                    TextAlign::Left,
-                    fp_col,
-                );
-                if !line2.is_empty() {
+                let y = 264.0 + (idx as f32) * 27.0;
+                if idx < 3 {
+                    self.text.push_text(
+                        line,
+                        CONFIRM_B3_LEFT_X,
+                        y,
+                        FontWeight::Regular,
+                        FONT_MICRO,
+                        TextAlign::Left,
+                        fp_col,
+                    );
+                } else {
                     self.text.push_truncated(
-                        line2,
+                        line,
                         max_w,
-                        [CONFIRM_B3_LEFT_X, 294.0],
+                        [CONFIRM_B3_LEFT_X, y],
                         FontWeight::Regular,
                         FONT_MICRO,
                         TextAlign::Left,

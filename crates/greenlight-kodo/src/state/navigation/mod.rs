@@ -252,8 +252,13 @@ impl KodoEngine {
         self.set_scroll_inertia_vy = 0.0;
         self.collapse_expanded_phone(true);
         if prev_screen == Screen::Settings {
-            self.modals
-                .dismiss_matching(|k| matches!(k, super::ConfirmKind::AutoScreenOffInfo { .. }));
+            self.modals.dismiss_matching(|k| {
+                matches!(
+                    k,
+                    super::ConfirmKind::AutoScreenOffInfo { .. }
+                        | super::ConfirmKind::ForgetHomeWifi
+                )
+            });
             self.abort_dev_wifi_qr_if_active(None);
         }
         if prev_screen == Screen::Settings && scr != Screen::Reverse {

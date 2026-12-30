@@ -155,7 +155,7 @@ impl KodoEngine {
             self.dev.ssh_auth_window_s = (self.dev.ssh_auth_window_s - dt).max(0.0);
             let next_secs = self.dev.ssh_auth_window_s.ceil() as u16;
             if prev_secs != next_secs {
-                self.rebuild_dev_settings_rows();
+                self.refresh_dev_ssh_auth_row_hint();
             }
         }
         if self.nav_stack.top() != NavRoute::SettingsDevWifiQr {
@@ -198,6 +198,9 @@ impl KodoEngine {
             }
             self.modals
                 .dismiss_matching(|k| matches!(k, ConfirmKind::ForgetHomeWifi));
+        } else if !self.dev.is_wifi_configured() {
+            self.modals
+                .dismiss_matching(|k| matches!(k, ConfirmKind::ForgetHomeWifi));
         }
         if prev_enabled != self.dev.enabled {
             self.rebuild_system_settings_rows_preserving_focus();
@@ -232,10 +235,8 @@ impl KodoEngine {
         if !upd.short_code.is_empty() {
             self.dev.qr.short_code = upd.short_code;
         }
-        if !upd.url.is_empty()
-            && let Some(mat) = encode_url_ec_m(upd.url.as_str())
-        {
-            self.dev.qr.matrix = mat;
+        if !upd.url.is_empty() {
+            self.dev.qr.matrix = encode_url_ec_m(upd.url.as_str()).unwrap_or_else(QrMatrix::empty);
         }
         if let Some(rem) = upd.remaining_s {
             self.dev.qr.remaining_s = f32::from(rem);

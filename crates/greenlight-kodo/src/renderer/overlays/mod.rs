@@ -7,7 +7,9 @@ mod volume;
 
 #[cfg(test)]
 pub(crate) use confirm::{
-    AUTO_SCREEN_OFF_INFO_LINES, AUTO_SCREEN_OFF_INFO_TITLE, usb_bundle_install_action_label,
+    AUTO_SCREEN_OFF_INFO_LINES, AUTO_SCREEN_OFF_INFO_TITLE, FORGET_HOME_WIFI_DETAIL,
+    SSH_AUTH_LEFT_MAX_W, fit_ssh_auth_title_px, split_fingerprint_lines,
+    usb_bundle_install_action_label,
 };
 
 /// Pure Z-depth orthographic 800x480 projection scaled cleanly around screen center `(400, 240)`

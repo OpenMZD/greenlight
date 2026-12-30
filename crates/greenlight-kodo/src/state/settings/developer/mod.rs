@@ -69,10 +69,12 @@ impl KodoEngine {
         }
     }
 
-    /// Rebuild the zero-scroll 4-or-5-row `NavRoute::SettingsDeveloper` buffer in-place
-    /// (zero heap allocations; `dev_rows` is pre-allocated to capacity 5).
+    /// Rebuild the 4-to-6-row `NavRoute::SettingsDeveloper` buffer in-place
+    /// (zero heap allocations; `dev_rows` is pre-allocated to capacity 6).
     pub(crate) fn rebuild_dev_settings_rows(&mut self) {
         let on_dev = self.nav_stack.top() == NavRoute::SettingsDeveloper;
+        let prev_len = self.dev_rows.len();
+        let prev_row_idx = self.set_row_idx;
         let prev_id = if on_dev {
             self.dev_rows.get(self.set_row_idx).map(|r| r.id)
         } else {
@@ -164,7 +166,23 @@ impl KodoEngine {
             } else {
                 self.set_row_idx = self.set_row_idx.min(row_count.saturating_sub(1));
             }
-            self.sync_settings_scroll(self.screen != Screen::Settings);
+            if row_count != prev_len || self.set_row_idx != prev_row_idx {
+                self.sync_settings_scroll(self.screen != Screen::Settings);
+            }
+        }
+    }
+
+    /// Update only the `DevAuthorizeSsh` countdown hint in-place (1 Hz) without disturbing
+    /// `set_scroll_y`, `set_scroll_idx`, or active touch-scroll inertia.
+    pub(super) fn refresh_dev_ssh_auth_row_hint(&mut self) {
+        let auth_hint = self.format_dev_ssh_auth_hint();
+        if let Some(row) = self
+            .dev_rows
+            .iter_mut()
+            .find(|r| r.id == SettingRowId::DevAuthorizeSsh)
+            && let SettingKind::Action { hint, .. } = &mut row.kind
+        {
+            *hint = auth_hint;
         }
     }
 

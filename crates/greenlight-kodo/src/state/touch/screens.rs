@@ -381,11 +381,21 @@ impl KodoEngine {
                     .reset_to(NavRoute::Settings(self.current_settings_cat_id()));
                 self.sync_settings_scroll(true);
             }
-        } else if y >= layout.pane_top_y {
+        } else if d.y0 >= layout.pane_top_y
+            && d.y0 <= layout.feather_bot_end
+            && y >= layout.pane_top_y
+            && y <= layout.feather_bot_end
+        {
             let i = ((y + self.springs.set_scroll_y.v - layout.row_top) / layout.row_pitch).round()
                 as isize;
             let row_len = self.active_settings_rows().len() as isize;
-            if i >= 0 && i < row_len {
+            let row_y =
+                layout.row_top + (i as f32) * layout.row_pitch - self.springs.set_scroll_y.v;
+            if i >= 0
+                && i < row_len
+                && row_y >= layout.feather_top0
+                && row_y <= layout.feather_bot_end - 8.0
+            {
                 let target = self.active_settings_target();
                 let row_i = i as usize;
                 self.set_zone = SettingsZone::Pane;

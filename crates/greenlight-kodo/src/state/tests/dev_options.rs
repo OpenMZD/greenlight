@@ -797,3 +797,187 @@ fn dev_sync_snapshot_disabling_dev_mode_closes_open_subpages_and_confirm() {
             .all(|r| r.id != SettingRowId::SystemDeveloperOptions)
     );
 }
+
+#[test]
+fn dev_footer_tap_never_triggers_culled_forget_row_and_countdown_preserves_scroll() {
+    let mut eng = wake_engine();
+    let mut t = unlock_and_open_dev_options(&mut eng, 2.0);
+    eng.handle_input(
+        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+            developer_mode: true,
+            auto_upload_logs: true,
+            configured_ssid: StackStr::from_str_trunc("GarageNet"),
+            ssh_configured: true,
+            trusted_ssh_count: 1,
+            queued_drives: 0,
+            ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight"),
+        }),
+        t,
+    );
+    eng.handle_input(
+        KodoInput::DevLiveSshUpdate(DevLiveSshUi {
+            state: DevLiveSshState::Active,
+            ip_addr: StackStr::from_str_trunc("198.51.100.42"),
+            error: StackStr::new(),
+            auth_window_remaining_s: 60,
+            trusted_ssh_count: Some(1),
+        }),
+        t + 0.05,
+    );
+    assert_eq!(eng.active_settings_rows().len(), 6);
+    assert_eq!(eng.frame().set_row_idx, 0);
+    t = step_frames(&mut eng, 10, 1.0 / 60.0, t + 0.10);
+
+    // P1-2: At scroll=0, Row 5 (Forget Home Wi-Fi) is culled at y=464 below feather_bot_end=436.
+    // Tapping the contextual footer whisper at (400, 448) or feather edge (400, 438) MUST NOT open ForgetHomeWifi!
+    tap_at(&mut eng, 400.0, 448.0, t + 0.02, t + 0.06);
+    assert!(eng.frame().confirm.active.is_none());
+    assert_eq!(eng.frame().set_row_idx, 0);
+    tap_at(&mut eng, 400.0, 438.0, t + 0.10, t + 0.14);
+    assert!(eng.frame().confirm.active.is_none());
+    assert_eq!(eng.frame().set_row_idx, 0);
+
+    // P2-1: Drag-scrolling the 6-row list down while focused on Row 0 must NOT snap back
+    // when the 1 Hz `Open · 60s -> 59s` countdown ticks!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 360.0,
+        },
+        t + 0.20,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 400.0,
+            y: 290.0,
+        },
+        t + 0.24,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 290.0,
+        },
+        t + 0.26,
+    );
+    t = step_frames(&mut eng, 5, 1.0 / 60.0, t + 0.28);
+    let scroll_before_tick = eng.frame().set_scroll_y;
+    assert!(
+        scroll_before_tick > 40.0,
+        "Touch swipe must scroll 6-row list down, got {scroll_before_tick}"
+    );
+    // Step 1.1 s across the 60s -> 59s 1 Hz countdown tick
+    t = step_frames(&mut eng, 66, 1.0 / 60.0, t);
+    if let SettingKind::Action { hint, .. } = eng.active_settings_rows()[4].kind {
+        assert_eq!(hint.as_str(), "Open · 59s");
+    } else {
+        panic!("DevAuthorizeSsh must remain SettingKind::Action");
+    }
+    assert!(
+        eng.frame().set_scroll_y > 40.0,
+        "1 Hz SSH countdown tick must preserve scrolled position instead of snapping back to row 0 (got {})",
+        eng.frame().set_scroll_y
+    );
+
+    // Once scrolled down so Row 5 is visible inside the pane (y ~ 394 <= 428), tapping it opens ForgetHomeWifi!
+    tap_at(&mut eng, 400.0, 394.0, t + 0.02, t + 0.06);
+    assert_eq!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::ForgetHomeWifi)
+    );
+}
+
+#[test]
+fn dev_forget_confirm_dismisses_on_departure_category_focus_and_clear_and_oversized_qr_clears_matrix()
+ {
+    let mut eng = wake_engine();
+    let t = unlock_and_open_dev_options(&mut eng, 2.0);
+    let configured = DevSyncConfigUi {
+        developer_mode: true,
+        auto_upload_logs: true,
+        configured_ssid: StackStr::from_str_trunc("GarageNet"),
+        ssh_configured: true,
+        trusted_ssh_count: 1,
+        queued_drives: 0,
+        ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight"),
+    };
+    eng.handle_input(KodoInput::DevSyncConfigSnapshot(configured), t);
+
+    // 1. Leaving Settings dismisses ForgetHomeWifi
+    eng.handle_input(KodoInput::CommanderRotate(4), t + 0.05);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
+    assert_eq!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::ForgetHomeWifi)
+    );
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.12);
+    assert!(eng.frame().confirm.active.is_none());
+
+    // 2. FocusSettingsCategory dismisses ForgetHomeWifi
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.20);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.22); // open Developer Options
+    eng.handle_input(KodoInput::CommanderRotate(4), t + 0.24);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.26);
+    assert_eq!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::ForgetHomeWifi)
+    );
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Audio),
+        t + 0.30,
+    );
+    assert!(eng.frame().confirm.active.is_none());
+
+    // 3. DevSyncConfigSnapshot clearing configured_ssid dismisses ForgetHomeWifi
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+        t + 0.35,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.37);
+    let dev_idx = eng
+        .active_settings_rows()
+        .iter()
+        .position(|r| r.id == SettingRowId::SystemDeveloperOptions)
+        .expect("SystemDeveloperOptions present");
+    eng.handle_input(KodoInput::CommanderRotate(dev_idx as i8), t + 0.39);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.41);
+    eng.handle_input(KodoInput::CommanderRotate(4), t + 0.43);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.45);
+    assert_eq!(
+        eng.frame().confirm.active,
+        Some(ConfirmKind::ForgetHomeWifi)
+    );
+    eng.handle_input(
+        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+            configured_ssid: StackStr::new(),
+            ..configured
+        }),
+        t + 0.48,
+    );
+    assert!(eng.frame().confirm.active.is_none());
+
+    // 4. Nit: Over-capacity (>62 B) URL clears any previously encoded QR matrix instead of leaving stale QR
+    eng.handle_input(KodoInput::CommanderRotate(-2), t + 0.52); // Row 1 Home Wi-Fi Setup
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.54);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDevWifiQr);
+    eng.handle_input(KodoInput::DevWifiSetupUpdate(sample_qr_waiting()), t + 0.56);
+    assert_eq!(eng.dev_state().qr.matrix.dim, 29);
+    eng.handle_input(
+        KodoInput::DevWifiSetupUpdate(DevWifiSetupUi {
+            phase: DevQrPhase::Waiting,
+            url: StackStr::from_str_trunc(
+                "http://192.168.100.1:8790/?t=0123456789abcdefghijklmnopqrstuvwxyzABC",
+            ),
+            ..DevWifiSetupUi::default()
+        }),
+        t + 0.58,
+    );
+    assert_eq!(
+        eng.dev_state().qr.matrix.dim,
+        0,
+        "Over-capacity >62 B URL must clear stale QR matrix"
+    );
+}

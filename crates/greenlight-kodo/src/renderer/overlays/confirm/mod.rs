@@ -3,7 +3,10 @@
 mod left_column;
 
 #[cfg(test)]
-pub(crate) use left_column::{AUTO_SCREEN_OFF_INFO_LINES, AUTO_SCREEN_OFF_INFO_TITLE};
+pub(crate) use left_column::{
+    AUTO_SCREEN_OFF_INFO_LINES, AUTO_SCREEN_OFF_INFO_TITLE, FORGET_HOME_WIFI_DETAIL,
+    SSH_AUTH_LEFT_MAX_W, fit_ssh_auth_title_px, split_fingerprint_lines,
+};
 
 use super::scaled_ortho_800x480;
 use crate::layout::{confirm_action_y, confirm_list_shift_y};

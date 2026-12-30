@@ -380,6 +380,8 @@ impl KodoEngine {
                         | super::NavRoute::SettingsDevWifiQr
                 )
             {
+                self.modals
+                    .dismiss_matching(|k| matches!(k, super::ConfirmKind::ForgetHomeWifi));
                 self.abort_dev_wifi_qr_if_active(None);
                 self.nav_stack.reset_to(super::NavRoute::Settings(cat_id));
             }

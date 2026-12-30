@@ -254,3 +254,72 @@ fn dev_wifi_qr_v3_and_v4_row_rle_stay_under_vertex_budget_across_all_phases() {
         h.step_assert_zero_vbo_grow("dev-qr-v4-phase", 3);
     }
 }
+
+#[test]
+fn ssh_auth_titles_fingerprints_and_forget_detail_never_truncate_in_real_msdf_metrics() {
+    use crate::msdf::{FontWeight, MsdfAtlas, TextBatcher};
+    use crate::renderer::overlays::{
+        FORGET_HOME_WIFI_DETAIL, SSH_AUTH_LEFT_MAX_W, fit_ssh_auth_title_px,
+        split_fingerprint_lines,
+    };
+    use crate::tokens::{FONT_ACTION, FONT_CONFIRM_TITLE, FONT_MICRO};
+
+    let text = TextBatcher::new(MsdfAtlas::builtin(), 256);
+
+    // 1. Both SSH approval titles fit completely inside SSH_AUTH_LEFT_MAX_W (336 px)
+    for title in ["Allow SSH Access?", "Allow SSH Certificate?"] {
+        let px = fit_ssh_auth_title_px(&text, title, SSH_AUTH_LEFT_MAX_W);
+        assert!(
+            (FONT_ACTION..=FONT_CONFIRM_TITLE).contains(&px),
+            "Title '{title}' fitted size {px} out of range"
+        );
+        let w = text.measure_width(title, FontWeight::Medium, px);
+        assert!(
+            w <= SSH_AUTH_LEFT_MAX_W,
+            "Title '{title}' width {w:.1} px exceeds {SSH_AUTH_LEFT_MAX_W:.1} px at {px} px"
+        );
+    }
+
+    // 2. Realistic AND worst-case wide 50-char OpenSSH SHA256 fingerprints wrap across <= 3 lines
+    // with 100% character conservation (zero truncation / zero ellipsis)
+    for fp in [
+        "SHA256:xY9kLmNoPqRsTuVwXyZ0123456789AbCdEfGhIjKlMn",
+        "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789xY9kLmN",
+        "SHA256:WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+    ] {
+        let lines = split_fingerprint_lines(&text, fp, SSH_AUTH_LEFT_MAX_W);
+        let joined: String = lines.iter().copied().collect();
+        assert_eq!(joined, fp, "Fingerprint characters must not be lost");
+        for (i, line) in lines.iter().enumerate() {
+            let w = text.measure_width(line, FontWeight::Regular, FONT_MICRO);
+            assert!(
+                w <= SSH_AUTH_LEFT_MAX_W,
+                "Fingerprint '{fp}' line {i} ('{line}') width {w:.1} px exceeds {SSH_AUTH_LEFT_MAX_W:.1} px"
+            );
+        }
+    }
+
+    // 3. ForgetHomeWifi detail wraps cleanly within 2 lines at SSH_AUTH_LEFT_MAX_W (336 px)
+    let mut line_count = 1usize;
+    let mut cur = String::new();
+    for word in FORGET_HOME_WIFI_DETAIL.split_whitespace() {
+        let candidate = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{cur} {word}")
+        };
+        if text.measure_width(&candidate, FontWeight::Regular, FONT_MICRO) <= SSH_AUTH_LEFT_MAX_W {
+            cur = candidate;
+        } else {
+            line_count += 1;
+            cur = word.to_string();
+            assert!(
+                text.measure_width(&cur, FontWeight::Regular, FONT_MICRO) <= SSH_AUTH_LEFT_MAX_W
+            );
+        }
+    }
+    assert!(
+        line_count <= 2,
+        "FORGET_HOME_WIFI_DETAIL must fit in <= 2 lines at {SSH_AUTH_LEFT_MAX_W} px, took {line_count}"
+    );
+}
