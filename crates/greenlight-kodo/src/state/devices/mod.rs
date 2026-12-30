@@ -495,44 +495,49 @@ impl KodoEngine {
             if had_active_ssp {
                 self.sync_critical_warning_modal();
             }
-            // Zero-Hijack Boot Auto-Launch Latch:
-            // Open live CarPlay automatically ONLY when:
-            //   1. Driver explicitly requested connecting/pairing a phone (`explicit_launch_pending`), OR
-            //   2. Driver is actively on the Pairing/Standby flow, OR
-            //   3. Boot latch is still ARMED (`boot_auto_launch_armed == true`: untouched on Home Stop 0).
-            // Once disarmed by ANY input/navigation, auto-connect completes silently in place!
-            let can_launch = self.sleep.is_awake()
-                && self.screen != Screen::Reverse
-                && !self.bt.pairing.is_active()
-                && !self.modals.is_open()
-                && !self.is_lifecycle_op_blocking_input()
-                && (self.cp_launch.explicit_launch_pending
-                    || self.horizon.is_pairing_open()
-                    || self.screen == Screen::CarPlayStandby
-                    || (self.screen == Screen::Home
-                        && self.home_idx == HOME_STOP_CARPLAY
-                        && !self.horizon.is_device_horizon_open()
-                        && self.cp_launch.boot_auto_launch_armed));
-            if can_launch {
-                self.cp_launch.explicit_launch_pending = false;
-                self.cp_launch.boot_auto_launch_armed = false;
-                if self.live_mode && !self.cp_launch.video_ready {
-                    // Hold Settings/Home completely crisp at 1.0 alpha until the first real
-                    // CODA960 DMABUF IDR binds (`CarPlayVideoReady(true)`), eliminating the
-                    // ~0.5-1.7 s blank/dim mid-animation pause!
-                    self.cp_launch.pending_foreground = true;
-                } else {
-                    self.cp_launch.pending_foreground = false;
-                    if !(self.screen == Screen::Home && self.horizon.is_pairing_open()) {
-                        self.stop_pairing_if_active();
-                        self.close_device_horizon(false);
+            if !was_live || self.cp_launch.explicit_launch_pending {
+                // Zero-Hijack Boot Auto-Launch Latch:
+                // Open live CarPlay automatically ONLY when:
+                //   1. Driver explicitly requested connecting/pairing a phone (`explicit_launch_pending`), OR
+                //   2. Driver is actively on the Pairing/Standby flow, OR
+                //   3. Boot latch is still ARMED (`boot_auto_launch_armed == true`: untouched on Home Stop 0).
+                // Once disarmed by ANY input/navigation, auto-connect completes silently in place!
+                // Redundant in-session `CarPlayConnected(true)` refreshes (`was_live == true` without
+                // a fresh `explicit_launch_pending`) preserve any armed `pending_foreground` latch
+                // and active focus state while still refreshing preferred-primary identity above.
+                let can_launch = self.sleep.is_awake()
+                    && self.screen != Screen::Reverse
+                    && !self.bt.pairing.is_active()
+                    && !self.modals.is_open()
+                    && !self.is_lifecycle_op_blocking_input()
+                    && (self.cp_launch.explicit_launch_pending
+                        || self.horizon.is_pairing_open()
+                        || self.screen == Screen::CarPlayStandby
+                        || (self.screen == Screen::Home
+                            && self.home_idx == HOME_STOP_CARPLAY
+                            && !self.horizon.is_device_horizon_open()
+                            && self.cp_launch.boot_auto_launch_armed));
+                if can_launch {
+                    self.cp_launch.explicit_launch_pending = false;
+                    self.cp_launch.boot_auto_launch_armed = false;
+                    if self.live_mode && !self.cp_launch.video_ready {
+                        // Hold Settings/Home completely crisp at 1.0 alpha until the first real
+                        // CODA960 DMABUF IDR binds (`CarPlayVideoReady(true)`), eliminating the
+                        // ~0.5-1.7 s blank/dim mid-animation pause!
+                        self.cp_launch.pending_foreground = true;
+                    } else {
+                        self.cp_launch.pending_foreground = false;
+                        if !(self.screen == Screen::Home && self.horizon.is_pairing_open()) {
+                            self.stop_pairing_if_active();
+                            self.close_device_horizon(false);
+                        }
+                        self.go_screen(Screen::CarPlay);
                     }
-                    self.go_screen(Screen::CarPlay);
+                } else if !was_live {
+                    self.cp_launch.pending_foreground = false;
+                    // Whisper-quiet emerald arrival shimmer without hijacking the active screen!
+                    self.cp_wave = -0.18;
                 }
-            } else {
-                self.cp_launch.pending_foreground = false;
-                // Whisper-quiet emerald arrival shimmer without hijacking the active screen!
-                self.cp_wave = -0.18;
             }
         } else {
             self.bt.session_identity = CarPlaySessionIdentity::Unknown;

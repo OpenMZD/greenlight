@@ -4,7 +4,7 @@
 //! coordination across `GuestSubsystems`'s owned sub-controllers.
 
 use super::buttons::DaemonDirective;
-use super::explicit_target::{ActiveCarPlayTransport, TargetMatch};
+use super::explicit_target::{ActiveCarPlayTransport, ConnectedSessionUpdate, TargetMatch};
 use super::focus::{FocusClock, FocusOutboxes, SessionConnectContext};
 use super::reconnect::is_valid_bt_mac;
 use super::{GuestSubsystems, push_bounded};
@@ -58,7 +58,7 @@ impl GuestSubsystems {
     }
 
     fn sync_engine_session_identity(&self, engine: &mut KodoEngine) {
-        let identity = match &self.active_transport {
+        let identity = match self.active_session.transport() {
             ActiveCarPlayTransport::None => CarPlaySessionIdentity::Unknown,
             ActiveCarPlayTransport::WiredUsb => CarPlaySessionIdentity::WiredUsb,
             ActiveCarPlayTransport::Wireless { bt_mac } => CarPlaySessionIdentity::Wireless {
@@ -72,7 +72,7 @@ impl GuestSubsystems {
     /// CarPlay session state and immediately restore balanced Wi-Fi/BT radio coexistence in `mzdd`.
     pub fn on_continuity_disconnected(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
         self.link.mark_disconnected();
-        self.active_transport = ActiveCarPlayTransport::None;
+        self.active_session.clear();
         self.sync_engine_session_identity(engine);
         self.reconnect_policy.on_continuity_disconnected();
         self.audio_nav.on_continuity_disconnected();
@@ -100,7 +100,7 @@ impl GuestSubsystems {
         now_s: f64,
     ) {
         self.video_watchdog.suppress_stale();
-        self.active_transport = ActiveCarPlayTransport::None;
+        self.active_session.clear();
         self.sync_engine_session_identity(engine);
         self.link.clear_session_local();
         self.on_carplay_connected(false, now_ms, engine, now_s);
@@ -159,7 +159,7 @@ impl GuestSubsystems {
             )
         };
         if disconnected_edge {
-            self.active_transport = ActiveCarPlayTransport::None;
+            self.active_session.clear();
             self.sync_engine_session_identity(engine);
             self.night_sync.on_carplay_disconnected();
             self.location.clear_streaming();
@@ -317,7 +317,7 @@ impl GuestSubsystems {
         now_s: f64,
     ) {
         if state.connected && self.is_bt_pairing_active() {
-            self.active_transport = ActiveCarPlayTransport::None;
+            self.active_session.clear();
             self.sync_engine_session_identity(engine);
             self.link.on_session_state(false);
             self.video_watchdog.suppress_stale();
@@ -329,48 +329,77 @@ impl GuestSubsystems {
             self.push_phone_time(PhoneTimeUpdate::Disconnected);
             return;
         }
+
+        let was_session_active = self.link.is_session_active() && self.modes.carplay_connected();
         self.link.on_session_state(state.connected);
-        let mut distinct_device = false;
-        let mut target_mismatch = false;
-        if state.connected {
-            let valid_wireless_mac = state
-                .wireless
-                .then_some(state.bt_mac)
-                .flatten()
-                .filter(|m| is_valid_bt_mac(m));
-            self.active_transport = if state.wireless {
-                ActiveCarPlayTransport::Wireless {
-                    bt_mac: valid_wireless_mac.clone(),
-                }
-            } else {
-                ActiveCarPlayTransport::WiredUsb
-            };
+
+        if !state.connected {
+            self.active_session.clear();
             self.sync_engine_session_identity(engine);
-            self.reconnect_policy
-                .on_session_connected(self.is_audio_output_ready(), valid_wireless_mac.as_deref());
-            self.video_watchdog.clear_suppression();
-            let eval = self
-                .explicit_target
-                .evaluate_and_record_incoming(state.device_name.as_deref(), now_ms);
-            distinct_device = eval.distinct_device;
-            match eval.target_match {
-                TargetMatch::WrongPhone => {
-                    target_mismatch = true;
-                }
-                TargetMatch::MatchedTarget
-                | TargetMatch::AllowedUnverified
-                | TargetMatch::NoTarget => {
-                    if self.pairing_coex.finish_handoff_on_session_connected() {
-                        self.push_hal(HalCommand::SetRadioCoex {
-                            wifi_priority: true,
-                        });
-                    }
-                }
+            if let Some(name) = state.device_name {
+                engine.handle_input(
+                    KodoInput::CarPlayDeviceName(StackStr::from_str_trunc(&name)),
+                    now_s,
+                );
             }
-        } else {
-            self.active_transport = ActiveCarPlayTransport::None;
-            self.sync_engine_session_identity(engine);
+            self.on_carplay_connected_inner(false, false, false, now_ms, engine, now_s);
+            if let Some(cmd) = self.hud_nav.clear_if_active("session_disconnect") {
+                self.push_hal(cmd);
+            }
+            self.push_phone_time(PhoneTimeUpdate::Disconnected);
+            return;
         }
+
+        let valid_wireless_mac = state
+            .wireless
+            .then_some(state.bt_mac)
+            .flatten()
+            .filter(|m| is_valid_bt_mac(m));
+        let transition = self.active_session.classify_incoming(
+            was_session_active,
+            state.wireless,
+            valid_wireless_mac.as_deref(),
+            state.device_name.as_deref(),
+        );
+        if transition == ConnectedSessionUpdate::SameSessionRefresh {
+            self.handle_same_session_identity_refresh(
+                state.device_name,
+                valid_wireless_mac,
+                now_ms,
+                engine,
+                now_s,
+            );
+            return;
+        }
+
+        self.active_session.set_new(
+            state.wireless,
+            valid_wireless_mac.clone(),
+            state.device_name.as_deref(),
+        );
+        self.sync_engine_session_identity(engine);
+        self.reconnect_policy
+            .on_session_connected(self.is_audio_output_ready(), valid_wireless_mac.as_deref());
+        self.video_watchdog.clear_suppression();
+        let eval = self.explicit_target.evaluate_and_record_incoming(
+            state.device_name.as_deref(),
+            valid_wireless_mac.as_deref(),
+            !state.wireless,
+            now_ms,
+        );
+        let distinct_device =
+            eval.distinct_device || transition == ConnectedSessionUpdate::DistinctSession;
+        let target_mismatch = match eval.target_match {
+            TargetMatch::WrongPhone => true,
+            TargetMatch::MatchedTarget | TargetMatch::AllowedUnverified | TargetMatch::NoTarget => {
+                if self.pairing_coex.finish_handoff_on_session_connected() {
+                    self.push_hal(HalCommand::SetRadioCoex {
+                        wifi_priority: true,
+                    });
+                }
+                false
+            }
+        };
         if let Some(name) = state.device_name {
             engine.handle_input(
                 KodoInput::CarPlayDeviceName(StackStr::from_str_trunc(&name)),
@@ -378,18 +407,79 @@ impl GuestSubsystems {
             );
         }
         self.on_carplay_connected_inner(
-            state.connected,
+            true,
             distinct_device,
             target_mismatch,
             now_ms,
             engine,
             now_s,
         );
-        if !state.connected {
-            if let Some(cmd) = self.hud_nav.clear_if_active("session_disconnect") {
-                self.push_hal(cmd);
+    }
+
+    fn handle_same_session_identity_refresh(
+        &mut self,
+        device_name: Option<String>,
+        valid_wireless_mac: Option<String>,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        let prev_mac = self
+            .active_session
+            .transport()
+            .wireless_bt_mac()
+            .map(str::to_string);
+        let changed = self
+            .active_session
+            .enrich_same_session(valid_wireless_mac, device_name.as_deref());
+        let effective_mac = self
+            .active_session
+            .transport()
+            .wireless_bt_mac()
+            .map(str::to_string);
+        self.sync_engine_session_identity(engine);
+        self.reconnect_policy
+            .on_session_identity_refreshed(effective_mac.as_deref());
+        let matched_deferred_target = self.explicit_target.record_session_identity_refresh(
+            device_name.as_deref(),
+            effective_mac.as_deref(),
+            now_ms,
+        );
+        if let Some(ref name) = device_name {
+            engine.handle_input(
+                KodoInput::CarPlayDeviceName(StackStr::from_str_trunc(name)),
+                now_s,
+            );
+        }
+        gl_log!(
+            "CARPLAY_SESSION_IDENTITY_REFRESH: changed={} prev_bt_mac={} bt_mac={} device='{}' pending_fg={} deferred_target_matched={}",
+            changed,
+            prev_mac.as_deref().unwrap_or("<none>"),
+            effective_mac.as_deref().unwrap_or("<none>"),
+            device_name.as_deref().unwrap_or("<unnamed>"),
+            self.focus.is_pending_foreground(),
+            matched_deferred_target,
+        );
+        if matched_deferred_target {
+            if self.pairing_coex.finish_handoff_on_session_connected() {
+                self.push_hal(HalCommand::SetRadioCoex {
+                    wifi_priority: true,
+                });
             }
-            self.push_phone_time(PhoneTimeUpdate::Disconnected);
+            if self.focus.has_backgrounded_explicit_connect() {
+                let bt_pairing_active = self.is_bt_pairing_active();
+                let mut out = FocusOutboxes {
+                    continuity: &mut self.outbox_continuity,
+                    directives: &mut self.outbox_directives,
+                };
+                self.focus.promote_deferred_explicit_target(
+                    bt_pairing_active,
+                    FocusClock { now_ms, now_s },
+                    &mut self.modes,
+                    engine,
+                    &mut out,
+                );
+            }
         }
     }
 }

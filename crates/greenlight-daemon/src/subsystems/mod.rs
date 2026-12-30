@@ -52,7 +52,7 @@ pub use reconnect::{
 
 use audio_nav::AudioNavController;
 use buttons::ButtonTimingState;
-use explicit_target::ExplicitTargetTracker;
+use explicit_target::{ActiveSessionIdentity, ExplicitTargetTracker};
 use focus::{CarPlayFocusController, FocusClock, FocusOutboxes};
 use hud_nav::CarPlayHudNavController;
 use link_video::{CarPlayVideoWatchdog, ContinuityLinkState, VideoWatchdogStep};
@@ -97,7 +97,7 @@ pub struct GuestSubsystems {
     video_watchdog: CarPlayVideoWatchdog,
     pairing_coex: PairingCoexState,
     reconnect_policy: CarPlayReconnectPolicy,
-    active_transport: ActiveCarPlayTransport,
+    active_session: ActiveSessionIdentity,
     explicit_target: ExplicitTargetTracker,
     focus: CarPlayFocusController,
     button_timing: ButtonTimingState,
@@ -123,7 +123,7 @@ impl GuestSubsystems {
             video_watchdog: CarPlayVideoWatchdog::default(),
             pairing_coex: PairingCoexState::Idle,
             reconnect_policy: CarPlayReconnectPolicy::Auto,
-            active_transport: ActiveCarPlayTransport::None,
+            active_session: ActiveSessionIdentity::default(),
             explicit_target: ExplicitTargetTracker::default(),
             focus: CarPlayFocusController::default(),
             button_timing: ButtonTimingState::default(),
@@ -246,15 +246,15 @@ impl GuestSubsystems {
     }
 
     pub const fn active_carplay_transport(&self) -> &ActiveCarPlayTransport {
-        &self.active_transport
+        self.active_session.transport()
     }
 
     pub fn active_wireless_bt_mac(&self) -> Option<&str> {
-        self.active_transport.wireless_bt_mac()
+        self.active_session.transport().wireless_bt_mac()
     }
 
     pub const fn is_active_session_wired_usb(&self) -> bool {
-        self.active_transport.is_wired_usb()
+        self.active_session.transport().is_wired_usb()
     }
 
     pub fn explicit_target_relation(

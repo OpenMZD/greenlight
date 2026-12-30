@@ -1611,3 +1611,522 @@ fn involuntary_carplay_drop_from_vehicle_lands_on_home_stop_0_and_resumes_on_rec
     assert!(!subsys.is_carplay_backgrounded());
     assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
 }
+
+fn has_controller_screen_take(cmds: &[ContinuityCommand]) -> bool {
+    cmds.iter().any(|c| {
+        matches!(
+            c,
+            ContinuityCommand::ChangeModes { request }
+                if request.screen.is_some_and(|s| {
+                    s.transfer == greenlight_carplay::ModeTransferType::Take
+                        && s.entity == Entity::Controller
+                })
+        )
+    })
+}
+
+fn has_accessory_screen_take(cmds: &[ContinuityCommand]) -> bool {
+    cmds.iter().any(|c| {
+        matches!(
+            c,
+            ContinuityCommand::ChangeModes { request }
+                if request.screen.is_some_and(|s| {
+                    s.transfer == greenlight_carplay::ModeTransferType::Take
+                        && s.entity == Entity::Accessory
+                })
+        )
+    })
+}
+
+#[test]
+fn first_time_pair_session_identity_refresh_keeps_pending_foreground_until_first_idr() {
+    use greenlight_kodo::state::{PairedDeviceUi, StackStr};
+
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    eng.step(0.5, 0.5);
+    eng.step(0.5, 1.0);
+    let mac = "E4:53:41:B8:C2:05";
+    eng.set_paired_devices_with_macs(
+        &[PairedDeviceUi::new("Alexander's iPhone", true, false)],
+        &[StackStr::from_str_trunc(mac)],
+    );
+
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.on_continuity_connected();
+    subsys.outbox_continuity.clear();
+
+    // 1. Fresh first-time pairing completes (`BtDeviceBonded` -> `on_new_phone_paired`).
+    subsys.on_new_phone_paired(
+        Some(mac.into()),
+        Some("Alexander\u{2019}s iPhone".into()),
+        true,
+        32_240_000,
+    );
+    eng.on_new_bt_device_paired_with_mac(Some(mac), Some("Alexander\u{2019}s iPhone"));
+    subsys.outbox_continuity.clear();
+
+    // 2. SessionState #1 at SESSION_CONNECTED (32251.615s): bt_mac is still None before encrypted
+    //    `disableBluetooth` runs; pending_foreground arms waiting for first IDR.
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alexander\u{2019}s iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+        },
+        32_251_615,
+        &mut eng,
+        32_251.615,
+    );
+    assert!(subsys.is_pending_carplay_foreground());
+    assert!(eng.is_pending_carplay_foreground());
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+    assert_eq!(subsys.active_wireless_bt_mac(), None);
+    let cmds1: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+    assert!(!has_accessory_screen_take(&cmds1));
+
+    // 3. ModesChanged(screen=Controller) confirms Controller ownership before first IDR.
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Controller, Entity::Controller, false),
+        },
+        32_251_650,
+        &mut eng,
+        32_251.650,
+    );
+    assert!(subsys.is_pending_carplay_foreground());
+    assert!(eng.is_pending_carplay_foreground());
+    let cmds_m1: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+    assert!(!has_accessory_screen_take(&cmds_m1));
+
+    // 4. SessionState #2 (+201 ms later, BEFORE first IDR at 32251.907s) enriches verified bt_mac:
+    //    must update identity/preferred primary WITHOUT wiping pending_foreground or emitting
+    //    spurious fresh-connect commands or Take(Accessory).
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alexander\u{2019}s iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac.into()),
+        },
+        32_251_816,
+        &mut eng,
+        32_251.816,
+    );
+    assert_eq!(subsys.active_wireless_bt_mac(), Some(mac));
+    assert_eq!(eng.preferred_primary_mac(), Some(mac));
+    assert!(eng.is_device_carplay_connected(0));
+    assert!(subsys.is_pending_carplay_foreground());
+    assert!(eng.is_pending_carplay_foreground());
+    assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(
+        subsys.outbox_continuity.is_empty(),
+        "same-session identity refresh must not emit duplicate Continuity commands: {:?}",
+        subsys.outbox_continuity
+    );
+
+    // 5. Follow-up ModesChanged (+7 ms later) and 60 Hz tick MUST NOT misinterpret refresh as
+    //    user cancel or emit ChangeModes(Take Accessory)!
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Controller, Entity::Controller, false),
+        },
+        32_251_823,
+        &mut eng,
+        32_251.823,
+    );
+    subsys.tick(32_251_840, &mut eng, 32_251.840);
+    assert!(subsys.is_pending_carplay_foreground());
+    assert!(eng.is_pending_carplay_foreground());
+    assert!(!subsys.is_carplay_backgrounded());
+    let cmds_m2: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+    assert!(
+        !has_accessory_screen_take(&cmds_m2),
+        "must not emit Take(Accessory) after SessionState bt_mac enrichment: {cmds_m2:?}"
+    );
+
+    // 6. First IDR arrives (32251.907s) -> clean automatic entry into Screen::CarPlay!
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 32_251.907);
+    assert!(subsys.on_video_stream_live(true, 32_251_907, &mut eng, 32_251.907));
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(!subsys.is_pending_carplay_foreground());
+    assert!(!eng.is_pending_carplay_foreground());
+    assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+    let cmds_final: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+    assert!(!has_accessory_screen_take(&cmds_final));
+}
+
+#[test]
+fn session_identity_refresh_monotonic_and_distinct_device_or_transport_switches() {
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    eng.step(0.5, 0.5);
+    eng.step(0.5, 1.0);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // 1. Monotonicity: once verified bt_mac is captured, a repeat SessionState with bt_mac=None
+    //    preserves the verified MAC and leaves focus intact.
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alex's iPhone".into()),
+            wireless: true,
+            bt_mac: Some("02:00:00:00:00:AA".into()),
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(subsys.active_wireless_bt_mac(), Some("02:00:00:00:00:AA"));
+    subsys.outbox_continuity.clear();
+
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alex's iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+        },
+        1_200,
+        &mut eng,
+        1.2,
+    );
+    assert_eq!(subsys.active_wireless_bt_mac(), Some("02:00:00:00:00:AA"));
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(subsys.outbox_continuity.is_empty());
+
+    // 2. Duplicate-named phones ("iPhone" A = ..:AA, "iPhone" B = ..:BB):
+    //    Explicit connect targets Phone B. Phone A bounces back with its MAC -> rejected as
+    //    WrongPhone even though display names are identical! Then Phone B replaces it directly
+    //    without disconnect -> classified DistinctSession, matched by MAC, enters CarPlay!
+    eng.handle_input(KodoInput::CarPlayVideoReady(false), 2.0);
+    subsys.on_connect_carplay_session(
+        ConnectCarPlayRequest {
+            target_bt_mac: Some("02:00:00:00:00:BB".into()),
+            target_device_name: Some("iPhone".into()),
+            active_bt_mac_to_preempt: Some("02:00:00:00:00:AA".into()),
+            force_local_teardown: true,
+        },
+        2_000,
+        &mut eng,
+        2.0,
+    );
+    subsys.outbox_continuity.clear();
+
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("iPhone".into()),
+            wireless: true,
+            bt_mac: Some("02:00:00:00:00:AA".into()),
+        },
+        2_300,
+        &mut eng,
+        2.3,
+    );
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(subsys.is_carplay_backgrounded());
+    assert_eq!(subsys.active_wireless_bt_mac(), Some("02:00:00:00:00:AA"));
+
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("iPhone".into()),
+            wireless: true,
+            bt_mac: Some("02:00:00:00:00:BB".into()),
+        },
+        2_700,
+        &mut eng,
+        2.7,
+    );
+    assert_eq!(subsys.active_wireless_bt_mac(), Some("02:00:00:00:00:BB"));
+    assert!(subsys.is_pending_carplay_foreground());
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 2.9);
+    assert!(subsys.on_video_stream_live(true, 2_900, &mut eng, 2.9));
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+}
+
+#[test]
+fn deferred_mac_proof_emits_take_controller_and_wired_switch_is_distinct() {
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    eng.step(0.5, 0.5);
+    eng.step(0.5, 1.0);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // 1. Renamed phone deferred MAC proof: target armed for ("..:CC", "Old BlueZ Name"),
+    //    SessionState #1 arrives as ("Renamed CarPlay", bt_mac=None) -> sends Take(Accessory) and
+    //    iOS ACKs ModesChanged(Accessory); SessionState #2 enriches bt_mac=Some("..:CC") -> proves
+    //    identity, MUST emit ChangeModes(Take Controller) + RequestKeyframe (with zero duplicate
+    //    SetNightMode/SetOemIcons), resist stale ModesChanged(Accessory) within grace, and enter
+    //    Screen::CarPlay on first IDR!
+    subsys.on_connect_carplay_session(
+        ConnectCarPlayRequest {
+            target_bt_mac: Some("02:00:00:00:00:CC".into()),
+            target_device_name: Some("Old BlueZ Name".into()),
+            active_bt_mac_to_preempt: Some("02:00:00:00:00:BB".into()),
+            force_local_teardown: false,
+        },
+        4_000,
+        &mut eng,
+        4.0,
+    );
+    subsys.outbox_continuity.clear();
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Renamed CarPlay".into()),
+            wireless: true,
+            bt_mac: None,
+        },
+        4_300,
+        &mut eng,
+        4.3,
+    );
+    assert!(subsys.is_carplay_backgrounded());
+    assert!(!subsys.is_pending_carplay_foreground());
+    let cmds_wrong: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+    assert!(
+        has_accessory_screen_take(&cmds_wrong),
+        "SessionState #1 name mismatch must yield screen to Accessory: {cmds_wrong:?}"
+    );
+
+    // Intervening ModesChanged(Accessory) ACK from iOS confirms iOS yielded screen ownership.
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Accessory, Entity::Accessory, false),
+        },
+        4_400,
+        &mut eng,
+        4.4,
+    );
+    assert!(subsys.is_carplay_backgrounded());
+    subsys.outbox_continuity.clear();
+    subsys.outbox_directives.clear();
+
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Renamed CarPlay".into()),
+            wireless: true,
+            bt_mac: Some("02:00:00:00:00:CC".into()),
+        },
+        4_500,
+        &mut eng,
+        4.5,
+    );
+    assert_eq!(subsys.active_wireless_bt_mac(), Some("02:00:00:00:00:CC"));
+    assert!(subsys.is_pending_carplay_foreground());
+    assert!(eng.is_pending_carplay_foreground());
+    assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+    let cmds_reclaim: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+    assert!(
+        has_controller_screen_take(&cmds_reclaim),
+        "deferred MAC proof must emit ChangeModes(Take Controller) to reclaim screen from iOS: {cmds_reclaim:?}"
+    );
+    assert!(
+        cmds_reclaim.contains(&ContinuityCommand::RequestKeyframe),
+        "deferred MAC proof must request a keyframe: {cmds_reclaim:?}"
+    );
+    assert!(
+        !cmds_reclaim
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::SetNightMode { .. })),
+        "same-session deferred target promotion must not re-emit SetNightMode: {cmds_reclaim:?}"
+    );
+    assert!(
+        !cmds_reclaim
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::SetOemIcons { .. })),
+        "same-session deferred target promotion must not re-emit SetOemIcons: {cmds_reclaim:?}"
+    );
+    assert!(
+        subsys
+            .outbox_directives
+            .contains(&DaemonDirective::StopNativeUsbAudio)
+    );
+
+    // Stale ModesChanged(Accessory) inside the 1.5 s focus grace must not bounce back to Home;
+    // then iOS ACKs ModesChanged(Controller) and delivers first IDR -> Screen::CarPlay!
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Accessory, Entity::Accessory, false),
+        },
+        4_550,
+        &mut eng,
+        4.55,
+    );
+    assert!(subsys.is_pending_carplay_foreground());
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Controller, Entity::Controller, false),
+        },
+        4_600,
+        &mut eng,
+        4.6,
+    );
+    assert!(subsys.is_pending_carplay_foreground());
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 4.7);
+    assert!(subsys.on_video_stream_live(true, 4_700, &mut eng, 4.7));
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+    // 2. Wireless -> Wired USB transport switch without disconnect is treated as DistinctSession.
+    subsys.return_from_carplay(5_000, &mut eng, 5.0);
+    assert!(subsys.is_carplay_backgrounded());
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Renamed CarPlay".into()),
+            wireless: false,
+            bt_mac: None,
+        },
+        5_200,
+        &mut eng,
+        5.2,
+    );
+    assert!(subsys.is_active_session_wired_usb());
+    assert_eq!(subsys.active_wireless_bt_mac(), None);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+}
+
+#[test]
+fn same_session_identity_refresh_preserves_cancelled_quiesce_and_user_disconnected_policies() {
+    use crate::subsystems::{CANCELLED_QUIESCE_AP_SETTLE_MS, CarPlayReconnectPolicy};
+    use mzd_protocol::BluetoothDevice;
+
+    let mac = "E4:53:41:B8:C2:05";
+    let paired = [BluetoothDevice {
+        address: mac.into(),
+        name: "Alexander's iPhone".into(),
+        connected: false,
+        connecting: false,
+    }];
+
+    // 1. Cancelled-quiesce ACC wake race: SessionState #1 connected with bt_mac=None ->
+    //    ShutdownRequested arms PendingCancelledQuiesceRecovery (target_bt_mac=None) without local
+    //    teardown -> ACC wakes (audio_output_ready=true) -> in-flight SessionState #2 metadata
+    //    refresh drains BEFORE SessionState(false)! Policy MUST stay armed (enriching target MAC)
+    //    and fire ConnectSession(Some(mac)) after SessionState(false) + AP settle!
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    eng.step(0.5, 0.5);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.on_continuity_connected();
+    subsys.set_audio_output_ready(true);
+
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alexander\u{2019}s iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    assert!(subsys.modes.carplay_connected());
+
+    subsys.set_audio_output_ready(false);
+    subsys.on_shutdown_carplay_disconnect_sent(true);
+    assert_eq!(
+        *subsys.reconnect_policy(),
+        CarPlayReconnectPolicy::PendingCancelledQuiesceRecovery {
+            target_bt_mac: None,
+            awake_since_ms: None,
+        }
+    );
+
+    // ACC quickly wakes before cprxd delivers SessionState(false), then dying session's in-flight
+    // bt_mac refresh arrives.
+    subsys.set_audio_output_ready(true);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alexander\u{2019}s iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac.into()),
+        },
+        1_200,
+        &mut eng,
+        1.2,
+    );
+    assert_eq!(
+        *subsys.reconnect_policy(),
+        CarPlayReconnectPolicy::PendingCancelledQuiesceRecovery {
+            target_bt_mac: Some(mac.into()),
+            awake_since_ms: None,
+        },
+        "in-flight SameSessionRefresh must enrich target_bt_mac without disarming recovery"
+    );
+
+    // Now cprxd delivers SessionState(false) for the shutdown DisconnectSession.
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: Some("Alexander\u{2019}s iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac.into()),
+        },
+        1_300,
+        &mut eng,
+        1.3,
+    );
+    subsys.outbox_continuity.clear();
+
+    assert!(!subsys.tick_cancelled_quiesce_recovery(1_400, true, &eng, Some(&paired)));
+    assert!(subsys.tick_cancelled_quiesce_recovery(
+        1_400 + CANCELLED_QUIESCE_AP_SETTLE_MS,
+        true,
+        &eng,
+        Some(&paired)
+    ));
+    assert_eq!(
+        subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
+        vec![ContinuityCommand::ConnectSession {
+            bt_mac: Some(mac.into()),
+        }]
+    );
+    assert_eq!(*subsys.reconnect_policy(), CarPlayReconnectPolicy::Auto);
+
+    // 2. Async UserDisconnected teardown race: user disconnects without local teardown ->
+    //    in-flight SameSessionRefresh arrives before SessionState(false) -> MUST preserve
+    //    UserDisconnected!
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alexander\u{2019}s iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+        },
+        5_000,
+        &mut eng,
+        5.0,
+    );
+    subsys.on_disconnect_carplay_session(Some(mac.into()), false, false, 5_100, &mut eng, 5.1);
+    assert_eq!(
+        *subsys.reconnect_policy(),
+        CarPlayReconnectPolicy::UserDisconnected
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alexander\u{2019}s iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac.into()),
+        },
+        5_150,
+        &mut eng,
+        5.15,
+    );
+    assert_eq!(
+        *subsys.reconnect_policy(),
+        CarPlayReconnectPolicy::UserDisconnected,
+        "in-flight SameSessionRefresh during async user disconnect must not reset to Auto"
+    );
+}

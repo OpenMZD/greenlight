@@ -2351,3 +2351,83 @@ fn sticky_primary_two_phone_hotswap_and_out_of_order_live_wireless_snapshot() {
         "Alexander's iPhone"
     );
 }
+
+#[test]
+fn redundant_carplay_connected_identity_refresh_preserves_pending_foreground() {
+    let dt = 1.0 / 60.0;
+    let mac = StackStr::from_str_trunc("E4:53:41:B8:C2:05");
+
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    let t = step_frames(&mut eng, 60, dt, 0.0);
+    eng.set_paired_devices_with_macs(
+        &[PairedDeviceUi::new("Alexander's iPhone", true, false)],
+        &[mac],
+    );
+
+    // 1. Fresh first-time pairing arms explicit_launch_pending and dismisses pairing to Home.
+    eng.on_new_bt_device_paired_with_mac(
+        Some("E4:53:41:B8:C2:05"),
+        Some("Alexander\u{2019}s iPhone"),
+    );
+
+    // 2. SessionState #1 (bt_mac=None) consumes explicit_launch_pending and arms pending_foreground
+    //    waiting for first H.264 IDR (`CarPlayVideoReady(true)`).
+    eng.set_carplay_session_identity(CarPlaySessionIdentity::Wireless { bt_mac: None });
+    eng.handle_input(
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Alexander\u{2019}s iPhone")),
+        t,
+    );
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    assert!(eng.frame().carplay.live);
+    assert!(eng.is_pending_carplay_foreground());
+    assert_eq!(eng.frame().screen, Screen::Home);
+
+    // 3. SessionState #2 (+201 ms later, BEFORE first IDR) enriches bt_mac and replays
+    //    CarPlayConnected(true): MUST keep pending_foreground armed and promote preferred MAC.
+    eng.set_carplay_session_identity(CarPlaySessionIdentity::Wireless { bt_mac: Some(mac) });
+    eng.handle_input(
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Alexander\u{2019}s iPhone")),
+        t + 0.201,
+    );
+    eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.201);
+    assert!(
+        eng.is_pending_carplay_foreground(),
+        "in-session CarPlayConnected(true) refresh must not clear pending_foreground"
+    );
+    assert_eq!(eng.preferred_primary_mac(), Some("E4:53:41:B8:C2:05"));
+    assert!(eng.is_device_carplay_connected(0));
+    assert_eq!(eng.frame().screen, Screen::Home);
+
+    // 4. First IDR arrives -> sweeps cleanly into Screen::CarPlay!
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t + 0.292);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(!eng.is_pending_carplay_foreground());
+
+    // 5. While backgrounded on Settings, a redundant CarPlayConnected(true) must neither hijack
+    //    focus nor trigger a duplicate emerald arrival wave.
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 1.0);
+    let settled_t = step_frames(&mut eng, 120, dt, t + 1.0);
+    let wave_before = eng.cp_wave;
+    eng.handle_input(KodoInput::CarPlayConnected(true), settled_t);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert!(!eng.is_pending_carplay_foreground());
+    assert!((eng.cp_wave - wave_before).abs() < 1e-6);
+
+    // 6. Genuine user cancel (CommanderRotate) and CarPlayConnected(false) still clear pending_fg.
+    eng.handle_input(KodoInput::CarPlayVideoReady(false), settled_t + 0.1);
+    eng.handle_input(KodoInput::CarPlayConnected(false), settled_t + 0.1);
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), settled_t + 0.2);
+    eng.on_new_bt_device_paired_with_mac(Some("E4:53:41:B8:C2:05"), Some("Alexander's iPhone"));
+    eng.handle_input(KodoInput::CarPlayConnected(true), settled_t + 0.3);
+    assert!(eng.is_pending_carplay_foreground());
+    eng.handle_input(KodoInput::CommanderRotate(1), settled_t + 0.4);
+    assert!(!eng.is_pending_carplay_foreground());
+
+    eng.handle_input(KodoInput::CarPlayConnected(false), settled_t + 0.5);
+    eng.on_new_bt_device_paired_with_mac(Some("E4:53:41:B8:C2:05"), Some("Alexander's iPhone"));
+    eng.handle_input(KodoInput::CarPlayConnected(true), settled_t + 0.6);
+    assert!(eng.is_pending_carplay_foreground());
+    eng.handle_input(KodoInput::CarPlayConnected(false), settled_t + 0.7);
+    assert!(!eng.is_pending_carplay_foreground());
+}

@@ -271,6 +271,29 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_block
     pol.on_user_disconnect_session();
     pol.on_continuity_disconnected();
     assert_eq!(pol, CarPlayReconnectPolicy::UserDisconnected);
+
+    // 5. In-session identity refresh only enriches missing target_bt_mac in
+    //    PendingCancelledQuiesceRecovery without disarming recovery or UserDisconnected.
+    pol.on_session_identity_refreshed(Some(mac));
+    assert_eq!(pol, CarPlayReconnectPolicy::UserDisconnected);
+    pol.on_explicit_connect_or_pair();
+    pol.on_shutdown_disconnect_sent(true, None);
+    pol.on_session_identity_refreshed(Some("not-a-mac"));
+    assert_eq!(
+        pol,
+        CarPlayReconnectPolicy::PendingCancelledQuiesceRecovery {
+            target_bt_mac: None,
+            awake_since_ms: None,
+        }
+    );
+    pol.on_session_identity_refreshed(Some(mac));
+    assert_eq!(
+        pol,
+        CarPlayReconnectPolicy::PendingCancelledQuiesceRecovery {
+            target_bt_mac: Some(mac.into()),
+            awake_since_ms: None,
+        }
+    );
 }
 
 #[test]

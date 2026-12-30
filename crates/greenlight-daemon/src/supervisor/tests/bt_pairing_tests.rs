@@ -23,7 +23,10 @@ use crate::supervisor::bt_pairing::{
     resolve_live_session_bt_mac, should_preserve_hydrated_bt_cache, should_sync_bt_disk_cache,
 };
 use crate::supervisor::settings_maint::hydrate_kodo_and_subsys_from_settings;
-use crate::supervisor::video::carplay::maybe_promote_cached_carplay_device;
+use crate::supervisor::video::carplay::{
+    ActiveMacUpdate, CarPlayVideoState, SessionEdgeSyncInputs, apply_session_edge_to_bt_state,
+    maybe_promote_cached_carplay_device,
+};
 use greenlight_carplay::{ButtonRouterConfig, ContinuityCommand, ContinuityEvent};
 use greenlight_kodo::state::{
     CarPlayLinkStatus, ConfirmKind, HardKey, KodoAction, KodoEngine, KodoInput, PairedDeviceUi,
@@ -1814,4 +1817,275 @@ fn persistent_bt_hw_fault_surfaces_loudly_shields_live_carplay_and_preserves_ext
         h.engine.frame().carplay.fault_reason.as_str(),
         "MFi Auth Chip Fault"
     );
+}
+
+#[test]
+fn carplay_video_state_promotes_cached_primary_when_bt_mac_enriches_mid_session() {
+    let dir = std::env::temp_dir().join(format!(
+        "greenlight-mid-session-mac-promote-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut storage = GuestStorage::open(dir.clone(), 4 * 1024 * 1024);
+    storage.sync_cached_paired_devices(&[
+        CachedPairedDevice {
+            name: "iPhone".to_string(),
+            address: "58:E2:00:00:00:01".to_string(),
+        },
+        CachedPairedDevice {
+            name: "iPhone".to_string(),
+            address: "E4:53:41:B8:C2:05".to_string(),
+        },
+    ]);
+    let bt_devices = [
+        make_bt_device("58:E2:00:00:00:01", "iPhone", false, false),
+        make_bt_device("E4:53:41:B8:C2:05", "iPhone", false, false),
+    ];
+    let eng = KodoEngine::new_live();
+    let mut state = CarPlayVideoState::default();
+
+    // Tick 1: SessionState #1 connects with bt_mac=None; ambiguous duplicate name leaves slot 0
+    // on 58:E2:... until disableBluetooth verifies the peer MAC.
+    let edge1 = state.sync_session_edge(SessionEdgeSyncInputs {
+        carplay_live: true,
+        dmabuf_live: false,
+        transport: &ActiveCarPlayTransport::Wireless { bt_mac: None },
+        bt_devices: &bt_devices,
+        active_connect_mac: None,
+        last_carplay_device: Some("iPhone"),
+        engine: &eng,
+        storage: &mut storage,
+    });
+    assert!(edge1.became_live);
+    assert_eq!(edge1.active_mac_update, ActiveMacUpdate::Unchanged);
+    assert_eq!(
+        storage.settings().cached_paired_devices[0].address,
+        "58:E2:00:00:00:01"
+    );
+
+    // Tick 2: SessionState #2 enriches verified bt_mac=E4:53:41:B8:C2:05 while live -> promotes
+    // slot 1 to cached_paired_devices[0] and signals ActiveMacUpdate::Set!
+    let enriched = ActiveCarPlayTransport::Wireless {
+        bt_mac: Some("E4:53:41:B8:C2:05".to_string()),
+    };
+    let edge2 = state.sync_session_edge(SessionEdgeSyncInputs {
+        carplay_live: true,
+        dmabuf_live: false,
+        transport: &enriched,
+        bt_devices: &bt_devices,
+        active_connect_mac: None,
+        last_carplay_device: Some("iPhone"),
+        engine: &eng,
+        storage: &mut storage,
+    });
+    assert!(!edge2.became_live);
+    assert!(!edge2.became_inactive);
+    assert_eq!(
+        edge2.active_mac_update,
+        ActiveMacUpdate::Set("E4:53:41:B8:C2:05".to_string())
+    );
+    assert_eq!(
+        storage.settings().cached_paired_devices[0].address,
+        "E4:53:41:B8:C2:05"
+    );
+
+    // Tick 3: Steady-state repeat with same verified MAC is strictly idempotent.
+    let edge3 = state.sync_session_edge(SessionEdgeSyncInputs {
+        carplay_live: true,
+        dmabuf_live: true,
+        transport: &enriched,
+        bt_devices: &bt_devices,
+        active_connect_mac: None,
+        last_carplay_device: Some("iPhone"),
+        engine: &eng,
+        storage: &mut storage,
+    });
+    assert_eq!(edge3.active_mac_update, ActiveMacUpdate::Unchanged);
+
+    // Tick 4: Hot-switch to Wired USB clears tracked active wireless MAC without clobbering cache.
+    let edge4 = state.sync_session_edge(SessionEdgeSyncInputs {
+        carplay_live: true,
+        dmabuf_live: true,
+        transport: &ActiveCarPlayTransport::WiredUsb,
+        bt_devices: &bt_devices,
+        active_connect_mac: None,
+        last_carplay_device: Some("iPhone"),
+        engine: &eng,
+        storage: &mut storage,
+    });
+    assert_eq!(edge4.active_mac_update, ActiveMacUpdate::Clear);
+    assert_eq!(
+        storage.settings().cached_paired_devices[0].address,
+        "E4:53:41:B8:C2:05"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn carplay_video_state_handles_live_wireless_none_switches_and_active_connect_mac() {
+    let dir = std::env::temp_dir().join(format!(
+        "greenlight-mid-session-mac-switch-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut storage = GuestStorage::open(dir.clone(), 4 * 1024 * 1024);
+    storage.sync_cached_paired_devices(&[
+        CachedPairedDevice {
+            name: "iPhone".to_string(),
+            address: "E4:53:41:B8:C2:05".to_string(),
+        },
+        CachedPairedDevice {
+            name: "iPhone".to_string(),
+            address: "58:E2:00:00:00:01".to_string(),
+        },
+    ]);
+    let bt_devices = [
+        make_bt_device("58:E2:00:00:00:01", "iPhone", false, false),
+        make_bt_device("E4:53:41:B8:C2:05", "iPhone", false, false),
+    ];
+    let mut eng_mut = KodoEngine::new_live();
+    eng_mut.set_paired_devices_with_macs(
+        &[
+            PairedDeviceUi::new("iPhone", false, false),
+            PairedDeviceUi::new("iPhone", false, false),
+        ],
+        &[
+            StackStr::from_str_trunc("58:E2:00:00:00:01"),
+            StackStr::from_str_trunc("E4:53:41:B8:C2:05"),
+        ],
+    );
+    eng_mut.handle_input(KodoInput::CarPlayConnected(true), 1.0);
+    let mut state = CarPlayVideoState::default();
+    let _ = state.sync_session_edge(SessionEdgeSyncInputs {
+        carplay_live: true,
+        dmabuf_live: true,
+        transport: &ActiveCarPlayTransport::WiredUsb,
+        bt_devices: &bt_devices,
+        active_connect_mac: None,
+        last_carplay_device: Some("iPhone"),
+        engine: &eng_mut,
+        storage: &mut storage,
+    });
+
+    // 1. Live switch WiredUsb -> Wireless { bt_mac: None } resolves target phone via
+    //    active_connect_mac, promotes cached slot 0, and clears active_connect_mac via bt sync.
+    let mut last_active_mac: Option<String> = None;
+    let mut active_connect_mac: Option<String> = Some("58:E2:00:00:00:01".to_string());
+    let wireless_none = ActiveCarPlayTransport::Wireless { bt_mac: None };
+    let edge1 = state.sync_session_edge(SessionEdgeSyncInputs {
+        carplay_live: true,
+        dmabuf_live: true,
+        transport: &wireless_none,
+        bt_devices: &bt_devices,
+        active_connect_mac: active_connect_mac.as_deref(),
+        last_carplay_device: Some("iPhone"),
+        engine: &eng_mut,
+        storage: &mut storage,
+    });
+    assert_eq!(
+        edge1.active_mac_update,
+        ActiveMacUpdate::Set("58:E2:00:00:00:01".to_string())
+    );
+    assert_eq!(
+        storage.settings().cached_paired_devices[0].address,
+        "58:E2:00:00:00:01"
+    );
+    apply_session_edge_to_bt_state(
+        edge1,
+        &wireless_none,
+        false,
+        &mut last_active_mac,
+        &mut active_connect_mac,
+        &mut eng_mut,
+    );
+    assert_eq!(last_active_mac.as_deref(), Some("58:E2:00:00:00:01"));
+    assert_eq!(active_connect_mac, None);
+    assert!(eng_mut.is_device_carplay_connected(0));
+
+    // 2. Enrich to 58:E2:..., then live disconnect-free switch to an unknown wireless phone
+    //    (Wireless { bt_mac: None }, not in bt_devices) MUST exclude 58:E2:... and emit Clear
+    //    instead of leaving last_active_carplay_mac stale on 58:E2:...
+    let wireless_a = ActiveCarPlayTransport::Wireless {
+        bt_mac: Some("58:E2:00:00:00:01".to_string()),
+    };
+    let edge2a = state.sync_session_edge(SessionEdgeSyncInputs {
+        carplay_live: true,
+        dmabuf_live: true,
+        transport: &wireless_a,
+        bt_devices: &bt_devices,
+        active_connect_mac: None,
+        last_carplay_device: Some("iPhone"),
+        engine: &eng_mut,
+        storage: &mut storage,
+    });
+    assert_eq!(
+        edge2a.active_mac_update,
+        ActiveMacUpdate::Set("58:E2:00:00:00:01".to_string())
+    );
+    let single_bt = [make_bt_device("58:E2:00:00:00:01", "iPhone", false, false)];
+    let edge2b = state.sync_session_edge(SessionEdgeSyncInputs {
+        carplay_live: true,
+        dmabuf_live: true,
+        transport: &wireless_none,
+        bt_devices: &single_bt,
+        active_connect_mac: None,
+        last_carplay_device: Some("Guest iPhone"),
+        engine: &eng_mut,
+        storage: &mut storage,
+    });
+    assert_eq!(edge2b.active_mac_update, ActiveMacUpdate::Clear);
+    apply_session_edge_to_bt_state(
+        edge2b,
+        &wireless_none,
+        false,
+        &mut last_active_mac,
+        &mut active_connect_mac,
+        &mut eng_mut,
+    );
+    assert_eq!(last_active_mac, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn apply_session_edge_to_bt_state_preserves_or_clears_active_connect_mac() {
+    let mut eng = KodoEngine::new_live();
+    let wireless_a = ActiveCarPlayTransport::Wireless {
+        bt_mac: Some("58:E2:00:00:00:01".to_string()),
+    };
+    let wireless_b = ActiveCarPlayTransport::Wireless {
+        bt_mac: Some("E4:53:41:B8:C2:05".to_string()),
+    };
+    let mut last_active_mac: Option<String> = None;
+    let mut active_connect_mac: Option<String> = Some("E4:53:41:B8:C2:05".to_string());
+
+    // Backgrounded wrong-phone MAC enrichment preserves pending active_connect_mac for target.
+    apply_session_edge_to_bt_state(
+        crate::supervisor::video::carplay::CarPlaySessionEdge {
+            active_mac_update: ActiveMacUpdate::Set("58:E2:00:00:00:01".to_string()),
+            ..Default::default()
+        },
+        &wireless_a,
+        true,
+        &mut last_active_mac,
+        &mut active_connect_mac,
+        &mut eng,
+    );
+    assert_eq!(last_active_mac.as_deref(), Some("58:E2:00:00:00:01"));
+    assert_eq!(active_connect_mac.as_deref(), Some("E4:53:41:B8:C2:05"));
+
+    // Matching target-phone MAC enrichment clears active_connect_mac cleanly.
+    apply_session_edge_to_bt_state(
+        crate::supervisor::video::carplay::CarPlaySessionEdge {
+            active_mac_update: ActiveMacUpdate::Set("E4:53:41:B8:C2:05".to_string()),
+            ..Default::default()
+        },
+        &wireless_b,
+        true,
+        &mut last_active_mac,
+        &mut active_connect_mac,
+        &mut eng,
+    );
+    assert_eq!(last_active_mac.as_deref(), Some("E4:53:41:B8:C2:05"));
+    assert_eq!(active_connect_mac, None);
 }

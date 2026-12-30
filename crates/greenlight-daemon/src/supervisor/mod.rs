@@ -192,26 +192,17 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) -> Result<(), String> {
                 ui_rec: &ctx.ui_rec,
             },
         );
-        if cp_edge.became_live {
+        if cp_edge.became_live || cp_edge.became_inactive {
             ctx.input.reset_hid_session_log();
-            ctx.bt.last_active_carplay_mac = cp_edge.resolved_active_mac;
-            ctx.bt.active_connect_mac = None;
-            if let Some(ref mac) = ctx.bt.last_active_carplay_mac
-                && matches!(
-                    ctx.subsys.active_carplay_transport(),
-                    crate::subsystems::ActiveCarPlayTransport::Wireless { bt_mac: None }
-                )
-            {
-                ctx.engine.set_carplay_session_identity(
-                    greenlight_kodo::state::CarPlaySessionIdentity::Wireless {
-                        bt_mac: Some(greenlight_kodo::state::StackStr::from_str_trunc(mac)),
-                    },
-                );
-            }
-        } else if cp_edge.became_inactive {
-            ctx.input.reset_hid_session_log();
-            ctx.bt.last_active_carplay_mac = None;
         }
+        video::carplay::apply_session_edge_to_bt_state(
+            cp_edge,
+            ctx.subsys.active_carplay_transport(),
+            ctx.subsys.is_carplay_backgrounded(),
+            &mut ctx.bt.last_active_carplay_mac,
+            &mut ctx.bt.active_connect_mac,
+            &mut ctx.engine,
+        );
         let carplay_live_now = ctx.video.is_carplay_live() || ctx.subsys.modes.carplay_connected();
         ctx.bt
             .pairing

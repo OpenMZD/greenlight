@@ -305,6 +305,22 @@ impl CarPlayReconnectPolicy {
             Self::Auto | Self::PairingWindow { .. } => {}
         }
     }
+
+    /// Enrich `target_bt_mac` during an in-session `SessionState(true)` identity refresh without
+    /// ever disarming `PendingCancelledQuiesceRecovery` or `UserDisconnected`.
+    ///
+    /// A dying pre-shutdown or user-disconnected session can emit an in-flight metadata refresh
+    /// before `cprxd` completes teardown with `SessionState(false)`. Only a fresh or
+    /// distinct-device connect edge may reset reconnect policy via [`Self::on_session_connected`].
+    #[inline]
+    pub fn on_session_identity_refreshed(&mut self, wireless_bt_mac: Option<&str>) {
+        if let Self::PendingCancelledQuiesceRecovery { target_bt_mac, .. } = self
+            && target_bt_mac.is_none()
+            && let Some(mac) = wireless_bt_mac.filter(|m| is_valid_bt_mac(m))
+        {
+            *target_bt_mac = Some(mac.to_string());
+        }
+    }
 }
 
 /// Bounded post-bond Bluetooth -> Wi-Fi CarPlay handoff shield.

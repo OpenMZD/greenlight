@@ -202,6 +202,16 @@ impl CarPlayFocusController {
         self.pending_foreground_since_ms.is_some()
     }
 
+    pub(super) const fn has_backgrounded_explicit_connect(&self) -> bool {
+        matches!(
+            self.focus,
+            CarPlayFocus::Backgrounded {
+                explicit_connect: true,
+                ..
+            }
+        )
+    }
+
     pub(super) fn clear_pending_foreground(&mut self) {
         self.pending_foreground_since_ms = None;
     }

@@ -252,6 +252,59 @@ impl CarPlayFocusController {
         (fresh_connect, !connected && was)
     }
 
+    /// Reclaim foreground CarPlay ownership on an ALREADY-CONNECTED session after an in-session
+    /// identity refresh (`bt_mac: None -> Some(mac)`) proves the session is the deferred explicit
+    /// target that was initially backgrounded with `Take(Accessory)` on a name mismatch.
+    ///
+    /// Unlike [`Self::apply_fresh_connect_focus`], iOS already received `Take(Accessory)` for this
+    /// live session, so we MUST explicitly emit `ChangeModes(Take Controller)` alongside
+    /// `RequestKeyframe` to instruct iOS to resume projecting CarPlay video.
+    pub(in crate::subsystems) fn promote_deferred_explicit_target(
+        &mut self,
+        bt_pairing_active: bool,
+        clock: FocusClock,
+        modes: &mut ModeArbitrator,
+        engine: &mut KodoEngine,
+        out: &mut FocusOutboxes<'_>,
+    ) {
+        if !self.has_backgrounded_explicit_connect() || !modes.carplay_connected() {
+            return;
+        }
+        let rev_hw = engine.hw_reverse_engaged();
+        let frame = engine.frame();
+        let kodo_allows_foreground = frame.awake
+            && !rev_hw
+            && !bt_pairing_active
+            && !frame.pairing.session.is_active()
+            && frame.confirm.active.is_none()
+            && matches!(frame.lifecycle_op_visible, LifecycleOpState::Idle)
+            && !frame.pairing.horizon.is_device_horizon_open();
+        if !kodo_allows_foreground {
+            self.disarm_backgrounded_explicit_connect();
+            return;
+        }
+        self.borrow_suppression.clear();
+        self.focus = CarPlayFocus::Foreground {
+            entering_until_ms: clock.now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS),
+        };
+        Self::set_local_mode_screen_owner(modes, Entity::Controller);
+        let req = ModeChangeRequest {
+            screen: Some(take_anytime(Entity::Controller)),
+            ..Default::default()
+        };
+        out.push_continuity(ContinuityCommand::ChangeModes { request: req });
+        out.push_continuity(ContinuityCommand::RequestKeyframe);
+        out.push_directive(DaemonDirective::StopNativeUsbAudio);
+        if frame.carplay.video_ready {
+            self.pending_foreground_since_ms = None;
+            engine.clear_pending_carplay_foreground();
+            engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), clock.now_s);
+        } else {
+            self.pending_foreground_since_ms = Some(clock.now_ms);
+            engine.arm_pending_carplay_foreground();
+        }
+    }
+
     fn apply_fresh_connect_focus(
         &mut self,
         intent: PrevConnectIntent,

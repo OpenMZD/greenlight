@@ -82,11 +82,142 @@ pub enum ForgetCarPlayScope {
     Unrelated,
 }
 
+/// Classification of an incoming `ContinuityEvent::SessionState { connected: true }` relative to
+/// any currently active Continuity session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConnectedSessionUpdate {
+    /// No Continuity session was active; this is a fresh connect edge.
+    FreshConnect,
+    /// The same live session enriched or repeated its metadata (for example `bt_mac: None -> Some`
+    /// after encrypted `disableBluetooth` verifies the peer MAC).
+    SameSessionRefresh,
+    /// A different phone or different transport (`WiredUsb` <-> `Wireless`) replaced the active
+    /// session without an intervening `SessionState { connected: false }`.
+    DistinctSession,
+}
+
+/// Authoritative identity of the currently connected Continuity CarPlay session.
+///
+/// Couples transport (`ActiveCarPlayTransport`) and normalized per-session display name under one
+/// private owner so disconnect/teardown always clears both atomically and in-session identity
+/// enrichment (`bt_mac: None -> Some(mac)`) stays strictly monotonic.
+#[derive(Debug, Default)]
+pub(super) struct ActiveSessionIdentity {
+    transport: ActiveCarPlayTransport,
+    device_name_norm: Option<String>,
+}
+
+impl ActiveSessionIdentity {
+    #[inline]
+    pub(super) const fn transport(&self) -> &ActiveCarPlayTransport {
+        &self.transport
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.transport = ActiveCarPlayTransport::None;
+        self.device_name_norm = None;
+    }
+
+    /// Classify an incoming `SessionState { connected: true }` against the active session.
+    pub(super) fn classify_incoming(
+        &self,
+        was_session_active: bool,
+        wireless: bool,
+        valid_wireless_mac: Option<&str>,
+        incoming_name: Option<&str>,
+    ) -> ConnectedSessionUpdate {
+        if !was_session_active || matches!(self.transport, ActiveCarPlayTransport::None) {
+            return ConnectedSessionUpdate::FreshConnect;
+        }
+        let next_name_norm = incoming_name.and_then(normalize_device_name);
+        match (&self.transport, wireless) {
+            (ActiveCarPlayTransport::WiredUsb, false) => {
+                if let (Some(prev), Some(next)) =
+                    (self.device_name_norm.as_deref(), next_name_norm.as_deref())
+                    && prev != next
+                {
+                    ConnectedSessionUpdate::DistinctSession
+                } else {
+                    ConnectedSessionUpdate::SameSessionRefresh
+                }
+            }
+            (ActiveCarPlayTransport::Wireless { bt_mac: prev_mac }, true) => {
+                match (prev_mac.as_deref(), valid_wireless_mac) {
+                    (Some(prev), Some(next)) => {
+                        if prev.eq_ignore_ascii_case(next) {
+                            ConnectedSessionUpdate::SameSessionRefresh
+                        } else {
+                            ConnectedSessionUpdate::DistinctSession
+                        }
+                    }
+                    _ => {
+                        if let (Some(prev), Some(next)) =
+                            (self.device_name_norm.as_deref(), next_name_norm.as_deref())
+                            && prev != next
+                        {
+                            ConnectedSessionUpdate::DistinctSession
+                        } else {
+                            ConnectedSessionUpdate::SameSessionRefresh
+                        }
+                    }
+                }
+            }
+            // WiredUsb <-> Wireless transport switch without an intervening disconnect.
+            _ => ConnectedSessionUpdate::DistinctSession,
+        }
+    }
+
+    /// Replace active session identity for a fresh or distinct-device connect.
+    pub(super) fn set_new(
+        &mut self,
+        wireless: bool,
+        valid_wireless_mac: Option<String>,
+        incoming_name: Option<&str>,
+    ) {
+        self.transport = if wireless {
+            ActiveCarPlayTransport::Wireless {
+                bt_mac: valid_wireless_mac,
+            }
+        } else {
+            ActiveCarPlayTransport::WiredUsb
+        };
+        self.device_name_norm = incoming_name.and_then(normalize_device_name);
+    }
+
+    /// Monotonically enrich/refresh the active session's identity without downgrading a
+    /// verified `bt_mac: Some(..)` to `None` or erasing a known session display name.
+    /// Returns `true` when any tracked identity field actually changed.
+    pub(super) fn enrich_same_session(
+        &mut self,
+        valid_wireless_mac: Option<String>,
+        incoming_name: Option<&str>,
+    ) -> bool {
+        let mut changed = false;
+        if let ActiveCarPlayTransport::Wireless { bt_mac } = &mut self.transport
+            && let Some(new_mac) = valid_wireless_mac
+            && bt_mac
+                .as_deref()
+                .is_none_or(|prev| !prev.eq_ignore_ascii_case(&new_mac))
+        {
+            *bt_mac = Some(new_mac);
+            changed = true;
+        }
+        if let Some(next_norm) = incoming_name.and_then(normalize_device_name)
+            && self.device_name_norm.as_deref() != Some(next_norm.as_str())
+        {
+            self.device_name_norm = Some(next_norm);
+            changed = true;
+        }
+        changed
+    }
+}
+
 /// Target binding for an explicit user connect (`ConnectPairedDevice` or newly bonded phone) so
 /// a previously disconnected / other phone reconnecting over mDNS cannot hijack foreground focus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExplicitConnectTarget {
     bt_mac: Option<String>,
+    excluded_bt_mac: Option<String>,
     device_name_norm: Option<String>,
     excluded_device_name_norm: Option<String>,
     expires_at_ms: u64,
@@ -107,11 +238,12 @@ pub(super) struct IncomingDeviceEval {
     pub(super) distinct_device: bool,
 }
 
-/// Owned tracker for explicit multi-phone target binding and last connected CarPlay device name.
+/// Owned tracker for explicit multi-phone target binding and last connected CarPlay device identity.
 #[derive(Debug, Default)]
 pub(super) struct ExplicitTargetTracker {
     target: Option<ExplicitConnectTarget>,
     last_device: Option<String>,
+    last_bt_mac: Option<String>,
 }
 
 impl ExplicitTargetTracker {
@@ -165,6 +297,18 @@ impl ExplicitTargetTracker {
         device_name: Option<String>,
         now_ms: u64,
     ) {
+        let target_mac = bt_mac
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        let excluded_bt_mac = self
+            .last_bt_mac
+            .as_deref()
+            .filter(|prev| {
+                target_mac
+                    .as_deref()
+                    .is_none_or(|t| !t.eq_ignore_ascii_case(prev))
+            })
+            .map(str::to_string);
         let target_norm = device_name.as_deref().and_then(normalize_device_name);
         let excluded_norm = self
             .last_device
@@ -172,7 +316,8 @@ impl ExplicitTargetTracker {
             .and_then(normalize_device_name)
             .filter(|prev| target_norm.as_deref() != Some(prev.as_str()));
         self.target = Some(ExplicitConnectTarget {
-            bt_mac,
+            bt_mac: target_mac,
+            excluded_bt_mac,
             device_name_norm: target_norm,
             excluded_device_name_norm: excluded_norm,
             expires_at_ms: now_ms.saturating_add(EXPLICIT_CONNECT_TARGET_TIMEOUT_MS),
@@ -188,13 +333,15 @@ impl ExplicitTargetTracker {
     }
 
     /// Evaluate an incoming connected CarPlay device against any active explicit connect target,
-    /// log target mismatches, clear satisfied targets, and update `last_device`.
+    /// log target mismatches, clear satisfied targets, and update last connected identity.
     pub(super) fn evaluate_and_record_incoming(
         &mut self,
         incoming_name: Option<&str>,
+        incoming_bt_mac: Option<&str>,
+        wired_usb: bool,
         now_ms: u64,
     ) -> IncomingDeviceEval {
-        let target_match = self.evaluate_target(incoming_name, now_ms);
+        let target_match = self.evaluate_target(incoming_name, incoming_bt_mac, now_ms);
         match target_match {
             TargetMatch::WrongPhone => {
                 let expected = self
@@ -203,8 +350,9 @@ impl ExplicitTargetTracker {
                     .and_then(|t| t.device_name_norm.as_deref().or(t.bt_mac.as_deref()))
                     .unwrap_or("<target>");
                 gl_warn!(
-                    "CARPLAY_TARGET_MISMATCH: incoming='{}' expected='{}' — keeping backgrounded",
+                    "CARPLAY_TARGET_MISMATCH: incoming='{}' bt_mac={} expected='{}', keeping backgrounded",
                     incoming_name.unwrap_or("<unnamed>"),
+                    incoming_bt_mac.unwrap_or("<none>"),
                     expected
                 );
             }
@@ -214,14 +362,36 @@ impl ExplicitTargetTracker {
             TargetMatch::NoTarget => {}
         }
 
-        let mut distinct_device = false;
-        if let Some(trimmed) = incoming_name.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(ref prev) = self.last_device
-                && normalize_device_name(prev) != normalize_device_name(trimmed)
-            {
-                distinct_device = true;
-            }
+        let incoming_trimmed = incoming_name.map(str::trim).filter(|s| !s.is_empty());
+        let name_differs = match (self.last_device.as_deref(), incoming_trimmed) {
+            (Some(prev), Some(inc)) => normalize_device_name(prev) != normalize_device_name(inc),
+            _ => false,
+        };
+        let mac_differs = match (self.last_bt_mac.as_deref(), incoming_bt_mac) {
+            (Some(prev), Some(inc)) => !prev.eq_ignore_ascii_case(inc),
+            _ => false,
+        };
+        let same_authoritative_mac = match (self.last_bt_mac.as_deref(), incoming_bt_mac) {
+            (Some(prev), Some(inc)) => prev.eq_ignore_ascii_case(inc),
+            _ => false,
+        };
+        let distinct_device = if same_authoritative_mac {
+            false
+        } else {
+            mac_differs || name_differs
+        };
+
+        if let Some(trimmed) = incoming_trimmed {
             self.last_device = Some(trimmed.to_string());
+        }
+        if wired_usb {
+            self.last_bt_mac = None;
+        } else if let Some(mac) = incoming_bt_mac {
+            self.last_bt_mac = Some(mac.to_string());
+        } else if distinct_device {
+            // New wireless phone arrived before `disableBluetooth` verified its MAC; clear the
+            // previous session's stale MAC so later enrichment compares cleanly.
+            self.last_bt_mac = None;
         }
 
         IncomingDeviceEval {
@@ -230,11 +400,54 @@ impl ExplicitTargetTracker {
         }
     }
 
-    fn evaluate_target(&mut self, incoming_name: Option<&str>, now_ms: u64) -> TargetMatch {
+    /// Record an in-session identity refresh (`bt_mac: None -> Some(mac)` or updated display name)
+    /// without re-running destructive fresh-connect matching. Returns `true` iff a still-armed
+    /// explicit target just matched the newly verified Bluetooth MAC.
+    pub(super) fn record_session_identity_refresh(
+        &mut self,
+        incoming_name: Option<&str>,
+        incoming_bt_mac: Option<&str>,
+        now_ms: u64,
+    ) -> bool {
+        if let Some(trimmed) = incoming_name.map(str::trim).filter(|s| !s.is_empty()) {
+            self.last_device = Some(trimmed.to_string());
+        }
+        if let Some(mac) = incoming_bt_mac {
+            self.last_bt_mac = Some(mac.to_string());
+        }
+        self.tick_expire(now_ms);
+        if let Some(mac) = incoming_bt_mac
+            && self.matches_mac(mac)
+        {
+            self.target = None;
+            return true;
+        }
+        false
+    }
+
+    fn evaluate_target(
+        &mut self,
+        incoming_name: Option<&str>,
+        incoming_bt_mac: Option<&str>,
+        now_ms: u64,
+    ) -> TargetMatch {
         self.tick_expire(now_ms);
         let Some(ref target) = self.target else {
             return TargetMatch::NoTarget;
         };
+        if let (Some(expected_mac), Some(inc_mac)) = (target.bt_mac.as_deref(), incoming_bt_mac) {
+            return if expected_mac.eq_ignore_ascii_case(inc_mac) {
+                TargetMatch::MatchedTarget
+            } else {
+                TargetMatch::WrongPhone
+            };
+        }
+        if let (Some(excl_mac), Some(inc_mac)) =
+            (target.excluded_bt_mac.as_deref(), incoming_bt_mac)
+            && excl_mac.eq_ignore_ascii_case(inc_mac)
+        {
+            return TargetMatch::WrongPhone;
+        }
         let inc_norm = incoming_name.and_then(normalize_device_name);
         if let (Some(excl), Some(inc)) = (
             target.excluded_device_name_norm.as_deref(),

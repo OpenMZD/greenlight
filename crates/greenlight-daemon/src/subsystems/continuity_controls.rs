@@ -97,7 +97,11 @@ impl GuestSubsystems {
     }
 
     pub fn on_shutdown_carplay_disconnect_sent(&mut self, sent_disconnect: bool) {
-        let target_bt_mac = self.active_transport.wireless_bt_mac().map(str::to_string);
+        let target_bt_mac = self
+            .active_session
+            .transport()
+            .wireless_bt_mac()
+            .map(str::to_string);
         self.reconnect_policy
             .on_shutdown_disconnect_sent(sent_disconnect, target_bt_mac);
     }
@@ -168,7 +172,8 @@ impl GuestSubsystems {
             ForgetCarPlayScope::ActiveSession => ForgetCarPlayScope::ActiveSession,
             ForgetCarPlayScope::PendingConnect => {
                 if bt_mac.as_deref().is_some_and(|mac| {
-                    self.active_transport
+                    self.active_session
+                        .transport()
                         .wireless_bt_mac()
                         .is_some_and(|a| a.eq_ignore_ascii_case(mac))
                 }) {
@@ -180,7 +185,8 @@ impl GuestSubsystems {
             ForgetCarPlayScope::Unrelated => {
                 if let Some(mac) = bt_mac.as_deref() {
                     if self
-                        .active_transport
+                        .active_session
+                        .transport()
                         .wireless_bt_mac()
                         .is_some_and(|a| a.eq_ignore_ascii_case(mac))
                     {
