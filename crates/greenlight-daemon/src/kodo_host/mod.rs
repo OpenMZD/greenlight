@@ -8,6 +8,7 @@
 
 mod camera_dmabuf;
 mod carplay_dmabuf;
+mod carplay_dmabuf_helpers;
 mod dmabuf_ipc;
 pub mod linux_gles;
 

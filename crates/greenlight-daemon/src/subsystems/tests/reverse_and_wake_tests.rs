@@ -170,6 +170,32 @@ fn new_stealth_prewake_fixture() -> (GuestSubsystems, KodoEngine) {
     (subsys, eng)
 }
 
+fn assert_reclaim_controller_cmds(cmds: &[ContinuityCommand], ctx: &str) {
+    assert_eq!(
+        cmds.len(),
+        3,
+        "{ctx}: expected exact [ChangeModes(Take Controller), RequestUi(\"\"), RequestKeyframe], got {cmds:?}"
+    );
+    assert!(
+        matches!(
+            &cmds[0],
+            ContinuityCommand::ChangeModes { request }
+                if request.screen.is_some_and(|s| s.entity == Entity::Controller)
+        ),
+        "{ctx}: expected ChangeModes(Take Controller) first, got {cmds:?}"
+    );
+    assert_eq!(
+        cmds[1],
+        ContinuityCommand::RequestUi { url: String::new() },
+        "{ctx}: expected empty RequestUi second, got {cmds:?}"
+    );
+    assert_eq!(
+        cmds[2],
+        ContinuityCommand::RequestKeyframe,
+        "{ctx}: expected RequestKeyframe last, got {cmds:?}"
+    );
+}
+
 #[test]
 fn wave23b_stealth_prewake_preserves_controller_screen_and_wakes_straight_to_carplay() {
     let ctrl_snap = ModeStateSnapshot {
@@ -252,6 +278,13 @@ fn wave23b_stealth_prewake_preserves_controller_screen_and_wakes_straight_to_car
         "iOS already owned Controller screen -> no redundant ChangeModes on ACC ON"
     );
     assert!(
+        !subsys
+            .outbox_continuity
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::RequestUi { .. })),
+        "iOS already owned Controller screen -> no redundant RequestUi on ACC ON"
+    );
+    assert!(
         subsys
             .outbox_continuity
             .iter()
@@ -264,7 +297,7 @@ fn wave23b_stealth_prewake_preserves_controller_screen_and_wakes_straight_to_car
     );
 
     // 2. If iOS had NOT yet reported `screen_owner == Controller` before ACC ON,
-    //    `on_wake_from_sleep` MUST send `Take(Controller)` + `RequestKeyframe`!
+    //    `on_wake_from_sleep` MUST send `Take(Controller)` + `RequestUi("")` + `RequestKeyframe`!
     let (mut subsys2, mut eng2) = new_stealth_prewake_fixture();
     subsys2.on_continuity_event(
         ContinuityEvent::SessionState {
@@ -282,14 +315,8 @@ fn wave23b_stealth_prewake_preserves_controller_screen_and_wakes_straight_to_car
     eng2.handle_input(KodoInput::WakeSleep { awake: true }, 6.0);
     subsys2.on_wake_from_sleep(6_000, &mut eng2, 6.0);
     assert_eq!(eng2.frame().screen, Screen::CarPlay);
-    assert!(
-        subsys2.outbox_continuity.iter().any(|c| matches!(
-            c,
-            ContinuityCommand::ChangeModes { request }
-                if request.screen.is_some_and(|s| s.entity == Entity::Controller)
-        )),
-        "must send Take(Controller) on ACC ON when iOS had not reported Controller"
-    );
+    let wake_cmds: Vec<ContinuityCommand> = subsys2.outbox_continuity.drain(..).collect();
+    assert_reclaim_controller_cmds(&wake_cmds, "wake reclaim");
 }
 
 #[test]
@@ -461,20 +488,8 @@ fn wave25_level_driven_sync_reverse_state_cold_boot_recovery_and_carplay_jump() 
         } if entering_until_ms > 9_500
     ));
     assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
-    assert!(
-        subsys.outbox_continuity.iter().any(|c| matches!(
-            c,
-            ContinuityCommand::ChangeModes { request }
-                if request.screen.is_some_and(|s| s.entity == Entity::Controller)
-        )),
-        "must send Take(Controller) when iOS hadn't yet reported Controller ownership"
-    );
-    assert!(
-        subsys
-            .outbox_continuity
-            .iter()
-            .any(|c| matches!(c, ContinuityCommand::RequestKeyframe))
-    );
+    let exit_cmds: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+    assert_reclaim_controller_cmds(&exit_cmds, "exit_reverse reclaim");
     assert!(
         subsys
             .outbox_directives
@@ -726,5 +741,60 @@ fn carplay_video_watchdog_transitions_suppression_live_and_grace_exclusively() {
     assert_eq!(
         wd.observe(true, 4_600, session_active, true),
         VideoWatchdogStep::BecameLive
+    );
+}
+
+#[test]
+fn exit_reverse_skips_redundant_reclaim_when_ios_already_controller() {
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    let mut eng = KodoEngine::new_live();
+    eng.set_paired_devices(&[greenlight_kodo::state::PairedDeviceUi::new(
+        "Alexander\u{2019}s iPhone",
+        false,
+        true,
+    )]);
+    eng.enter_cold_reverse_boot(true, false);
+    subsys.sync_reverse_state(true, 100, &mut eng, 0.1);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Alexander\u{2019}s iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+        },
+        4_500,
+        &mut eng,
+        4.5,
+    );
+    let ctrl_snap = ModeStateSnapshot {
+        carplay_connected: true,
+        screen_owner: Entity::Controller,
+        screen_permanent_owner: Entity::Controller,
+        screen_borrowed: false,
+        main_audio_owner: Entity::Accessory,
+        main_audio_permanent_owner: Entity::Accessory,
+        main_audio_borrowed: false,
+        turn_by_turn: None,
+        phone_call: None,
+        speech: None,
+        reverse_active: true,
+    };
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: ctrl_snap,
+        },
+        4_600,
+        &mut eng,
+        4.6,
+    );
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 4.7);
+    subsys.outbox_continuity.clear();
+
+    subsys.sync_reverse_state(false, 9_500, &mut eng, 9.5);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(
+        subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
+        vec![ContinuityCommand::RequestKeyframe],
+        "exit_reverse must not emit redundant ChangeModes or RequestUi when iOS already owns Controller"
     );
 }

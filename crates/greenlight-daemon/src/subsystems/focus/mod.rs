@@ -394,6 +394,29 @@ impl CarPlayFocusController {
         false
     }
 
+    /// Reclaim permanent CarPlay Screen ownership from `Entity::Accessory` back to
+    /// `Entity::Controller` (`Take Controller`, `RequestUi`, `RequestKeyframe`).
+    ///
+    /// iOS 15+ ignores a bare `ChangeModes(Take Controller)` after permanent `Take(Accessory)`;
+    /// pairing it with `RequestUi` (`""` for default CarPlay dashboard or a target deep-link URL)
+    /// wakes CarPlay Screen reliably without stealing `main_audio`.
+    pub(super) fn push_reclaim_controller_screen(
+        out: &mut FocusOutboxes<'_>,
+        request_ui: Option<CarPlayUiUrl>,
+    ) {
+        let req = ModeChangeRequest {
+            screen: Some(take_anytime(Entity::Controller)),
+            ..Default::default()
+        };
+        out.push_continuity(ContinuityCommand::ChangeModes { request: req });
+        let url = request_ui
+            .as_ref()
+            .map_or("", CarPlayUiUrl::as_url_str)
+            .to_string();
+        out.push_continuity(ContinuityCommand::RequestUi { url });
+        out.push_continuity(ContinuityCommand::RequestKeyframe);
+    }
+
     pub(super) fn sync_local_screen_owner(
         &mut self,
         screen: Screen,
@@ -414,12 +437,7 @@ impl CarPlayFocusController {
                 entering_until_ms: now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS),
             };
             Self::set_local_mode_screen_owner(modes, Entity::Controller);
-            let req = ModeChangeRequest {
-                screen: Some(take_anytime(Entity::Controller)),
-                ..Default::default()
-            };
-            out.push_continuity(ContinuityCommand::ChangeModes { request: req });
-            out.push_continuity(ContinuityCommand::RequestKeyframe);
+            Self::push_reclaim_controller_screen(out, None);
         } else if screen != Screen::Reverse && screen != Screen::CarPlayStandby {
             engine.clear_pending_carplay_foreground();
             self.borrow_suppression.call = modes.phone_call_owner() == Some(Entity::Controller);
@@ -477,13 +495,10 @@ impl CarPlayFocusController {
                 self.pending_foreground_since_ms = Some(now_ms);
             }
             if !ios_already_controller {
-                let req = ModeChangeRequest {
-                    screen: Some(take_anytime(Entity::Controller)),
-                    ..Default::default()
-                };
-                out.push_continuity(ContinuityCommand::ChangeModes { request: req });
+                Self::push_reclaim_controller_screen(out, None);
+            } else {
+                out.push_continuity(ContinuityCommand::RequestKeyframe);
             }
-            out.push_continuity(ContinuityCommand::RequestKeyframe);
             out.push_directive(DaemonDirective::StopNativeUsbAudio);
         } else if matches!(self.focus, CarPlayFocus::Foreground { .. }) {
             self.sync_local_screen_owner(
@@ -531,17 +546,7 @@ impl CarPlayFocusController {
             entering_until_ms: target_grace_until,
         };
         Self::set_local_mode_screen_owner(modes, Entity::Controller);
-        let req = ModeChangeRequest {
-            screen: Some(take_anytime(Entity::Controller)),
-            ..Default::default()
-        };
-        out.push_continuity(ContinuityCommand::ChangeModes { request: req });
-        let url = request_ui
-            .as_ref()
-            .map_or("", CarPlayUiUrl::as_url_str)
-            .to_string();
-        out.push_continuity(ContinuityCommand::RequestUi { url });
-        out.push_continuity(ContinuityCommand::RequestKeyframe);
+        Self::push_reclaim_controller_screen(out, request_ui);
         out.push_directive(DaemonDirective::StopNativeUsbAudio);
         engine.clear_pending_carplay_foreground();
         engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), clock.now_s);

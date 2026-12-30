@@ -1925,13 +1925,24 @@ fn deferred_mac_proof_emits_take_controller_and_wired_switch_is_distinct() {
     assert!(eng.is_pending_carplay_foreground());
     assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
     let cmds_reclaim: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
-    assert!(
-        has_controller_screen_take(&cmds_reclaim),
-        "deferred MAC proof must emit ChangeModes(Take Controller) to reclaim screen from iOS: {cmds_reclaim:?}"
+    assert_eq!(
+        cmds_reclaim.len(),
+        3,
+        "deferred MAC proof must emit exact [ChangeModes(Take Controller), RequestUi(\"\"), RequestKeyframe]: {cmds_reclaim:?}"
     );
     assert!(
-        cmds_reclaim.contains(&ContinuityCommand::RequestKeyframe),
-        "deferred MAC proof must request a keyframe: {cmds_reclaim:?}"
+        has_controller_screen_take(&cmds_reclaim[..1]),
+        "deferred MAC proof must emit ChangeModes(Take Controller) first: {cmds_reclaim:?}"
+    );
+    assert_eq!(
+        cmds_reclaim[1],
+        ContinuityCommand::RequestUi { url: String::new() },
+        "deferred MAC proof must emit empty RequestUi to wake iOS CarPlay screen: {cmds_reclaim:?}"
+    );
+    assert_eq!(
+        cmds_reclaim[2],
+        ContinuityCommand::RequestKeyframe,
+        "deferred MAC proof must emit RequestKeyframe last: {cmds_reclaim:?}"
     );
     assert!(
         !cmds_reclaim
@@ -2129,4 +2140,33 @@ fn same_session_identity_refresh_preserves_cancelled_quiesce_and_user_disconnect
         CarPlayReconnectPolicy::UserDisconnected,
         "in-flight SameSessionRefresh during async user disconnect must not reset to Auto"
     );
+}
+
+#[test]
+fn sync_local_screen_owner_carplay_reclaim_emits_request_ui_alongside_take_controller() {
+    let mut eng = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    subsys.on_carplay_connected(true, 1_000, &mut eng, 1.0);
+    subsys.sync_local_screen_owner(Screen::Home, 1_100, &mut eng, 1.1);
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Accessory, Entity::Accessory, false),
+        },
+        1_200,
+        &mut eng,
+        1.2,
+    );
+    subsys.outbox_continuity.clear();
+
+    subsys.sync_local_screen_owner(Screen::CarPlay, 1_500, &mut eng, 1.5);
+    let cmds: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+    assert_eq!(
+        cmds.len(),
+        3,
+        "sync_local_screen_owner(CarPlay) must emit exact [ChangeModes(Take Controller), RequestUi(\"\"), RequestKeyframe]: {cmds:?}"
+    );
+    assert!(has_controller_screen_take(&cmds[..1]));
+    assert_eq!(cmds[1], ContinuityCommand::RequestUi { url: String::new() });
+    assert_eq!(cmds[2], ContinuityCommand::RequestKeyframe);
 }

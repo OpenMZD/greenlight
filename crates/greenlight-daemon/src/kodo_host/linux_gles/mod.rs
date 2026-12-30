@@ -258,6 +258,11 @@ impl KodoGlesHost {
             .clear(ipc, &mut self.renderer, &mut self.display)
     }
 
+    pub fn release_active_dmabufs(&mut self, ipc: Option<&PacedDmabufClient>) -> bool {
+        self.carplay
+            .release_active(ipc, &mut self.renderer, &mut self.display)
+    }
+
     pub fn clear_dmabufs_preserving_blur(
         &mut self,
         ipc: Option<&PacedDmabufClient>,

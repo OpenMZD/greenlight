@@ -229,7 +229,7 @@ impl VideoPresentationPipeline {
             ui_rec,
         });
         if let Some(ref mut host) = self.host {
-            let _ = host.clear_dmabufs(self.video_ipc.as_ref());
+            let _ = host.release_active_dmabufs(self.video_ipc.as_ref());
         }
         self.cp_video.last_carplay_edge_luma = None;
         if self.cp_video.last_cp_video_ready {

@@ -131,13 +131,10 @@ impl CarPlayFocusController {
             };
             Self::set_local_mode_screen_owner(modes, Entity::Controller);
             if !ios_already_controller {
-                let req = ModeChangeRequest {
-                    screen: Some(take_anytime(Entity::Controller)),
-                    ..Default::default()
-                };
-                out.push_continuity(ContinuityCommand::ChangeModes { request: req });
+                Self::push_reclaim_controller_screen(out, None);
+            } else {
+                out.push_continuity(ContinuityCommand::RequestKeyframe);
             }
-            out.push_continuity(ContinuityCommand::RequestKeyframe);
             out.push_directive(DaemonDirective::StopNativeUsbAudio);
         } else if let CarPlayFocus::Backgrounded {
             pending_accessory_sync,
@@ -257,8 +254,9 @@ impl CarPlayFocusController {
     /// target that was initially backgrounded with `Take(Accessory)` on a name mismatch.
     ///
     /// Unlike [`Self::apply_fresh_connect_focus`], iOS already received `Take(Accessory)` for this
-    /// live session, so we MUST explicitly emit `ChangeModes(Take Controller)` alongside
-    /// `RequestKeyframe` to instruct iOS to resume projecting CarPlay video.
+    /// live session, so we MUST explicitly emit `ChangeModes(Take Controller)`,
+    /// `RequestUi { url: "" }`, and `RequestKeyframe` to instruct iOS to resume projecting CarPlay
+    /// video.
     pub(in crate::subsystems) fn promote_deferred_explicit_target(
         &mut self,
         bt_pairing_active: bool,
@@ -288,12 +286,7 @@ impl CarPlayFocusController {
             entering_until_ms: clock.now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS),
         };
         Self::set_local_mode_screen_owner(modes, Entity::Controller);
-        let req = ModeChangeRequest {
-            screen: Some(take_anytime(Entity::Controller)),
-            ..Default::default()
-        };
-        out.push_continuity(ContinuityCommand::ChangeModes { request: req });
-        out.push_continuity(ContinuityCommand::RequestKeyframe);
+        Self::push_reclaim_controller_screen(out, None);
         out.push_directive(DaemonDirective::StopNativeUsbAudio);
         if frame.carplay.video_ready {
             self.pending_foreground_since_ms = None;

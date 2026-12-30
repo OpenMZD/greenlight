@@ -417,3 +417,250 @@ fn carplay_ring_uses_depth2_and_camera_ring_uses_depth1_latest_frame_wins() {
     assert_eq!(cam_ring.pending_len(), 1);
     assert_eq!(cam_ring.peek_pending().map(|p| p.slot_index), Some(2));
 }
+
+struct RecordingCarPlayPoolOps {
+    supports_overlay: bool,
+    direct_overlay_active: bool,
+    events: Vec<String>,
+    released: Vec<u32>,
+}
+
+impl RecordingCarPlayPoolOps {
+    fn new(supports_overlay: bool) -> Self {
+        Self {
+            supports_overlay,
+            direct_overlay_active: false,
+            events: Vec::new(),
+            released: Vec::new(),
+        }
+    }
+}
+
+impl super::carplay_dmabuf_helpers::CarPlayPoolOps for RecordingCarPlayPoolOps {
+    fn wait_pending_flip(&mut self, phase: &str) {
+        self.events.push(format!("wait_flip:{phase}"));
+    }
+
+    fn is_direct_overlay_active(&self) -> bool {
+        self.direct_overlay_active
+    }
+
+    fn clear_direct_overlay_pool(&mut self) {
+        self.direct_overlay_active = false;
+        self.events.push("clear_direct_overlay".into());
+    }
+
+    fn supports_direct_overlay(&self) -> bool {
+        self.supports_overlay
+    }
+
+    fn display_size(&self) -> (u32, u32) {
+        (800, 480)
+    }
+
+    fn register_direct_overlay_pool(
+        &mut self,
+        slots: &[mzd_display::DirectOverlaySlotDesc],
+    ) -> Result<bool, String> {
+        self.events
+            .push(format!("register_overlay:{}", slots.len()));
+        Ok(self.supports_overlay && !slots.is_empty())
+    }
+
+    fn set_external_carplay_texture(
+        &mut self,
+        tex: Option<(greenlight_kodo::renderer::gl::GLuint, bool)>,
+    ) {
+        self.events.push(format!("set_ext_tex:{}", tex.is_some()));
+    }
+
+    fn reset_carplay_to_black(&mut self) {
+        self.events.push("reset_black".into());
+    }
+
+    fn send_release(&mut self, buf_idx: u32) {
+        self.released.push(buf_idx);
+        self.events.push(format!("release:{buf_idx}"));
+    }
+}
+
+fn make_nv12_reg_v2(count: u32) -> mzd_protocol::DmabufRegV2 {
+    mzd_protocol::DmabufRegV2 {
+        cmd: mzd_protocol::dmabuf::DMABUF_CMD_REGISTER_V2,
+        count,
+        width: 800,
+        height: 480,
+        y_stride: 800,
+        u_offset: 800 * 480,
+        v_offset: 0,
+        uv_stride: 800,
+        buf_size: 800 * 480 * 3 / 2,
+        fourcc: mzd_protocol::dmabuf::FOURCC_NV12,
+    }
+}
+
+fn make_present(buf_idx: u32, seq: u32) -> mzd_protocol::DmabufPresent {
+    mzd_protocol::DmabufPresent {
+        cmd: mzd_protocol::dmabuf::DMABUF_CMD_PRESENT,
+        buf_idx,
+        seq,
+        fps_x10: 600,
+        meta_word: 0,
+    }
+}
+
+fn open_dummy_fds(count: usize) -> Vec<std::os::fd::OwnedFd> {
+    (0..count)
+        .map(|_| std::fs::File::open("/dev/null").unwrap().into())
+        .collect()
+}
+
+#[test]
+fn carplay_dmabuf_release_active_preserves_ring_across_zero_frame_disconnect() {
+    use super::carplay_dmabuf::CarPlayDmabufPool;
+
+    // Reproduces exact bench session_id=2 -> DisconnectDevice -> session_id=3 sequence:
+    // mzd-vpu registers 4 DMABUF slots, disconnects before decoding a frame (no CMD_STOP),
+    // teardown calls release_active(), then the next session immediately sends Present(0).
+    let mut pool = CarPlayDmabufPool::new(None, 0);
+    let mut ops = RecordingCarPlayPoolOps::new(true);
+    pool.register_with(make_nv12_reg_v2(4), open_dummy_fds(4), &mut ops);
+    assert!(pool.is_ring_live());
+    assert_eq!(pool.slot_raw_fd_count(), 4);
+    assert!(pool.is_direct_overlay_ready());
+    assert!(!pool.has_bound_frame());
+
+    ops.events.clear();
+    ops.released.clear();
+    let was_live = pool.release_active_with(&mut ops);
+    assert!(!was_live);
+    assert!(
+        pool.is_ring_live(),
+        "release_active must keep DMABUF ring registered"
+    );
+    assert_eq!(
+        pool.slot_raw_fd_count(),
+        4,
+        "release_active must retain slot_raw_fds"
+    );
+    assert!(pool.is_direct_overlay_ready());
+    assert!(ops.released.is_empty());
+    assert!(
+        !ops.events.iter().any(|e| e == "clear_direct_overlay"),
+        "inactive overlay must not be torn down unnecessarily: {:?}",
+        ops.events
+    );
+    assert!(ops.events.iter().any(|e| e == "reset_black"));
+
+    // Next session immediately presents slot 0: must succeed with zero dropped frames!
+    let dropped = pool.enqueue_present(make_present(0, 1), None);
+    assert!(
+        !dropped,
+        "Present(0) after release_active must not be dropped"
+    );
+    assert!(pool.has_pending());
+    assert!(!pool.has_warned_unregistered_present());
+}
+
+#[test]
+fn carplay_dmabuf_release_active_orders_overlay_clear_before_release_and_keeps_ring_warm() {
+    use super::carplay_dmabuf::CarPlayDmabufPool;
+
+    let mut pool = CarPlayDmabufPool::new(None, 0);
+    let mut ops = RecordingCarPlayPoolOps::new(true);
+    pool.register_with(make_nv12_reg_v2(4), open_dummy_fds(4), &mut ops);
+
+    // Enqueue slot 0 -> commit bound (active display), enqueue slot 1 (pending), mark DP-FG active.
+    assert!(!pool.enqueue_present(make_present(0, 1), None));
+    pool.commit_bound_for_test(0);
+    assert!(!pool.enqueue_present(make_present(1, 2), None));
+    assert!(pool.has_bound_frame());
+    assert!(pool.has_pending());
+    ops.direct_overlay_active = true;
+    ops.events.clear();
+    ops.released.clear();
+
+    let _ = pool.release_active_with(&mut ops);
+    assert!(!pool.has_bound_frame());
+    assert!(!pool.stream_live());
+    assert!(!pool.has_pending());
+    assert!(pool.is_ring_live());
+    assert_eq!(pool.slot_raw_fd_count(), 4);
+    assert!(pool.is_direct_overlay_ready());
+
+    // Both tracked slots (0 and 1) must be released strictly AFTER disabling DP-FG & black reset,
+    // and strictly BEFORE re-registering KMS overlay FBs.
+    let mut released_sorted = ops.released.clone();
+    released_sorted.sort_unstable();
+    assert_eq!(released_sorted, vec![0, 1]);
+    let idx_wait = ops
+        .events
+        .iter()
+        .position(|e| e == "wait_flip:release_active_dmabufs")
+        .expect("wait_flip must run");
+    let idx_clear_ov = ops
+        .events
+        .iter()
+        .position(|e| e == "clear_direct_overlay")
+        .expect("clear_direct_overlay must run when had_overlay");
+    let idx_black = ops
+        .events
+        .iter()
+        .position(|e| e == "reset_black")
+        .expect("reset_black must run");
+    let idx_first_rel = ops
+        .events
+        .iter()
+        .position(|e| e.starts_with("release:"))
+        .expect("CMD_RELEASE must run");
+    let idx_last_rel = ops
+        .events
+        .iter()
+        .rposition(|e| e.starts_with("release:"))
+        .expect("CMD_RELEASE must run");
+    let idx_reg_ov = ops
+        .events
+        .iter()
+        .position(|e| e == "register_overlay:4")
+        .expect("overlay pool must re-register from warm ring");
+    assert!(idx_wait < idx_clear_ov);
+    assert!(idx_clear_ov < idx_black);
+    assert!(idx_black < idx_first_rel);
+    assert!(idx_last_rel < idx_reg_ov);
+
+    // Subsequent Present works immediately on the warm ring.
+    assert!(!pool.enqueue_present(make_present(0, 3), None));
+    assert!(pool.has_pending());
+}
+
+#[test]
+fn carplay_dmabuf_enqueue_present_warns_once_per_unregistered_epoch_and_resets_on_register() {
+    use super::carplay_dmabuf::CarPlayDmabufPool;
+    use super::carplay_dmabuf_helpers::UnregisteredPresentGuard;
+
+    // Direct single-shot guard verification.
+    let mut guard = UnregisteredPresentGuard::default();
+    assert!(!guard.has_warned());
+    assert!(guard.note_present_without_pool(0, 1));
+    assert!(guard.has_warned());
+    assert!(!guard.note_present_without_pool(1, 2));
+    guard.reset();
+    assert!(!guard.has_warned());
+    assert!(guard.note_present_without_pool(2, 3));
+
+    // Integrated CarPlayDmabufPool unregistered epoch -> register resets -> Present succeeds.
+    let mut pool = CarPlayDmabufPool::new(None, 0);
+    assert!(!pool.is_ring_live());
+    assert!(!pool.has_warned_unregistered_present());
+    assert!(pool.enqueue_present(make_present(0, 1), None));
+    assert!(pool.has_warned_unregistered_present());
+    assert!(pool.enqueue_present(make_present(1, 2), None));
+    assert!(pool.has_warned_unregistered_present());
+
+    let mut ops = RecordingCarPlayPoolOps::new(false);
+    pool.register_with(make_nv12_reg_v2(4), open_dummy_fds(4), &mut ops);
+    assert!(!pool.has_warned_unregistered_present());
+    assert!(!pool.enqueue_present(make_present(0, 3), None));
+    assert!(pool.has_pending());
+    assert!(!pool.has_warned_unregistered_present());
+}
