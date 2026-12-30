@@ -42,11 +42,18 @@ pub const CONCURRENT_24GHZ_SCAN_FREQS_MHZ: &[u16] = &[
     2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462,
 ];
 
-/// Total scan deadline across all 11 sequential 2.4 GHz channels on an active AP radio (18 s).
+/// Number of sequential 2.4 GHz active scan passes across channels 1..=11 during concurrent
+/// WL1285Q Multi-Role scanning (`BI=40`, ~9.96 ms dwell per channel).
 ///
-/// Idle scans still finish in ~0.6 s; the 18 s ceiling provides headroom over live Wireless
-/// CarPlay video sweeps (~7 s empirical across 11 channels) while staying cleanly inside the
-/// Companion UI 25 s client timeout.
+/// Empirical bench data showed a single pass sees all -50 dBm APs only ~56% of the time and
+/// returns 0 APs ~19% of the time; 4 sequential passes (~1.8-3.4 s total) reach 100% recall with
+/// zero CarPlay disconnects while fitting comfortably inside [`CONCURRENT_SCAN_TIMEOUT`] (18 s).
+pub const CONCURRENT_SCAN_PASSES: usize = 4;
+
+/// Total scan deadline across all sequential 2.4 GHz passes on an active AP radio (18 s).
+///
+/// Idle 4-pass sweeps finish in ~1.8-3.4 s; the 18 s ceiling provides headroom during active
+/// Wireless CarPlay video while staying cleanly inside the Companion UI 25 s client timeout.
 pub const CONCURRENT_SCAN_TIMEOUT: Duration = Duration::from_secs(18);
 
 /// Bounded per-channel timeout for each single-channel `iw dev scan0 scan freq <mhz> flush` (4 s).
@@ -229,6 +236,30 @@ pub fn scan_nearby_networks_with_backend(
     cancel: &AtomicBool,
     scan_lock: &Mutex<()>,
 ) -> WifiScanOutcome {
+    let default_timeout = match mode {
+        WifiScanMode::DedicatedStaIface(_) => DEDICATED_SCAN_TIMEOUT,
+        WifiScanMode::ConcurrentMultiRoleVif { .. } => CONCURRENT_SCAN_TIMEOUT,
+    };
+    scan_nearby_networks_with_backend_timeout(
+        backend,
+        mode,
+        exclude_ssids,
+        cancel,
+        scan_lock,
+        default_timeout,
+    )
+}
+
+/// Execute one serialized, cancel-aware Companion Wi-Fi scan through `backend` using an explicit
+/// total sweep timeout (used in deterministic deadline tests alongside production defaults).
+pub fn scan_nearby_networks_with_backend_timeout(
+    backend: &dyn WifiScanBackend,
+    mode: &WifiScanMode,
+    exclude_ssids: &[&str],
+    cancel: &AtomicBool,
+    scan_lock: &Mutex<()>,
+    total_timeout: Duration,
+) -> WifiScanOutcome {
     if cancel.load(Ordering::Acquire) {
         return WifiScanOutcome::Cancelled;
     }
@@ -242,14 +273,14 @@ pub fn scan_nearby_networks_with_backend(
 
     match mode {
         WifiScanMode::DedicatedStaIface(iface) => {
-            scan_dedicated_sta_iface(backend, iface, exclude_ssids, cancel)
+            scan_dedicated_sta_iface(backend, iface, exclude_ssids, total_timeout, cancel)
         }
         WifiScanMode::ConcurrentMultiRoleVif { ap_iface, scan_vif } => {
             let _vif_guard = match ScanVifGuard::create(backend, ap_iface, scan_vif) {
                 Ok(g) => g,
                 Err(e) => return WifiScanOutcome::Failed(e),
             };
-            scan_concurrent_24ghz_channels(backend, scan_vif, exclude_ssids, cancel)
+            scan_concurrent_24ghz_channels(backend, scan_vif, exclude_ssids, total_timeout, cancel)
         }
     }
 }
@@ -258,13 +289,14 @@ fn scan_dedicated_sta_iface(
     backend: &dyn WifiScanBackend,
     iface: &str,
     exclude_ssids: &[&str],
+    total_timeout: Duration,
     cancel: &AtomicBool,
 ) -> WifiScanOutcome {
     if let Err(e) = validate_iface_name(iface) {
         return WifiScanOutcome::Failed(format!("Invalid scan interface: {e}"));
     }
-    let deadline = Instant::now() + DEDICATED_SCAN_TIMEOUT;
-    match backend.run_iw_scan(iface, &[], false, DEDICATED_SCAN_TIMEOUT, cancel) {
+    let deadline = Instant::now() + total_timeout;
+    match backend.run_iw_scan(iface, &[], false, total_timeout, cancel) {
         Ok(_) if cancel.load(Ordering::Acquire) => WifiScanOutcome::Cancelled,
         Ok(raw) => WifiScanOutcome::Ok(parse_iw_scan_networks_excluding(&raw, exclude_ssids)),
         Err(_) if cancel.load(Ordering::Acquire) => {
@@ -450,55 +482,71 @@ fn recover_concurrent_ebusy(
     }
 }
 
-/// Scan all 11 active 2.4 GHz channels sequentially (`1 channel per CMD_SCAN`) on `scan_vif`,
-/// parsing and merging each channel incrementally into a deduplicated network map within a bounded
-/// per-channel timeout and total scan deadline.
+/// Scan all 11 active 2.4 GHz channels across up to [`CONCURRENT_SCAN_PASSES`] sequential passes
+/// (`1 channel per CMD_SCAN`) on `scan_vif`, merging every discovered BSS incrementally into one
+/// strongest-RSSI map within `total_timeout`.
 ///
-/// Preserves partial discovered networks if non-empty, returns `Ok([])` only when all 11 channels
-/// complete cleanly with zero errors, and surfaces failures loudly whenever an empty sweep
-/// encountered timeouts, `-EBUSY`, or early deadline cutoff.
+/// Pass 1 runs to completion or deadline; Passes 2..=4 continue while `!cancel` and deadline has
+/// remaining budget. Never fails a sweep that already found networks (`!best.is_empty()`), returns
+/// `Ok([])` whenever Pass 1 completed all 11 channels with zero errors, and surfaces Pass-1 errors
+/// loudly whenever an empty sweep encountered Pass-1 failures or early cutoff.
 fn scan_concurrent_24ghz_channels(
     backend: &dyn WifiScanBackend,
     scan_vif: &str,
     exclude_ssids: &[&str],
+    total_timeout: Duration,
     cancel: &AtomicBool,
 ) -> WifiScanOutcome {
-    let deadline = Instant::now() + CONCURRENT_SCAN_TIMEOUT;
+    let deadline = Instant::now() + total_timeout;
     let mut best: BTreeMap<String, (i32, WifiScanSecurity)> = BTreeMap::new();
-    let mut succeeded = 0usize;
-    let mut failed = 0usize;
-    let mut first_err: Option<String> = None;
+    let mut pass1_succeeded = 0usize;
+    let mut pass1_failed = 0usize;
+    let mut pass1_first_err: Option<String> = None;
     let mut recovery = SweepRecoveryState::default();
 
-    for &freq_mhz in CONCURRENT_24GHZ_SCAN_FREQS_MHZ {
+    'passes: for pass in 0..CONCURRENT_SCAN_PASSES {
         if cancel.load(Ordering::Acquire) {
             return WifiScanOutcome::Cancelled;
         }
-        match scan_single_concurrent_channel(
-            backend,
-            scan_vif,
-            freq_mhz,
-            deadline,
-            cancel,
-            &mut recovery,
-        ) {
-            ChannelStep::Ok(raw) => {
-                succeeded += 1;
-                merge_iw_scan_networks_excluding(&mut best, &raw, exclude_ssids);
+        if pass > 0 && Instant::now() >= deadline {
+            break;
+        }
+        for &freq_mhz in CONCURRENT_24GHZ_SCAN_FREQS_MHZ {
+            if cancel.load(Ordering::Acquire) {
+                return WifiScanOutcome::Cancelled;
             }
-            ChannelStep::Cancelled => return WifiScanOutcome::Cancelled,
-            ChannelStep::Continue(e) => {
-                failed += 1;
-                if first_err.is_none() {
-                    first_err = Some(e);
+            match scan_single_concurrent_channel(
+                backend,
+                scan_vif,
+                freq_mhz,
+                deadline,
+                cancel,
+                &mut recovery,
+            ) {
+                ChannelStep::Ok(raw) => {
+                    if pass == 0 {
+                        pass1_succeeded += 1;
+                    }
+                    merge_iw_scan_networks_excluding(&mut best, &raw, exclude_ssids);
                 }
-            }
-            ChannelStep::AbortSweep(e) => {
-                failed += 1;
-                if first_err.is_none() {
-                    first_err = Some(e);
+                ChannelStep::Cancelled => return WifiScanOutcome::Cancelled,
+                ChannelStep::Continue(e) => {
+                    if pass == 0 {
+                        pass1_failed += 1;
+                        if pass1_first_err.is_none() {
+                            pass1_first_err = Some(e);
+                        }
+                    }
                 }
-                break;
+                ChannelStep::AbortSweep(e) => {
+                    if pass == 0 {
+                        pass1_failed += 1;
+                        if pass1_first_err.is_none() {
+                            pass1_first_err = Some(e);
+                        }
+                    }
+                    break 'passes;
+                }
             }
         }
     }
@@ -508,10 +556,12 @@ fn scan_concurrent_24ghz_channels(
     }
     if !best.is_empty() {
         WifiScanOutcome::Ok(finalize_scanned_networks(best))
-    } else if failed == 0 && succeeded == CONCURRENT_24GHZ_SCAN_FREQS_MHZ.len() {
+    } else if pass1_failed == 0 && pass1_succeeded == CONCURRENT_24GHZ_SCAN_FREQS_MHZ.len() {
         WifiScanOutcome::Ok(Vec::new())
     } else {
-        WifiScanOutcome::Failed(first_err.unwrap_or_else(|| "Wi-Fi scan timed out".to_string()))
+        WifiScanOutcome::Failed(
+            pass1_first_err.unwrap_or_else(|| "Wi-Fi scan timed out".to_string()),
+        )
     }
 }
 

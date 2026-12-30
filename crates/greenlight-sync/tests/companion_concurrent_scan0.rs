@@ -5,12 +5,13 @@
 
 use flate2::read::GzDecoder;
 use greenlight_sync::{
-    CONCURRENT_24GHZ_SCAN_FREQS_MHZ, CONCURRENT_CHANNEL_SCAN_TIMEOUT, CONCURRENT_SCAN_TIMEOUT,
-    CompanionStatusSnapshot, DEFAULT_CONCURRENT_SCAN_VIF, IW_EXIT_EBUSY, IW_EXIT_ENOENT,
-    SCAN_ABORT_TIMEOUT, ScannedWifiNetwork, SetupServerConfig, SetupServerHandle, WifiScanBackend,
-    WifiScanMode, WifiScanOutcome, WifiScanSecurity, build_iw_scan_abort_args, build_iw_scan_args,
-    classify_iw_scan_abort_exit, is_wl128x_multi_role_available_at,
+    CONCURRENT_24GHZ_SCAN_FREQS_MHZ, CONCURRENT_CHANNEL_SCAN_TIMEOUT, CONCURRENT_SCAN_PASSES,
+    CONCURRENT_SCAN_TIMEOUT, CompanionStatusSnapshot, DEFAULT_CONCURRENT_SCAN_VIF, IW_EXIT_EBUSY,
+    IW_EXIT_ENOENT, SCAN_ABORT_TIMEOUT, ScannedWifiNetwork, SetupServerConfig, SetupServerHandle,
+    WifiScanBackend, WifiScanMode, WifiScanOutcome, WifiScanSecurity, build_iw_scan_abort_args,
+    build_iw_scan_args, classify_iw_scan_abort_exit, is_wl128x_multi_role_available_at,
     parse_iw_scan_networks_excluding, parse_iw_scan_ssids, scan_nearby_networks_with_backend,
+    scan_nearby_networks_with_backend_timeout,
 };
 use std::fs;
 use std::io::{Read, Write};
@@ -480,8 +481,9 @@ fn scan0_raii_teardown_runs_unconditionally_on_success_errors_cancel_and_panic()
     let cancel = AtomicBool::new(false);
     let lock = Mutex::new(());
 
-    // 1. Success path: cleans stale scan0, adds scan0, brings up, runs 11 single-channel 2.4 GHz
-    //    active scans with flush (2412..=2462 step 5), and tears down scan0 once on exit.
+    // 1. Success path: cleans stale scan0, adds scan0, brings up, runs 4 sequential passes of
+    //    11 single-channel 2.4 GHz active scans with flush (2412..=2462 step 5), and tears down
+    //    scan0 once on exit.
     let ok_be = MockScanBackend {
         scan_output: SAMPLE_IW_SCAN.to_string(),
         ..MockScanBackend::default()
@@ -494,12 +496,14 @@ fn scan0_raii_teardown_runs_unconditionally_on_success_errors_cancel_and_panic()
         ScanOp::AddManagedVif("wlan0".into(), "scan0".into()),
         ScanOp::LinkUp("scan0".into()),
     ];
-    for &freq in CONCURRENT_24GHZ_SCAN_FREQS_MHZ {
-        expected_ops.push(ScanOp::IwScan {
-            iface: "scan0".into(),
-            freqs_mhz: vec![freq],
-            flush: true,
-        });
+    for _ in 0..CONCURRENT_SCAN_PASSES {
+        for &freq in CONCURRENT_24GHZ_SCAN_FREQS_MHZ {
+            expected_ops.push(ScanOp::IwScan {
+                iface: "scan0".into(),
+                freqs_mhz: vec![freq],
+                flush: true,
+            });
+        }
     }
     expected_ops.push(ScanOp::LinkDown("scan0".into()));
     expected_ops.push(ScanOp::DelVif("scan0".into()));
@@ -646,10 +650,10 @@ fn scan0_per_channel_loop_merges_dedups_tolerates_partial_error_and_aborts_on_ca
         fail_ch: Some(2442),
     };
     let res = scan_nearby_networks_with_backend(&be, &mode, &[], &cancel, &lock);
-    assert_eq!(
-        be.ops.lock().unwrap().as_slice(),
-        CONCURRENT_24GHZ_SCAN_FREQS_MHZ
-    );
+    let expected_freqs: Vec<u16> = (0..CONCURRENT_SCAN_PASSES)
+        .flat_map(|_| CONCURRENT_24GHZ_SCAN_FREQS_MHZ.iter().copied())
+        .collect();
+    assert_eq!(be.ops.lock().unwrap().as_slice(), expected_freqs.as_slice());
     assert_eq!(
         res,
         WifiScanOutcome::Ok(vec![
@@ -813,7 +817,7 @@ fn companion_http_scan0_serializes_concurrent_scans_and_serves_polished_ui() {
     GzDecoder::new(&body_ui[..])
         .read_to_string(&mut ui_html)
         .unwrap();
-    assert!(ui_html.contains("Scanning nearby Wi-Fi..."));
+    assert!(ui_html.contains("Scanning nearby 2.4 GHz networks..."));
     assert!(ui_html.contains("scan-row"));
     assert!(ui_html.contains("sec-pill"));
     assert!(ui_html.contains("rssiBars"));
@@ -1400,5 +1404,206 @@ fn iw_scan_abort_exit_enoent_254_recovers_timeout_and_ebusy_races() {
     assert_eq!(
         res_unsup,
         WifiScanOutcome::Failed("Wi-Fi scan timed out".into())
+    );
+}
+
+#[test]
+fn companion_ui_explains_upload_diagnostics_and_gates_empty_saved_networks() {
+    let srv = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            ..SetupServerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let addr = srv.bind_addr();
+    let (st, _, body) = raw_http_bytes(
+        addr,
+        format!("GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+    );
+    srv.shutdown();
+    assert_eq!(st, 200);
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("Scanning nearby 2.4 GHz networks..."));
+    assert!(html.contains("pauses CarPlay and this Companion page"));
+    assert!(html.contains("configured telemetry server"));
+    assert!(html.contains("Add a Wi-Fi network in the Wi-Fi tab first"));
+    assert!(html.contains("$('btn-upload').disabled=!hasNets;"));
+    assert!(!html.contains('\u{2014}'));
+}
+
+#[test]
+fn scan0_four_pass_union_and_strongest_rssi_deduplication() {
+    assert_eq!(CONCURRENT_SCAN_PASSES, 4);
+    let lock = Mutex::new(());
+    let cancel = AtomicBool::new(false);
+
+    // 4-pass union + strongest-RSSI deduplication across passes (44 single-channel iw scans).
+    let be_union = ScriptedScanBackend::new(None, |_iface, freqs, call_idx, _c| {
+        let pass = call_idx / CONCURRENT_24GHZ_SCAN_FREQS_MHZ.len();
+        let f = freqs[0];
+        let out = match (pass, f) {
+            (0, 2412) => single_bss("NetA", -68),
+            (1, 2412) => concat!(
+                "BSS aa:00:00:00:00:11(on scan0)\n",
+                "\tcapability: ESS Privacy\n",
+                "\tsignal: -51.00 dBm\n",
+                "\tSSID: NetA\n",
+                "\tRSN:\t * Version: 1\n",
+                "\t\t * Authentication suites: SAE PSK\n",
+            )
+            .to_string(),
+            (1, 2437) => single_bss("NetB", -54),
+            (2, 2462) => single_bss("NetC", -61),
+            // Pass 4 weaker NetB (-70) must NOT overwrite Pass 2's stronger -54 dBm reading.
+            (3, 2437) => format!("{}{}", single_bss("NetB", -70), single_bss("NetD", -45)),
+            _ => String::new(),
+        };
+        Ok(out)
+    });
+    let res_union =
+        scan_nearby_networks_with_backend(&be_union, &scan0_mode(), &[], &cancel, &lock);
+    assert_eq!(
+        res_union,
+        WifiScanOutcome::Ok(vec![
+            ScannedWifiNetwork {
+                ssid: "NetD".into(),
+                rssi_dbm: -45,
+                security: WifiScanSecurity::Wpa2,
+            },
+            ScannedWifiNetwork {
+                ssid: "NetA".into(),
+                rssi_dbm: -51,
+                security: WifiScanSecurity::Wpa3,
+            },
+            ScannedWifiNetwork {
+                ssid: "NetB".into(),
+                rssi_dbm: -54,
+                security: WifiScanSecurity::Wpa2,
+            },
+            ScannedWifiNetwork {
+                ssid: "NetC".into(),
+                rssi_dbm: -61,
+                security: WifiScanSecurity::Wpa2,
+            },
+        ])
+    );
+    let union_scans = be_union
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, ScanOp::IwScan { .. }))
+        .count();
+    assert_eq!(
+        union_scans,
+        CONCURRENT_SCAN_PASSES * CONCURRENT_24GHZ_SCAN_FREQS_MHZ.len()
+    );
+}
+
+#[test]
+fn scan0_four_pass_deadline_early_exit_cancel_and_pass1_error_surfacing() {
+    let lock = Mutex::new(());
+    let cancel = AtomicBool::new(false);
+
+    // 1. Mid-pass-2 deadline expiry returns Ok with all already-discovered networks (never Failed).
+    let be_deadline = ScriptedScanBackend::new(None, |_iface, freqs, call_idx, _c| {
+        let pass = call_idx / CONCURRENT_24GHZ_SCAN_FREQS_MHZ.len();
+        if pass == 0 && freqs[0] == 2437 {
+            return Ok(single_bss("Pass1Home", -50));
+        }
+        if pass == 1 && freqs[0] == 2417 {
+            thread::sleep(Duration::from_millis(75));
+            return Ok(single_bss("Pass2Bonus", -58));
+        }
+        Ok(String::new())
+    });
+    let res_dl = scan_nearby_networks_with_backend_timeout(
+        &be_deadline,
+        &scan0_mode(),
+        &[],
+        &cancel,
+        &lock,
+        Duration::from_millis(55),
+    );
+    assert_eq!(
+        res_dl,
+        WifiScanOutcome::Ok(vec![
+            ScannedWifiNetwork {
+                ssid: "Pass1Home".into(),
+                rssi_dbm: -50,
+                security: WifiScanSecurity::Wpa2,
+            },
+            ScannedWifiNetwork {
+                ssid: "Pass2Bonus".into(),
+                rssi_dbm: -58,
+                security: WifiScanSecurity::Wpa2,
+            },
+        ])
+    );
+    let dl_scans = be_deadline
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, ScanOp::IwScan { .. }))
+        .count();
+    assert_eq!(dl_scans, CONCURRENT_24GHZ_SCAN_FREQS_MHZ.len() + 2);
+    assert_eq!(
+        be_deadline.ops().last(),
+        Some(&ScanOp::DelVif("scan0".into()))
+    );
+
+    // 2. Cancellation mid-pass-2 exits immediately with Cancelled and tears down scan0.
+    let cancel_p2 = AtomicBool::new(false);
+    let be_cancel_p2 = ScriptedScanBackend::new(None, |_iface, freqs, call_idx, c| {
+        let pass = call_idx / CONCURRENT_24GHZ_SCAN_FREQS_MHZ.len();
+        if pass == 0 && freqs[0] == 2412 {
+            return Ok(single_bss("Pass1Only", -52));
+        }
+        if pass == 1 && freqs[0] == 2422 {
+            c.store(true, Ordering::Release);
+        }
+        Ok(String::new())
+    });
+    let res_c2 =
+        scan_nearby_networks_with_backend(&be_cancel_p2, &scan0_mode(), &[], &cancel_p2, &lock);
+    assert_eq!(res_c2, WifiScanOutcome::Cancelled);
+    let c2_scans = be_cancel_p2
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, ScanOp::IwScan { .. }))
+        .count();
+    assert_eq!(c2_scans, CONCURRENT_24GHZ_SCAN_FREQS_MHZ.len() + 3);
+    assert_eq!(
+        be_cancel_p2.ops().last(),
+        Some(&ScanOp::DelVif("scan0".into()))
+    );
+
+    // 3. Pass-1-only error surfacing:
+    //    3a. Clean empty Pass 1 (11/11 Ok) followed by Pass 2 errors still returns Ok([]).
+    let be_p2_err = ScriptedScanBackend::new(None, |_iface, _freqs, call_idx, _c| {
+        let pass = call_idx / CONCURRENT_24GHZ_SCAN_FREQS_MHZ.len();
+        if pass == 0 {
+            Ok(String::new())
+        } else {
+            Err("Wi-Fi scan timed out".to_string())
+        }
+    });
+    let res_p2_err =
+        scan_nearby_networks_with_backend(&be_p2_err, &scan0_mode(), &[], &cancel, &lock);
+    assert_eq!(res_p2_err, WifiScanOutcome::Ok(Vec::new()));
+
+    //    3b. Pass 1 transient error with zero APs found across all passes surfaces Pass-1 error.
+    let be_p1_err = ScriptedScanBackend::new(None, |_iface, freqs, call_idx, _c| {
+        let pass = call_idx / CONCURRENT_24GHZ_SCAN_FREQS_MHZ.len();
+        if pass == 0 && freqs[0] == 2417 {
+            Err("transient pass1 EIO".to_string())
+        } else {
+            Ok(String::new())
+        }
+    });
+    let res_p1_err =
+        scan_nearby_networks_with_backend(&be_p1_err, &scan0_mode(), &[], &cancel, &lock);
+    assert_eq!(
+        res_p1_err,
+        WifiScanOutcome::Failed("transient pass1 EIO".into())
     );
 }

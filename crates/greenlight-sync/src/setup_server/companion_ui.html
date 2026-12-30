@@ -90,6 +90,7 @@ button.row,a.row{cursor:pointer}
 .bars i:nth-child(3){height:12px}
 .bars i.on{background:rgba(226,232,240,.92)}
 .cta{width:100%;margin-top:20px;padding:13px 16px;border-radius:12px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.10);color:#fff;font:600 15px inherit;cursor:pointer}
+.cta:disabled{opacity:.42;cursor:default}
 .cta.ok{border-color:rgba(110,231,183,.38);background:rgba(110,231,183,.14);color:#d1fae5}
 .danger{width:100%;margin-top:10px;padding:10px 12px;border:0;background:transparent;color:rgba(248,113,113,.84);font:500 14px inherit;cursor:pointer}
 .toast{margin-top:12px;min-height:18px;font-size:12.5px;line-height:1.4;color:rgba(110,231,183,.92);text-align:center}
@@ -237,8 +238,9 @@ button.row,a.row{cursor:pointer}
       <div class="row"><div class="rmain"><div class="rt">Last Sync</div></div><span class="val mint" id="sys-last">Never</span></div>
       <a class="row no-div" href="/api/logs/latest" download><div class="rmain"><div class="rt" style="color:var(--ice)">Download Latest Flight Log (.tar.gz)</div></div><span class="chev">&rsaquo;</span></a>
     </div>
-    <button id="btn-upload" class="cta" type="button" style="margin-top:14px">Upload Diagnostics Now</button>
-    <p class="foot">Uses any saved network, including On Demand phone hotspots.</p>
+    <button id="btn-upload" class="cta" type="button" style="margin-top:14px" disabled>Upload Diagnostics Now</button>
+    <p class="foot" id="sys-upload-hint">The car bundles its flight logs, temporarily pauses CarPlay and this Companion page to join a saved Wi-Fi network (including On Demand hotspots), and uploads to the configured telemetry server. CarPlay resumes after the upload finishes.</p>
+    <p class="foot hidden" id="sys-upload-empty" style="color:rgba(253,224,71,.88)">Add a Wi-Fi network in the Wi-Fi tab first before uploading diagnostics.</p>
     <div class="toast" id="sys-toast"></div>
 
     <div class="sec-row"><span class="sec">About</span></div>
@@ -317,6 +319,9 @@ function renderState(){
   $('in-url').value=S.upload_url||'';
   $('in-tok').value='';
   $('in-tok').placeholder=S.has_bearer_token?'Saved (leave blank to keep)':'Leave blank for Greenlight default';
+  const hasNets=Array.isArray(S.networks)&&S.networks.length>0;
+  $('btn-upload').disabled=!hasNets;
+  $('sys-upload-empty').classList.toggle('hidden',hasNets);
   $('sys-qcnt').textContent=String(S.queued_logs_count||0);
   $('sys-qbytes').textContent=Math.round((S.queued_logs_bytes||0)/1024)+' KB compressed';
   $('sys-last').textContent=S.last_sync_label||'Never';
@@ -459,7 +464,7 @@ $('btn-scan').onclick=async()=>{
   scanTimer=timer;
   btn.disabled=true;btn.textContent='Scanning...';
   box.classList.remove('hidden');
-  renderScanState(box,'Scanning nearby Wi-Fi...',{spin:true});
+  renderScanState(box,'Scanning nearby 2.4 GHz networks...',{spin:true});
   try{
     const d=await api('/api/wifi/scan',ctrl?{signal:ctrl.signal}:{});
     if(mySeq!==scanSeq)return;
@@ -523,7 +528,8 @@ $('tog-diag').onclick=()=>S&&saveSettings({share_diagnostics:!S.share_diagnostic
 $('btn-url-reset').onclick=()=>saveSettings({upload_url:'',clear_bearer_token:true},'Reset to Greenlight default');
 $('btn-save-srv').onclick=()=>saveSettings({upload_url:$('in-url').value.trim(),upload_bearer_token:$('in-tok').value.trim()||null},'Server updated');
 $('btn-upload').onclick=async()=>{
-  try{await api('/api/upload-now',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});toast('sys-toast','Upload requested on car');}
+  if(!S||!Array.isArray(S.networks)||!S.networks.length){toast('sys-toast','Add a saved Wi-Fi network in the Wi-Fi tab first.',true);return;}
+  try{await api('/api/upload-now',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});toast('sys-toast','Upload started on car. This page will disconnect briefly while uploading.');}
   catch(err){toast('sys-toast',err.message,true);}
 };
 api('/api/state').then(d=>{S=d;renderState();}).catch(err=>toast('list-toast',err.message,true));

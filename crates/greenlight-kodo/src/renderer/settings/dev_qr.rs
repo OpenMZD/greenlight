@@ -95,7 +95,7 @@ impl KodoRenderer {
         self.ribbons.clear();
         self.text.clear();
 
-        self.draw_dev_qr_left_stage(engine, a);
+        self.draw_dev_qr_left_stage(engine, f, a);
 
         // Tapered vertical spatial divider (`x = 342, y = 248`)
         self.ribbons.push_tapered_v_beam(BeamSpec {
@@ -114,7 +114,7 @@ impl KodoRenderer {
         self.flush_text(&pane_mvp, false);
     }
 
-    fn draw_dev_qr_left_stage(&mut self, engine: &KodoEngine, a: f32) {
+    fn draw_dev_qr_left_stage(&mut self, engine: &KodoEngine, f: &KodoFrameState, a: f32) {
         let qr = &engine.dev_state().qr;
         if qr.matrix.dim > 0 {
             draw_inverted_smooth_liquid_qr(
@@ -154,22 +154,47 @@ impl KodoRenderer {
 
         // Dynamic bookmarkable URL below QR (never hardcoded IP; omitted until daemon sends URL/host)
         if !qr.host_port.is_empty() {
-            self.str_buf.clear();
             let hp = qr.host_port.as_str();
-            if hp.starts_with("http://") || hp.starts_with("https://") {
+            let has_scheme = hp
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+                || hp
+                    .as_bytes()
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"));
+            let is_mdns_local = hp.eq_ignore_ascii_case("greenlight.local")
+                || hp.eq_ignore_ascii_case("http://greenlight.local");
+            self.str_buf.clear();
+            if is_mdns_local {
+                let _ = write!(self.str_buf, "http://greenlight.local");
+            } else if has_scheme {
                 let _ = write!(self.str_buf, "{hp}");
             } else {
                 let _ = write!(self.str_buf, "http://{hp}");
             }
+            let primary_y = if is_mdns_local { 392.0 } else { 396.0 };
             self.text.push_truncated(
                 self.str_buf.as_str(),
                 276.0,
-                [QR_CENTER_X, 396.0],
+                [QR_CENTER_X, primary_y],
                 FontWeight::Regular,
                 FONT_MICRO,
                 TextAlign::Center,
                 rgba(RGB_SLATE_LIGHT, 0.88 * a),
             );
+            if is_mdns_local {
+                let fallback_alpha = (0.68 + 0.10 * f.day_w) * a;
+                self.text.push_truncated(
+                    "or 192.168.100.1",
+                    276.0,
+                    [QR_CENTER_X, 420.0],
+                    FontWeight::Regular,
+                    FONT_MICRO,
+                    TextAlign::Center,
+                    rgba(RGB_TEXT_HINT, fallback_alpha),
+                );
+            }
         }
     }
 

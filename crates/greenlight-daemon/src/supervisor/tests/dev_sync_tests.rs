@@ -3375,7 +3375,8 @@ fn qr_companion_selects_concurrent_scan0_only_when_wl128x_multi_role_verified() 
             .iter()
             .filter(|op| op.as_str() == "scan:scan0:1:true")
             .count(),
-        11
+        greenlight_sync::CONCURRENT_SCAN_PASSES
+            * greenlight_sync::CONCURRENT_24GHZ_SCAN_FREQS_MHZ.len()
     );
     assert_eq!(ops_mr.last().map(String::as_str), Some("del:scan0"));
     ctrl_mr.shutdown_all();

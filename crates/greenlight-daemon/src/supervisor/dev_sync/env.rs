@@ -347,10 +347,15 @@ pub(super) fn read_live_ap_ssid(hostapd_conf_path: &Path) -> String {
     DEV_DEFAULT_AP_SSID.to_string()
 }
 
-/// Format `"192.168.100.1"` on port 80, or `"<ip>:<port>"` on non-80 test/simulator ports.
-pub(super) fn format_host_port(addr: SocketAddr) -> String {
+/// Format `"greenlight.local"` on `192.168.100.1:80` when mDNS is active, `"192.168.100.1"` on
+/// port 80 fallback, or `"<ip>:<port>"` on non-80 test/simulator ports.
+pub(super) fn format_host_port(addr: SocketAddr, mdns_active: bool) -> String {
     if addr.port() == 80 {
-        addr.ip().to_string()
+        if mdns_active && addr.ip() == std::net::IpAddr::V4(greenlight_sync::CARPLAY_AP_IP) {
+            greenlight_sync::COMPANION_MDNS_HOSTNAME.to_string()
+        } else {
+            addr.ip().to_string()
+        }
     } else {
         addr.to_string()
     }

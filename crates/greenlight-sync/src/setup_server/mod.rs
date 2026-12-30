@@ -11,6 +11,7 @@
 mod api;
 mod api_networks;
 mod http;
+mod mdns;
 mod payload;
 mod routes;
 mod wifi_scan;
@@ -18,16 +19,23 @@ mod wifi_scan_linux;
 mod wifi_scan_parse;
 
 pub use api::{CompanionEvent, CompanionStatusSnapshot};
+pub use mdns::{
+    COMPANION_MDNS_HOSTNAME, COMPANION_MDNS_URL, MDNS_A_RESPONSE_LEN,
+    MDNS_LEGACY_UNICAST_RESPONSE_LEN, MDNS_LEGACY_UNICAST_TTL_SECS, MDNS_MULTICAST_V4, MDNS_PORT,
+    MDNS_RECORD_TTL_SECS, MDNS_STARTUP_ANNOUNCE_COUNT, MDNS_STARTUP_ANNOUNCE_INTERVAL,
+    MdnsQueryMatch, MdnsResponderHandle, build_mdns_a_response,
+    build_mdns_legacy_unicast_a_response, choose_mdns_reply_target, parse_mdns_query,
+};
 pub use wifi_scan::{
-    CONCURRENT_24GHZ_SCAN_FREQS_MHZ, CONCURRENT_CHANNEL_SCAN_TIMEOUT, CONCURRENT_SCAN_TIMEOUT,
-    DEDICATED_SCAN_TIMEOUT, DEFAULT_CONCURRENT_SCAN_VIF, DEFAULT_WL128X_MR_FW_PATH,
-    DEFAULT_WLCORE_PREFER_MR_PATH, IW_EXIT_EBUSY, IW_EXIT_ENOENT, SCAN_ABORT_TIMEOUT,
-    ScannedWifiNetwork, WifiScanBackend, WifiScanMode, WifiScanOutcome, WifiScanSecurity,
-    build_iw_scan_abort_args, build_iw_scan_args, classify_iw_scan_abort_exit,
+    CONCURRENT_24GHZ_SCAN_FREQS_MHZ, CONCURRENT_CHANNEL_SCAN_TIMEOUT, CONCURRENT_SCAN_PASSES,
+    CONCURRENT_SCAN_TIMEOUT, DEDICATED_SCAN_TIMEOUT, DEFAULT_CONCURRENT_SCAN_VIF,
+    DEFAULT_WL128X_MR_FW_PATH, DEFAULT_WLCORE_PREFER_MR_PATH, IW_EXIT_EBUSY, IW_EXIT_ENOENT,
+    SCAN_ABORT_TIMEOUT, ScannedWifiNetwork, WifiScanBackend, WifiScanMode, WifiScanOutcome,
+    WifiScanSecurity, build_iw_scan_abort_args, build_iw_scan_args, classify_iw_scan_abort_exit,
     is_wl128x_multi_role_available, is_wl128x_multi_role_available_at, parse_iw_scan_networks,
     parse_iw_scan_networks_excluding, parse_iw_scan_ssids, scan_nearby_networks,
-    scan_nearby_networks_with_backend, scan_nearby_ssids, scan_nearby_ssids_cancelable,
-    unescape_iw_ssid,
+    scan_nearby_networks_with_backend, scan_nearby_networks_with_backend_timeout,
+    scan_nearby_ssids, scan_nearby_ssids_cancelable, unescape_iw_ssid,
 };
 
 use crate::config::{CARPLAY_AP_IP, DevSyncConfig};
@@ -127,13 +135,14 @@ impl fmt::Debug for SetupServerConfig {
 
 /// Handle to a running parked Kodo Companion micro-HTTP server.
 ///
-/// Automatically cancels and joins the listener thread on [`Drop`].
+/// Automatically cancels and joins the listener and optional mDNS responder threads on [`Drop`].
 pub struct SetupServerHandle {
     bind_addr: SocketAddr,
     cancel: Arc<AtomicBool>,
     rx: Receiver<DevSyncConfig>,
     event_rx: Receiver<CompanionEvent>,
     thread: Option<JoinHandle<()>>,
+    mdns: Option<MdnsResponderHandle>,
 }
 
 impl Drop for SetupServerHandle {
@@ -142,6 +151,9 @@ impl Drop for SetupServerHandle {
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
+        if let Some(m) = self.mdns.take() {
+            m.shutdown();
+        }
     }
 }
 
@@ -149,6 +161,7 @@ impl fmt::Debug for SetupServerHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SetupServerHandle")
             .field("bind_addr", &self.bind_addr)
+            .field("mdns_active", &self.mdns.is_some())
             .field("cancelled", &self.cancel.load(Ordering::Acquire))
             .finish()
     }
@@ -195,12 +208,34 @@ impl SetupServerHandle {
             .spawn(move || run_server_loop(listener, state))
             .map_err(|e| SetupServerError::BindFailed(format!("spawn server thread: {e}")))?;
 
+        // Start RFC 6762 `greenlight.local` mDNS responder strictly when bound to production
+        // port 80 on a non-loopback IPv4 (such as `192.168.100.1` on the CarPlay AP). Fail open
+        // cleanly if UDP 5353 cannot bind so Companion HTTP setup remains reachable via IP.
+        let mdns = if bound_addr.port() == DEFAULT_SETUP_SERVER_PORT
+            && let IpAddr::V4(v4) = bound_addr.ip()
+            && !v4.is_loopback()
+            && !v4.is_unspecified()
+        {
+            match MdnsResponderHandle::start(v4, Arc::clone(&cancel)) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    eprintln!(
+                        "COMPANION_MDNS_BIND_WARN: UDP 5353 bind for {v4} failed ({e}); falling back to IP URL"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             bind_addr: bound_addr,
             cancel,
             rx,
             event_rx,
             thread: Some(thread),
+            mdns,
         })
     }
 
@@ -208,15 +243,17 @@ impl SetupServerHandle {
         self.bind_addr
     }
 
+    /// True when the co-resident RFC 6762 `greenlight.local` mDNS responder is active.
+    pub fn mdns_active(&self) -> bool {
+        self.mdns.is_some()
+    }
+
     /// Bookmarkable uppercase ISO 18004 Alphanumeric URL encoded inside the dash QR code:
-    /// `HTTP://192.168.100.1` (20 chars, V2-Q 25x25 with safe center-crest RS margin) on port 80,
-    /// or `HTTP://<ip>:<port>` on non-80 test/simulator ports.
+    /// `HTTP://GREENLIGHT.LOCAL` (23 chars, V2-Q 25x25 with safe center-crest RS margin) when
+    /// bound to `192.168.100.1:80` with mDNS active, `HTTP://<ip>` on port 80 fallback, or
+    /// `HTTP://<ip>:<port>` on non-80 test/simulator ports.
     pub fn setup_url(&self) -> String {
-        if self.bind_addr.port() == 80 {
-            format!("HTTP://{}", self.bind_addr.ip())
-        } else {
-            format!("HTTP://{}", self.bind_addr)
-        }
+        format_companion_setup_url(self.bind_addr, self.mdns.is_some())
     }
 
     pub fn try_recv_config(&self) -> Result<DevSyncConfig, TryRecvError> {
@@ -247,6 +284,7 @@ impl SetupServerHandle {
 
     pub fn is_finished(&self) -> bool {
         self.thread.as_ref().is_none_or(|h| h.is_finished())
+            && self.mdns.as_ref().is_none_or(|m| m.is_finished())
     }
 
     pub fn shutdown(mut self) {
@@ -254,6 +292,25 @@ impl SetupServerHandle {
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
+        if let Some(m) = self.mdns.take() {
+            m.shutdown();
+        }
+    }
+}
+
+/// Format the uppercase ISO 18004 Alphanumeric Companion setup URL for `bind_addr`:
+/// - `HTTP://GREENLIGHT.LOCAL` (23 chars, V2-Q) on `192.168.100.1:80` when `mdns_active` is true;
+/// - `HTTP://<ip>` on port 80 otherwise (preserving `192.168.100.1` fail-open fallback);
+/// - `HTTP://<ip>:<port>` on non-80 test/simulator ports.
+pub fn format_companion_setup_url(bind_addr: SocketAddr, mdns_active: bool) -> String {
+    if bind_addr.port() == DEFAULT_SETUP_SERVER_PORT {
+        if mdns_active && bind_addr.ip() == IpAddr::V4(CARPLAY_AP_IP) {
+            COMPANION_MDNS_URL.to_string()
+        } else {
+            format!("HTTP://{}", bind_addr.ip())
+        }
+    } else {
+        format!("HTTP://{bind_addr}")
     }
 }
 

@@ -261,7 +261,33 @@ fn smooth_liquid_inverted_qr_v2q_v3h_and_v4m_stay_under_vbo_budget_across_all_ph
     // 1. Empty matrix ("Preparing QR…") renders cleanly within budget
     h.step_render_budget(8, "qr-preparing");
 
-    // 2. Default compact V2-Q (25x25) with 32% OEM Mazda Flying-M crest + CarPlay active copy
+    // 2. Default compact V2-Q (25x25) mDNS URL with 32% OEM Mazda Flying-M crest + IP fallback line
+    h.engine.handle_input(
+        KodoInput::DevWifiSetupUpdate(DevWifiSetupUi {
+            phase: DevQrPhase::Waiting,
+            url: StackStr::from_str_trunc("HTTP://GREENLIGHT.LOCAL"),
+            ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
+            host_port: StackStr::from_str_trunc("greenlight.local"),
+            saved_ssid: StackStr::new(),
+            ssh_configured: false,
+            error: StackStr::new(),
+        }),
+        h.now,
+    );
+    assert_eq!(h.engine.dev_state().qr.matrix.dim, 25);
+    assert_eq!(h.engine.dev_state().qr.matrix.ec_level, QrEcLevel::Q);
+    h.step_render_budget(6, "qr-v2q-mdns-waiting");
+    let v2q_stats = h.renderer.last_stats();
+    assert_gc2000_frame_budget("qr-v2q-mdns-waiting", v2q_stats);
+    assert!(
+        v2q_stats.ribbon_verts <= INIT_PRIMARY_RIBBON_VBO_VERTS,
+        "Smooth Liquid V2-Q QR must fit INIT_PRIMARY_RIBBON_VBO_VERTS ({INIT_PRIMARY_RIBBON_VBO_VERTS}), got {}",
+        v2q_stats.ribbon_verts
+    );
+    assert!(v2q_stats.text_verts > 120);
+    h.step_assert_zero_vbo_grow("qr-v2q-mdns-steady", 6);
+
+    // 2b. Direct IP fallback V2-Q (25x25) also renders within budget
     h.engine.handle_input(
         KodoInput::DevWifiSetupUpdate(DevWifiSetupUi {
             phase: DevQrPhase::Waiting,
@@ -276,16 +302,7 @@ fn smooth_liquid_inverted_qr_v2q_v3h_and_v4m_stay_under_vbo_budget_across_all_ph
     );
     assert_eq!(h.engine.dev_state().qr.matrix.dim, 25);
     assert_eq!(h.engine.dev_state().qr.matrix.ec_level, QrEcLevel::Q);
-    h.step_render_budget(6, "qr-v2q-waiting");
-    let v2q_stats = h.renderer.last_stats();
-    assert_gc2000_frame_budget("qr-v2q-waiting", v2q_stats);
-    assert!(
-        v2q_stats.ribbon_verts <= INIT_PRIMARY_RIBBON_VBO_VERTS,
-        "Smooth Liquid V2-Q QR must fit INIT_PRIMARY_RIBBON_VBO_VERTS ({INIT_PRIMARY_RIBBON_VBO_VERTS}), got {}",
-        v2q_stats.ribbon_verts
-    );
-    assert!(v2q_stats.text_verts > 120);
-    h.step_assert_zero_vbo_grow("qr-v2q-steady", 6);
+    h.step_render_budget(4, "qr-v2q-ip-waiting");
 
     // 3. V3-H (29x29, 30% max ECC) with 34% OEM Mazda Flying-M crest + non-CarPlay Step 1 copy
     h.engine

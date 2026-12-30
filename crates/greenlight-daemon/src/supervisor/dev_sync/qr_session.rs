@@ -116,9 +116,10 @@ impl DevSyncController {
         match SetupServerHandle::start(srv_cfg, None) {
             Ok(handle) => {
                 let url = handle.setup_url();
-                let host_port = format_host_port(handle.bind_addr());
+                let mdns_active = handle.mdns_active();
+                let host_port = format_host_port(handle.bind_addr(), mdns_active);
                 gl_log!(
-                    "DEV_SYNC_QR_STARTED: bind={} ap_ssid={ap_ssid}",
+                    "DEV_SYNC_QR_STARTED: bind={} mdns={mdns_active} ap_ssid={ap_ssid}",
                     handle.bind_addr()
                 );
                 out.kodo_inputs

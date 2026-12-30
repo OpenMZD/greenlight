@@ -373,8 +373,19 @@ fn qr_format_info_matches_iso_18004_table_c1_for_ec_m_q_and_h() {
 }
 
 #[test]
+fn qr_round_trip_greenlight_local_mdns_v2q() {
+    // Bookmarkable mDNS port-80 URL (23 chars) -> Version 2-Q (25x25, 25% ECC, >= 2 spare RS cw with 32% crest)
+    let mdns_port80 = "HTTP://GREENLIGHT.LOCAL";
+    assert_eq!(mdns_port80.len(), 23);
+    let mat_mdns = encode_setup_url(mdns_port80).expect("mDNS port-80 URL must encode");
+    assert_eq!(mat_mdns.dim, 25);
+    assert_eq!(mat_mdns.ec_level, QrEcLevel::Q);
+    assert_eq!(decode_and_verify(&mat_mdns), mdns_port80.as_bytes());
+}
+
+#[test]
 fn qr_round_trip_alphanumeric_v2q_and_v3h_and_setup_url_selection() {
-    // Bookmarkable direct port-80 URL (20 chars) -> Version 2-Q (25x25, 25% ECC, >= 2 spare RS cw with 32% crest)
+    // Bookmarkable direct port-80 IP fallback URL (20 chars) -> Version 2-Q (25x25, 25% ECC)
     let direct_port80 = "HTTP://192.168.100.1";
     let mat_direct = encode_setup_url(direct_port80).expect("direct port-80 URL must encode");
     assert_eq!(mat_direct.dim, 25);

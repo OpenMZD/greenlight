@@ -222,4 +222,5 @@ fn is_allowed_authority(raw: &str, bind_addr: SocketAddr, strict_default_port: b
         || host.eq_ignore_ascii_case("127.0.0.1")
         || host.eq_ignore_ascii_case("localhost")
         || host.eq_ignore_ascii_case("greenlight.local")
+        || host.eq_ignore_ascii_case("greenlight.local.")
 }

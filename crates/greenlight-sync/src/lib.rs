@@ -74,15 +74,21 @@ pub use ota::{
     validate_safe_rel_path, verify_signed_envelope,
 };
 pub use setup_server::{
-    CONCURRENT_24GHZ_SCAN_FREQS_MHZ, CONCURRENT_CHANNEL_SCAN_TIMEOUT, CONCURRENT_SCAN_TIMEOUT,
+    COMPANION_MDNS_HOSTNAME, COMPANION_MDNS_URL, CONCURRENT_24GHZ_SCAN_FREQS_MHZ,
+    CONCURRENT_CHANNEL_SCAN_TIMEOUT, CONCURRENT_SCAN_PASSES, CONCURRENT_SCAN_TIMEOUT,
     CompanionEvent, CompanionStatusSnapshot, DEDICATED_SCAN_TIMEOUT, DEFAULT_CONCURRENT_SCAN_VIF,
     DEFAULT_SETUP_SERVER_PORT, DEFAULT_WL128X_MR_FW_PATH, DEFAULT_WLCORE_PREFER_MR_PATH,
-    IW_EXIT_EBUSY, IW_EXIT_ENOENT, SCAN_ABORT_TIMEOUT, ScannedWifiNetwork, SetupServerConfig,
+    IW_EXIT_EBUSY, IW_EXIT_ENOENT, MDNS_A_RESPONSE_LEN, MDNS_LEGACY_UNICAST_RESPONSE_LEN,
+    MDNS_LEGACY_UNICAST_TTL_SECS, MDNS_MULTICAST_V4, MDNS_PORT, MDNS_RECORD_TTL_SECS,
+    MDNS_STARTUP_ANNOUNCE_COUNT, MDNS_STARTUP_ANNOUNCE_INTERVAL, MdnsQueryMatch,
+    MdnsResponderHandle, SCAN_ABORT_TIMEOUT, ScannedWifiNetwork, SetupServerConfig,
     SetupServerError, SetupServerHandle, WifiScanBackend, WifiScanMode, WifiScanOutcome,
     WifiScanSecurity, WifiScannerFn, build_iw_scan_abort_args, build_iw_scan_args,
-    classify_iw_scan_abort_exit, default_setup_bind_addr, is_wl128x_multi_role_available,
-    is_wl128x_multi_role_available_at, parse_iw_scan_networks, parse_iw_scan_networks_excluding,
-    parse_iw_scan_ssids, scan_nearby_networks, scan_nearby_networks_with_backend,
+    build_mdns_a_response, build_mdns_legacy_unicast_a_response, choose_mdns_reply_target,
+    classify_iw_scan_abort_exit, default_setup_bind_addr, format_companion_setup_url,
+    is_wl128x_multi_role_available, is_wl128x_multi_role_available_at, parse_iw_scan_networks,
+    parse_iw_scan_networks_excluding, parse_iw_scan_ssids, parse_mdns_query, scan_nearby_networks,
+    scan_nearby_networks_with_backend, scan_nearby_networks_with_backend_timeout,
     scan_nearby_ssids, scan_nearby_ssids_cancelable, unescape_iw_ssid,
 };
 pub use sntp::{
