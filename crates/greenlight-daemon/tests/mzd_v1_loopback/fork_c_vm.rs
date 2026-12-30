@@ -11,7 +11,7 @@ use greenlight_daemon::mzd_adapter::{
 };
 use greenlight_kodo::state::{KodoEngine, VolHudPhase};
 use mzd_protocol::{
-    AckStatus, CAM_SHM_FILE, CameraSignalState, DISPLAY_SHM_FILE, DisplayShmHost,
+    AckStatus, CAM_SHM_FILE, CameraSignalState, DISPLAY_SHM_FILE, DisplayPowerMode, DisplayShmHost,
     GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, HEALTHY_FILE, HalCommand, HalEvent, HalFrame,
     IgnitionState, MzdFlags, MzdInputEvent, ReverseSource, RotaryId, SimInject, VideoStandard,
 };
@@ -442,21 +442,40 @@ fn verify_acc_off_sleep_and_acc_on_wake(
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         let s = injector.read_state();
-        if !s.is_acc_on() && s.has_flag(MzdFlags::SCREEN_OFF) && s.scrim_alpha == 255 {
+        if !s.is_acc_on()
+            && s.display_power_mode() == DisplayPowerMode::Quiescing
+            && s.has_flag(MzdFlags::SCREEN_OFF)
+        {
             break;
         }
         thread::sleep(Duration::from_millis(20));
     }
     let off_snap = injector.read_state();
     assert!(!off_snap.is_acc_on());
+    assert_eq!(
+        off_snap.display_power_mode(),
+        DisplayPowerMode::Quiescing,
+        "ACC Off must transition Layer-1 DisplayPowerMode into Quiescing"
+    );
     assert!(
         off_snap.has_flag(MzdFlags::SCREEN_OFF),
         "Kodo sleep exhale on ACC Off must request SCREEN_OFF"
     );
-    assert_eq!(off_snap.scrim_alpha, 255);
-    thread::sleep(Duration::from_millis(100));
-    assert!(dpy_shm.read_latest_xrgb(pixels).is_some());
-    let (off_luma, _, _) = frame_xrgb_stats(pixels);
+    assert_eq!(
+        off_snap.scrim_alpha, 0,
+        "ACC Off power-sleep fades hardware LVDS PWM without arming user scrim_alpha"
+    );
+    let dark_deadline = Instant::now() + Duration::from_secs(1);
+    let mut off_luma = 255.0;
+    while Instant::now() < dark_deadline {
+        if dpy_shm.read_latest_xrgb(pixels).is_some() {
+            off_luma = frame_xrgb_stats(pixels).0;
+            if off_luma < 2.0 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
     assert!(
         off_luma < 2.0,
         "ACC Off sleep frame must be dark, got avg_luma={off_luma:.1}"
@@ -474,13 +493,22 @@ fn verify_acc_off_sleep_and_acc_on_wake(
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         let s = injector.read_state();
-        if s.is_acc_on() && !s.has_flag(MzdFlags::SCREEN_OFF) && s.scrim_alpha == 0 {
+        if s.is_acc_on()
+            && s.display_power_mode() == DisplayPowerMode::Awake
+            && !s.has_flag(MzdFlags::SCREEN_OFF)
+            && s.scrim_alpha == 0
+        {
             break;
         }
         thread::sleep(Duration::from_millis(20));
     }
     let on_snap = injector.read_state();
     assert!(on_snap.is_acc_on());
+    assert_eq!(
+        on_snap.display_power_mode(),
+        DisplayPowerMode::Awake,
+        "ACC On must restore Layer-1 DisplayPowerMode to Awake"
+    );
     assert!(
         !on_snap.has_flag(MzdFlags::SCREEN_OFF),
         "ACC On must clear SCREEN_OFF without requiring touch"
