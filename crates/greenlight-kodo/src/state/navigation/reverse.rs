@@ -102,9 +102,11 @@ impl KodoEngine {
             self.set_awake(true);
         }
         // FMVSS 111: dismiss any non-SSP confirmation overlay, Pairing exit latch,
-        // & inline phone expansion at 0 ms!
+        // active Developer QR Wi-Fi setup session, & inline phone expansion at 0 ms!
         self.collapse_expanded_phone(true);
         self.clear_pairing_dismiss_immediate();
+        self.abort_dev_wifi_qr_if_active(None);
+        self.stop_dev_live_ssh_if_active();
         self.modals.dismiss_on_reverse();
         if self.screen != Screen::Reverse {
             self.prev_screen = self.screen;

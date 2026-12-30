@@ -70,6 +70,13 @@ impl KodoEngine {
                     _ => self.go_screen(Screen::Home),
                 }
             }
+            NavRoute::SettingsDevWifiQr => {
+                self.close_dev_wifi_qr(None);
+            }
+            NavRoute::SettingsDeveloper => {
+                self.set_scroll_inertia_vy = 0.0;
+                self.close_developer_options();
+            }
             NavRoute::SettingsGroup(_) => {
                 self.set_scroll_inertia_vy = 0.0;
                 if self.set_zone == SettingsZone::Adjust {
@@ -164,7 +171,7 @@ impl KodoEngine {
     /// `Rail`/`Pane`/`Adjust` zone (clamped at ends, zero wrap-around, auto-exits `Adjust` and
     /// collapses any inline-expanded phone row while preserving `Rail` vs `Pane` browse context).
     pub(super) fn step_settings_category(&mut self, delta: i32) {
-        if self.settings.is_empty() || delta == 0 || self.active_settings_group().is_some() {
+        if self.settings.is_empty() || delta == 0 || self.is_settings_subpage() {
             return;
         }
         self.ripple_energy = 1.0;

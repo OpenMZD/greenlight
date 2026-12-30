@@ -1,12 +1,14 @@
 //! Public data types, inputs, actions, and domain-grouped frame snapshots for the Kodo state engine.
 
 mod animation;
+mod dev_options;
 mod frame;
 mod input_action;
 mod lifecycle;
 mod ui;
 
 pub use animation::*;
+pub use dev_options::*;
 pub use frame::*;
 pub use input_action::*;
 pub use lifecycle::*;

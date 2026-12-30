@@ -2,6 +2,7 @@
 
 mod actions;
 mod builders;
+mod developer;
 
 use super::data::{
     CARPLAY_STANDBY_PALETTE, HOME_ITEMS, KodoVehicleState, SettingCategoryId, SettingRowId,
@@ -14,16 +15,17 @@ use super::{
     SettingsZone, StandbyMode,
 };
 use crate::layout::{
-    SETTINGS_LIST_GROUP_SUBPAGE, SETTINGS_LIST_STANDARD, SETTINGS_LIST_VEHICLE_GROUPS,
-    SettingsListLayout,
+    SETTINGS_LIST_DEVELOPER, SETTINGS_LIST_GROUP_SUBPAGE, SETTINGS_LIST_STANDARD,
+    SETTINGS_LIST_VEHICLE_GROUPS, SettingsListLayout,
 };
 
-/// Internal target selector for mutating a Settings row either on a top-level category tab
-/// or inside an open OEM `VehicleSettingsGroup` sub-page.
+/// Internal target selector for mutating a Settings row either on a top-level category tab,
+/// inside an open OEM `VehicleSettingsGroup` sub-page, or inside `Settings -> Developer Options`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsRowTarget {
     Category(usize),
     VehicleGroup(VehicleSettingsGroup),
+    Developer,
 }
 
 /// Computes the visual screen Y coordinate for `row_idx` inside the active Settings pane,
@@ -115,26 +117,43 @@ impl KodoEngine {
         &self.vehicle_group_rows[group.index()]
     }
 
+    /// True when `NavStack` top is any drilled-in Settings sub-page (`SettingsGroup`,
+    /// `SettingsDeveloper`, or `SettingsDevWifiQr`) where the top category ridge is hidden.
+    #[inline]
+    pub fn is_settings_subpage(&self) -> bool {
+        matches!(
+            self.nav_stack.top(),
+            NavRoute::SettingsGroup(_) | NavRoute::SettingsDeveloper | NavRoute::SettingsDevWifiQr
+        )
+    }
+
     /// Currently visible Settings row slice: the drilled-in `VehicleSettingsGroup`'s rows when
-    /// inside `NavRoute::SettingsGroup(g)`, otherwise the selected top-level category's rows.
+    /// inside `NavRoute::SettingsGroup(g)`, Developer Options rows when inside
+    /// `NavRoute::SettingsDeveloper`, otherwise the selected top-level category's rows.
     #[inline]
     pub fn active_settings_rows(&self) -> &[SettingRow] {
-        if let Some(group) = self.active_settings_group() {
-            &self.vehicle_group_rows[group.index()]
-        } else {
-            self.settings
+        match self.nav_stack.top() {
+            NavRoute::SettingsGroup(raw) => VehicleSettingsGroup::from_u8(raw)
+                .map(|g| self.vehicle_group_rows[g.index()].as_slice())
+                .unwrap_or(&[]),
+            NavRoute::SettingsDeveloper => &self.dev_rows,
+            NavRoute::SettingsDevWifiQr => &[],
+            _ => self
+                .settings
                 .get(self.set_cat_idx)
                 .map(|c| c.rows.as_slice())
-                .unwrap_or(&[])
+                .unwrap_or(&[]),
         }
     }
 
     #[inline]
     pub(crate) fn active_settings_target(&self) -> SettingsRowTarget {
-        if let Some(group) = self.active_settings_group() {
-            SettingsRowTarget::VehicleGroup(group)
-        } else {
-            SettingsRowTarget::Category(self.set_cat_idx)
+        match self.nav_stack.top() {
+            NavRoute::SettingsGroup(raw) => VehicleSettingsGroup::from_u8(raw)
+                .map(SettingsRowTarget::VehicleGroup)
+                .unwrap_or(SettingsRowTarget::Category(self.set_cat_idx)),
+            NavRoute::SettingsDeveloper => SettingsRowTarget::Developer,
+            _ => SettingsRowTarget::Category(self.set_cat_idx),
         }
     }
 
@@ -147,6 +166,7 @@ impl KodoEngine {
                 .map(|c| c.rows.as_slice())
                 .unwrap_or(&[]),
             SettingsRowTarget::VehicleGroup(group) => &self.vehicle_group_rows[group.index()],
+            SettingsRowTarget::Developer => &self.dev_rows,
         }
     }
 
@@ -159,13 +179,16 @@ impl KodoEngine {
                 .map(|c| c.rows.as_mut_slice())
                 .unwrap_or(&mut []),
             SettingsRowTarget::VehicleGroup(group) => &mut self.vehicle_group_rows[group.index()],
+            SettingsRowTarget::Developer => &mut self.dev_rows,
         }
     }
 
     /// Active vertical layout metrics for the currently displayed Settings list.
     #[inline]
     pub fn settings_list_layout(&self) -> SettingsListLayout {
-        if self.active_settings_group().is_some() {
+        if self.nav_stack.top() == NavRoute::SettingsDeveloper {
+            SETTINGS_LIST_DEVELOPER
+        } else if self.is_settings_subpage() {
             SETTINGS_LIST_GROUP_SUBPAGE
         } else if self.vehicle_group_mode
             && self.current_settings_cat_id() == SettingCategoryId::Vehicle
@@ -230,13 +253,14 @@ impl KodoEngine {
         self.sync_settings_scroll(true);
     }
 
-    /// Look up any Settings row by its stable [`SettingRowId`] across top-level tabs AND
-    /// grouped `Settings -> Vehicle` sub-pages.
+    /// Look up any Settings row by its stable [`SettingRowId`] across top-level tabs,
+    /// grouped `Settings -> Vehicle` sub-pages, and `Settings -> Developer Options`.
     pub fn find_setting_row(&self, id: SettingRowId) -> Option<&SettingRow> {
         self.settings
             .iter()
             .flat_map(|c| c.rows.iter())
             .chain(self.vehicle_group_rows.iter().flat_map(|g| g.iter()))
+            .chain(self.dev_rows.iter())
             .find(|r| r.id == id)
     }
 
@@ -249,6 +273,7 @@ impl KodoEngine {
                     .iter_mut()
                     .flat_map(|g| g.iter_mut()),
             )
+            .chain(self.dev_rows.iter_mut())
             .find(|r| r.id == id)
     }
 
@@ -276,7 +301,7 @@ impl KodoEngine {
 
         self.set_scroll_idx = top;
         let mut target_y = (top as f32) * layout.row_pitch;
-        if self.active_settings_group().is_none()
+        if !self.is_settings_subpage()
             && let Some(exp_dev) = self.bt.expanded_phone_idx
         {
             let rows = self.active_settings_rows();

@@ -8,8 +8,8 @@ use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::{StackStr, smoothstep};
 use crate::renderer::{KodoRenderer, day_mix};
 use crate::state::{
-    AudioSource, CarPlayLinkStatus, HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS,
-    HOME_STOP_VEHICLE, KodoEngine, KodoFrameState, MapGuidanceUiState,
+    AudioSource, CarPlayLinkStatus, DevLiveSshState, HOME_STOP_CARPLAY, HOME_STOP_FM,
+    HOME_STOP_MAPS, HOME_STOP_VEHICLE, KodoEngine, KodoFrameState, MapGuidanceUiState,
     format_map_distance_imperial,
 };
 use crate::tokens::{
@@ -158,6 +158,18 @@ impl KodoRenderer {
         sub_lift: f32,
     ) {
         let devices = engine.paired_devices();
+        let dev = engine.dev_state();
+        let live_ssh_holding_wifi =
+            dev.live_ssh_state == DevLiveSshState::Active && !f.carplay.live;
+        let mut ssh_hint = StackStr::<48>::new();
+        if live_ssh_holding_wifi {
+            if dev.live_ssh_ip.is_empty() {
+                let _ = write!(ssh_hint, "Home Wi-Fi · SSH Active");
+            } else {
+                let _ = write!(ssh_hint, "Home Wi-Fi · {}", dev.live_ssh_ip.as_str());
+            }
+        }
+
         if f.carplay.status == CarPlayLinkStatus::Fault {
             let main_str = "CarPlay Unavailable";
             let cause = if f.carplay.fault_reason.is_empty() {
@@ -194,16 +206,31 @@ impl KodoRenderer {
                 rgba(RGB_AMBER_WARM, 0.94 * home_sub_a),
             );
         } else if devices.is_empty() {
-            // 0 phones paired: calm sapphire-ice "Pair Phone", zero downward chevron
+            // 0 phones paired: calm sapphire-ice "Pair Phone" (plus live Home Wi-Fi SSH IP hint when wlan0 is held)
             self.text.push_text(
                 "Pair Phone",
                 SCREEN_CENTER_X,
-                SUB_HORIZON_Y + sub_lift,
+                if live_ssh_holding_wifi {
+                    322.0 + sub_lift
+                } else {
+                    SUB_HORIZON_Y + sub_lift
+                },
                 FontWeight::Medium,
                 FONT_SUBHEAD,
                 TextAlign::Center,
                 rgba(RGB_ICE_CYAN, home_sub_a),
             );
+            if live_ssh_holding_wifi {
+                self.text.push_truncated(
+                    ssh_hint.as_str(),
+                    700.0,
+                    [SCREEN_CENTER_X, 356.0 + sub_lift],
+                    FontWeight::Medium,
+                    FONT_MICRO,
+                    TextAlign::Center,
+                    rgba(RGB_MINT_CONNECTED, home_sub_a),
+                );
+            }
         } else if let Some(p_idx) = engine.primary_display_device_index()
             && let Some(p_dev) = devices.get(p_idx)
         {
@@ -226,6 +253,12 @@ impl KodoRenderer {
                     FontWeight::Medium,
                     rgba(RGB_MINT_CONNECTED, home_sub_a),
                 )
+            } else if live_ssh_holding_wifi {
+                (
+                    ssh_hint.as_str(),
+                    FontWeight::Medium,
+                    rgba(RGB_MINT_CONNECTED, home_sub_a),
+                )
             } else if is_cp_connecting {
                 (
                     "Starting CarPlay…",
@@ -244,16 +277,17 @@ impl KodoRenderer {
                     ],
                 )
             };
-            self.text.push_text(
+            self.text.push_truncated(
                 st_txt,
-                SCREEN_CENTER_X,
-                354.0 + sub_lift,
+                700.0,
+                [SCREEN_CENTER_X, 354.0 + sub_lift],
                 st_w,
                 FONT_MICRO,
                 TextAlign::Center,
                 st_col,
             );
-            let show_just_paired_hint = is_cp_connecting && f.pairing.just_paired_hint;
+            let show_just_paired_hint =
+                !live_ssh_holding_wifi && is_cp_connecting && f.pairing.just_paired_hint;
             if show_just_paired_hint {
                 self.text.push_text(
                     JUST_PAIRED_HINT_COPY,

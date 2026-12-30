@@ -163,6 +163,7 @@ impl KodoEngine {
                 VehicleGear::Drive | VehicleGear::Low | VehicleGear::Reverse
             );
         if self.is_vehicle_unparked_for_interlock() {
+            self.handle_dev_motion_interlock();
             self.vehicle_app.maint_adjusting = false;
             self.modals.dismiss_matching(|k| {
                 matches!(

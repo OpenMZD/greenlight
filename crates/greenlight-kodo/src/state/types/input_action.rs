@@ -10,8 +10,9 @@ use mzd_protocol::{
 use super::super::data::{KodoVehicleState, SettingCategoryId, StackStr};
 use super::super::vehicle::{KodoMaintenanceSchedules, RECENT_DRIVES_MAX, RecentDriveEntry};
 use super::{
-    AudioSource, AudioStream, HardKey, KodoSettingValue, MapGuidanceUiState, MapOrientation,
-    Screen, SystemLifecycleUiState, TonePreset, TouchEventKind, UsbOsBundleUi,
+    AudioSource, AudioStream, DevLiveSshUi, DevSyncConfigUi, DevUploadStatusUi, DevWifiSetupUi,
+    HardKey, KodoSettingValue, MapGuidanceUiState, MapOrientation, Screen, SshAuthDecision,
+    SystemLifecycleUiState, TonePreset, TouchEventKind, UsbOsBundleUi,
 };
 
 /// All inputs entering the Kodo state machine (hardware Commander, Touch, and Car HAL events).
@@ -188,6 +189,27 @@ pub enum KodoInput {
     /// Clear all cached vehicle warning snapshots and reset ignition-cycle modal acknowledgments
     /// (called on HAL disconnect/reconnect or ACC-off/sleep).
     ClearVehicleWarnings,
+    /// Hydrate Developer Options flags, saved Home Wi-Fi SSID, SSH config presence, queued drives,
+    /// and derived SoftAP SSID from `greenlight-daemon`.
+    DevSyncConfigSnapshot(DevSyncConfigUi),
+    /// Live ephemeral iPhone QR Wi-Fi & SSH setup status and token URL from `greenlight-daemon`.
+    DevWifiSetupUpdate(DevWifiSetupUi),
+    /// Live RAM/queued drive log upload progress and result from `greenlight-daemon`.
+    DevUploadStatusUpdate(DevUploadStatusUi),
+    /// Live parked-only Home Wi-Fi SSH Debug state and assigned IP address from `greenlight-daemon`.
+    DevLiveSshUpdate(DevLiveSshUi),
+    /// Parked-only ADB-style SSH public key or OpenSSH CA approval prompt from `greenlight-daemon`.
+    DevSshAuthPrompt {
+        request_id: u64,
+        is_ca_cert: bool,
+        key_type: StackStr<32>,
+        fingerprint: StackStr<64>,
+        principal_hint: StackStr<48>,
+    },
+    /// Daemon-initiated dismissal (timeout/cancel) of a pending ADB-style SSH approval prompt.
+    DevSshAuthPromptDismissed {
+        request_id: u64,
+    },
 }
 
 /// Semantic actions emitted to `greenlight-daemon` / `greenlight-hal` / CarPlay provider.
@@ -277,5 +299,34 @@ pub enum KodoAction {
     /// Maintenance schedule or baseline changed in Kodo -> persist to `$MZD_GUEST_DIR`
     /// and sync cluster `0x0145`/`0x0131` reminders when parked + IG-ON.
     MaintenanceSchedulesUpdated(KodoMaintenanceSchedules),
+    /// Driver unlocked or toggled Developer Options visibility (`Settings -> System`).
+    SetDeveloperMode {
+        enabled: bool,
+    },
+    /// Driver toggled `Auto-Upload Logs` inside `Settings -> Developer Options`.
+    SetDevAutoUploadLogs {
+        enabled: bool,
+    },
+    /// Driver opened parked-only `Home Wi-Fi & SSH Setup` QR view.
+    StartDevWifiSetup,
+    /// Driver exited or fail-closed interlock aborted `Home Wi-Fi & SSH Setup` QR view.
+    StopDevWifiSetup,
+    /// Driver pressed parked-only `Upload Logs Now`.
+    TriggerDevUploadNow,
+    /// Driver toggled (or driving interlock disabled) parked-only `Home Wi-Fi SSH Debug`.
+    SetDevLiveSshDebug {
+        enabled: bool,
+    },
+    /// Driver opened a bounded ADB-style SSH key/CA authorization window while parked.
+    OpenDevSshAuthWindow {
+        duration_secs: u16,
+    },
+    /// Driver (or fail-closed safety interlock) responded to an on-screen SSH key/CA approval prompt.
+    RespondDevSshAuth {
+        request_id: u64,
+        decision: SshAuthDecision,
+    },
+    /// Driver confirmed `Forget Home Wi-Fi` destructive modal.
+    ForgetDevHomeWifi,
     RequestDeepSleep,
 }

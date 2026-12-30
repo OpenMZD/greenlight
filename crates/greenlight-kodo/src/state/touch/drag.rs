@@ -201,6 +201,7 @@ impl KodoEngine {
             return false;
         }
         if self.screen == Screen::Settings
+            && self.nav_stack.top() != NavRoute::SettingsDevWifiQr
             && drag.y0 >= self.settings_list_layout().pane_top_y
             && self.bt.expanded_phone_idx.is_none()
         {
@@ -440,6 +441,7 @@ impl KodoEngine {
             SettingsRowTarget::VehicleGroup(group) => {
                 self.vehicle_group_rows[group.index()].get(row_idx).copied()
             }
+            SettingsRowTarget::Developer => self.dev_rows.get(row_idx).copied(),
         };
         let Some(row) = row else {
             return;

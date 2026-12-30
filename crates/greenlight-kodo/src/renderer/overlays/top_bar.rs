@@ -76,10 +76,15 @@ impl KodoRenderer {
             );
         }
 
-        // 3c. Single flush-left `< <Group Name>` header for drilled-in Vehicle Settings sub-pages
+        // 3c. Single flush-left `< <Title>` header for drilled-in Settings sub-pages
+        let settings_subpage_title = match f.nav_route {
+            NavRoute::SettingsGroup(raw) => VehicleSettingsGroup::from_u8(raw).map(|g| g.title()),
+            NavRoute::SettingsDeveloper => Some("Developer Options"),
+            NavRoute::SettingsDevWifiQr => Some("Home Wi-Fi Setup"),
+            _ => None,
+        };
         if sw > 0.02
-            && let NavRoute::SettingsGroup(raw) = f.nav_route
-            && let Some(group) = VehicleSettingsGroup::from_u8(raw)
+            && let Some(title) = settings_subpage_title
         {
             let a = vis * sw;
             let max_w = if f.volume.active_call_secs.is_some() {
@@ -88,7 +93,7 @@ impl KodoRenderer {
                 (sub_dot_x - FM_TAB_TEXT_X - 20.0).max(240.0)
             };
             self.text.push_truncated(
-                group.title(),
+                title,
                 max_w,
                 [FM_TAB_TEXT_X, TOP_BAR_Y],
                 FontWeight::Medium,

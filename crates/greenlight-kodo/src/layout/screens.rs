@@ -118,6 +118,9 @@ pub const HIT_VOL_CRESCENT: HitRect = HitRect::from_bounds(
 pub const HIT_OVERLAY_ACTION_BAND: HitRect =
     HitRect::from_bounds(0.0, 330.0, SCREEN_W_F, SCREEN_H_F);
 
+/// Bottom focused action (`Cancel` / `Done`) hit-rect on `NavRoute::SettingsDevWifiQr` (`200 x 84 px`).
+pub const HIT_DEV_QR_ACTION: HitRect = HitRect::from_bounds(360.0, 364.0, 560.0, 448.0);
+
 /// Right-column interactive touch zone for B3 spatial-split Confirm / USB Overlays (`x >= 412`).
 pub const HIT_CONFIRM_ACTION_LIST: HitRect =
     HitRect::from_bounds(CONFIRM_B3_DIVIDER_X, 123.0, SCREEN_W_F, 357.0);

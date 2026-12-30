@@ -15,6 +15,7 @@ pub mod crest_normal;
 pub mod glcar;
 pub mod layout;
 pub mod msdf;
+pub mod qr;
 pub mod renderer;
 pub mod state;
 pub mod tokens;

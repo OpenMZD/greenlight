@@ -135,6 +135,26 @@ impl KodoEngine {
             KodoInput::BodyLightingWipersUpdated(ev) => self.apply_body_lighting_wipers(ev),
             KodoInput::VehicleDynamicsUpdated(ev) => self.handle_vehicle_dynamics_updated(ev),
             KodoInput::ClearVehicleWarnings => self.clear_vehicle_warnings(),
+            KodoInput::DevSyncConfigSnapshot(snap) => self.handle_dev_sync_config_snapshot(snap),
+            KodoInput::DevWifiSetupUpdate(upd) => self.handle_dev_wifi_setup_update(upd),
+            KodoInput::DevUploadStatusUpdate(upd) => self.handle_dev_upload_status_update(upd),
+            KodoInput::DevLiveSshUpdate(upd) => self.handle_dev_live_ssh_update(upd),
+            KodoInput::DevSshAuthPrompt {
+                request_id,
+                is_ca_cert,
+                key_type,
+                fingerprint,
+                principal_hint,
+            } => self.handle_dev_ssh_auth_prompt(super::DevSshAuthPromptUi {
+                request_id,
+                is_ca_cert,
+                key_type,
+                fingerprint,
+                principal_hint,
+            }),
+            KodoInput::DevSshAuthPromptDismissed { request_id } => {
+                self.handle_dev_ssh_auth_prompt_dismissed(request_id);
+            }
         }
 
         // Keep discrete & immediate fields (especially 0ms Reverse rev_w and 1:1 touch drag) live right away.
@@ -354,9 +374,13 @@ impl KodoEngine {
             if self.screen == Screen::Settings
                 || matches!(
                     self.nav_stack.top(),
-                    super::NavRoute::Settings(_) | super::NavRoute::SettingsGroup(_)
+                    super::NavRoute::Settings(_)
+                        | super::NavRoute::SettingsGroup(_)
+                        | super::NavRoute::SettingsDeveloper
+                        | super::NavRoute::SettingsDevWifiQr
                 )
             {
+                self.abort_dev_wifi_qr_if_active(None);
                 self.nav_stack.reset_to(super::NavRoute::Settings(cat_id));
             }
             self.sync_settings_scroll(true);

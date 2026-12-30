@@ -5,10 +5,12 @@ use core::fmt::Write;
 use crate::msdf::{FontWeight, TextAlign, TextBatcher};
 use crate::renderer::KodoRenderer;
 use crate::renderer::telltales::{RGB_WARN_CRIT_SPINE, RGB_WARN_CRIT_TEXT, push_telltale_icon};
-use crate::state::{ConfirmKind, KodoFrameState, UsbKeyKind, WarningId, format_ssp_passkey};
+use crate::state::{
+    ConfirmKind, DevSshAuthPromptUi, KodoFrameState, UsbKeyKind, WarningId, format_ssp_passkey,
+};
 use crate::tokens::{
     CONFIRM_B3_LEFT_MAX_W, CONFIRM_B3_LEFT_X, CONFIRM_B3_META_Y, CONFIRM_B3_TITLE_Y, FONT_ACTION,
-    FONT_CAPTION, FONT_CONFIRM_TITLE, FONT_HEADING, FONT_MICRO, RGB_WHITE, rgba,
+    FONT_CAPTION, FONT_CONFIRM_TITLE, FONT_HEADING, FONT_MICRO, RGB_ICE_CYAN, RGB_WHITE, rgba,
 };
 
 pub(crate) const AUTO_SCREEN_OFF_INFO_TITLE: &str = "Night Auto Screen-Off";
@@ -158,20 +160,7 @@ impl KodoRenderer {
                 self.push_confirm_meta_buf(meta_col);
             }
             ConfirmKind::MaintenanceReset { title, detail, .. } => {
-                self.push_confirm_title(title, a);
-                self.text.push_wrapped(
-                    detail,
-                    crate::msdf::TextWrap {
-                        max_w: CONFIRM_B3_LEFT_MAX_W + 16.0,
-                        max_lines: 2,
-                        line_height: 28.0,
-                    },
-                    [CONFIRM_B3_LEFT_X, CONFIRM_B3_META_Y],
-                    FontWeight::Regular,
-                    FONT_MICRO,
-                    TextAlign::Left,
-                    meta_col,
-                );
+                self.push_confirm_wrapped_detail(title, detail, a, meta_col);
             }
             ConfirmKind::CriticalWarning { id } => {
                 self.draw_confirm_critical_warning(id, a, day_boost);
@@ -179,7 +168,156 @@ impl KodoRenderer {
             ConfirmKind::AutoScreenOffInfo { .. } => {
                 self.draw_confirm_auto_screen_off_info(a);
             }
+            ConfirmKind::ForgetHomeWifi => {
+                self.push_confirm_wrapped_detail(
+                    "Forget Home Wi-Fi?",
+                    "Removes saved home Wi-Fi, upload URL, and trusted SSH keys.",
+                    a,
+                    meta_col,
+                );
+            }
+            ConfirmKind::ApproveSshKey(prompt) => {
+                self.draw_confirm_ssh_auth(prompt, a, meta_col);
+            }
         }
+    }
+
+    fn draw_confirm_ssh_auth(&mut self, prompt: DevSshAuthPromptUi, a: f32, meta_col: [f32; 4]) {
+        let title = if prompt.is_ca_cert {
+            "Allow SSH Certificate?"
+        } else {
+            "Allow SSH Access?"
+        };
+        let title_px = fit_confirm_title_px(&self.text, title);
+        self.text.push_truncated(
+            title,
+            CONFIRM_B3_LEFT_MAX_W,
+            [CONFIRM_B3_LEFT_X, 164.0],
+            FontWeight::Medium,
+            title_px,
+            TextAlign::Left,
+            rgba(RGB_WHITE, a),
+        );
+
+        self.str_buf.clear();
+        if prompt.is_ca_cert {
+            if prompt.principal_hint.is_empty() {
+                let _ = write!(self.str_buf, "OpenSSH CA Certificate");
+            } else {
+                let _ = write!(self.str_buf, "CA · {}", prompt.principal_hint.as_str());
+            }
+        } else {
+            let kt = if prompt.key_type.is_empty() {
+                "SSH Public Key"
+            } else {
+                prompt.key_type.as_str()
+            };
+            if prompt.principal_hint.is_empty() {
+                let _ = write!(self.str_buf, "{kt}");
+            } else {
+                let _ = write!(self.str_buf, "{kt} · {}", prompt.principal_hint.as_str());
+            }
+        }
+        self.text.push_truncated(
+            self.str_buf.as_str(),
+            CONFIRM_B3_LEFT_MAX_W,
+            [CONFIRM_B3_LEFT_X, 224.0],
+            FontWeight::Medium,
+            FONT_CAPTION,
+            TextAlign::Left,
+            rgba(RGB_ICE_CYAN, 0.94 * a),
+        );
+
+        let fp = prompt.fingerprint.as_str();
+        if !fp.is_empty() {
+            let fp_col = [0.92, 0.95, 0.98, 0.92 * a];
+            let max_w = CONFIRM_B3_LEFT_MAX_W;
+            if self.text.measure_width(fp, FontWeight::Regular, FONT_MICRO) <= max_w {
+                self.text.push_text(
+                    fp,
+                    CONFIRM_B3_LEFT_X,
+                    264.0,
+                    FontWeight::Regular,
+                    FONT_MICRO,
+                    TextAlign::Left,
+                    fp_col,
+                );
+            } else {
+                // Split unbroken `SHA256:...` base64 fingerprint cleanly across two UTF-8 lines.
+                let mut split_at = 0usize;
+                for (byte_idx, ch) in fp.char_indices() {
+                    let next_end = byte_idx + ch.len_utf8();
+                    if self
+                        .text
+                        .measure_width(&fp[..next_end], FontWeight::Regular, FONT_MICRO)
+                        > max_w
+                    {
+                        break;
+                    }
+                    split_at = next_end;
+                }
+                if split_at == 0 {
+                    split_at = fp
+                        .char_indices()
+                        .nth(fp.chars().count() / 2)
+                        .map_or(fp.len(), |(idx, _)| idx);
+                }
+                let (line1, line2) = fp.split_at(split_at);
+                self.text.push_text(
+                    line1,
+                    CONFIRM_B3_LEFT_X,
+                    264.0,
+                    FontWeight::Regular,
+                    FONT_MICRO,
+                    TextAlign::Left,
+                    fp_col,
+                );
+                if !line2.is_empty() {
+                    self.text.push_truncated(
+                        line2,
+                        max_w,
+                        [CONFIRM_B3_LEFT_X, 294.0],
+                        FontWeight::Regular,
+                        FONT_MICRO,
+                        TextAlign::Left,
+                        fp_col,
+                    );
+                }
+            }
+        } else {
+            self.text.push_text(
+                "Verify key fingerprint on your host",
+                CONFIRM_B3_LEFT_X,
+                264.0,
+                FontWeight::Regular,
+                FONT_MICRO,
+                TextAlign::Left,
+                meta_col,
+            );
+        }
+    }
+
+    fn push_confirm_wrapped_detail(
+        &mut self,
+        title: &str,
+        detail: &str,
+        a: f32,
+        meta_col: [f32; 4],
+    ) {
+        self.push_confirm_title(title, a);
+        self.text.push_wrapped(
+            detail,
+            crate::msdf::TextWrap {
+                max_w: CONFIRM_B3_LEFT_MAX_W + 16.0,
+                max_lines: 2,
+                line_height: 28.0,
+            },
+            [CONFIRM_B3_LEFT_X, CONFIRM_B3_META_Y],
+            FontWeight::Regular,
+            FONT_MICRO,
+            TextAlign::Left,
+            meta_col,
+        );
     }
 
     #[inline]

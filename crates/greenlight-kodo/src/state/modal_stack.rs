@@ -32,14 +32,15 @@ pub const fn modal_scope(kind: ConfirmKind) -> ModalScope {
     match kind {
         ConfirmKind::CriticalWarning { .. } => ModalScope::CriticalAlert,
         ConfirmKind::SspPasskey { .. } => ModalScope::BluetoothHandshake,
-        ConfirmKind::UsbKeyPrompt { .. } | ConfirmKind::UsbOsBundlePrompt { .. } => {
-            ModalScope::GlobalPrompt
-        }
+        ConfirmKind::UsbKeyPrompt { .. }
+        | ConfirmKind::UsbOsBundlePrompt { .. }
+        | ConfirmKind::ApproveSshKey(_) => ModalScope::GlobalPrompt,
         ConfirmKind::RebootToStock
         | ConfirmKind::ClearPairings
         | ConfirmKind::UsbUpdateConfirm { .. }
         | ConfirmKind::MaintenanceReset { .. }
-        | ConfirmKind::AutoScreenOffInfo { .. } => ModalScope::ScreenScoped,
+        | ConfirmKind::AutoScreenOffInfo { .. }
+        | ConfirmKind::ForgetHomeWifi => ModalScope::ScreenScoped,
     }
 }
 

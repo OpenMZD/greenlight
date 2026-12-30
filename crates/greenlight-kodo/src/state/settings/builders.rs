@@ -461,6 +461,16 @@ impl KodoEngine {
                 val: RowText::Dynamic(self.system_vip_text),
             },
         });
+        if self.dev.enabled {
+            rows.push(SettingRow {
+                id: SettingRowId::SystemDeveloperOptions,
+                label: RowText::Static("Developer Options"),
+                kind: SettingKind::Action {
+                    hint: RowText::Static("›"),
+                    action: SettingsRowAction::OpenDeveloperOptions,
+                },
+            });
+        }
         rows.push(boot_row);
     }
 
@@ -468,7 +478,7 @@ impl KodoEngine {
         let Some(sys_idx) = self.category_index(SettingCategoryId::System) else {
             return;
         };
-        let on_sys = self.active_settings_group().is_none() && self.set_cat_idx == sys_idx;
+        let on_sys = !self.is_settings_subpage() && self.set_cat_idx == sys_idx;
         let prev_row_id = if on_sys {
             self.settings[sys_idx]
                 .rows

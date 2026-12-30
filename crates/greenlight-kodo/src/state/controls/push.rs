@@ -230,6 +230,10 @@ impl KodoEngine {
 
     fn push_settings(&mut self) {
         self.set_scroll_inertia_vy = 0.0;
+        if self.nav_stack.top() == super::super::nav::NavRoute::SettingsDevWifiQr {
+            self.close_dev_wifi_qr(None);
+            return;
+        }
         match self.set_zone {
             SettingsZone::Rail => {
                 self.set_zone = SettingsZone::Pane;
@@ -280,7 +284,11 @@ impl KodoEngine {
                             self.activate_settings_action(action);
                         }
                     }
-                    SettingKind::Info { .. } => {}
+                    SettingKind::Info { .. } => {
+                        if row.id == super::super::data::SettingRowId::SystemOsVersion {
+                            self.on_system_os_version_tap();
+                        }
+                    }
                 }
             }
             SettingsZone::Adjust => self.set_zone = SettingsZone::Pane,

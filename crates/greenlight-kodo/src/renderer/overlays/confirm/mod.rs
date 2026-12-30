@@ -71,6 +71,11 @@ fn confirm_action_labels(kind: ConfirmKind, live_usb_try: bool) -> [&'static str
         ConfirmKind::MaintenanceReset { .. } => ["Cancel", "Reset", ""],
         ConfirmKind::CriticalWarning { .. } => ["OK", "Details", ""],
         ConfirmKind::AutoScreenOffInfo { .. } => ["Cancel", "Enable", ""],
+        ConfirmKind::ForgetHomeWifi => ["Cancel", "Forget", ""],
+        ConfirmKind::ApproveSshKey(prompt) if prompt.is_ca_cert => {
+            ["Deny", "Allow Once", "Trust This CA"]
+        }
+        ConfirmKind::ApproveSshKey(_) => ["Deny", "Allow Once", "Always Allow"],
     }
 }
 
@@ -198,7 +203,7 @@ impl KodoRenderer {
         let is_critical_warning = matches!(kind, ConfirmKind::CriticalWarning { .. });
         let div_span = match kind {
             ConfirmKind::CriticalWarning { .. } => 112.0 * div_t,
-            ConfirmKind::AutoScreenOffInfo { .. } => 124.0 * div_t,
+            ConfirmKind::AutoScreenOffInfo { .. } | ConfirmKind::ApproveSshKey(_) => 124.0 * div_t,
             _ => CONFIRM_B3_DIVIDER_SPAN * div_t,
         };
         if div_t > 0.02 && div_span > 1.0 {

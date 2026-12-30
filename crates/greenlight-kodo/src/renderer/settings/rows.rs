@@ -47,7 +47,7 @@ impl KodoRenderer {
         let rows = engine.active_settings_rows();
         let vis_min_y = layout.feather_top0 - 18.0;
         let vis_max_y = layout.feather_bot_end + 18.0;
-        let expanded_idx = if ctx.active_group.is_some() {
+        let expanded_idx = if ctx.in_subpage {
             None
         } else {
             f.expanded_phone_idx

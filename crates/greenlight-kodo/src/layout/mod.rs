@@ -356,6 +356,16 @@ pub const SETTINGS_LIST_GROUP_SUBPAGE: SettingsListLayout = SettingsListLayout {
     feather_bot_end: 476.0,
 };
 
+/// Drilled-in `NavRoute::SettingsDeveloper` layout (`5` rows fit zero-scroll; when a 6th row
+/// `Authorize New SSH Key` appears while Live SSH Debug is active, bottom feather clips cleanly
+/// at `y = 436` above the contextual footer whisper at `y = 448`).
+pub const SETTINGS_LIST_DEVELOPER: SettingsListLayout = SettingsListLayout {
+    feather_bot0: 420.0,
+    feather_bot_mid: 428.0,
+    feather_bot_end: 436.0,
+    ..SETTINGS_LIST_GROUP_SUBPAGE
+};
+
 /// Settings top category Horizon Ridge band (`y in 64..142`).
 pub const HIT_SETTINGS_RAIL: HitRect =
     HitRect::from_bounds(0.0, 64.0, SCREEN_W_F, SETTINGS_PANE_TOP_Y);

@@ -5,6 +5,7 @@ use mzd_protocol::MaintenanceAction;
 use super::super::data::StackStr;
 use super::super::vehicle::MaintenanceServiceId;
 use super::super::warnings::WarningId;
+use super::dev_options::DevSshAuthPromptUi;
 
 /// Persistent storage backing reported in `Settings -> System -> Storage` (#54, #55).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,6 +372,12 @@ pub enum ConfirmKind {
     /// Pre-enable explanation modal when turning `Settings -> Display -> Auto Screen-Off`
     /// from `Off` to an active timeout. Actions: `Cancel` (default, idx 0), `Enable` (idx 1).
     AutoScreenOffInfo { pending_idx: usize },
+    /// Destructive 2-step confirmation for `Settings -> Developer Options -> Forget Home Wi-Fi`.
+    /// Actions: `Cancel` (default, idx 0), `Forget` (idx 1, crimson).
+    ForgetHomeWifi,
+    /// Parked-only ADB-style SSH Key or OpenSSH CA approval prompt.
+    /// Actions: `Deny` (default, idx 0), `Allow Once` (idx 1), `Always Allow` / `Trust This CA` (idx 2).
+    ApproveSshKey(DevSshAuthPromptUi),
 }
 
 impl ConfirmKind {
@@ -378,6 +385,7 @@ impl ConfirmKind {
     pub const fn action_count(self) -> u8 {
         match self {
             Self::UsbOsBundlePrompt { bundle } if bundle.can_install => 3,
+            Self::ApproveSshKey(_) => 3,
             _ => 2,
         }
     }
@@ -397,13 +405,14 @@ impl ConfirmKind {
 
     /// True ONLY when action `idx` is destructive (shifts the unclipped Kodo Luminous Beam to crimson).
     pub const fn is_destructive_action(self, idx: u8) -> bool {
-        matches!(self, Self::ClearPairings) && idx == 1
+        matches!(self, Self::ClearPairings | Self::ForgetHomeWifi) && idx == 1
     }
 
     /// Continuous crimson accent target (`0.0..=1.0`) for the Pass-3 right-column Kodo Luminous Beam.
     ///
     /// Critical warning alerts keep a crimson beam on `OK` (`1.0`) blending smoothly to a warm
-    /// crimson-ice mix (`0.55`) on `Details`; `ClearPairings` shifts crimson strictly on `Clear All`.
+    /// crimson-ice mix (`0.55`) on `Details`; `ClearPairings` and `ForgetHomeWifi` shift crimson
+    /// strictly on their destructive confirm action (`idx == 1`).
     pub const fn beam_danger_target(self, idx: u8) -> f32 {
         match self {
             Self::CriticalWarning { .. } => {
@@ -413,7 +422,7 @@ impl ConfirmKind {
                     0.55
                 }
             }
-            Self::ClearPairings if idx == 1 => 1.0,
+            Self::ClearPairings | Self::ForgetHomeWifi if idx == 1 => 1.0,
             _ => 0.0,
         }
     }

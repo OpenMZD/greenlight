@@ -128,6 +128,7 @@ impl KodoEngine {
         self.lifecycle.safety.speed_kph_x10 = speed_kph_x10;
         self.vehicle_app.tel.speed_kph_x10 = speed_kph_x10;
         if speed_kph_x10 > 0 {
+            self.handle_dev_motion_interlock();
             self.modals.dismiss_matching(|k| {
                 matches!(
                     k,
@@ -226,6 +227,10 @@ impl KodoEngine {
                     None
                 }
             }
+            SettingRowId::DevHomeWifiSetup
+            | SettingRowId::DevUploadLogsNow
+            | SettingRowId::DevLiveSshDebug
+            | SettingRowId::DevAuthorizeSsh => self.dev_row_disabled_badge(id),
             _ => None,
         }
     }
@@ -415,6 +420,9 @@ impl KodoEngine {
             });
         }
 
+        if next.is_moving_or_unparked() {
+            self.handle_dev_motion_interlock();
+        }
         if next.is_moving_or_unparked() || next.safety.block.is_some() {
             self.dismiss_interlocked_confirms(next);
         }
@@ -422,6 +430,7 @@ impl KodoEngine {
         // Step-3 pure-obsidian op screen takes priority over non-SSP confirm overlays (both active
         // and any lower-priority confirm stashed behind a Critical warning).
         if !matches!(next.op_state, LifecycleOpState::Idle) {
+            self.deny_ssh_auth_if_open();
             self.modals.dismiss_on_lifecycle_op();
         } else {
             self.sync_critical_warning_modal();

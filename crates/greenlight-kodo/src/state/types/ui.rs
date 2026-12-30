@@ -133,6 +133,12 @@ pub enum SettingsRowAction {
     BootOptions,
     RebootToStock,
     ClearPairings,
+    OpenDeveloperOptions,
+    OpenDevHomeWifiSetup,
+    DevUploadLogsNow,
+    ToggleDevLiveSshDebug,
+    OpenDevSshAuthWindow,
+    DevForgetHomeWifi,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

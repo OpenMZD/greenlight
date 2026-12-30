@@ -51,6 +51,7 @@ impl KodoEngine {
                 self.status_notice.clear();
             }
         }
+        self.step_dev_timers(dt);
     }
 
     /// Clean-slate 60.0 FPS single-pass Reverse entry & exit choreography:

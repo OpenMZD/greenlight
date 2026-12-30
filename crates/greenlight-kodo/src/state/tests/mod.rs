@@ -4,6 +4,7 @@
 use super::*;
 
 mod core_and_physics;
+mod dev_options;
 mod devices_and_carplay;
 mod lifecycle_and_modals;
 mod nav_and_reverse_matrix;

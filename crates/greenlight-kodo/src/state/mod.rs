@@ -152,6 +152,8 @@ pub struct KodoEngine {
     vehicle_state: KodoVehicleState,
     vehicle_rows_scratch: Vec<SettingRow>,
     pub(crate) vehicle_group_rows: [Vec<SettingRow>; VehicleSettingsGroup::COUNT],
+    pub(crate) dev: DevSettingsState,
+    pub(crate) dev_rows: Vec<SettingRow>,
 
     // Cohesive domain sub-controllers (all `Copy`, zero per-frame allocation)
     pub(crate) reverse: ReverseSessionState,
@@ -235,6 +237,8 @@ impl KodoEngine {
                 Vec::with_capacity(12),
                 Vec::with_capacity(12),
             ],
+            dev: DevSettingsState::default(),
+            dev_rows: Vec::with_capacity(6),
             reverse: ReverseSessionState::default(),
             cp_launch: CarPlayLaunchState::default(),
             bt: BtStandbyState::default(),
@@ -255,6 +259,7 @@ impl KodoEngine {
             };
         }
         engine.rebuild_carplay_settings_rows();
+        engine.rebuild_dev_settings_rows();
         let poses = compute_3d_poses(&engine.springs);
         engine.sync_frame_from_state(poses, 0.0);
         engine
@@ -298,6 +303,7 @@ impl KodoEngine {
             };
         }
         engine.rebuild_carplay_settings_rows();
+        engine.rebuild_dev_settings_rows();
         let poses = compute_3d_poses(&engine.springs);
         engine.sync_frame_from_state(poses, 0.0);
         engine.actions.clear();

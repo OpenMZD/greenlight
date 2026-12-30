@@ -27,6 +27,10 @@ pub enum NavRoute {
     Settings(SettingCategoryId),
     /// Extensible sub-page route for Settings sub-groups / detail views (ready for Wave 32B).
     SettingsGroup(u8),
+    /// Hidden-by-default Settings -> System -> Developer Options sub-page (depth 3).
+    SettingsDeveloper,
+    /// Ephemeral iPhone QR Home Wi-Fi & SSH Setup view (depth 4, parked-only).
+    SettingsDevWifiQr,
     CarPlayStandby,
 }
 
@@ -43,7 +47,10 @@ impl NavRoute {
             | Self::VehicleMaintDetail(_)
             | Self::VehicleWarningsList
             | Self::VehicleWarningDetail(_) => Screen::Vehicle,
-            Self::Settings(_) | Self::SettingsGroup(_) => Screen::Settings,
+            Self::Settings(_)
+            | Self::SettingsGroup(_)
+            | Self::SettingsDeveloper
+            | Self::SettingsDevWifiQr => Screen::Settings,
             Self::CarPlayStandby => Screen::CarPlayStandby,
         }
     }

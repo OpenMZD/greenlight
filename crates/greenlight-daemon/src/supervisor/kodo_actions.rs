@@ -224,7 +224,16 @@ impl SupervisorCtx {
             KodoAction::RequestDeepSleep => self.dispatch_system_action(SystemAction::DeepSleep),
             KodoAction::SetDayMode(_)
             | KodoAction::DismissFirstBootNotice
-            | KodoAction::DismissLifecycleFailure => {}
+            | KodoAction::DismissLifecycleFailure
+            | KodoAction::SetDeveloperMode { .. }
+            | KodoAction::SetDevAutoUploadLogs { .. }
+            | KodoAction::StartDevWifiSetup
+            | KodoAction::StopDevWifiSetup
+            | KodoAction::TriggerDevUploadNow
+            | KodoAction::SetDevLiveSshDebug { .. }
+            | KodoAction::OpenDevSshAuthWindow { .. }
+            | KodoAction::RespondDevSshAuth { .. }
+            | KodoAction::ForgetDevHomeWifi => {}
         }
     }
 

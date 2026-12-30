@@ -199,6 +199,10 @@ impl KodoEngine {
             } else {
                 self.cmd_rotate(1);
             }
+        } else if self.screen == Screen::Settings
+            && self.nav_stack.top() == NavRoute::SettingsDevWifiQr
+        {
+            // Single focused bottom action ("Cancel" / "Done") on QR screen
         } else if self.screen == Screen::Settings && self.set_zone == SettingsZone::Rail {
             self.disarm_boot_auto_launch();
             self.set_zone = SettingsZone::Pane;
@@ -235,10 +239,14 @@ impl KodoEngine {
         } else if self.screen == Screen::Home && self.horizon.is_device_horizon_open() {
             // Consistent Mazda Up-Bump grammar: lift smoothly back up to Home above Horizon!
             self.close_device_horizon(false);
+        } else if self.screen == Screen::Settings
+            && self.nav_stack.top() == NavRoute::SettingsDevWifiQr
+        {
+            // Single focused bottom action ("Cancel" / "Done") on QR screen
         } else if self.screen == Screen::Settings && self.bt.expanded_phone_idx.is_some() {
             self.collapse_expanded_phone(false);
         } else if self.screen == Screen::Settings
-            && self.active_settings_group().is_none()
+            && !self.is_settings_subpage()
             && self.set_zone == SettingsZone::Pane
             && self.set_row_idx == 0
         {
@@ -304,7 +312,7 @@ impl KodoEngine {
                 self.apply_map_pan_screen_delta(-85.0 * (delta as f32), 0.0);
             }
         } else if self.screen == Screen::Settings {
-            if self.active_settings_group().is_some() {
+            if self.is_settings_subpage() {
                 if self.set_zone == SettingsZone::Adjust {
                     self.cmd_rotate(delta);
                 }

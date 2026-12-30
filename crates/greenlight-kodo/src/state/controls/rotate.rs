@@ -182,6 +182,9 @@ impl KodoEngine {
         self.disarm_boot_auto_launch();
         self.cp_launch.pending_foreground = false;
         self.set_scroll_inertia_vy = 0.0;
+        if self.nav_stack.top() == NavRoute::SettingsDevWifiQr {
+            return;
+        }
         match self.set_zone {
             SettingsZone::Rail => {
                 if self.settings.is_empty() {

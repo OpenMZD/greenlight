@@ -6,7 +6,9 @@ use crate::layout::{PHONE_INLINE_ACTION_DY, PHONE_INLINE_FORGET_X, PHONE_INLINE_
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::BeamSpec;
 use crate::renderer::{KodoRenderer, day_mix};
-use crate::state::{KodoEngine, KodoFrameState, SettingRow, SettingRowId};
+use crate::state::{
+    DevLiveSshState, DevUploadState, KodoEngine, KodoFrameState, SettingRow, SettingRowId,
+};
 use crate::tokens::{
     FONT_BODY, FONT_BODY_LG, FONT_CAPTION, FONT_ROW_TITLE, RGB_AMBER_WARM, RGB_ICE_CYAN,
     RGB_MINT_CONNECTED, RGB_MINT_GLOW, RGB_TEXT_BODY, RGB_TEXT_HINT, RGB_WHITE, ROW_VALUE_RIGHT_X,
@@ -138,6 +140,27 @@ impl KodoRenderer {
                 TextAlign::Right,
                 hcol,
             );
+        } else if matches!(
+            row.id,
+            SettingRowId::DevHomeWifiSetup
+                | SettingRowId::DevUploadLogsNow
+                | SettingRowId::DevLiveSshDebug
+                | SettingRowId::DevAuthorizeSsh
+        ) {
+            let hcol = Self::dev_action_hint_color(engine, f, row.id, style);
+            self.text.push_truncated(
+                hint,
+                320.0,
+                [ROW_VALUE_RIGHT_X, style.y],
+                if style.is_foc {
+                    FontWeight::Medium
+                } else {
+                    FontWeight::Regular
+                },
+                FONT_BODY,
+                TextAlign::Right,
+                hcol,
+            );
         } else {
             let hcol = if style.is_foc {
                 rgba(RGB_WHITE, style.row_alpha)
@@ -160,6 +183,61 @@ impl KodoRenderer {
                 TextAlign::Right,
                 hcol,
             );
+        }
+    }
+
+    fn dev_action_hint_color(
+        engine: &KodoEngine,
+        f: &KodoFrameState,
+        id: SettingRowId,
+        style: RowDrawStyle,
+    ) -> [f32; 4] {
+        let dev = engine.dev_state();
+        match id {
+            SettingRowId::DevHomeWifiSetup => {
+                if !dev.is_wifi_configured() {
+                    rgba(RGB_ICE_CYAN, style.row_alpha)
+                } else if style.is_foc {
+                    rgba(RGB_WHITE, style.row_alpha)
+                } else {
+                    rgba(RGB_MINT_CONNECTED, style.row_alpha)
+                }
+            }
+            SettingRowId::DevUploadLogsNow => match dev.upload_state {
+                DevUploadState::Idle if dev.queued_drives > 0 => {
+                    rgba(RGB_ICE_CYAN, style.row_alpha)
+                }
+                DevUploadState::Connecting | DevUploadState::Uploading => {
+                    rgba(RGB_MINT_GLOW, style.row_alpha)
+                }
+                DevUploadState::Uploaded => rgba(RGB_MINT_CONNECTED, style.row_alpha),
+                DevUploadState::Failed => rgba(RGB_AMBER_WARM, style.row_alpha),
+                DevUploadState::Idle if style.is_foc => rgba(RGB_WHITE, style.row_alpha),
+                DevUploadState::Idle => rgba(
+                    RGB_TEXT_BODY,
+                    day_mix(0.84, 0.94, f.day_w) * style.row_alpha,
+                ),
+            },
+            SettingRowId::DevLiveSshDebug => match dev.live_ssh_state {
+                DevLiveSshState::Active => rgba(RGB_MINT_CONNECTED, style.row_alpha),
+                DevLiveSshState::Connecting => rgba(RGB_MINT_GLOW, style.row_alpha),
+                DevLiveSshState::Failed => rgba(RGB_AMBER_WARM, style.row_alpha),
+                DevLiveSshState::Off if style.is_foc => rgba(RGB_WHITE, style.row_alpha),
+                DevLiveSshState::Off => rgba(
+                    RGB_TEXT_HINT,
+                    day_mix(0.80, 0.92, f.day_w) * style.row_alpha,
+                ),
+            },
+            SettingRowId::DevAuthorizeSsh => {
+                if dev.ssh_auth_window_s > 0.0 {
+                    rgba(RGB_MINT_GLOW, style.row_alpha)
+                } else if style.is_foc {
+                    rgba(RGB_WHITE, style.row_alpha)
+                } else {
+                    rgba(RGB_ICE_CYAN, style.row_alpha)
+                }
+            }
+            _ => rgba(RGB_WHITE, style.row_alpha),
         }
     }
 

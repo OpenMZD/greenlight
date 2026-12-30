@@ -1,6 +1,7 @@
 //! Unit tests for the Kodo GLES2 renderer, shaders, cartography, and MSDF glyph budget.
 
 mod carplay_and_backdrop_tests;
+mod dev_options_tests;
 mod gc2000_budget_tests;
 mod geometry_and_vbo_tests;
 mod home_and_settings_tests;

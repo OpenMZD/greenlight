@@ -1,6 +1,7 @@
 //! PASS 6: Settings category ridge and scrollable row plane (Z=2).
 
 mod actions;
+mod dev_qr;
 mod rows;
 
 use super::{KodoRenderer, day_mix};
@@ -8,8 +9,8 @@ use crate::layout::SettingsListLayout;
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::{BeamSpec, smoothstep};
 use crate::state::{
-    KodoEngine, KodoFrameState, NavRoute, SettingRowId, SettingsZone, VehicleSettingsGroup,
-    ease_out_cubic_01, settings_cat_x, settings_cat_y, settings_row_screen_y_with_layout,
+    KodoEngine, KodoFrameState, NavRoute, SettingRowId, SettingsZone, ease_out_cubic_01,
+    settings_cat_x, settings_cat_y, settings_row_screen_y_with_layout,
 };
 use crate::tokens::{
     ALPHA_NEIGHBOR_DIM, ALPHA_SECONDARY_MIN, RGB_FILAMENT_ICE, SCREEN_CENTER_X, SCROLL_TRACK_X,
@@ -67,7 +68,7 @@ pub(super) struct SettingsPaneContext {
     pub(super) set_vis: f32,
     pub(super) day_boost: f32,
     pub(super) exp_e: f32,
-    pub(super) active_group: Option<VehicleSettingsGroup>,
+    pub(super) in_subpage: bool,
     pub(super) in_rail: bool,
     pub(super) has_exp: bool,
 }
@@ -88,13 +89,13 @@ impl KodoRenderer {
         let browse_alpha = ui_vis * smoothstep(0.50, 0.90, f.screen_w[1]);
         let adj_w = f.adjust_w.clamp(0.0, 1.0);
         let inline_s = f.takeover_w.clamp(0.0, 1.0);
-        let active_group = match f.nav_route {
-            NavRoute::SettingsGroup(raw) => VehicleSettingsGroup::from_u8(raw),
-            _ => None,
-        };
-        let in_rail = active_group.is_none() && f.set_zone == SettingsZone::Rail;
+        let in_subpage = matches!(
+            f.nav_route,
+            NavRoute::SettingsGroup(_) | NavRoute::SettingsDeveloper | NavRoute::SettingsDevWifiQr
+        );
+        let in_rail = !in_subpage && f.set_zone == SettingsZone::Rail;
         let exp_e = ease_out_cubic_01(f.phone_expand_s.clamp(0.0, 1.0));
-        let has_exp = active_group.is_none() && f.expanded_phone_idx.is_some() && exp_e > 0.02;
+        let has_exp = !in_subpage && f.expanded_phone_idx.is_some() && exp_e > 0.02;
 
         let ctx = SettingsPaneContext {
             browse_alpha,
@@ -103,7 +104,7 @@ impl KodoRenderer {
             set_vis,
             day_boost,
             exp_e,
-            active_group,
+            in_subpage,
             in_rail,
             has_exp,
         };
@@ -111,7 +112,13 @@ impl KodoRenderer {
         // Plane 6a: Settings Horizon Ridge (y=126) + Category Headers
         self.draw_settings_ridge(engine, f, &ctx);
 
-        // Plane 6b: Settings Valley Rows (standard tab, 5-group Vehicle root, or group sub-page)
+        // Plane 6b: Ephemeral iPhone QR Home Wi-Fi Setup screen
+        if f.nav_route == NavRoute::SettingsDevWifiQr {
+            self.draw_settings_dev_qr(engine, f, &ctx);
+            return;
+        }
+
+        // Plane 6b: Settings Valley Rows (standard tab, Vehicle groups, group sub-page, or Developer Options)
         let pane_mvp = f.pose_set_pane.to_mvp_800x480();
         let layout = engine.settings_list_layout();
 
@@ -124,6 +131,10 @@ impl KodoRenderer {
         let feather = Some(layout.feather());
         self.flush_ribbons_with_feather(&pane_mvp, feather);
         self.flush_text_with_feather(&pane_mvp, feather);
+
+        if f.nav_route == NavRoute::SettingsDeveloper {
+            self.draw_dev_footer_whisper(engine, f, &ctx);
+        }
     }
 
     fn draw_settings_ridge(
@@ -133,7 +144,7 @@ impl KodoRenderer {
         ctx: &SettingsPaneContext,
     ) {
         let ridge_alpha = ctx.browse_alpha * (1.0 - 0.36 * ctx.adj_w);
-        if ctx.active_group.is_some() || ridge_alpha <= 0.015 {
+        if ctx.in_subpage || ridge_alpha <= 0.015 {
             return;
         }
         let ridge_mvp = f.pose_set_rail.to_mvp_800x480();
@@ -193,7 +204,7 @@ impl KodoRenderer {
         layout: SettingsListLayout,
     ) {
         let rows = engine.active_settings_rows();
-        let pane_active = if ctx.active_group.is_some() {
+        let pane_active = if ctx.in_subpage {
             1.0
         } else {
             1.0 - f.rail_act
@@ -206,7 +217,7 @@ impl KodoRenderer {
             * (1.0 - 0.55 * ctx.adj_w)
             * ctx.set_vis
             * ctx.day_boost;
-        let expanded_idx = if ctx.active_group.is_some() {
+        let expanded_idx = if ctx.in_subpage {
             None
         } else {
             f.expanded_phone_idx

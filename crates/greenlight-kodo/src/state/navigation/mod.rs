@@ -84,7 +84,10 @@ impl KodoEngine {
             if was_awake {
                 self.cancel_boot_veil_immediate();
             }
+            self.deny_ssh_auth_if_open();
             self.modals.dismiss_on_sleep();
+            self.abort_dev_wifi_qr_if_active(None);
+            self.stop_dev_live_ssh_if_active();
             // ACC-off / sleep clears active vehicle warnings and resets the ignition-cycle
             // critical-warning acknowledgment set cleanly.
             self.clear_vehicle_warnings();
@@ -251,25 +254,27 @@ impl KodoEngine {
         if prev_screen == Screen::Settings {
             self.modals
                 .dismiss_matching(|k| matches!(k, super::ConfirmKind::AutoScreenOffInfo { .. }));
+            self.abort_dev_wifi_qr_if_active(None);
         }
-        if prev_screen == Screen::Settings
-            && scr != Screen::Reverse
-            && let Some(group) = self.active_settings_group()
-        {
-            if self.set_zone == SettingsZone::Adjust {
-                self.set_zone = SettingsZone::Pane;
+        if prev_screen == Screen::Settings && scr != Screen::Reverse {
+            if let Some(group) = self.active_settings_group() {
+                if self.set_zone == SettingsZone::Adjust {
+                    self.set_zone = SettingsZone::Pane;
+                }
+                if let Some(v_idx) = self.category_index(super::SettingCategoryId::Vehicle) {
+                    self.set_cat_idx = v_idx;
+                    self.set_row_idx = self.settings[v_idx]
+                        .rows
+                        .iter()
+                        .position(|r| r.id == SettingRowId::VehicleGroup(group))
+                        .unwrap_or(0);
+                } else {
+                    self.set_row_idx = 0;
+                }
+                self.set_scroll_idx = 0;
+            } else if self.nav_stack.top() == NavRoute::SettingsDeveloper {
+                self.close_developer_options();
             }
-            if let Some(v_idx) = self.category_index(super::SettingCategoryId::Vehicle) {
-                self.set_cat_idx = v_idx;
-                self.set_row_idx = self.settings[v_idx]
-                    .rows
-                    .iter()
-                    .position(|r| r.id == SettingRowId::VehicleGroup(group))
-                    .unwrap_or(0);
-            } else {
-                self.set_row_idx = 0;
-            }
-            self.set_scroll_idx = 0;
         }
         if scr == Screen::Home
             && matches!(
@@ -373,6 +378,7 @@ impl KodoEngine {
             self.cancel_boot_veil_immediate();
             self.cp_launch.transition.begin_enter_from_reverse();
         }
+        self.deny_ssh_auth_if_open();
         if self
             .modals
             .dismiss_non_critical_on_carplay(prev_screen == Screen::Reverse)
@@ -448,8 +454,13 @@ impl KodoEngine {
                 }
             }
             Screen::Settings => {
-                let cat_id = self.current_settings_cat_id();
-                self.nav_stack.reset_to(NavRoute::Settings(cat_id));
+                if !matches!(
+                    self.nav_stack.top(),
+                    NavRoute::SettingsDeveloper | NavRoute::SettingsDevWifiQr
+                ) {
+                    let cat_id = self.current_settings_cat_id();
+                    self.nav_stack.reset_to(NavRoute::Settings(cat_id));
+                }
                 let row_len = self.active_settings_rows().len();
                 self.set_row_idx = self.set_row_idx.min(row_len.saturating_sub(1));
                 self.sync_settings_scroll(true);

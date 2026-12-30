@@ -14,7 +14,7 @@ use super::super::{
 use super::TouchDrag;
 use crate::layout::{
     AUDIO_BOTTOM_SHELF_TOP_Y, DEV_HORIZON_LEFT_MAX_X, DEV_HORIZON_RIGHT_MIN_X, HIT_AUDIO_WAVE,
-    HIT_DEV_HORIZON_CENTER, HIT_FM_TAB, HIT_HOME_BEADS, HIT_HOME_CARPLAY_STATUS,
+    HIT_DEV_HORIZON_CENTER, HIT_DEV_QR_ACTION, HIT_FM_TAB, HIT_HOME_BEADS, HIT_HOME_CARPLAY_STATUS,
     HIT_HOME_DOWN_BUMP, HIT_HORIZON_BREADCRUMB, HIT_MAPS_CARPLAY_STATUS, HIT_MAPS_COMPASS,
     HIT_MAPS_RECENTER, HIT_MAPS_ZOOM_MINUS, HIT_MAPS_ZOOM_PLUS, HIT_MID_CALL_TIMER,
     HIT_PAIRING_HORIZON_CTA, HIT_SETTINGS_RAIL, HIT_STANDBY_DEVICE_LIST, HIT_STANDBY_FAULT_CTA,
@@ -291,9 +291,9 @@ impl KodoEngine {
     }
 
     pub(super) fn tap_settings(&mut self, d: TouchDrag, x: f32, y: f32) {
-        // Inside a SettingsGroup sub-page, tapping the flush-left `< <Group Name>` header
-        // also routes straight into the single `navigate_back()` SSOT (clear of mid-call timer).
-        if self.active_settings_group().is_some()
+        // Inside any Settings sub-page, tapping the flush-left `< <Title>` header
+        // routes straight into the single `navigate_back()` SSOT (clear of mid-call timer).
+        if self.is_settings_subpage()
             && HIT_TOP_BACK_GROUP_TITLE.contains_half_open(d.x0, d.y0)
             && HIT_TOP_BACK_GROUP_TITLE.contains_half_open(x, y)
         {
@@ -317,6 +317,12 @@ impl KodoEngine {
                 self.set_zone = SettingsZone::Pane;
             }
             self.go_screen(Screen::CarPlay);
+            return;
+        }
+        if self.nav_stack.top() == NavRoute::SettingsDevWifiQr {
+            if HIT_DEV_QR_ACTION.contains(d.x0, d.y0) && HIT_DEV_QR_ACTION.contains(x, y) {
+                self.close_dev_wifi_qr(None);
+            }
             return;
         }
         let layout = self.settings_list_layout();
@@ -364,8 +370,7 @@ impl KodoEngine {
             }
             return;
         }
-        if self.active_settings_group().is_none() && HIT_SETTINGS_RAIL.contains_x_incl_y_excl(x, y)
-        {
+        if !self.is_settings_subpage() && HIT_SETTINGS_RAIL.contains_x_incl_y_excl(x, y) {
             if let Some(i) = settings_cat_index_at_x(x, self.settings.len()) {
                 self.collapse_expanded_phone(true);
                 self.set_cat_idx = i;
@@ -422,7 +427,11 @@ impl KodoEngine {
                             self.activate_settings_action(action);
                         }
                     }
-                    SettingKind::Info { .. } => {}
+                    SettingKind::Info { .. } => {
+                        if row.id == SettingRowId::SystemOsVersion {
+                            self.on_system_os_version_tap();
+                        }
+                    }
                 }
             }
         }

@@ -465,6 +465,14 @@ pub enum SettingRowId {
     SystemStorage,
     SystemOsVersion,
     SystemVipLink,
+    SystemDeveloperOptions,
+    // Developer Options sub-page (NavRoute::SettingsDeveloper)
+    DevAutoUploadLogs,
+    DevHomeWifiSetup,
+    DevUploadLogsNow,
+    DevLiveSshDebug,
+    DevAuthorizeSsh,
+    DevForgetHomeWifi,
 }
 
 impl SettingRowId {

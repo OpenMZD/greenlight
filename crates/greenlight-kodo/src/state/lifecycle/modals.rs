@@ -3,9 +3,9 @@
 use mzd_protocol::{MAINT_ACTION_RESET_AVG_FUEL, MaintenanceAction};
 
 use super::super::{
-    ConfirmKind, KodoAction, KodoEngine, LifecycleOpKind, LifecycleOpState, MaintenanceServiceId,
-    ModalOpenOutcome, Screen, SettingCategoryId, SettingsZone, UsbKeyKind, UsbOsBundleUi,
-    UsbUpdateMode,
+    ConfirmKind, DevLiveSshState, KodoAction, KodoEngine, LifecycleOpKind, LifecycleOpState,
+    MaintenanceServiceId, ModalOpenOutcome, Screen, SettingCategoryId, SettingsZone,
+    SshAuthDecision, UsbKeyKind, UsbOsBundleUi, UsbUpdateMode,
 };
 
 impl KodoEngine {
@@ -35,9 +35,46 @@ impl KodoEngine {
     /// Open the Reusable Zero-Box Focus Confirmation Overlay (0 ms preempted by hardware Reverse!).
     pub fn open_confirm(&mut self, kind: ConfirmKind) {
         if self.reverse.hw_engaged && !matches!(kind, ConfirmKind::SspPasskey { .. }) {
+            if let ConfirmKind::ApproveSshKey(prompt) = kind {
+                self.push_action(KodoAction::RespondDevSshAuth {
+                    request_id: prompt.request_id,
+                    decision: SshAuthDecision::Deny,
+                });
+            }
             return;
         }
-        match self.modals.open(kind) {
+        let prev_active_ssh = match self.modals.active() {
+            Some(ConfirmKind::ApproveSshKey(p)) => Some(p.request_id),
+            _ => None,
+        };
+        let prev_paused_ssh = match self.modals.paused() {
+            Some(ConfirmKind::ApproveSshKey(p)) => Some(p.request_id),
+            _ => None,
+        };
+        let outcome = self.modals.open(kind);
+        let modals_after = self.modals;
+        let still_present = |id: u64| {
+            matches!(modals_after.active(), Some(ConfirmKind::ApproveSshKey(p)) if p.request_id == id)
+                || matches!(modals_after.paused(), Some(ConfirmKind::ApproveSshKey(p)) if p.request_id == id)
+        };
+        if let Some(old_id) = prev_active_ssh
+            && !still_present(old_id)
+        {
+            self.push_action(KodoAction::RespondDevSshAuth {
+                request_id: old_id,
+                decision: SshAuthDecision::Deny,
+            });
+        }
+        if let Some(old_id) = prev_paused_ssh
+            && Some(old_id) != prev_active_ssh
+            && !still_present(old_id)
+        {
+            self.push_action(KodoAction::RespondDevSshAuth {
+                request_id: old_id,
+                decision: SshAuthDecision::Deny,
+            });
+        }
+        match outcome {
             ModalOpenOutcome::ParkedBehindCritical {
                 decline_superseded_ssp,
             } => {
@@ -82,6 +119,12 @@ impl KodoEngine {
                 ConfirmKind::SspPasskey { .. } => {
                     self.push_action(KodoAction::RespondSspConfirm { accepted: false });
                 }
+                ConfirmKind::ApproveSshKey(prompt) => {
+                    self.push_action(KodoAction::RespondDevSshAuth {
+                        request_id: prompt.request_id,
+                        decision: SshAuthDecision::Deny,
+                    });
+                }
                 ConfirmKind::UsbKeyPrompt { .. } => {
                     self.usb_prompts.key_prompt_dismissed = true;
                 }
@@ -96,7 +139,8 @@ impl KodoEngine {
                 | ConfirmKind::ClearPairings
                 | ConfirmKind::UsbUpdateConfirm { .. }
                 | ConfirmKind::MaintenanceReset { .. }
-                | ConfirmKind::AutoScreenOffInfo { .. } => {}
+                | ConfirmKind::AutoScreenOffInfo { .. }
+                | ConfirmKind::ForgetHomeWifi => {}
             }
             self.sync_critical_warning_modal();
         }
@@ -158,6 +202,22 @@ impl KodoEngine {
                 if accepted {
                     self.commit_auto_screen_off_cycle(pending_idx);
                 }
+            }
+            ConfirmKind::ForgetHomeWifi => {
+                if accepted {
+                    self.confirm_forget_home_wifi();
+                }
+            }
+            ConfirmKind::ApproveSshKey(prompt) => {
+                let decision = match focus_idx {
+                    1 => SshAuthDecision::AllowOnce,
+                    2 => SshAuthDecision::AlwaysAllow,
+                    _ => SshAuthDecision::Deny,
+                };
+                self.push_action(KodoAction::RespondDevSshAuth {
+                    request_id: prompt.request_id,
+                    decision,
+                });
             }
         }
         self.sync_critical_warning_modal();
@@ -275,9 +335,21 @@ impl KodoEngine {
     }
 
     pub(crate) fn replace_paused_confirm(&mut self, next: Option<ConfirmKind>) {
+        let prev_paused_ssh = match self.modals.paused() {
+            Some(ConfirmKind::ApproveSshKey(p)) => Some(p.request_id),
+            _ => None,
+        };
         if self.modals.replace_paused(next) {
             // Never leave an unresponded BlueZ SSP handshake dangling if superseded/dropped.
             self.push_action(KodoAction::RespondSspConfirm { accepted: false });
+        }
+        if let Some(old_id) = prev_paused_ssh
+            && !matches!(next, Some(ConfirmKind::ApproveSshKey(p)) if p.request_id == old_id)
+        {
+            self.push_action(KodoAction::RespondDevSshAuth {
+                request_id: old_id,
+                decision: SshAuthDecision::Deny,
+            });
         }
     }
 
@@ -323,10 +395,22 @@ impl KodoEngine {
             ConfirmKind::AutoScreenOffInfo { .. } => {
                 self.screen == Screen::Settings && self.is_auto_screen_off_disabled()
             }
+            ConfirmKind::ForgetHomeWifi => {
+                self.screen == Screen::Settings && self.dev.enabled && self.dev.is_wifi_configured()
+            }
+            ConfirmKind::ApproveSshKey(_) => {
+                !self.is_dev_parked_interlock_blocked()
+                    && self.dev.live_ssh_state == DevLiveSshState::Active
+            }
             ConfirmKind::CriticalWarning { .. } => false,
         };
         if still_valid {
             self.open_confirm(paused);
+        } else if let ConfirmKind::ApproveSshKey(prompt) = paused {
+            self.push_action(KodoAction::RespondDevSshAuth {
+                request_id: prompt.request_id,
+                decision: SshAuthDecision::Deny,
+            });
         }
     }
 }
