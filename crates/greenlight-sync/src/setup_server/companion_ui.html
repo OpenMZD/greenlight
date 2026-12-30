@@ -254,7 +254,8 @@ button.row,a.row{cursor:pointer}
 'use strict';
 const $=id=>document.getElementById(id);
 const DISCONNECTED_MSG='Disconnected from car. Re-open Wi-Fi Setup on the dash.';
-let S=null,curTab='wifi',edId=null,edMode='auto_on_park',edAuth='wpa_psk',pickTarget=null,scanSeq=0,scanCtrl=null;
+const SCAN_TIMEOUT_MS=25000;
+let S=null,curTab='wifi',edId=null,edMode='auto_on_park',edAuth='wpa_psk',pickTarget=null,scanSeq=0,scanCtrl=null,scanTimer=null;
 let certs={ca:null,client:null,key:null,p12:null};
 
 function toast(id,msg,err){const el=$(id);el.textContent=msg||'';el.className='toast'+(err?' err':'');}
@@ -280,6 +281,7 @@ async function api(path,opts={}){
 }
 function abortActiveScan(){
   scanSeq++;
+  if(scanTimer){clearTimeout(scanTimer);scanTimer=null;}
   if(scanCtrl){try{scanCtrl.abort();}catch(_e){} scanCtrl=null;}
   $('btn-scan').disabled=false;
   $('btn-scan').textContent='Scan nearby';
@@ -447,17 +449,21 @@ function selectScannedNetwork(net){
 $('btn-scan').onclick=async()=>{
   const btn=$('btn-scan'),box=$('scan-box');
   if(btn.disabled)return;
+  if(scanTimer){clearTimeout(scanTimer);scanTimer=null;}
   if(scanCtrl){try{scanCtrl.abort();}catch(_e){}}
   const ctrl=typeof AbortController!=='undefined'?new AbortController():null;
   scanCtrl=ctrl;
   const mySeq=++scanSeq;
+  let timedOut=false;
+  const timer=ctrl?setTimeout(()=>{timedOut=true;try{ctrl.abort();}catch(_e){}},SCAN_TIMEOUT_MS):null;
+  scanTimer=timer;
   btn.disabled=true;btn.textContent='Scanning...';
   box.classList.remove('hidden');
   renderScanState(box,'Scanning nearby Wi-Fi...',{spin:true});
   try{
     const d=await api('/api/wifi/scan',ctrl?{signal:ctrl.signal}:{});
     if(mySeq!==scanSeq)return;
-    if(d.error){renderScanState(box,d.error,{err:!d.busy});return;}
+    if(d.error){renderScanState(box,timedOut?'Wi-Fi scan timed out. Tap Scan nearby to retry or enter the name manually.':d.error,{err:!d.busy});return;}
     const nets=Array.isArray(d.networks)?d.networks:(Array.isArray(d.ssids)?d.ssids.map(s=>({ssid:s,rssi_dbm:-65,security:'wpa2',security_label:'WPA2',auth_type:'wpa_psk'})):[]);
     if(!nets.length){renderScanState(box,'No nearby 2.4 GHz networks found. Tap Scan nearby to retry or enter the name manually.');return;}
     box.innerHTML='';
@@ -478,8 +484,10 @@ $('btn-scan').onclick=async()=>{
     });
   }catch(err){
     if(mySeq!==scanSeq)return;
-    renderScanState(box,err.message,{err:true});
+    renderScanState(box,timedOut?'Wi-Fi scan timed out. Tap Scan nearby to retry or enter the name manually.':err.message,{err:true});
   }finally{
+    if(timer)clearTimeout(timer);
+    if(scanTimer===timer)scanTimer=null;
     if(scanCtrl===ctrl)scanCtrl=null;
     if(mySeq===scanSeq){btn.disabled=false;btn.textContent='Scan nearby';}
   }

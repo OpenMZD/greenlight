@@ -36,11 +36,18 @@ pub const CONCURRENT_24GHZ_SCAN_FREQS_MHZ: &[u16] = &[
     2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462,
 ];
 
-/// Total scan deadline across all 11 sequential 2.4 GHz channels on an active AP radio (12 s).
-pub const CONCURRENT_SCAN_TIMEOUT: Duration = Duration::from_secs(12);
+/// Total scan deadline across all 11 sequential 2.4 GHz channels on an active AP radio (18 s).
+///
+/// Idle scans still finish in ~0.6 s; the 18 s ceiling provides headroom over live Wireless
+/// CarPlay video sweeps (~7 s empirical across 11 channels) while staying cleanly inside the
+/// Companion UI 25 s client timeout.
+pub const CONCURRENT_SCAN_TIMEOUT: Duration = Duration::from_secs(18);
 
-/// Bounded per-channel timeout for each single-channel `iw dev scan0 scan freq <mhz> flush` (2 s).
-pub const CONCURRENT_CHANNEL_SCAN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded per-channel timeout for each single-channel `iw dev scan0 scan freq <mhz> flush` (4 s).
+///
+/// Sized above the ~2.64 s single-channel latency observed on busy channels during live 43 fps
+/// Wireless CarPlay video while keeping stall recovery and cancellation responsive.
+pub const CONCURRENT_CHANNEL_SCAN_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Bounded timeout for Companion scans on a dedicated non-AP STA interface such as `wlan1` (10 s).
 pub const DEDICATED_SCAN_TIMEOUT: Duration = Duration::from_secs(10);

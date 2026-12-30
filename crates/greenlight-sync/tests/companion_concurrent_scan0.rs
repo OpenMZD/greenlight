@@ -5,10 +5,11 @@
 
 use flate2::read::GzDecoder;
 use greenlight_sync::{
-    CONCURRENT_24GHZ_SCAN_FREQS_MHZ, CompanionStatusSnapshot, DEFAULT_CONCURRENT_SCAN_VIF,
-    ScannedWifiNetwork, SetupServerConfig, SetupServerHandle, WifiScanBackend, WifiScanMode,
-    WifiScanOutcome, WifiScanSecurity, build_iw_scan_args, is_wl128x_multi_role_available_at,
-    parse_iw_scan_networks_excluding, parse_iw_scan_ssids, scan_nearby_networks_with_backend,
+    CONCURRENT_24GHZ_SCAN_FREQS_MHZ, CONCURRENT_CHANNEL_SCAN_TIMEOUT, CONCURRENT_SCAN_TIMEOUT,
+    CompanionStatusSnapshot, DEFAULT_CONCURRENT_SCAN_VIF, ScannedWifiNetwork, SetupServerConfig,
+    SetupServerHandle, WifiScanBackend, WifiScanMode, WifiScanOutcome, WifiScanSecurity,
+    build_iw_scan_args, is_wl128x_multi_role_available_at, parse_iw_scan_networks_excluding,
+    parse_iw_scan_ssids, scan_nearby_networks_with_backend,
 };
 use std::fs;
 use std::io::{Read, Write};
@@ -583,7 +584,11 @@ fn scan0_per_channel_loop_merges_dedups_tolerates_partial_error_and_aborts_on_ca
         ) -> Result<String, String> {
             assert_eq!(freqs_mhz.len(), 1);
             assert!(flush);
-            assert!(timeout <= greenlight_sync::CONCURRENT_CHANNEL_SCAN_TIMEOUT);
+            assert!(timeout <= CONCURRENT_CHANNEL_SCAN_TIMEOUT);
+            assert!(
+                timeout > Duration::from_secs(3),
+                "live-CarPlay per-channel scan budget must exceed 2.64 s peak, got {timeout:?}"
+            );
             let f = freqs_mhz[0];
             self.ops.lock().unwrap().push(f);
             if let Some((stop_f, ref flag)) = self.cancel_after_ch
@@ -863,4 +868,41 @@ fn companion_http_scan0_serializes_concurrent_scans_and_serves_polished_ui() {
     );
     assert_eq!(ops.last(), Some(&ScanOp::DelVif("scan0".into())));
     srv.shutdown();
+}
+
+#[test]
+fn scan0_live_carplay_timeout_chain_agrees_across_server_and_ui() {
+    assert_eq!(CONCURRENT_CHANNEL_SCAN_TIMEOUT, Duration::from_secs(4));
+    assert_eq!(CONCURRENT_SCAN_TIMEOUT, Duration::from_secs(18));
+    assert!(CONCURRENT_SCAN_TIMEOUT > CONCURRENT_CHANNEL_SCAN_TIMEOUT);
+
+    let srv = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            ..SetupServerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let addr = srv.bind_addr();
+    let (st_ui, _, body_ui) = raw_http_bytes(
+        addr,
+        format!("GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+    );
+    srv.shutdown();
+    assert_eq!(st_ui, 200);
+    let ui_html = String::from_utf8(body_ui).unwrap();
+
+    let js_timeout_ms: u64 = ui_html
+        .split("const SCAN_TIMEOUT_MS=")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .and_then(|num| num.trim().parse().ok())
+        .expect("companion UI must declare numeric SCAN_TIMEOUT_MS");
+    assert!(
+        Duration::from_millis(js_timeout_ms) >= CONCURRENT_SCAN_TIMEOUT + Duration::from_secs(5),
+        "JS client scan timeout ({js_timeout_ms} ms) must exceed server CONCURRENT_SCAN_TIMEOUT ({CONCURRENT_SCAN_TIMEOUT:?}) with teardown margin"
+    );
+    assert!(ui_html.contains("clearTimeout("));
+    assert!(ui_html.contains("Wi-Fi scan timed out."));
 }
