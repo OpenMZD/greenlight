@@ -765,8 +765,9 @@ fn assert_nav_stack_replace_top_and_pairing_origin() {
     root_only.replace_top(NavRoute::Home);
     assert_eq!(root_only.as_slice(), &[NavRoute::Home]);
     assert_eq!(root_only.len(), 1);
-    assert!(root_only.push(NavRoute::Settings(SettingCategoryId::Vehicle)));
-    assert!(root_only.push(NavRoute::SettingsGroup(1)));
+    assert!(root_only.push(NavRoute::Settings(SettingCategoryId::System)));
+    assert!(root_only.push(NavRoute::SettingsWifi));
+    assert!(root_only.push(NavRoute::SettingsCarPlayWifi));
     assert!(root_only.push(NavRoute::CarPlayStandby));
     assert_eq!(root_only.len(), NAV_STACK_CAP);
     assert!(root_only.push(NavRoute::Fm));

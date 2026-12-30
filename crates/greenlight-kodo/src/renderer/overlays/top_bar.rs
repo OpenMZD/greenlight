@@ -12,7 +12,7 @@ use crate::renderer::telltales::warning_severity_palette;
 use crate::renderer::{KodoRenderer, ORTHO_800X480, day_mix, format_mm_ss};
 use crate::state::{
     AudioSource, CarPlayLinkStatus, KodoEngine, KodoFrameState, NavRoute, VehicleSettingsGroup,
-    VehicleTab, VehicleZone,
+    VehicleTab, VehicleZone, ease_out_cubic_01,
 };
 use crate::tokens::{
     FONT_ACTION, FONT_BODY_LG, FONT_CAPTION, FONT_MICRO, RADIUS_STATUS_DOT, RADIUS_SUB_STATUS_DOT,
@@ -77,31 +77,59 @@ impl KodoRenderer {
         }
 
         // 3c. Single flush-left `< <Title>` header for drilled-in Settings sub-pages
-        let settings_subpage_title = match f.nav_route {
-            NavRoute::SettingsGroup(raw) => VehicleSettingsGroup::from_u8(raw).map(|g| g.title()),
-            NavRoute::SettingsWifi => Some("Wi-Fi & Updates"),
-            NavRoute::SettingsDeveloper => Some("Developer Options"),
-            NavRoute::SettingsDevWifiQr => Some("Internet Wi-Fi Setup"),
-            _ => None,
+        let settings_subpage_title = |route: NavRoute| -> Option<&'static str> {
+            match route {
+                NavRoute::SettingsGroup(raw) => {
+                    VehicleSettingsGroup::from_u8(raw).map(|g| g.title())
+                }
+                NavRoute::SettingsWifi => Some("Wi-Fi & Updates"),
+                NavRoute::SettingsCarPlayWifi => Some("CarPlay Wi-Fi"),
+                NavRoute::SettingsDeveloper => Some("Developer Options"),
+                NavRoute::SettingsDevWifiQr => Some("Internet Wi-Fi Setup"),
+                _ => None,
+            }
         };
-        if sw > 0.02
-            && let Some(title) = settings_subpage_title
-        {
-            let a = vis * sw;
-            let max_w = if f.volume.active_call_secs.is_some() {
-                246.0
+        if sw > 0.02 {
+            let sub_a = smoothstep(0.36, 0.85, f.subpage_w.clamp(0.0, 1.0));
+            let title_spec = if let Some(title) = settings_subpage_title(f.nav_route) {
+                let e = ease_out_cubic_01(f.set_sub_u.clamp(0.0, 1.0));
+                let rem = if f.set_sub_dir != 0 { 1.0 - e } else { 0.0 };
+                let x = FM_TAB_TEXT_X + f32::from(f.set_sub_dir) * 14.0 * rem;
+                let mut a = vis * sw * sub_a;
+                if f.set_sub_dir != 0 && f.set_sub_same_level {
+                    a *= smoothstep(0.0, 0.65, e);
+                }
+                Some((title, x, a))
+            } else if let Some(exit_route) = f.set_sub_exiting_route
+                && let Some(title) = settings_subpage_title(exit_route)
+            {
+                let e = if f.set_sub_dir != 0 {
+                    ease_out_cubic_01(f.set_sub_u.clamp(0.0, 1.0))
+                } else {
+                    1.0 - f.subpage_w.clamp(0.0, 1.0)
+                };
+                Some((title, FM_TAB_TEXT_X + 14.0 * e, vis * sw * sub_a))
             } else {
-                (sub_dot_x - FM_TAB_TEXT_X - 20.0).max(240.0)
+                None
             };
-            self.text.push_truncated(
-                title,
-                max_w,
-                [FM_TAB_TEXT_X, TOP_BAR_Y],
-                FontWeight::Medium,
-                FONT_BODY_LG,
-                TextAlign::Left,
-                rgba(RGB_WHITE, a),
-            );
+            if let Some((title, title_x, a)) = title_spec
+                && a > 0.015
+            {
+                let max_w = if f.volume.active_call_secs.is_some() {
+                    246.0
+                } else {
+                    (sub_dot_x - FM_TAB_TEXT_X - 20.0).max(240.0)
+                };
+                self.text.push_truncated(
+                    title,
+                    max_w,
+                    [title_x, TOP_BAR_Y],
+                    FontWeight::Medium,
+                    FONT_BODY_LG,
+                    TextAlign::Left,
+                    rgba(RGB_WHITE, a),
+                );
+            }
         }
 
         // 4. FM / USB source switch header

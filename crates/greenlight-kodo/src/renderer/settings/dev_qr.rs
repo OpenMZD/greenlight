@@ -47,15 +47,19 @@ pub(in crate::renderer) fn qr_empty_placeholder(qr: &DevQrSessionState) -> &'sta
 }
 
 impl KodoRenderer {
-    /// Unfeathered contextual bottom whisper line (`y = 448`) for `NavRoute::SettingsWifi`
-    /// and `NavRoute::SettingsDeveloper`.
+    /// Unfeathered contextual bottom whisper line (`y = 450`) for `NavRoute::SettingsWifi`
+    /// and `NavRoute::SettingsDeveloper` (strictly mutually exclusive with `status_notice` and
+    /// `first_boot_notice_visible` which share the exact same `y = 450` baseline).
     pub(super) fn draw_dev_footer_whisper(
         &mut self,
         engine: &KodoEngine,
         f: &KodoFrameState,
         ctx: &SettingsPaneContext,
     ) {
-        if ctx.browse_alpha <= 0.015 {
+        if ctx.browse_alpha <= 0.015
+            || !f.status_notice.is_empty()
+            || f.confirm.first_boot_notice_visible
+        {
             return;
         }
         let Some(whisper) = engine.dev_footer_whisper() else {
@@ -67,7 +71,7 @@ impl KodoRenderer {
         self.text.push_truncated(
             whisper.as_str(),
             DEV_FOOTER_MAX_W,
-            [SCREEN_CENTER_X, 448.0],
+            [SCREEN_CENTER_X, 450.0],
             FontWeight::Regular,
             FONT_MICRO,
             TextAlign::Center,

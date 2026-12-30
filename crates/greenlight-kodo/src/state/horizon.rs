@@ -15,6 +15,7 @@ pub enum PairingOrigin {
     Home,
     DeviceHorizon,
     Settings,
+    SettingsCarPlayWifi,
 }
 
 impl PairingOrigin {
@@ -32,7 +33,7 @@ impl PairingOrigin {
     #[inline]
     pub const fn to_screen(self) -> Screen {
         match self {
-            Self::Settings => Screen::Settings,
+            Self::Settings | Self::SettingsCarPlayWifi => Screen::Settings,
             Self::Home | Self::DeviceHorizon => Screen::Home,
         }
     }
@@ -42,6 +43,7 @@ impl PairingOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairingExitTarget {
     Settings,
+    SettingsCarPlayWifi,
     DeviceHorizon,
     Home,
 }
@@ -101,6 +103,10 @@ impl HorizonState {
             PairingOrigin::Settings => {
                 *self = Self::Closed;
                 PairingExitTarget::Settings
+            }
+            PairingOrigin::SettingsCarPlayWifi => {
+                *self = Self::Closed;
+                PairingExitTarget::SettingsCarPlayWifi
             }
             PairingOrigin::DeviceHorizon if has_paired_devices => {
                 *self = Self::Devices;

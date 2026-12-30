@@ -117,6 +117,19 @@ impl KodoEngine {
         self.frame.set_row_idx = self.set_row_idx;
         self.frame.set_scroll_y = self.springs.set_scroll_y.v;
         self.frame.row_screen_y = self.springs.row_y.v - self.springs.set_scroll_y.v;
+        self.frame.subpage_w = self.springs.subpage_w.v;
+        self.frame.set_sub_dir = if is_rev { 0 } else { self.set_sub.dir };
+        self.frame.set_sub_u = if is_rev {
+            1.0
+        } else {
+            self.set_sub.progress_u()
+        };
+        self.frame.set_sub_same_level = !is_rev && self.set_sub.same_level;
+        self.frame.set_sub_exiting_route = if is_rev {
+            None
+        } else {
+            self.set_sub.exiting_route
+        };
         // FMVSS 111: night-driving black scrim and manual Screen Off curtain are unconditionally
         // 0.0 at 0 ms during Reverse!
         self.frame.night_scrim_alpha = if is_rev { 0.0 } else { self.night_scrim_alpha };

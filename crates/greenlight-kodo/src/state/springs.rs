@@ -129,6 +129,7 @@ pub struct KodoSprings {
     pub set_scroll_y: Spring,
     pub scroll_vis: Spring,
     pub rail_act: Spring,
+    pub subpage_w: Spring,
     pub adjust_w: Spring,
     pub takeover_w: Spring,
     pub slider_norm: Spring,
@@ -229,6 +230,7 @@ impl KodoSprings {
             set_scroll_y: Spring::new(0.0, 210.0, 28.2),
             scroll_vis: Spring::new(0.0, 110.0, 20.0),
             rail_act: Spring::new(1.0, 165.0, 25.0),
+            subpage_w: Spring::new(0.0, 280.0, 32.0),
             adjust_w: Spring::new(0.0, 185.0, 26.4),
             takeover_w: Spring::new(0.0, 185.0, 26.4),
             slider_norm: Spring::new(0.67, 240.0, 30.0),
@@ -330,6 +332,7 @@ impl KodoSprings {
         step_spring(&mut self.set_scroll_y, dt);
         step_spring(&mut self.scroll_vis, dt);
         step_spring(&mut self.rail_act, dt);
+        step_spring(&mut self.subpage_w, dt);
         step_spring(&mut self.adjust_w, dt);
         step_spring(&mut self.takeover_w, dt);
         step_spring(&mut self.slider_norm, dt);

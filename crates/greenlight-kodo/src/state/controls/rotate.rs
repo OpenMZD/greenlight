@@ -197,6 +197,7 @@ impl KodoEngine {
                     self.springs.cat_x.vel += (delta as f32) * 320.0;
                 } else {
                     self.collapse_expanded_phone(true);
+                    self.settle_settings_sub_transition();
                     self.set_cat_idx = clamped;
                     self.set_row_idx = 0;
                     self.set_scroll_idx = 0;

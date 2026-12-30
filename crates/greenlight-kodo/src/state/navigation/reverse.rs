@@ -106,6 +106,7 @@ impl KodoEngine {
         self.collapse_expanded_phone(true);
         self.clear_pairing_dismiss_immediate();
         self.abort_dev_wifi_qr_if_active(None);
+        self.settle_settings_sub_transition();
         self.stop_dev_live_ssh_if_active();
         self.modals.dismiss_on_reverse();
         if self.screen != Screen::Reverse {

@@ -86,11 +86,11 @@ impl KodoEngine {
         };
         self.dev_rows.clear();
 
-        // Row 0: Home Wi-Fi SSH Debug (Action with live right status hint)
+        // Row 0: Home Wi-Fi SSH (Action with live right status hint)
         let ssh_hint = self.format_dev_ssh_hint();
         self.dev_rows.push(SettingRow {
             id: SettingRowId::DevLiveSshDebug,
-            label: RowText::Static("Home Wi-Fi SSH Debug"),
+            label: RowText::Static("Home Wi-Fi SSH"),
             kind: SettingKind::Action {
                 hint: ssh_hint,
                 action: SettingsRowAction::ToggleDevLiveSshDebug,
@@ -108,11 +108,11 @@ impl KodoEngine {
             },
         });
 
-        // Row 2: Upload Diagnostics Now (uses any saved slot including On Demand hotspots while parked)
+        // Row 2: Upload Diagnostics (uses any saved slot including On Demand hotspots while parked)
         let upload_hint = self.format_dev_upload_hint();
         self.dev_rows.push(SettingRow {
             id: SettingRowId::DevUploadLogsNow,
-            label: RowText::Static("Upload Diagnostics Now"),
+            label: RowText::Static("Upload Diagnostics"),
             kind: SettingKind::Action {
                 hint: upload_hint,
                 action: SettingsRowAction::DevUploadLogsNow,
@@ -158,7 +158,7 @@ impl KodoEngine {
                     let _ = write!(h, "{} queued  ›", self.dev.queued_drives);
                     RowText::Dynamic(h)
                 } else {
-                    RowText::Static("Ready  ›")
+                    RowText::Static("›")
                 }
             }
             DevUploadState::Connecting => RowText::Static("Connecting…"),
@@ -178,15 +178,16 @@ impl KodoEngine {
 
     fn format_dev_ssh_hint(&self) -> RowText {
         match self.dev.live_ssh_state {
-            DevLiveSshState::Off | DevLiveSshState::Failed => RowText::Static("Off"),
+            DevLiveSshState::Off => RowText::Static("Off"),
             DevLiveSshState::Connecting => RowText::Static("Connecting…"),
             DevLiveSshState::Active => {
                 if self.dev.live_ssh_ip.is_empty() {
-                    RowText::Static("Active")
+                    RowText::Static("On")
                 } else {
                     RowText::Dynamic(StackStr::from_str_trunc(self.dev.live_ssh_ip.as_str()))
                 }
             }
+            DevLiveSshState::Failed => RowText::Static("Failed"),
         }
     }
 
@@ -194,10 +195,10 @@ impl KodoEngine {
         let secs = self.dev.ssh_auth_window_s.ceil() as u16;
         if secs > 0 {
             let mut h = StackStr::<48>::new();
-            let _ = write!(h, "Open · {secs}s");
+            let _ = write!(h, "{secs}s");
             RowText::Dynamic(h)
         } else {
-            RowText::Static("Start 60s Window  ›")
+            RowText::Static("›")
         }
     }
 
@@ -220,17 +221,20 @@ impl KodoEngine {
             NavRoute::SettingsDeveloper,
         );
         self.sync_settings_scroll(true);
+        self.begin_settings_sub_transition(1, false, None);
     }
 
     /// Pop `NavRoute::SettingsDeveloper` back to `NavRoute::Settings(System)` with focus restored
     /// onto `SettingRowId::SystemDeveloperOptions`.
     pub(crate) fn close_developer_options(&mut self) {
-        if self.nav_stack.top() == NavRoute::SettingsDeveloper {
+        let popped_dev = self.nav_stack.top() == NavRoute::SettingsDeveloper;
+        if popped_dev {
             let _ = self.nav_stack.pop();
         }
         let Some(sys_idx) = self.category_index(SettingCategoryId::System) else {
             self.nav_stack
                 .reset_to(NavRoute::Settings(self.current_settings_cat_id()));
+            self.settle_settings_sub_transition();
             return;
         };
         if !matches!(self.nav_stack.top(), NavRoute::Settings(_)) {
@@ -246,6 +250,8 @@ impl KodoEngine {
             .unwrap_or(0);
         self.set_scroll_idx = 0;
         self.sync_settings_scroll(true);
+        let exit_title = popped_dev.then_some(NavRoute::SettingsDeveloper);
+        self.begin_settings_sub_transition(-1, false, exit_title);
     }
 
     /// Trigger parked-only `KodoAction::TriggerDevUploadNow` with fail-closed validation.
@@ -278,7 +284,7 @@ impl KodoEngine {
             return;
         }
         if self.is_dev_parked_interlock_blocked() {
-            self.set_status_notice_for("Shift to Park for Home Wi-Fi SSH Debug", 3.0);
+            self.set_status_notice_for("Shift to Park for Home Wi-Fi SSH", 3.0);
             return;
         }
         if !self.dev.is_wifi_configured() {
@@ -319,7 +325,7 @@ impl KodoEngine {
         self.rebuild_dev_settings_rows();
     }
 
-    /// Zero-allocation contextual bottom whisper line (`y = 448`) for `NavRoute::SettingsWifi`
+    /// Zero-allocation contextual bottom whisper line (`y = 450`) for `NavRoute::SettingsWifi`
     /// and `NavRoute::SettingsDeveloper`.
     pub fn dev_footer_whisper(&self) -> Option<StackStr<96>> {
         match self.nav_stack.top() {
@@ -343,40 +349,27 @@ impl KodoEngine {
         match self.dev.upload_state {
             DevUploadState::Failed => {
                 if self.dev.upload_detail.is_empty() {
-                    out.set_trunc("Upload failed · press to retry");
+                    out.set_trunc("Upload failed · tap to retry");
                 } else {
                     let _ = write!(out, "{}", self.dev.upload_detail.as_str());
                 }
             }
-            DevUploadState::Connecting => out.set_trunc("Connecting to saved Wi-Fi…"),
-            DevUploadState::Uploading => out.set_trunc("Uploading scrubbed drive diagnostics…"),
+            DevUploadState::Connecting => out.set_trunc("Connecting to Wi-Fi…"),
+            DevUploadState::Uploading => out.set_trunc("Uploading drive logs…"),
             DevUploadState::Uploaded => {
                 if !self.dev.upload_detail.is_empty() {
                     let _ = write!(out, "{}", self.dev.upload_detail.as_str());
-                } else if !self.dev.upload_age.is_empty() {
-                    let _ = write!(
-                        out,
-                        "Uploaded {} · uses any saved slot while parked",
-                        self.dev.upload_age.as_str()
-                    );
                 } else {
-                    out.set_trunc("Uses any saved Wi-Fi or On Demand hotspot while parked");
+                    out.set_trunc("Logs uploaded");
                 }
             }
             DevUploadState::Idle => {
                 if self.dev.queued_drives > 0 {
-                    let noun = if self.dev.queued_drives == 1 {
-                        "drive"
-                    } else {
-                        "drives"
-                    };
-                    let _ = write!(
-                        out,
-                        "{} {} queued · uses any saved slot while parked",
-                        self.dev.queued_drives, noun
-                    );
+                    let _ = write!(out, "{} queued · tap to upload", self.dev.queued_drives);
+                } else if self.dev.is_wifi_configured() {
+                    out.set_trunc("Send queued drive logs while parked");
                 } else {
-                    out.set_trunc("Uses any saved Wi-Fi or On Demand hotspot while parked");
+                    out.set_trunc("Requires Internet Wi-Fi");
                 }
             }
         }
@@ -386,21 +379,21 @@ impl KodoEngine {
         match self.dev.live_ssh_state {
             DevLiveSshState::Active => {
                 if self.dev.live_ssh_ip.is_empty() {
-                    out.set_trunc("Live SSH active · tap or drive to return to CarPlay AP");
+                    out.set_trunc("Active while parked · tap to stop");
                 } else {
                     let _ = write!(
                         out,
-                        "ssh root@{} · tap or drive for CarPlay AP",
+                        "ssh root@{} · tap to stop",
                         self.dev.live_ssh_ip.as_str()
                     );
                 }
             }
             DevLiveSshState::Connecting => {
-                out.set_trunc("Joining home Wi-Fi for live SSH debug…");
+                out.set_trunc("Joining home Wi-Fi…");
             }
             DevLiveSshState::Failed => {
                 if self.dev.live_ssh_error.is_empty() {
-                    out.set_trunc("SSH debug failed · press to retry while parked");
+                    out.set_trunc("Connection failed · tap to retry");
                 } else {
                     let _ = write!(out, "{}", self.dev.live_ssh_error.as_str());
                 }
@@ -408,61 +401,43 @@ impl KodoEngine {
             DevLiveSshState::Off => {
                 let ips = self.dev.ssh_reachable_ips.as_str();
                 let count = self.dev.effective_trusted_ssh_count();
-                if !self.dev.can_enable_live_ssh() {
-                    if count > 0 && !ips.is_empty() {
-                        if ips.contains(" · ") {
-                            let _ = write!(out, "SSH: {ips} · add Wi-Fi");
-                        } else {
-                            let _ = write!(out, "SSH ready: {ips} · add Wi-Fi for Home LAN");
-                        }
-                    } else {
-                        out.set_trunc("Set up Internet Wi-Fi in Wi-Fi & Updates first");
-                    }
-                } else if count > 0 && !ips.is_empty() {
-                    if ips.contains(" · ") {
-                        let _ = write!(out, "SSH: {ips} · tap for Wi-Fi");
-                    } else {
-                        let _ = write!(out, "SSH ready: {ips} · tap for Home Wi-Fi");
-                    }
+                if count > 0 && !ips.is_empty() {
+                    let _ = write!(out, "SSH on {ips}");
+                } else if self.dev.can_enable_live_ssh() {
+                    out.set_trunc("Connects to home Wi-Fi while parked");
                 } else {
-                    out.set_trunc("Key-only SSH over Auto Wi-Fi while parked (dev debug)");
+                    out.set_trunc("Requires Internet Wi-Fi");
                 }
             }
         }
     }
 
     fn write_ssh_auth_footer_whisper(&self, out: &mut StackStr<96>) {
-        if self.dev.ssh_auth_window_s == 0.0 && !self.dev.ssh_auth_error.is_empty() {
+        let ips = self.dev.primary_ssh_display_ips();
+        if self.dev.ssh_auth_window_s > 0.0 {
+            if ips.is_empty() {
+                out.set_trunc("Connect via SSH to approve");
+            } else {
+                let _ = write!(out, "ssh root@{ips} to approve");
+            }
+            return;
+        }
+        if !self.dev.ssh_auth_error.is_empty() {
             let _ = write!(out, "{}", self.dev.ssh_auth_error.as_str());
             return;
         }
         let count = self.dev.effective_trusted_ssh_count();
         let noun = if count == 1 {
-            "trusted key/CA"
+            "trusted key"
         } else {
-            "trusted keys/CAs"
+            "trusted keys"
         };
-        let ips = self.dev.primary_ssh_display_ips();
-        if self.dev.ssh_auth_window_s > 0.0 {
-            if ips.is_empty() {
-                let _ = write!(out, "Connect via SSH now to approve · {count} {noun}");
-            } else if ips.contains(" · ") {
-                let _ = write!(out, "ssh root@ {ips} · {count} trusted");
-            } else {
-                let _ = write!(out, "ssh root@{ips} now · {count} {noun}");
-            }
-        } else if count > 0 && !ips.is_empty() {
-            if ips.contains(" · ") {
-                let _ = write!(out, "SSH on {ips} · {count} trusted");
-            } else {
-                let _ = write!(out, "SSH on {ips} · {count} {noun}");
-            }
+        if count > 0 && !ips.is_empty() {
+            let _ = write!(out, "{ips} · {count} {noun}");
         } else if count > 0 {
-            let _ = write!(out, "60 s ADB key-approval window · {count} {noun}");
-        } else if !ips.is_empty() {
-            let _ = write!(out, "60 s SSH window · {ips}");
+            let _ = write!(out, "{count} {noun}");
         } else {
-            out.set_trunc("Opens a 60 s ADB key-approval window while parked");
+            out.set_trunc("Approve a new SSH key while parked");
         }
     }
 }

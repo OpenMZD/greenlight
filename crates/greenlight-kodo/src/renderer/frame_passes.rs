@@ -383,7 +383,7 @@ impl KodoRenderer {
             self.text.push_truncated(
                 notice,
                 720.0,
-                [400.0, 454.0],
+                [400.0, 450.0],
                 FontWeight::Regular,
                 22.0,
                 TextAlign::Center,

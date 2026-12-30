@@ -357,12 +357,12 @@ pub const SETTINGS_LIST_GROUP_SUBPAGE: SettingsListLayout = SettingsListLayout {
 };
 
 /// Drilled-in `NavRoute::SettingsWifi` (`<= 5` zero-scroll rows) and `NavRoute::SettingsDeveloper`
-/// (`3` zero-scroll rows) layout with bottom feather clipping cleanly at `y = 436` above the
-/// contextual footer whisper at `y = 448`.
+/// (`3` zero-scroll rows) layout with bottom feather clipping cleanly at `y = 438` above the
+/// unified contextual footer / status notice baseline at `y = 450`.
 pub const SETTINGS_LIST_DEVELOPER: SettingsListLayout = SettingsListLayout {
-    feather_bot0: 420.0,
-    feather_bot_mid: 428.0,
-    feather_bot_end: 436.0,
+    feather_bot0: 426.0,
+    feather_bot_mid: 432.0,
+    feather_bot_end: 438.0,
     ..SETTINGS_LIST_GROUP_SUBPAGE
 };
 

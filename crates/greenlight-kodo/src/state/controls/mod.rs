@@ -48,31 +48,9 @@ impl KodoEngine {
             return;
         }
         match self.nav_stack.top() {
-            NavRoute::CarPlayStandby => {
-                if self.bt.standby_mode == StandbyMode::Pairing {
-                    self.exit_pairing_screen();
-                    return;
-                }
-                if self.bt.standby_mode == StandbyMode::DeviceList
-                    && self.cancel_connecting_device()
-                {
-                    return;
-                }
-                self.stop_pairing_if_active();
-                let _ = self.nav_stack.pop();
-                match self.nav_stack.top() {
-                    NavRoute::Settings(cat_id) => {
-                        if let Some(idx) = self.category_index(cat_id) {
-                            self.set_cat_idx = idx;
-                        }
-                        self.go_screen(Screen::Settings);
-                    }
-                    _ => self.go_screen(Screen::Home),
-                }
-            }
-            NavRoute::SettingsDevWifiQr => {
-                self.close_dev_wifi_qr(None);
-            }
+            NavRoute::CarPlayStandby => self.navigate_back_carplay_standby(),
+            NavRoute::SettingsDevWifiQr => self.close_dev_wifi_qr(None),
+            NavRoute::SettingsCarPlayWifi => self.navigate_back_carplay_wifi(),
             NavRoute::SettingsWifi => {
                 self.set_scroll_inertia_vy = 0.0;
                 self.close_wifi_and_updates();
@@ -167,6 +145,44 @@ impl KodoEngine {
         }
     }
 
+    fn navigate_back_carplay_standby(&mut self) {
+        if self.bt.standby_mode == StandbyMode::Pairing {
+            self.exit_pairing_screen();
+            return;
+        }
+        if self.bt.standby_mode == StandbyMode::DeviceList && self.cancel_connecting_device() {
+            return;
+        }
+        self.stop_pairing_if_active();
+        let _ = self.nav_stack.pop();
+        match self.nav_stack.top() {
+            NavRoute::Settings(cat_id) => {
+                if let Some(idx) = self.category_index(cat_id) {
+                    self.set_cat_idx = idx;
+                }
+                self.go_screen(Screen::Settings);
+            }
+            NavRoute::SettingsCarPlayWifi => {
+                self.settle_settings_sub_transition();
+                self.go_screen(Screen::Settings);
+            }
+            _ => self.go_screen(Screen::Home),
+        }
+    }
+
+    fn navigate_back_carplay_wifi(&mut self) {
+        self.set_scroll_inertia_vy = 0.0;
+        if self.bt.expanded_phone_idx.is_some() {
+            self.collapse_expanded_phone(false);
+            return;
+        }
+        if self.set_zone == SettingsZone::Adjust {
+            self.set_zone = SettingsZone::Pane;
+            return;
+        }
+        self.close_phones_from_wifi();
+    }
+
     pub(crate) fn cmd_back(&mut self) {
         self.navigate_back();
     }
@@ -187,6 +203,7 @@ impl KodoEngine {
             self.springs.cat_x.vel += (delta as f32) * 320.0;
         } else {
             self.collapse_expanded_phone(true);
+            self.settle_settings_sub_transition();
             self.set_cat_idx = clamped;
             self.set_row_idx = 0;
             self.set_scroll_idx = 0;

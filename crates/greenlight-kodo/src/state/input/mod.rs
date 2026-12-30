@@ -377,6 +377,7 @@ impl KodoEngine {
                     super::NavRoute::Settings(_)
                         | super::NavRoute::SettingsGroup(_)
                         | super::NavRoute::SettingsWifi
+                        | super::NavRoute::SettingsCarPlayWifi
                         | super::NavRoute::SettingsDeveloper
                         | super::NavRoute::SettingsDevWifiQr
                 )
@@ -385,6 +386,7 @@ impl KodoEngine {
                     .dismiss_matching(|k| matches!(k, super::ConfirmKind::ForgetHomeWifi));
                 self.abort_dev_wifi_qr_if_active(None);
                 self.nav_stack.reset_to(super::NavRoute::Settings(cat_id));
+                self.settle_settings_sub_transition();
             }
             self.sync_settings_scroll(true);
         }

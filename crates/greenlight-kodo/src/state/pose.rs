@@ -2,6 +2,7 @@
 //! CSS `perspective(900px) translate3d(pos) rotateZ rotateY rotateX` around pivot `(400, 240, 0)`
 //! and GLSL `projPlane3D` identically.
 
+use super::settings::SettingsSubTransition;
 use super::springs::KodoSprings;
 use super::{Pose3D, Screen};
 
@@ -220,6 +221,26 @@ pub fn compute_3d_poses_with_transitions(
     cp_enter_p: f32,
     cp_exit_to: Option<Screen>,
 ) -> ComputedPoses {
+    compute_3d_poses_with_settings_sub(
+        springs,
+        recede,
+        cp_enter_from,
+        cp_enter_p,
+        cp_exit_to,
+        SettingsSubTransition::settled(),
+    )
+}
+
+/// Unified 3D spatial choreography including in-Settings Horizon Depth Step (`set_sub`) Push/Pop
+/// pose offsets on `set_pane` and `subpage_w` recession on `set_rail`.
+pub fn compute_3d_poses_with_settings_sub(
+    springs: &KodoSprings,
+    recede: f32,
+    cp_enter_from: Option<Screen>,
+    cp_enter_p: f32,
+    cp_exit_to: Option<Screen>,
+    set_sub: SettingsSubTransition,
+) -> ComputedPoses {
     let z_recede = -28.0 * recede.clamp(0.0, 1.0);
     let ep = cp_enter_p.clamp(0.0, 1.0);
     let home_w = springs.home_w.v.clamp(0.0, 1.0);
@@ -262,25 +283,27 @@ pub fn compute_3d_poses_with_transitions(
     let set_dist = (1.0 - set_w).max(0.0);
     let in_rail = springs.rail_act.v.clamp(0.0, 1.0);
     let in_pane = 1.0 - in_rail;
+    let subpage_w = springs.subpage_w.v.clamp(0.0, 1.0);
+    let (sub_tx, sub_tz, sub_rx) = set_sub.pane_pose_delta();
     let cat_bank = (-springs.cat_x.vel * 0.00011).clamp(-0.045, 0.045) * set_w;
     let set_ep = screen_carplay_progress(Screen::Settings, cp_enter_from, ep, cp_exit_to, cp_w);
 
     let set_rail = hinge_pose_x(
         126.0,
         0.0,
-        -set_dist * 20.0 - in_pane * 4.0 + set_ep * 10.0,
-        -set_dist * 260.0 - in_pane * 38.0 - set_ep * 130.0 + z_recede,
-        set_dist * 0.31 + in_pane * 0.16 + set_ep * 0.14,
+        -set_dist * 20.0 - in_pane * 4.0 - 14.0 * subpage_w + set_ep * 10.0,
+        -set_dist * 260.0 - in_pane * 38.0 - 72.0 * subpage_w - set_ep * 130.0 + z_recede,
+        set_dist * 0.31 + in_pane * 0.16 + 0.14 * subpage_w + set_ep * 0.14,
         0.0,
         0.0,
     );
 
     let set_pane = hinge_pose_x(
         126.0,
-        0.0,
+        sub_tx,
         -set_dist * 14.0 + in_rail * 6.0 + set_ep * 10.0,
-        -set_dist * 280.0 - in_rail * 56.0 - set_ep * 130.0 + z_recede,
-        set_dist * 0.34 + in_rail * 0.15 + set_ep * 0.14,
+        -set_dist * 280.0 - in_rail * 56.0 + sub_tz - set_ep * 130.0 + z_recede,
+        set_dist * 0.34 + in_rail * 0.15 + sub_rx + set_ep * 0.14,
         cat_bank,
         0.0,
     );

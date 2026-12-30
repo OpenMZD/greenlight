@@ -373,6 +373,7 @@ impl KodoEngine {
         if !self.is_settings_subpage() && HIT_SETTINGS_RAIL.contains_x_incl_y_excl(x, y) {
             if let Some(i) = settings_cat_index_at_x(x, self.settings.len()) {
                 self.collapse_expanded_phone(true);
+                self.settle_settings_sub_transition();
                 self.set_cat_idx = i;
                 self.set_row_idx = 0;
                 self.set_scroll_idx = 0;

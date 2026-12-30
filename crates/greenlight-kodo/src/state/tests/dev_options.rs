@@ -150,7 +150,7 @@ fn wifi_and_updates_visible_by_default_carplay_jump_and_toggles() {
     assert_eq!(rows[2].id, SettingRowId::WifiAutoDownloadUpdates);
     assert_eq!(rows[3].id, SettingRowId::WifiShareDiagnostics);
     if let SettingKind::Action { hint, .. } = rows[0].kind {
-        assert_eq!(hint.as_str(), "Phones  ›");
+        assert_eq!(hint.as_str(), "›");
     } else {
         panic!("Row 0 CarPlay Wi-Fi must be SettingKind::Action");
     }
@@ -161,31 +161,40 @@ fn wifi_and_updates_visible_by_default_carplay_jump_and_toggles() {
     }
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("Car's own Wi-Fi for Wireless CarPlay · opens Phones")
+        Some("Wireless CarPlay phones and pairing")
     );
 
-    // Row 0: CarPlay Wi-Fi jumps straight into Settings -> Phones
+    // Row 0: CarPlay Wi-Fi pushes NavRoute::SettingsCarPlayWifi preserving SettingsWifi underneath
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsCarPlayWifi);
     assert_eq!(
-        eng.nav_stack().top(),
-        NavRoute::Settings(SettingCategoryId::CarPlay)
+        eng.nav_stack().as_slice(),
+        &[
+            NavRoute::Home,
+            NavRoute::Settings(SettingCategoryId::System),
+            NavRoute::SettingsWifi,
+            NavRoute::SettingsCarPlayWifi,
+        ]
     );
-    assert_eq!(eng.frame().set_cat_idx, CAT_CARPLAY);
+    assert_eq!(eng.frame().set_cat_idx, CAT_SYSTEM);
     assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
 
-    // Return to System -> Wi-Fi & Updates
-    let t = open_wifi_and_updates(&mut eng, t + 0.2);
+    // Back pops cleanly back to SettingsWifi focused on Row 0 (CarPlay Wi-Fi)
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.1);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
+    assert_eq!(eng.frame().set_row_idx, 0);
+    let t = t + 0.2;
     eng.handle_input(KodoInput::CommanderRotate(1), t);
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("Home & hotspot Wi-Fi for software updates and diagnostics")
+        Some("Home and hotspot Wi-Fi for updates and logs")
     );
 
     // Row 2: Auto-Download Updates toggle emits SetAutoDownloadUpdates
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.05);
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("Downloads signed updates on Auto Wi-Fi · installs parked")
+        Some("Downloads on home Wi-Fi, installs when parked")
     );
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
@@ -198,7 +207,7 @@ fn wifi_and_updates_visible_by_default_carplay_jump_and_toggles() {
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.12);
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("Scrubbed logs on Auto Wi-Fi · no GPS, names, passwords, or VIN")
+        Some("Scrubbed logs only · no GPS, names, passwords, or VIN")
     );
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.15);
     assert_eq!(
@@ -243,7 +252,7 @@ fn wifi_and_updates_forget_saved_wifi_works_without_dev_mode_and_restores_focus(
     assert_eq!(eng.frame().set_row_idx, 4);
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("Removes all saved home & hotspot networks and certificates")
+        Some("Clears all saved networks and certificates")
     );
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
     assert_eq!(
@@ -394,7 +403,7 @@ fn dev_options_authorize_ssh_direct_without_home_wifi() {
         }]
     );
     if let SettingKind::Action { hint, .. } = eng.active_settings_rows()[1].kind {
-        assert_eq!(hint.as_str(), "Open · 60s");
+        assert_eq!(hint.as_str(), "60s");
     } else {
         panic!("DevAuthorizeSsh must be SettingKind::Action");
     }
@@ -414,7 +423,7 @@ fn dev_options_authorize_ssh_direct_without_home_wifi() {
     );
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("ssh root@ 10.20.30.40 · 192.168.100.1 · 0 trusted")
+        Some("ssh root@10.20.30.40 · 192.168.100.1 to approve")
     );
 
     // Standing SSH start failure surfaces directly on Row 1 while Row 0 stays calmly Off
@@ -495,7 +504,7 @@ fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
     );
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("ssh root@198.51.100.42 · tap or drive for CarPlay AP")
+        Some("ssh root@198.51.100.42 · tap to stop")
     );
 
     // Row 1: Authorize New SSH Key opens 60 s window and ticks down cleanly
@@ -503,7 +512,7 @@ fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
     assert_eq!(eng.frame().set_row_idx, 1);
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("SSH on 198.51.100.42 · 2 trusted keys/CAs")
+        Some("198.51.100.42 · 2 trusted keys")
     );
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.18);
     assert_eq!(
@@ -514,24 +523,24 @@ fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
     );
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("ssh root@198.51.100.42 now · 2 trusted keys/CAs")
+        Some("ssh root@198.51.100.42 to approve")
     );
     if let SettingKind::Action { hint, .. } = eng.active_settings_rows()[1].kind {
-        assert_eq!(hint.as_str(), "Open · 60s");
+        assert_eq!(hint.as_str(), "60s");
     } else {
         panic!("DevAuthorizeSsh must be SettingKind::Action");
     }
     t = step_frames(&mut eng, 121, 1.0 / 60.0, t + 0.20);
     if let SettingKind::Action { hint, .. } = eng.active_settings_rows()[1].kind {
-        assert_eq!(hint.as_str(), "Open · 58s");
+        assert_eq!(hint.as_str(), "58s");
     }
 
-    // Row 2: Upload Diagnostics Now live hints & footer across all upload states
+    // Row 2: Upload Diagnostics live hints & footer across all upload states
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.05);
     assert_eq!(eng.frame().set_row_idx, 2);
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
-        Some("3 drives queued · uses any saved slot while parked")
+        Some("3 queued · tap to upload")
     );
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
     assert_eq!(
@@ -559,10 +568,7 @@ fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
         }),
         t + 0.15,
     );
-    assert_eq!(
-        eng.dev_footer_whisper().as_deref(),
-        Some("Uploaded 2m ago · uses any saved slot while parked")
-    );
+    assert_eq!(eng.dev_footer_whisper().as_deref(), Some("Logs uploaded"));
 
     // Top-left `< Developer Options` header tap returns to Settings -> System focused on Developer Options
     let hx = 0.5 * (HIT_TOP_BACK_GROUP_TITLE.x0 + HIT_TOP_BACK_GROUP_TITLE.x1);
@@ -1212,4 +1218,577 @@ fn extract_host_port_handles_multibyte_utf8_and_strips_query_and_fragment_secret
     );
     assert_eq!(eng.dev_state().qr.host_port.as_str(), "192.168.100.1:8790");
     assert!(!eng.dev_state().qr.encode_failed);
+}
+
+fn make_settings_motion_test_engine() -> (KodoEngine, f64) {
+    use mzd_protocol::VehicleSettingKey;
+
+    let dt = 1.0 / 60.0;
+    let mut eng = wake_engine();
+    let mut t = 2.0;
+
+    eng.handle_input(
+        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+            developer_mode: true,
+            ..DevSyncConfigUi::default()
+        }),
+        t,
+    );
+    let mut vs = KodoVehicleState::default();
+    vs.bcm_verified[vehicle_setting_key_slot(VehicleSettingKey::DoorLockMode).unwrap()] = true;
+    vs.bcm_verified
+        [vehicle_setting_key_slot(VehicleSettingKey::InteriorLightTimeoutSec).unwrap()] = true;
+    vs.hud_verified = true;
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(vs), t);
+
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+        t + 0.02,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.04);
+    t = step_frames(&mut eng, 50, dt, t + 0.06);
+    assert!(eng.frame().screen_w[1] > 0.98);
+    assert!(eng.frame().subpage_w < 0.01);
+    assert_eq!(eng.frame().set_sub_dir, 0);
+    (eng, t)
+}
+
+fn assert_settings_subpage_glide(
+    eng: &mut KodoEngine,
+    t: &mut f64,
+    exp_dir: i8,
+    exp_same_level: bool,
+    expect_subpage_w_moving: bool,
+    label: &str,
+) {
+    let dt = 1.0 / 60.0;
+    assert_eq!(eng.frame().set_sub_dir, exp_dir, "{label}: dir");
+    assert_eq!(
+        eng.frame().set_sub_same_level,
+        exp_same_level,
+        "{label}: same_level"
+    );
+    let mut saw_mid_pose = false;
+    let mut saw_mid_subpage_w = false;
+    for frame_i in 1..=14 {
+        *t += dt as f64;
+        eng.step(dt, *t);
+        let f = eng.frame();
+        if exp_dir > 0 && frame_i <= 12 {
+            assert!(
+                f.pose_set_pane.pos[0] > 0.0
+                    && f.pose_set_pane.pos[2] < 0.0
+                    && f.pose_set_pane.rot[0] > 0.0,
+                "{label} frame {frame_i}: expected Push pose delta, got {:?}",
+                f.pose_set_pane
+            );
+            saw_mid_pose = true;
+        } else if exp_dir < 0 && frame_i <= 12 {
+            assert!(
+                f.pose_set_pane.pos[0] < 0.0
+                    && f.pose_set_pane.pos[2] > 0.0
+                    && f.pose_set_pane.rot[0] < 0.0,
+                "{label} frame {frame_i}: expected Pop pose delta, got {:?}",
+                f.pose_set_pane
+            );
+            saw_mid_pose = true;
+        }
+        if expect_subpage_w_moving && (0.01..0.99).contains(&f.subpage_w) {
+            saw_mid_subpage_w = true;
+        }
+    }
+    assert!(
+        saw_mid_pose,
+        "{label}: must animate pose across frames 1..14"
+    );
+    if expect_subpage_w_moving {
+        assert!(
+            saw_mid_subpage_w,
+            "{label}: must animate subpage_w smoothly across frames 1..14"
+        );
+    }
+    *t = step_frames(eng, 20, dt, *t);
+    assert_eq!(eng.frame().set_sub_dir, 0, "{label}: must settle dir=0");
+    assert!(
+        eng.frame().pose_set_pane.pos[0].abs() < 1e-3,
+        "{label}: settled tx must return to 0"
+    );
+}
+
+#[test]
+fn settings_subpage_horizon_depth_step_motion_across_all_five_routes() {
+    let dt = 1.0 / 60.0;
+    let (mut eng, mut t) = make_settings_motion_test_engine();
+
+    // 1. Settings(System) <-> SettingsWifi
+    let wifi_idx = eng
+        .active_settings_rows()
+        .iter()
+        .position(|r| r.id == SettingRowId::SystemWifiAndUpdates)
+        .expect("SystemWifiAndUpdates");
+    if wifi_idx > 0 {
+        eng.handle_input(KodoInput::CommanderRotate(wifi_idx as i8), t);
+    }
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.01);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
+    assert_settings_subpage_glide(&mut eng, &mut t, 1, false, true, "System->Wifi");
+
+    // 2. SettingsWifi <-> SettingsCarPlayWifi (same-level subpage push/pop)
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsCarPlayWifi);
+    assert_settings_subpage_glide(&mut eng, &mut t, 1, true, false, "Wifi->CarPlayWifi");
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
+    assert_settings_subpage_glide(&mut eng, &mut t, -1, true, false, "CarPlayWifi->Wifi");
+
+    // 3. SettingsWifi <-> SettingsDevWifiQr (same-level subpage push/pop)
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.01);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDevWifiQr);
+    assert_settings_subpage_glide(&mut eng, &mut t, 1, true, false, "Wifi->DevQr");
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
+    assert_settings_subpage_glide(&mut eng, &mut t, -1, true, false, "DevQr->Wifi");
+
+    // Pop SettingsWifi -> Settings(System) latches exiting_route for top-bar fade and settles
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t);
+    assert_eq!(
+        eng.nav_stack().top(),
+        NavRoute::Settings(SettingCategoryId::System)
+    );
+    assert_eq!(
+        eng.frame().set_sub_exiting_route,
+        Some(NavRoute::SettingsWifi)
+    );
+    assert_settings_subpage_glide(&mut eng, &mut t, -1, false, true, "Wifi->System");
+    assert_eq!(eng.frame().set_sub_exiting_route, None);
+
+    // 4. Settings(System) <-> SettingsDeveloper
+    let dev_idx = eng
+        .active_settings_rows()
+        .iter()
+        .position(|r| r.id == SettingRowId::SystemDeveloperOptions)
+        .expect("SystemDeveloperOptions");
+    let delta = (dev_idx as isize - eng.frame().set_row_idx as isize) as i8;
+    eng.handle_input(KodoInput::CommanderRotate(delta), t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.01);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDeveloper);
+    assert_settings_subpage_glide(&mut eng, &mut t, 1, false, true, "System->Developer");
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t);
+    assert_eq!(
+        eng.frame().set_sub_exiting_route,
+        Some(NavRoute::SettingsDeveloper)
+    );
+    assert_settings_subpage_glide(&mut eng, &mut t, -1, false, true, "Developer->System");
+
+    // 5. Settings(Vehicle) <-> SettingsGroup
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Vehicle),
+        t,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.02);
+    t = step_frames(&mut eng, 20, dt, t + 0.04);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert!(matches!(eng.nav_stack().top(), NavRoute::SettingsGroup(_)));
+    assert_settings_subpage_glide(&mut eng, &mut t, 1, false, true, "Vehicle->Group");
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t);
+    assert_eq!(
+        eng.nav_stack().top(),
+        NavRoute::Settings(SettingCategoryId::Vehicle)
+    );
+    assert_settings_subpage_glide(&mut eng, &mut t, -1, false, true, "Group->Vehicle");
+}
+
+#[test]
+fn settings_subpage_motion_interruption_reverse_departure_and_sleep() {
+    let dt = 1.0 / 60.0;
+    let (mut eng, mut t) = make_settings_motion_test_engine();
+
+    // Mid-flight Reverse settles at 0 ms and snaps subpage_w to destination (1.0)
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
+    t = step_frames(&mut eng, 4, dt, t);
+    assert_eq!(eng.frame().set_sub_dir, 1);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    assert_eq!(eng.frame().set_sub_dir, 0);
+    assert_eq!(eng.frame().subpage_w, 1.0);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.1);
+    assert_eq!(eng.frame().set_sub_dir, 0);
+    assert_eq!(eng.frame().subpage_w, 1.0);
+
+    // Mid-flight Pop interrupted by Home departure settles cleanly & snaps subpage_w to 0.0
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.12);
+    t = step_frames(&mut eng, 3, dt, t + 0.12);
+    assert_eq!(eng.frame().set_sub_dir, -1);
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t);
+    assert_eq!(eng.frame().set_sub_dir, 0);
+    assert_eq!(eng.frame().set_sub_exiting_route, None);
+    assert_eq!(eng.frame().subpage_w, 0.0);
+
+    // enter_cold_stealth_sleep settles any active subpage transition immediately
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.1);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+        t + 0.12,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.14);
+    t = step_frames(&mut eng, 40, dt, t + 0.16);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    let _ = step_frames(&mut eng, 3, dt, t);
+    assert_eq!(eng.frame().set_sub_dir, 1);
+    eng.enter_cold_stealth_sleep();
+    assert_eq!(eng.frame().set_sub_dir, 0);
+    assert_eq!(eng.frame().subpage_w, 1.0);
+}
+
+#[test]
+fn settings_subpage_mid_pop_category_switches_settle_immediately() {
+    let dt = 1.0 / 60.0;
+    let trigger_mid_pop = |eng: &mut KodoEngine, t: &mut f64| {
+        eng.handle_input(
+            KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+            *t,
+        );
+        eng.handle_input(KodoInput::KeyPress(HardKey::Down), *t + 0.02);
+        *t = step_frames(eng, 40, dt, *t + 0.04);
+        eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), *t);
+        assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
+        *t = step_frames(eng, 40, dt, *t);
+        assert!(eng.frame().subpage_w > 0.99);
+
+        // Press Back and advance 3 frames (~50 ms): still mid-Pop with Horizon Ridge faded out.
+        eng.handle_input(KodoInput::KeyPress(HardKey::Back), *t);
+        *t = step_frames(eng, 3, dt, *t);
+        assert_eq!(eng.frame().set_sub_dir, -1);
+        assert_eq!(
+            eng.frame().set_sub_exiting_route,
+            Some(NavRoute::SettingsWifi)
+        );
+        assert!(eng.frame().subpage_w > 0.34);
+    };
+
+    // 1. Commander Left bump (step_settings_category) mid-Pop settles at 0 ms.
+    let (mut eng, mut t) = make_settings_motion_test_engine();
+    trigger_mid_pop(&mut eng, &mut t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Left), t);
+    assert_eq!(
+        eng.nav_stack().top(),
+        NavRoute::Settings(SettingCategoryId::CarPlay)
+    );
+    assert_eq!(eng.frame().set_sub_dir, 0);
+    assert_eq!(eng.frame().set_sub_exiting_route, None);
+    assert_eq!(eng.frame().subpage_w, 0.0);
+
+    // 2. Rail CommanderRotate(-1) (rotate_settings in SettingsZone::Rail) mid-Pop settles at 0 ms.
+    trigger_mid_pop(&mut eng, &mut t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Up), t);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Rail);
+    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.01);
+    assert_eq!(
+        eng.nav_stack().top(),
+        NavRoute::Settings(SettingCategoryId::CarPlay)
+    );
+    assert_eq!(eng.frame().set_sub_dir, 0);
+    assert_eq!(eng.frame().set_sub_exiting_route, None);
+    assert_eq!(eng.frame().subpage_w, 0.0);
+
+    // 3. Touch tap on HIT_SETTINGS_RAIL (tap_settings) mid-Pop settles at 0 ms.
+    trigger_mid_pop(&mut eng, &mut t);
+    let audio_x = crate::state::settings_cat_x(0, eng.settings_cats().len());
+    tap_at(&mut eng, audio_x, 100.0, t + 0.01, t + 0.02);
+    assert_eq!(
+        eng.nav_stack().top(),
+        NavRoute::Settings(SettingCategoryId::Audio)
+    );
+    assert_eq!(eng.frame().set_sub_dir, 0);
+    assert_eq!(eng.frame().set_sub_exiting_route, None);
+    assert_eq!(eng.frame().subpage_w, 0.0);
+}
+
+#[test]
+fn carplay_wifi_subpage_preserves_back_stack_and_inline_expansion() {
+    use crate::layout::SETTINGS_LIST_GROUP_SUBPAGE;
+    use mzd_protocol::VehicleSettingKey;
+
+    let dt = 1.0 / 60.0;
+    let mut eng = wake_engine();
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", true, false),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
+    ]);
+    let mut t = open_wifi_and_updates(&mut eng, 2.0);
+    t = step_frames(&mut eng, 30, dt, t);
+
+    // Entry B: Settings(System) -> SettingsWifi -> SettingsCarPlayWifi
+    assert_eq!(eng.active_settings_rows()[0].id, SettingRowId::WifiCarPlay);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(
+        eng.nav_stack().as_slice(),
+        &[
+            NavRoute::Home,
+            NavRoute::Settings(SettingCategoryId::System),
+            NavRoute::SettingsWifi,
+            NavRoute::SettingsCarPlayWifi,
+        ]
+    );
+    assert_eq!(eng.settings_list_layout(), SETTINGS_LIST_GROUP_SUBPAGE);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+    assert_eq!(eng.frame().set_row_idx, 0);
+    assert_eq!(
+        eng.active_settings_rows()[0].id,
+        SettingRowId::CarPlayPairNew
+    );
+
+    // Inline paired phone expansion works 1:1 inside SettingsCarPlayWifi; Back collapses first
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.02);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
+    assert_eq!(eng.frame().expanded_phone_idx, Some(0));
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.06);
+    assert_eq!(eng.frame().expanded_phone_idx, None);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsCarPlayWifi);
+
+    // Dynamic Vehicle tab insertion preserves SettingsCarPlayWifi focus and updates System index
+    let mut vs = KodoVehicleState::default();
+    vs.bcm_verified[vehicle_setting_key_slot(VehicleSettingKey::DoorLockMode).unwrap()] = true;
+    vs.hud_verified = true;
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(vs), t + 0.08);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsCarPlayWifi);
+    assert_eq!(
+        eng.frame().set_cat_idx,
+        eng.category_index(SettingCategoryId::System).unwrap()
+    );
+    assert_eq!(eng.frame().set_row_idx, 1);
+
+    // Reverse preserves SettingsCarPlayWifi intact
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.12);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.16);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsCarPlayWifi);
+
+    // Touch `< CarPlay Wi-Fi` pops to SettingsWifi Row 0, then Back pops to System Wi-Fi & Updates
+    let hx = 0.5 * (HIT_TOP_BACK_GROUP_TITLE.x0 + HIT_TOP_BACK_GROUP_TITLE.x1);
+    let hy = 0.5 * (HIT_TOP_BACK_GROUP_TITLE.y0 + HIT_TOP_BACK_GROUP_TITLE.y1);
+    tap_at(&mut eng, hx, hy, t + 0.20, t + 0.22);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsWifi);
+    assert_eq!(eng.frame().set_row_idx, 0);
+    assert_eq!(eng.active_settings_rows()[0].id, SettingRowId::WifiCarPlay);
+
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.26);
+    assert_eq!(
+        eng.nav_stack().top(),
+        NavRoute::Settings(SettingCategoryId::System)
+    );
+    assert_eq!(
+        eng.active_settings_rows()[eng.frame().set_row_idx].id,
+        SettingRowId::SystemWifiAndUpdates
+    );
+}
+
+#[test]
+fn carplay_wifi_pairing_round_trips_and_cross_screen_unwind() {
+    let dt = 1.0 / 60.0;
+    let mut eng = wake_engine();
+    eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", true, false)]);
+    let mut t = open_wifi_and_updates(&mut eng, 2.0);
+    t = step_frames(&mut eng, 30, dt, t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsCarPlayWifi);
+
+    // Pair New iPhone (in-place Pairing Horizon) from SettingsCarPlayWifi -> Back restores stack
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02);
+    assert!(eng.frame().pairing.horizon.is_pairing_open());
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.04);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert_eq!(
+        eng.nav_stack().as_slice(),
+        &[
+            NavRoute::Home,
+            NavRoute::Settings(SettingCategoryId::System),
+            NavRoute::SettingsWifi,
+            NavRoute::SettingsCarPlayWifi,
+        ]
+    );
+    assert_eq!(eng.frame().subpage_w, 1.0);
+
+    // CarPlayStandby depth-5 stack round-trip from SettingsCarPlayWifi
+    eng.bt.standby_mode = StandbyMode::Pairing;
+    eng.bt.pairing_origin_screen = Screen::Settings;
+    eng.bt.pairing.start();
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), t + 0.06);
+    assert_eq!(eng.nav_stack().depth(), 5);
+    assert_eq!(
+        eng.nav_stack().as_slice(),
+        &[
+            NavRoute::Home,
+            NavRoute::Settings(SettingCategoryId::System),
+            NavRoute::SettingsWifi,
+            NavRoute::SettingsCarPlayWifi,
+            NavRoute::CarPlayStandby,
+        ]
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.08);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert_eq!(
+        eng.nav_stack().as_slice(),
+        &[
+            NavRoute::Home,
+            NavRoute::Settings(SettingCategoryId::System),
+            NavRoute::SettingsWifi,
+            NavRoute::SettingsCarPlayWifi,
+        ]
+    );
+
+    // Cross-screen departure from SettingsCarPlayWifi unwinds cleanly to System root
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.10);
+    assert_eq!(eng.nav_stack().as_slice(), &[NavRoute::Home]);
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.12);
+    assert_eq!(
+        eng.nav_stack().top(),
+        NavRoute::Settings(SettingCategoryId::System)
+    );
+
+    // Entry A (`Settings -> Phones` direct tab) stays unchanged: [Home, Settings(CarPlay)]
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+        t + 0.14,
+    );
+    assert_eq!(
+        eng.nav_stack().as_slice(),
+        &[
+            NavRoute::Home,
+            NavRoute::Settings(SettingCategoryId::CarPlay)
+        ]
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.16);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.18);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Rail);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.20);
+    assert_eq!(eng.frame().screen, Screen::Home);
+}
+
+#[test]
+fn dev_options_calm_copy_covers_idle_failed_unconfigured_and_parked_notices() {
+    let mut eng = wake_engine();
+    let t = unlock_and_open_dev_options(&mut eng, 2.0);
+
+    let rows = eng.active_settings_rows();
+    assert_eq!(rows[0].label_str(), "Home Wi-Fi SSH");
+    assert_eq!(rows[1].label_str(), "Authorize New SSH Key");
+    assert_eq!(rows[2].label_str(), "Upload Diagnostics");
+    if let SettingKind::Action { hint, .. } = rows[0].kind {
+        assert_eq!(hint.as_str(), "Off");
+    }
+    if let SettingKind::Action { hint, .. } = rows[1].kind {
+        assert_eq!(hint.as_str(), "›");
+    }
+    if let SettingKind::Action { hint, .. } = rows[2].kind {
+        assert_eq!(hint.as_str(), "›");
+    }
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("Requires Internet Wi-Fi")
+    );
+
+    // Tapping Row 0 without Wi-Fi shows calm status notice
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02);
+    assert_eq!(notice_str(&eng), "Set up Internet Wi-Fi first");
+
+    // Failed SSH & Active without IP hints and footers
+    eng.handle_input(
+        KodoInput::DevLiveSshUpdate(DevLiveSshUi {
+            state: DevLiveSshState::Failed,
+            ..DevLiveSshUi::default()
+        }),
+        t + 0.04,
+    );
+    if let SettingKind::Action { hint, .. } = eng.active_settings_rows()[0].kind {
+        assert_eq!(hint.as_str(), "Failed");
+    }
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("Connection failed · tap to retry")
+    );
+    eng.handle_input(
+        KodoInput::DevLiveSshUpdate(DevLiveSshUi {
+            state: DevLiveSshState::Active,
+            ..DevLiveSshUi::default()
+        }),
+        t + 0.06,
+    );
+    if let SettingKind::Action { hint, .. } = eng.active_settings_rows()[0].kind {
+        assert_eq!(hint.as_str(), "On");
+    }
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("Active while parked · tap to stop")
+    );
+
+    // Row 1 idle 0 keys + open without IP
+    eng.handle_input(
+        KodoInput::DevLiveSshUpdate(DevLiveSshUi {
+            state: DevLiveSshState::Off,
+            ..DevLiveSshUi::default()
+        }),
+        t + 0.08,
+    );
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.10);
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("Approve a new SSH key while parked")
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("Connect via SSH to approve")
+    );
+
+    // Row 2 idle unconfigured, idle configured, and failed
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.14);
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("Requires Internet Wi-Fi")
+    );
+    eng.handle_input(
+        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+            developer_mode: true,
+            configured_ssid: StackStr::from_str_trunc("HomeNet"),
+            saved_network_count: 1,
+            ..DevSyncConfigUi::default()
+        }),
+        t + 0.16,
+    );
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("Send queued drive logs while parked")
+    );
+    eng.handle_input(
+        KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
+            state: DevUploadState::Failed,
+            ..DevUploadStatusUi::default()
+        }),
+        t + 0.18,
+    );
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("Upload failed · tap to retry")
+    );
+
+    // Driving notices for all 3 Developer rows
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        t + 0.20,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.22);
+    assert_eq!(notice_str(&eng), "Shift to Park to upload diagnostics");
+    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.24);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.26);
+    assert_eq!(notice_str(&eng), "Shift to Park to authorize SSH");
+    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.28);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.30);
+    assert_eq!(notice_str(&eng), "Shift to Park for Home Wi-Fi SSH");
 }

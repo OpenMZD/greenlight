@@ -3,8 +3,12 @@
 mod actions;
 mod builders;
 mod developer;
+mod motion;
 #[cfg(test)]
 pub(crate) use developer::extract_host_port;
+pub use motion::{
+    SETTINGS_SUB_TRANSITION_SECS, SettingsSubTransition, settings_sub_pane_alpha_mul,
+};
 
 use super::data::{
     CARPLAY_STANDBY_PALETTE, HOME_ITEMS, KodoVehicleState, SettingCategoryId, SettingRowId,
@@ -122,13 +126,15 @@ impl KodoEngine {
     }
 
     /// True when `NavStack` top is any drilled-in Settings sub-page (`SettingsGroup`,
-    /// `SettingsWifi`, `SettingsDeveloper`, or `SettingsDevWifiQr`) where the top category ridge is hidden.
+    /// `SettingsWifi`, `SettingsCarPlayWifi`, `SettingsDeveloper`, or `SettingsDevWifiQr`)
+    /// where the top category ridge recedes and `< Title` owns the top bar.
     #[inline]
     pub fn is_settings_subpage(&self) -> bool {
         matches!(
             self.nav_stack.top(),
             NavRoute::SettingsGroup(_)
                 | NavRoute::SettingsWifi
+                | NavRoute::SettingsCarPlayWifi
                 | NavRoute::SettingsDeveloper
                 | NavRoute::SettingsDevWifiQr
         )
@@ -136,8 +142,9 @@ impl KodoEngine {
 
     /// Currently visible Settings row slice: the drilled-in `VehicleSettingsGroup`'s rows when
     /// inside `NavRoute::SettingsGroup(g)`, Wi-Fi & Updates rows when inside
-    /// `NavRoute::SettingsWifi`, Developer Options rows when inside `NavRoute::SettingsDeveloper`,
-    /// otherwise the selected top-level category's rows.
+    /// `NavRoute::SettingsWifi`, CarPlay Phones rows when inside `NavRoute::SettingsCarPlayWifi`,
+    /// Developer Options rows when inside `NavRoute::SettingsDeveloper`, otherwise the selected
+    /// top-level category's rows.
     #[inline]
     pub fn active_settings_rows(&self) -> &[SettingRow] {
         match self.nav_stack.top() {
@@ -145,6 +152,11 @@ impl KodoEngine {
                 .map(|g| self.vehicle_group_rows[g.index()].as_slice())
                 .unwrap_or(&[]),
             NavRoute::SettingsWifi => &self.wifi_rows,
+            NavRoute::SettingsCarPlayWifi => self
+                .category_index(SettingCategoryId::CarPlay)
+                .and_then(|idx| self.settings.get(idx))
+                .map(|c| c.rows.as_slice())
+                .unwrap_or(&[]),
             NavRoute::SettingsDeveloper => &self.dev_rows,
             NavRoute::SettingsDevWifiQr => &[],
             _ => self
@@ -162,6 +174,10 @@ impl KodoEngine {
                 .map(SettingsRowTarget::VehicleGroup)
                 .unwrap_or(SettingsRowTarget::Category(self.set_cat_idx)),
             NavRoute::SettingsWifi => SettingsRowTarget::Wifi,
+            NavRoute::SettingsCarPlayWifi => SettingsRowTarget::Category(
+                self.category_index(SettingCategoryId::CarPlay)
+                    .unwrap_or(self.set_cat_idx),
+            ),
             NavRoute::SettingsDeveloper => SettingsRowTarget::Developer,
             _ => SettingsRowTarget::Category(self.set_cat_idx),
         }
@@ -235,13 +251,15 @@ impl KodoEngine {
         if let Some(norm) = self.focused_slider_norm() {
             self.springs.slider_norm.snap(norm);
         }
+        self.begin_settings_sub_transition(1, false, None);
     }
 
     /// Pop `NavRoute::SettingsGroup(g)` back to `NavRoute::Settings(SettingCategoryId::Vehicle)`
     /// while restoring focus onto the exited group's row in `Vehicle` root.
     pub(crate) fn close_vehicle_settings_group(&mut self) {
+        let popped_route = self.nav_stack.top();
         let popped_group = self.active_settings_group();
-        if matches!(self.nav_stack.top(), NavRoute::SettingsGroup(_)) {
+        if matches!(popped_route, NavRoute::SettingsGroup(_)) {
             let _ = self.nav_stack.pop();
         }
         if !matches!(self.nav_stack.top(), NavRoute::Settings(_)) {
@@ -266,6 +284,8 @@ impl KodoEngine {
         }
         self.set_scroll_idx = 0;
         self.sync_settings_scroll(true);
+        let exit_title = matches!(popped_route, NavRoute::SettingsGroup(_)).then_some(popped_route);
+        self.begin_settings_sub_transition(-1, false, exit_title);
     }
 
     /// Look up any Settings row by its stable [`SettingRowId`] across top-level tabs,
@@ -319,9 +339,9 @@ impl KodoEngine {
 
         self.set_scroll_idx = top;
         let mut target_y = (top as f32) * layout.row_pitch;
-        if !self.is_settings_subpage()
-            && let Some(exp_dev) = self.bt.expanded_phone_idx
-        {
+        let allows_phone_expand =
+            !self.is_settings_subpage() || self.nav_stack.top() == NavRoute::SettingsCarPlayWifi;
+        if allows_phone_expand && let Some(exp_dev) = self.bt.expanded_phone_idx {
             let rows = self.active_settings_rows();
             if let Some(exp_row_i) = rows
                 .iter()

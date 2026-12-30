@@ -78,11 +78,15 @@ pub use mzd_protocol::{
 pub use nav::{NAV_STACK_CAP, NavRoute, NavStack};
 pub use pose::{
     ComputedPoses, PERSPECTIVE_PX, PIVOT_X, PIVOT_Y, compute_3d_poses, compute_3d_poses_with_entry,
-    compute_3d_poses_with_recede, compute_3d_poses_with_transitions, hinge_pose_x,
-    pose_to_mvp_800x480, proj_plane_3d, project_plane_point_800x480,
+    compute_3d_poses_with_recede, compute_3d_poses_with_settings_sub,
+    compute_3d_poses_with_transitions, hinge_pose_x, pose_to_mvp_800x480, proj_plane_3d,
+    project_plane_point_800x480,
 };
 pub use screen_curtain::ScreenCurtainState;
-pub use settings::{settings_row_screen_y, settings_row_screen_y_with_layout};
+pub use settings::{
+    SETTINGS_SUB_TRANSITION_SECS, SettingsSubTransition, settings_row_screen_y,
+    settings_row_screen_y_with_layout,
+};
 pub use springs::{
     KodoSprings, Spring, WAKE_REVEAL_D, WAKE_REVEAL_K, WAKE_SLEEP_D, WAKE_SLEEP_K, rubber_band,
     smoothstep, step_spring,
@@ -146,6 +150,7 @@ pub struct KodoEngine {
     pub(crate) set_row_idx: usize,
     pub(crate) set_scroll_idx: usize,
     pub(crate) set_scroll_inertia_vy: f32,
+    pub(crate) set_sub: SettingsSubTransition,
     carplay_status_text: StackStr<48>,
     system_storage_text: StackStr<48>,
     system_os_text: StackStr<48>,
@@ -226,6 +231,7 @@ impl KodoEngine {
             set_row_idx: 0,
             set_scroll_idx: 0,
             set_scroll_inertia_vy: 0.0,
+            set_sub: SettingsSubTransition::settled(),
             carplay_status_text: StackStr::from_str_trunc("Connected · 60 FPS"),
             system_storage_text: StackStr::from_str_trunc("Temporary · RAM Only"),
             system_os_text: format_os_version_label(build_os_version()),
@@ -568,27 +574,6 @@ impl KodoEngine {
     #[inline]
     pub fn vehicle_has_ieloop(&self) -> bool {
         self.vehicle_app.tel.ieloop_equipped()
-    }
-
-    /// Ensure `vehicle_app.tab` is valid for the vehicle's equipment (never sits on hidden `i-ELOOP`).
-    pub(crate) fn ensure_valid_vehicle_tab(&mut self, snap_spring: bool) {
-        let has_ieloop = self.vehicle_has_ieloop();
-        if !has_ieloop && self.vehicle_app.tab == VehicleTab::IEloop {
-            self.vehicle_app.tab = VehicleTab::Maintenance;
-            self.vehicle_app.action_idx = 0;
-            self.vehicle_app.maint_editing = false;
-            self.vehicle_app.maint_adjusting = false;
-            if matches!(self.nav_stack.top(), NavRoute::Vehicle(VehicleTab::IEloop)) {
-                self.nav_stack
-                    .replace_top(NavRoute::Vehicle(VehicleTab::Maintenance));
-            }
-        }
-        let tx = crate::layout::vehicle_tab_x_for(self.vehicle_app.tab.index(), has_ieloop);
-        if snap_spring {
-            self.springs.vehicle_tab_x.snap(tx);
-        } else {
-            self.springs.vehicle_tab_x.target = tx;
-        }
     }
 
     pub(crate) fn push_action(&mut self, action: KodoAction) {

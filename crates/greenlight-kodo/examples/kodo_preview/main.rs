@@ -20,6 +20,8 @@ mod scenes_grouped_settings;
 #[cfg(target_os = "macos")]
 mod scenes_maps_and_oem;
 #[cfg(target_os = "macos")]
+mod scenes_settings_subpages;
+#[cfg(target_os = "macos")]
 mod scenes_vehicle3d;
 #[cfg(target_os = "macos")]
 mod scenes_vehicle_and_settings;
@@ -50,6 +52,7 @@ mod macos_entry {
     use super::scenes_maps_and_oem::{
         run_cold_boot_scenes, run_maps_scenes, run_oem_settings_scenes,
     };
+    use super::scenes_settings_subpages::run_settings_subpages_suite;
     use super::scenes_vehicle_and_settings::run_vehicle_parity_suite;
     use super::scenes_vehicle_v3::run_vehicle_v3_suite;
     use super::scenes_vehicle3d::run_vehicle3d_suite;
@@ -64,6 +67,7 @@ mod macos_entry {
         Vehicle3d,
         MaintSingleBack,
         GroupedSettings,
+        SettingsSubpages,
         Warnings,
     }
 
@@ -109,6 +113,11 @@ mod macos_entry {
                     default_dir = "/tmp/kodo-preview-wave32b";
                     i += 1;
                 }
+                "--settings-subpages" => {
+                    mode = PreviewMode::SettingsSubpages;
+                    default_dir = "/tmp/kodo-preview-settings-subpages";
+                    i += 1;
+                }
                 "--warnings" => {
                     mode = PreviewMode::Warnings;
                     default_dir = "/tmp/warnings-ui-gpu-snaps";
@@ -151,6 +160,7 @@ mod macos_entry {
             PreviewMode::Vehicle3d => return run_vehicle3d_suite(&mut h),
             PreviewMode::MaintSingleBack => return run_maint_single_back_suite(&mut h),
             PreviewMode::GroupedSettings => return run_grouped_settings_suite(&mut h),
+            PreviewMode::SettingsSubpages => return run_settings_subpages_suite(&mut h),
             PreviewMode::Warnings => return run_warnings_suite(&mut h),
             PreviewMode::Default => {}
         }

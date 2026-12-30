@@ -90,6 +90,8 @@ impl WarmupState {
                 || (f.takeover_w > 0.005 && f.takeover_w < 0.995)
                 || (f.phone_expand_s > 0.005 && f.phone_expand_s < 0.995)
                 || (f.phone_inline_action_s > 0.005 && f.phone_inline_action_s < 0.995)
+                || f.set_sub_dir != 0
+                || (f.subpage_w > 0.005 && f.subpage_w < 0.995)
                 || (f.slider_norm - prev.slider_norm).abs() > 0.002);
         let home_micro_animating = f.screen == Screen::Home
             && ((f.pairing.dive_s.abs() > 0.005 && (f.pairing.dive_s - 1.0).abs() > 0.005)

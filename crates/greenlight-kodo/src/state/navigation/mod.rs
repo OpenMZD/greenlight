@@ -20,6 +20,7 @@ impl KodoEngine {
         self.sleep.enter_cold_stealth_sleep();
         self.home_drag.clear();
         self.cp_launch.pending_foreground = false;
+        self.settle_settings_sub_transition();
         self.springs.wake.k = WAKE_SLEEP_K;
         self.springs.wake.d = WAKE_SLEEP_D;
         self.springs.wake.snap(0.0);
@@ -95,6 +96,7 @@ impl KodoEngine {
             self.drag = None;
             self.home_drag.clear();
             self.set_scroll_inertia_vy = 0.0;
+            self.settle_settings_sub_transition();
             self.clear_map_drag_inertia();
         }
     }
@@ -262,26 +264,35 @@ impl KodoEngine {
             self.abort_dev_wifi_qr_if_active(None);
         }
         if prev_screen == Screen::Settings && scr != Screen::Reverse {
-            if let Some(group) = self.active_settings_group() {
-                if self.set_zone == SettingsZone::Adjust {
-                    self.set_zone = SettingsZone::Pane;
+            let preserve_for_standby_pairing = scr == Screen::CarPlayStandby
+                && self.bt.standby_mode == StandbyMode::Pairing
+                && self.bt.pairing_origin_screen == Screen::Settings;
+            if !preserve_for_standby_pairing {
+                if let Some(group) = self.active_settings_group() {
+                    if self.set_zone == SettingsZone::Adjust {
+                        self.set_zone = SettingsZone::Pane;
+                    }
+                    if let Some(v_idx) = self.category_index(super::SettingCategoryId::Vehicle) {
+                        self.set_cat_idx = v_idx;
+                        self.set_row_idx = self.settings[v_idx]
+                            .rows
+                            .iter()
+                            .position(|r| r.id == SettingRowId::VehicleGroup(group))
+                            .unwrap_or(0);
+                    } else {
+                        self.set_row_idx = 0;
+                    }
+                    self.set_scroll_idx = 0;
+                } else if self.nav_stack.top() == NavRoute::SettingsCarPlayWifi {
+                    self.close_phones_from_wifi();
+                    self.close_wifi_and_updates();
+                } else if self.nav_stack.top() == NavRoute::SettingsWifi {
+                    self.close_wifi_and_updates();
+                } else if self.nav_stack.top() == NavRoute::SettingsDeveloper {
+                    self.close_developer_options();
                 }
-                if let Some(v_idx) = self.category_index(super::SettingCategoryId::Vehicle) {
-                    self.set_cat_idx = v_idx;
-                    self.set_row_idx = self.settings[v_idx]
-                        .rows
-                        .iter()
-                        .position(|r| r.id == SettingRowId::VehicleGroup(group))
-                        .unwrap_or(0);
-                } else {
-                    self.set_row_idx = 0;
-                }
-                self.set_scroll_idx = 0;
-            } else if self.nav_stack.top() == NavRoute::SettingsWifi {
-                self.close_wifi_and_updates();
-            } else if self.nav_stack.top() == NavRoute::SettingsDeveloper {
-                self.close_developer_options();
             }
+            self.settle_settings_sub_transition();
         }
         if scr == Screen::Home
             && matches!(
@@ -464,6 +475,7 @@ impl KodoEngine {
                 if !matches!(
                     self.nav_stack.top(),
                     NavRoute::SettingsWifi
+                        | NavRoute::SettingsCarPlayWifi
                         | NavRoute::SettingsDeveloper
                         | NavRoute::SettingsDevWifiQr
                 ) {
@@ -478,10 +490,14 @@ impl KodoEngine {
                 if self.bt.standby_mode == StandbyMode::Pairing
                     && self.bt.pairing_origin_screen == Screen::Settings
                 {
-                    self.nav_stack.reset_two_under_home(
-                        NavRoute::Settings(self.current_settings_cat_id()),
-                        NavRoute::CarPlayStandby,
-                    );
+                    if self.nav_stack.top() == NavRoute::SettingsCarPlayWifi {
+                        let _ = self.nav_stack.push(NavRoute::CarPlayStandby);
+                    } else {
+                        self.nav_stack.reset_two_under_home(
+                            NavRoute::Settings(self.current_settings_cat_id()),
+                            NavRoute::CarPlayStandby,
+                        );
+                    }
                 } else {
                     self.nav_stack.reset_to(NavRoute::CarPlayStandby);
                 }

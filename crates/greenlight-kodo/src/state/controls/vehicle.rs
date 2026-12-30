@@ -8,6 +8,27 @@ use super::super::{
 };
 
 impl KodoEngine {
+    /// Ensure `vehicle_app.tab` is valid for the vehicle's equipment (never sits on hidden `i-ELOOP`).
+    pub(crate) fn ensure_valid_vehicle_tab(&mut self, snap_spring: bool) {
+        let has_ieloop = self.vehicle_has_ieloop();
+        if !has_ieloop && self.vehicle_app.tab == VehicleTab::IEloop {
+            self.vehicle_app.tab = VehicleTab::Maintenance;
+            self.vehicle_app.action_idx = 0;
+            self.vehicle_app.maint_editing = false;
+            self.vehicle_app.maint_adjusting = false;
+            if matches!(self.nav_stack.top(), NavRoute::Vehicle(VehicleTab::IEloop)) {
+                self.nav_stack
+                    .replace_top(NavRoute::Vehicle(VehicleTab::Maintenance));
+            }
+        }
+        let tx = crate::layout::vehicle_tab_x_for(self.vehicle_app.tab.index(), has_ieloop);
+        if snap_spring {
+            self.springs.vehicle_tab_x.snap(tx);
+        } else {
+            self.springs.vehicle_tab_x.target = tx;
+        }
+    }
+
     /// Push `NavRoute::VehicleMaintDetail(svc)` onto `NavStack` and enter the inline drill-down editor.
     pub(crate) fn open_vehicle_maint_detail(&mut self, svc: MaintenanceServiceId) {
         self.vehicle_app.tab = VehicleTab::Maintenance;

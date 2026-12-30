@@ -1,5 +1,6 @@
 //! Spatial Device Horizon, In-Place Bluetooth Pairing, and inline Settings phone actions.
 
+use super::super::nav::NavRoute;
 use super::super::{
     BtPairingSession, HOME_STOP_CARPLAY, KodoAction, KodoEngine, PairingDismissHold,
     PairingExitTarget, PairingOrigin, Screen, SettingCategoryId, SettingsZone, StandbyMode,
@@ -118,6 +119,8 @@ impl KodoEngine {
         self.bt.connecting_hold = None;
         self.bt.just_paired_hint = false;
         self.bt.pairing_dismiss = PairingDismissHold::None;
+        let from_carplay_wifi =
+            origin == Screen::Settings && self.nav_stack.top() == NavRoute::SettingsCarPlayWifi;
         let from_other_screen = self.screen != Screen::Home;
         if from_other_screen {
             self.go_screen(Screen::Home);
@@ -125,11 +128,12 @@ impl KodoEngine {
         self.home_idx = HOME_STOP_CARPLAY;
         self.bt.pairing_origin_screen = origin;
         self.dev_idx = self.paired_devices.len();
-        self.horizon
-            .open_pairing(PairingOrigin::from_screen_and_horizon(
-                origin,
-                from_device_horizon,
-            ));
+        let pairing_origin = if from_carplay_wifi {
+            PairingOrigin::SettingsCarPlayWifi
+        } else {
+            PairingOrigin::from_screen_and_horizon(origin, from_device_horizon)
+        };
+        self.horizon.open_pairing(pairing_origin);
         self.bt.pairing.start();
         if from_other_screen {
             self.springs.home_scroll.snap(0.0);
@@ -178,6 +182,31 @@ impl KodoEngine {
                     self.set_zone = SettingsZone::Pane;
                     self.sync_settings_scroll(true);
                 }
+                self.go_screen(Screen::Settings);
+            }
+            PairingExitTarget::SettingsCarPlayWifi => {
+                if self.springs.home_w.v <= 0.01 {
+                    self.bt.pairing_dismiss = PairingDismissHold::None;
+                    self.springs.dive_s.snap(0.0);
+                    self.springs.pairing_morph_s.snap(0.0);
+                } else {
+                    self.bt.pairing_dismiss = PairingDismissHold::CrossScreen { session: latched };
+                    self.springs.dive_s.target = 1.0;
+                    self.springs.pairing_morph_s.target = 1.0;
+                }
+                if let Some(sys_idx) = self.category_index(SettingCategoryId::System) {
+                    self.set_cat_idx = sys_idx;
+                }
+                self.nav_stack.reset_three_under_home(
+                    NavRoute::Settings(SettingCategoryId::System),
+                    NavRoute::SettingsWifi,
+                    NavRoute::SettingsCarPlayWifi,
+                );
+                self.set_zone = SettingsZone::Pane;
+                self.set_row_idx = 0;
+                self.set_scroll_idx = 0;
+                self.settle_settings_sub_transition();
+                self.sync_settings_scroll(true);
                 self.go_screen(Screen::Settings);
             }
             PairingExitTarget::DeviceHorizon => {
@@ -293,6 +322,12 @@ impl KodoEngine {
         let origin = self.bt.pairing_origin_screen;
         self.bt.pairing_origin_screen = Screen::Home;
         if origin == Screen::Settings {
+            if self.nav_stack.top() == NavRoute::CarPlayStandby
+                && self.nav_stack.parent() == Some(NavRoute::SettingsCarPlayWifi)
+            {
+                let _ = self.nav_stack.pop();
+                self.settle_settings_sub_transition();
+            }
             self.go_screen(Screen::Settings);
         } else {
             self.go_screen(Screen::Home);

@@ -199,6 +199,16 @@ impl KodoEngine {
     ) {
         if let Some(open_group) = prev_group {
             self.restore_open_vehicle_group_focus(open_group, prev_row_id);
+        } else if matches!(
+            self.nav_stack.top(),
+            NavRoute::SettingsWifi
+                | NavRoute::SettingsCarPlayWifi
+                | NavRoute::SettingsDeveloper
+                | NavRoute::SettingsDevWifiQr
+        ) {
+            self.set_cat_idx = self.category_index(prev_cat_id).unwrap_or(0);
+            let row_count = self.active_settings_rows().len();
+            self.set_row_idx = self.set_row_idx.min(row_count.saturating_sub(1));
         } else {
             self.restore_top_category_focus(prev_cat_id, prev_row_id);
         }
@@ -249,6 +259,7 @@ impl KodoEngine {
                 self.set_row_idx = self.set_row_idx.min(row_count.saturating_sub(1));
             }
             self.set_scroll_idx = 0;
+            self.settle_settings_sub_transition();
         } else {
             // Vehicle tab disappeared completely
             self.set_cat_idx = 0;
@@ -257,6 +268,7 @@ impl KodoEngine {
             self.set_zone = SettingsZone::Rail;
             self.nav_stack
                 .reset_to(NavRoute::Settings(self.current_settings_cat_id()));
+            self.settle_settings_sub_transition();
         }
     }
 
@@ -358,8 +370,10 @@ impl KodoEngine {
         });
         cat.rows.push(clear_pairings_row);
 
-        if self.set_cat_idx == cp_cat_idx {
-            let max_idx = cat.rows.len().saturating_sub(1);
+        let max_idx = cat.rows.len().saturating_sub(1);
+        let viewing_carplay = self.nav_stack.top() == NavRoute::SettingsCarPlayWifi
+            || (!self.is_settings_subpage() && self.set_cat_idx == cp_cat_idx);
+        if viewing_carplay {
             if self.set_row_idx > max_idx {
                 self.set_row_idx = max_idx;
             }

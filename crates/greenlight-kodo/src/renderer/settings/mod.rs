@@ -64,13 +64,16 @@ pub(super) fn settings_row_alphas(
 /// Shared computed frame state for rendering Plane 6b (Settings valley chrome + rows).
 pub(super) struct SettingsPaneContext {
     pub(super) browse_alpha: f32,
+    pub(super) ridge_browse_alpha: f32,
     pub(super) adj_w: f32,
     pub(super) inline_s: f32,
     pub(super) set_vis: f32,
+    pub(super) ridge_set_vis: f32,
     pub(super) day_boost: f32,
     pub(super) exp_e: f32,
     pub(super) in_subpage: bool,
     pub(super) in_rail: bool,
+    pub(super) expanded_phone_idx: Option<usize>,
     pub(super) has_exp: bool,
 }
 
@@ -87,29 +90,41 @@ impl KodoRenderer {
         if cats.is_empty() {
             return;
         }
-        let browse_alpha = ui_vis * smoothstep(0.50, 0.90, f.screen_w[1]);
+        let ridge_browse_alpha = ui_vis * smoothstep(0.50, 0.90, f.screen_w[1]);
+        let pane_alpha_mul = f.settings_sub_pane_alpha();
+        let browse_alpha = ridge_browse_alpha * pane_alpha_mul;
+        let pane_set_vis = set_vis * pane_alpha_mul;
         let adj_w = f.adjust_w.clamp(0.0, 1.0);
         let inline_s = f.takeover_w.clamp(0.0, 1.0);
         let in_subpage = matches!(
             f.nav_route,
             NavRoute::SettingsGroup(_)
                 | NavRoute::SettingsWifi
+                | NavRoute::SettingsCarPlayWifi
                 | NavRoute::SettingsDeveloper
                 | NavRoute::SettingsDevWifiQr
         );
         let in_rail = !in_subpage && f.set_zone == SettingsZone::Rail;
         let exp_e = ease_out_cubic_01(f.phone_expand_s.clamp(0.0, 1.0));
-        let has_exp = !in_subpage && f.expanded_phone_idx.is_some() && exp_e > 0.02;
+        let expanded_phone_idx = if !in_subpage || f.nav_route == NavRoute::SettingsCarPlayWifi {
+            f.expanded_phone_idx
+        } else {
+            None
+        };
+        let has_exp = expanded_phone_idx.is_some() && exp_e > 0.02;
 
         let ctx = SettingsPaneContext {
             browse_alpha,
+            ridge_browse_alpha,
             adj_w,
             inline_s,
-            set_vis,
+            set_vis: pane_set_vis,
+            ridge_set_vis: set_vis,
             day_boost,
             exp_e,
             in_subpage,
             in_rail,
+            expanded_phone_idx,
             has_exp,
         };
 
@@ -122,7 +137,11 @@ impl KodoRenderer {
             return;
         }
 
-        // Plane 6b: Settings Valley Rows (standard tab, Vehicle groups, group sub-page, or Developer Options)
+        if ctx.browse_alpha <= 0.015 && ctx.set_vis <= 0.015 {
+            return;
+        }
+
+        // Plane 6b: Settings Valley Rows (standard tab, Vehicle groups, or drilled-in sub-page)
         let pane_mvp = f.pose_set_pane.to_mvp_800x480();
         let layout = engine.settings_list_layout();
 
@@ -150,8 +169,9 @@ impl KodoRenderer {
         f: &KodoFrameState,
         ctx: &SettingsPaneContext,
     ) {
-        let ridge_alpha = ctx.browse_alpha * (1.0 - 0.36 * ctx.adj_w);
-        if ctx.in_subpage || ridge_alpha <= 0.015 {
+        let ridge_sub_fade = 1.0 - smoothstep(0.0, 0.34, f.subpage_w.clamp(0.0, 1.0));
+        let ridge_alpha = ridge_sub_fade * ctx.ridge_browse_alpha * (1.0 - 0.36 * ctx.adj_w);
+        if ridge_alpha <= 0.015 {
             return;
         }
         let ridge_mvp = f.pose_set_rail.to_mvp_800x480();
@@ -162,7 +182,7 @@ impl KodoRenderer {
             f.cat_x,
             f.rail_act,
             f.col_a,
-            ctx.set_vis * (1.0 - 0.35 * ctx.adj_w),
+            ctx.ridge_set_vis * ridge_sub_fade * (1.0 - 0.35 * ctx.adj_w),
             ctx.day_boost,
         );
 
@@ -224,11 +244,7 @@ impl KodoRenderer {
             * (1.0 - 0.55 * ctx.adj_w)
             * ctx.set_vis
             * ctx.day_boost;
-        let expanded_idx = if ctx.in_subpage {
-            None
-        } else {
-            f.expanded_phone_idx
-        };
+        let expanded_idx = ctx.expanded_phone_idx;
         for i in 0..rows.len().saturating_sub(1) {
             let is_exp = expanded_idx.is_some()
                 && matches!(rows[i].id, SettingRowId::CarPlayPairedDevice(di) if Some(di) == expanded_idx);

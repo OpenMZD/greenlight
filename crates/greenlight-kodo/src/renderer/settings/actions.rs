@@ -237,7 +237,10 @@ impl KodoRenderer {
                 } else if style.is_foc {
                     rgba(RGB_WHITE, style.row_alpha)
                 } else {
-                    rgba(RGB_ICE_CYAN, style.row_alpha)
+                    rgba(
+                        RGB_TEXT_BODY,
+                        day_mix(0.84, 0.94, f.day_w) * style.row_alpha,
+                    )
                 }
             }
             _ => rgba(RGB_WHITE, style.row_alpha),

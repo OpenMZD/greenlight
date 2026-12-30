@@ -73,10 +73,12 @@ impl KodoEngine {
             }
         }
         if let Some(new_idx) = expanded_reordered_idx
-            && self
-                .settings_cats()
-                .get(self.set_cat_idx)
-                .is_some_and(|c| c.id == SettingCategoryId::CarPlay)
+            && (self.nav_stack.top() == super::NavRoute::SettingsCarPlayWifi
+                || (!self.is_settings_subpage()
+                    && self
+                        .settings_cats()
+                        .get(self.set_cat_idx)
+                        .is_some_and(|c| c.id == SettingCategoryId::CarPlay)))
         {
             self.set_row_idx = CARPLAY_PAIRED_START + new_idx;
             self.sync_settings_scroll(false);

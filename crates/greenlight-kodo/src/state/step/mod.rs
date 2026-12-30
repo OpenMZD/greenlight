@@ -6,7 +6,7 @@ mod volume_hud;
 
 use super::touch::DragMode;
 use super::{
-    KodoAction, KodoEngine, KodoFrameState, Screen, compute_3d_poses_with_transitions,
+    KodoAction, KodoEngine, KodoFrameState, Screen, compute_3d_poses_with_settings_sub,
     settings_cat_x,
 };
 
@@ -91,18 +91,19 @@ impl KodoEngine {
         );
 
         self.finalize_step_transitions(dt, base_screen, is_rev, cp_timeline);
+        self.step_settings_sub_transition(dt, is_rev);
         self.step_vehicle_3d_rig(dt, t_sec, base_screen, is_rev);
         let raw_curtain = self.screen_curtain.step(dt);
 
         // Compute 3D projective poses (subtle -3% Z-recede on ACC-OFF exhale and manual Screen Off;
         // symmetric -130 px / +0.14 rad horizon glide on BOTH `Greenlight -> CarPlay` entry AND
-        // `CarPlay -> Greenlight` exit!).
+        // `CarPlay -> Greenlight` exit, plus in-Settings Horizon Depth Step Push/Pop).
         let curtain_recede = if is_rev { 0.0 } else { raw_curtain };
         let exhale_recede = self
             .sleep
             .exhale_recede(self.springs.wake.v)
             .max(curtain_recede);
-        let poses = compute_3d_poses_with_transitions(
+        let poses = compute_3d_poses_with_settings_sub(
             &self.springs,
             exhale_recede,
             if cp_timeline.unified_cp_entry {
@@ -112,6 +113,7 @@ impl KodoEngine {
             },
             cp_timeline.unified_cp_p,
             self.cp_launch.transition.exit_to(),
+            self.set_sub,
         );
         self.springs.cam_roll.target = poses.cam_target_roll;
         self.springs.cam_yaw.target = poses.cam_target_yaw;

@@ -57,6 +57,7 @@ impl KodoEngine {
             NavRoute::SettingsWifi,
             NavRoute::SettingsDevWifiQr,
         );
+        self.begin_settings_sub_transition(1, true, None);
         self.push_action(KodoAction::StartDevWifiSetup);
     }
 
@@ -64,12 +65,13 @@ impl KodoEngine {
     /// `KodoAction::StopDevWifiSetup` if a setup session was active.
     pub(crate) fn close_dev_wifi_qr(&mut self, notice: Option<&'static str>) {
         let was_active = self.dev.qr.session_active;
+        let was_on_qr = self.nav_stack.top() == NavRoute::SettingsDevWifiQr;
         self.dev.qr.session_active = false;
         self.dev.qr.encode_failed = false;
         self.dev.qr.phase = DevQrPhase::Inactive;
         self.dev.qr.saved_hold_s = 0.0;
         self.dev.qr.error.clear();
-        if self.nav_stack.top() == NavRoute::SettingsDevWifiQr {
+        if was_on_qr {
             let _ = self.nav_stack.pop();
         }
         if self.nav_stack.top() == NavRoute::SettingsWifi {
@@ -81,6 +83,9 @@ impl KodoEngine {
                 .position(|r| r.id == SettingRowId::DevHomeWifiSetup)
                 .unwrap_or(1);
             self.sync_settings_scroll(true);
+            if was_on_qr {
+                self.begin_settings_sub_transition(-1, true, None);
+            }
         }
         if was_active {
             self.push_action(KodoAction::StopDevWifiSetup);

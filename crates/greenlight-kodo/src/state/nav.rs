@@ -10,8 +10,9 @@ use super::types::{Screen, VehicleTab};
 use super::vehicle::MaintenanceServiceId;
 use super::warnings::WarningId;
 
-/// Maximum hierarchical navigation depth (`Home -> App -> SubPage -> SubModal`, strictly zero-alloc).
-pub const NAV_STACK_CAP: usize = 4;
+/// Maximum hierarchical navigation depth
+/// (`Home -> Settings(System) -> SettingsWifi -> SettingsCarPlayWifi -> CarPlayStandby`, zero-alloc).
+pub const NAV_STACK_CAP: usize = 5;
 
 /// Typed hierarchical route in the Kodo navigation stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,6 +30,8 @@ pub enum NavRoute {
     SettingsGroup(u8),
     /// User-facing Settings -> System -> Wi-Fi & Updates sub-page (depth 3).
     SettingsWifi,
+    /// Drilled-in CarPlay Wi-Fi / Phones sub-page pushed from Wi-Fi & Updates (depth 4).
+    SettingsCarPlayWifi,
     /// Hidden-by-default Settings -> System -> Developer Options sub-page (depth 3).
     SettingsDeveloper,
     /// Ephemeral iPhone QR Internet Wi-Fi Setup view (depth 4, parked-only).
@@ -52,6 +55,7 @@ impl NavRoute {
             Self::Settings(_)
             | Self::SettingsGroup(_)
             | Self::SettingsWifi
+            | Self::SettingsCarPlayWifi
             | Self::SettingsDeveloper
             | Self::SettingsDevWifiQr => Screen::Settings,
             Self::CarPlayStandby => Screen::CarPlayStandby,

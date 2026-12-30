@@ -762,3 +762,170 @@ fn mazda_flying_m_crest_ear_clips_exact_oem_silhouette_with_zero_hole_fill() {
         );
     }
 }
+
+#[test]
+fn dev_footer_whisper_mutually_exclusive_with_status_notice_and_first_boot_notice() {
+    use crate::layout::SETTINGS_LIST_DEVELOPER;
+    use crate::state::SystemLifecycleUiState;
+
+    // Bottom feather keeps Row 4 focus beam (394 + 30 = 424) crisp while clipping cleanly above y = 439..461
+    assert_eq!(SETTINGS_LIST_DEVELOPER.feather_bot0, 426.0);
+    assert_eq!(SETTINGS_LIST_DEVELOPER.feather_bot_mid, 432.0);
+    assert_eq!(SETTINGS_LIST_DEVELOPER.feather_bot_end, 438.0);
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = Gc2000TestHarness::new();
+    open_dev_options_in_harness(&mut h);
+    // Clear Wi-Fi so Row 0 footer is "Requires Internet Wi-Fi" and tapping Row 0 triggers
+    // transient status_notice "Set up Internet Wi-Fi first"
+    h.engine.handle_input(
+        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+            developer_mode: true,
+            ..DevSyncConfigUi::default()
+        }),
+        h.now,
+    );
+    h.step_render(6);
+    let baseline_verts = h.renderer.last_stats().text_verts;
+    let whisper_len = h
+        .engine
+        .dev_footer_whisper()
+        .expect("idle whisper present")
+        .as_str()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .count();
+    assert!(whisper_len > 10);
+
+    // Trigger "Set up Internet Wi-Fi first" (replaces whisper mutually exclusively, never both!)
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    assert_eq!(
+        h.engine.frame().status_notice.as_str(),
+        "Set up Internet Wi-Fi first"
+    );
+    let notice_len = h
+        .engine
+        .frame()
+        .status_notice
+        .as_str()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .count();
+    h.step_render(2);
+    let notice_verts = h.renderer.last_stats().text_verts;
+    // If both lines rendered simultaneously, text_verts would jump by +6 * notice_len!
+    // Under strict mutual exclusion, delta equals 6 * (notice_len - whisper_len).
+    let expected_verts = baseline_verts as isize + 6 * (notice_len as isize - whisper_len as isize);
+    assert_eq!(
+        notice_verts as isize, expected_verts,
+        "Footer whisper must emit 0 text verts while status_notice is active (got {notice_verts}, expected {expected_verts}, baseline {baseline_verts})"
+    );
+    assert_gc2000_frame_budget("dev-options-status-notice", h.renderer.last_stats());
+
+    // Once the 3.0 s notice expires, the footer whisper returns cleanly at baseline_verts
+    h.step_only(200);
+    assert!(h.engine.frame().status_notice.is_empty());
+    h.step_render(2);
+    assert_eq!(h.renderer.last_stats().text_verts, baseline_verts);
+
+    // Sticky first_boot_usb_notice also suppresses footer whisper mutually exclusively
+    h.engine.handle_input(
+        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+            first_boot_usb_notice: true,
+            ..SystemLifecycleUiState::default()
+        }),
+        h.now,
+    );
+    assert!(h.engine.frame().confirm.first_boot_notice_visible);
+    h.step_render(2);
+    let first_boot_len = crate::state::FIRST_BOOT_USB_NOTICE
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .count();
+    let expected_fb =
+        baseline_verts as isize + 6 * (first_boot_len as isize - whisper_len as isize);
+    assert_eq!(
+        h.renderer.last_stats().text_verts as isize,
+        expected_fb,
+        "Footer whisper must emit 0 text verts while first_boot_notice_visible is true"
+    );
+}
+
+#[test]
+fn settings_subpage_transitions_and_carplay_wifi_meet_gc2000_budget_with_zero_vbo_growth() {
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = Gc2000TestHarness::new();
+    h.step_only(75);
+    h.engine.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", true, false),
+        PairedDeviceUi::new("Sarah's iPhone", false, false),
+    ]);
+    h.engine.handle_input(
+        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+            developer_mode: true,
+            configured_ssid: StackStr::from_str_trunc("GarageNet-5G"),
+            saved_network_count: 1,
+            queued_drives: 2,
+            ..DevSyncConfigUi::default()
+        }),
+        h.now,
+    );
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Settings), h.now);
+    h.engine.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+        h.now,
+    );
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::Down), h.now);
+    h.warm_all();
+    h.step_render(30);
+
+    // 1. Settings(System) -> SettingsWifi: mid-transition u ~ 0.25 (frame 4) and u ~ 0.50 (frame 8) + settled
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    assert_eq!(h.engine.nav_stack().top(), NavRoute::SettingsWifi);
+    h.step_render_budget(4, "push-wifi-u25");
+    assert!((0.15..0.40).contains(&h.engine.frame().set_sub_u));
+    assert!((0.05..0.95).contains(&h.engine.frame().subpage_w));
+    h.step_render_budget(4, "push-wifi-u50");
+    assert!((0.40..0.75).contains(&h.engine.frame().set_sub_u));
+    h.step_assert_zero_vbo_grow("push-wifi-settle", 12);
+
+    // 2. SettingsWifi -> SettingsCarPlayWifi + inline phone expansion + Pop back
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    assert_eq!(h.engine.nav_stack().top(), NavRoute::SettingsCarPlayWifi);
+    h.step_render_budget(4, "push-carplay-wifi-u25");
+    h.step_render_budget(4, "push-carplay-wifi-u50");
+    h.step_assert_zero_vbo_grow("carplay-wifi-settled", 12);
+
+    // Expand paired phone row inside SettingsCarPlayWifi
+    h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::CommanderPush), h.now);
+    assert_eq!(h.engine.frame().expanded_phone_idx, Some(0));
+    h.step_render_budget(10, "carplay-wifi-inline-expand");
+    h.step_assert_zero_vbo_grow("carplay-wifi-inline-expand", 4);
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::Back), h.now);
+    assert_eq!(h.engine.frame().expanded_phone_idx, None);
+
+    // Pop SettingsCarPlayWifi -> SettingsWifi -> Settings(System)
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::Back), h.now);
+    assert_eq!(h.engine.nav_stack().top(), NavRoute::SettingsWifi);
+    h.step_render_budget(4, "pop-carplay-wifi-u25");
+    h.step_assert_zero_vbo_grow("pop-carplay-wifi-settle", 12);
+
+    h.engine
+        .handle_input(KodoInput::KeyPress(HardKey::Back), h.now);
+    assert_eq!(
+        h.engine.nav_stack().top(),
+        NavRoute::Settings(SettingCategoryId::System)
+    );
+    h.step_render_budget(4, "pop-wifi-root-u25");
+    h.step_render_budget(4, "pop-wifi-root-u50");
+    h.step_assert_zero_vbo_grow("pop-wifi-root-settle", 14);
+}

@@ -458,6 +458,11 @@ pub struct KodoFrameState {
     pub set_scroll_meta: [f32; 4], // [scroll_y, last_sep_max_y, thumb_top, thumb_bot]
     pub scroll_vis: f32,
     pub rail_act: f32,
+    pub subpage_w: f32,
+    pub set_sub_dir: i8,
+    pub set_sub_u: f32,
+    pub set_sub_same_level: bool,
+    pub set_sub_exiting_route: Option<NavRoute>,
     pub adjust_w: f32,
     pub takeover_w: f32,
     pub slider_norm: f32,
@@ -540,6 +545,11 @@ impl Default for KodoFrameState {
             set_scroll_meta: [0.0, 0.0, 166.0, 260.0],
             scroll_vis: 0.0,
             rail_act: 1.0,
+            subpage_w: 0.0,
+            set_sub_dir: 0,
+            set_sub_u: 1.0,
+            set_sub_same_level: false,
+            set_sub_exiting_route: None,
             adjust_w: 0.0,
             takeover_w: 0.0,
             slider_norm: 0.50,
@@ -571,5 +581,11 @@ impl KodoFrameState {
     #[inline]
     pub const fn boot_veil_visible(&self) -> bool {
         self.boot_veil.visible()
+    }
+
+    /// Cohesive alpha multiplier for Plane 6b during an active in-Settings subpage Push/Pop glide.
+    #[inline]
+    pub fn settings_sub_pane_alpha(&self) -> f32 {
+        super::super::settings::settings_sub_pane_alpha_mul(self.set_sub_dir, self.set_sub_u)
     }
 }

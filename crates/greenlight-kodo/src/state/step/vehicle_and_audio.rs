@@ -299,6 +299,7 @@ impl KodoEngine {
         } else {
             0.0
         };
+        self.springs.subpage_w.target = if self.is_settings_subpage() { 1.0 } else { 0.0 };
         self.springs.adjust_w.target = if self.set_zone == SettingsZone::Adjust {
             1.0
         } else {
