@@ -2,7 +2,7 @@
 //! Constant-time Bearer token authentication and bounded-memory LRU rate limiting.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,25 @@ pub fn extract_client_ip(headers: &HeaderMap, peer_ip: IpAddr) -> IpAddr {
         .ok()
         .and_then(|s| s.trim().parse::<IpAddr>().ok())
         .unwrap_or(peer_ip)
+}
+
+/// Normalize a client IP into its rate-limit bucket key:
+/// - IPv4 and IPv4-mapped IPv6 (`::ffff:a.b.c.d`) map to the canonical IPv4 address.
+/// - Native IPv6 addresses map to their `/64` prefix (zeroing the lower 64 interface-ID bits)
+///   so rotating SLAAC/privacy addresses within one `/64` share a single rate-limit bucket.
+pub fn rate_limit_ip_key(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.to_string()
+            } else {
+                let segs = v6.segments();
+                let prefix = Ipv6Addr::new(segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0);
+                format!("{prefix}/64")
+            }
+        }
+    }
 }
 
 struct WindowEntry {
@@ -184,7 +203,7 @@ impl RateLimiter {
     /// Check whether `ip` or `device_id` has exhausted upload or abuse quotas.
     pub fn is_upload_limited(&self, ip: IpAddr, device_id: &str) -> bool {
         let now = Instant::now();
-        let ip_key = ip.to_string();
+        let ip_key = rate_limit_ip_key(ip);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (bad_h, _) = guard.bad_upload_by_ip.counts(&ip_key, now, HOUR);
         if bad_h >= MAX_BAD_UPLOADS_PER_HOUR {
@@ -201,7 +220,7 @@ impl RateLimiter {
     /// Atomically check upload quota and record a consumed upload slot; returns `false` if limited.
     pub fn check_and_record_upload(&self, ip: IpAddr, device_id: &str) -> bool {
         let now = Instant::now();
-        let ip_key = ip.to_string();
+        let ip_key = rate_limit_ip_key(ip);
         let cap = (self.per_day.max(self.per_hour) as usize).saturating_add(4);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (bad_h, _) = guard.bad_upload_by_ip.counts(&ip_key, now, HOUR);
@@ -224,7 +243,7 @@ impl RateLimiter {
     /// Record a rejected/malformed upload payload from `ip` to throttle bad-payload floods.
     pub fn record_bad_upload(&self, ip: IpAddr) {
         let now = Instant::now();
-        let ip_key = ip.to_string();
+        let ip_key = rate_limit_ip_key(ip);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .bad_upload_by_ip
@@ -234,7 +253,7 @@ impl RateLimiter {
     /// True if `ip` has exceeded the auth-failure throttle window.
     pub fn is_auth_limited(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
-        let ip_key = ip.to_string();
+        let ip_key = rate_limit_ip_key(ip);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (fails, _) = guard.auth_fail_by_ip.counts(&ip_key, now, HOUR);
         fails >= MAX_AUTH_FAILURES_PER_HOUR
@@ -243,7 +262,7 @@ impl RateLimiter {
     /// Record an authentication failure for `ip`.
     pub fn record_auth_failure(&self, ip: IpAddr) {
         let now = Instant::now();
-        let ip_key = ip.to_string();
+        let ip_key = rate_limit_ip_key(ip);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.auth_fail_by_ip.record(
             &ip_key,

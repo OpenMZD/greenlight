@@ -12,7 +12,9 @@ use std::time::Duration;
 use axum::http::{HeaderMap, HeaderValue};
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use greenlight_telemetry::auth::{extract_client_ip, is_trusted_proxy};
+use greenlight_telemetry::auth::{
+    RateLimiter, extract_client_ip, is_trusted_proxy, rate_limit_ip_key,
+};
 use greenlight_telemetry::build_app;
 use greenlight_telemetry::config::Config;
 use greenlight_telemetry::storage::BundleMeta;
@@ -719,4 +721,167 @@ async fn upload_concurrency_cap_503_and_slowloris_body_timeout_408_and_descendin
     assert_eq!(top2[1].received_unix_s, 1_700_100_000);
 
     server.abort();
+}
+
+#[tokio::test]
+async fn ipv6_slash64_rate_limit_trailing_slash_download_headers_and_healthcheck_cli() {
+    // 1. Pure IPv6 /64 prefix bucketing + IPv4-mapped unwrapping across upload, bad_upload, auth
+    let v6_a: IpAddr = "2001:db8:abcd:1234::1".parse().unwrap();
+    let v6_b: IpAddr = "2001:db8:abcd:1234:dead:beef:cafe:b".parse().unwrap();
+    let v6_other: IpAddr = "2001:db8:abcd:1235::1".parse().unwrap();
+    let v4: IpAddr = "198.51.100.7".parse().unwrap();
+    let v4_mapped: IpAddr = "::ffff:198.51.100.7".parse().unwrap();
+    let v4_mapped_other: IpAddr = "::ffff:198.51.100.8".parse().unwrap();
+
+    assert_eq!(rate_limit_ip_key(v6_a), "2001:db8:abcd:1234::/64");
+    assert_eq!(rate_limit_ip_key(v6_a), rate_limit_ip_key(v6_b));
+    assert_ne!(rate_limit_ip_key(v6_a), rate_limit_ip_key(v6_other));
+    assert_eq!(rate_limit_ip_key(v4_mapped), "198.51.100.7");
+    assert_eq!(rate_limit_ip_key(v4_mapped), rate_limit_ip_key(v4));
+    assert_ne!(
+        rate_limit_ip_key(v4_mapped),
+        rate_limit_ip_key(v4_mapped_other)
+    );
+
+    // Verify auth_fail_by_ip and bad_upload_by_ip also share the /64 bucket.
+    let rl = RateLimiter::new(10, 30);
+    for i in 1u16..=30 {
+        let ip: IpAddr = format!("2001:db8:abcd:1234::{i:x}").parse().unwrap();
+        rl.record_auth_failure(ip);
+    }
+    assert!(rl.is_auth_limited("2001:db8:abcd:1234::ff".parse().unwrap()));
+    assert!(!rl.is_auth_limited(v6_other));
+
+    for i in 1u16..=60 {
+        let ip: IpAddr = format!("2001:db8:abcd:5678::{i:x}").parse().unwrap();
+        rl.record_bad_upload(ip);
+    }
+    assert!(rl.is_upload_limited("2001:db8:abcd:5678::fe".parse().unwrap(), VALID_UUID_A));
+    assert!(!rl.is_upload_limited(v6_other, VALID_UUID_A));
+
+    // 2. End-to-end HTTP test: 11 uploads rotating 2001:db8:abcd:1234::1..::b with distinct
+    //    device UUIDs hit 429 on the 11th; a different /64 still succeeds (201).
+    let dir = TempDir::new("ipv6-hc");
+    let mut cfg = base_config(&dir);
+    cfg.rate_limit_per_hour = 10;
+    cfg.rate_limit_per_day = 30;
+    let (router, _state) = build_app(cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let ingest_auth = ("Authorization", "Bearer secret-ingest-token-456");
+    let read_auth = ("Authorization", "Bearer secret-read-token-123");
+    let gz = make_tar_gz(&[("summary.json", br#"{"ok":true}"#)]);
+
+    let mut last_id = String::new();
+    let mut last_day = String::new();
+    let mut last_dev = String::new();
+    for i in 1u8..=11 {
+        let ip = format!("2001:db8:abcd:1234::{i:x}");
+        let dev = format!("11111111-2222-4333-8444-5555555555{i:02x}");
+        // Exercise trailing-slash POST /v1/upload/ on upload #1, standard /v1/upload on rest.
+        let path = if i == 1 { "/v1/upload/" } else { "/v1/upload" };
+        let (st, hdrs, body) = send_http(
+            addr,
+            "POST",
+            path,
+            &[
+                ingest_auth,
+                ("X-Greenlight-Device-Id", &dev),
+                ("X-Real-IP", &ip),
+            ],
+            &gz,
+        )
+        .await;
+        if i <= 10 {
+            assert_eq!(st, 201, "upload #{i} from {ip} on {path} must succeed");
+            assert!(
+                hdrs.to_ascii_lowercase().contains("\netag: \""),
+                "missing quoted ETag on upload #{i}"
+            );
+            let parsed: Value = serde_json::from_slice(&body).expect("json");
+            last_id = parsed["id"].as_str().unwrap().to_string();
+            last_day = parsed["day"].as_str().unwrap().to_string();
+            last_dev = dev;
+        } else {
+            assert_eq!(
+                st, 429,
+                "11th upload rotating within same IPv6 /64 must return 429"
+            );
+        }
+    }
+
+    // 12th upload from a distinct IPv6 /64 and fresh device UUID succeeds (proves /64 scoping).
+    let (st_other, _, _) = send_http(
+        addr,
+        "POST",
+        "/v1/upload/",
+        &[
+            ingest_auth,
+            ("X-Greenlight-Device-Id", VALID_UUID_B),
+            ("X-Real-IP", "2001:db8:abcd:1235::1"),
+        ],
+        &gz,
+    )
+    .await;
+    assert_eq!(st_other, 201);
+
+    // 3. GET /v1/bundles/{day}/{device_id}/{file} sets Content-Disposition + Cache-Control: no-store
+    for suffix in ["tar.gz", "meta.json"] {
+        let fname = format!("{last_id}.{suffix}");
+        let dl_path = format!("/v1/bundles/{last_day}/{last_dev}/{fname}");
+        let (st_dl, hdrs_dl, _) = send_http(addr, "GET", &dl_path, &[read_auth], &[]).await;
+        assert_eq!(st_dl, 200);
+        let lower = hdrs_dl.to_ascii_lowercase();
+        let want_disp = format!("content-disposition: attachment; filename=\"{fname}\"");
+        assert!(
+            lower.contains(&want_disp),
+            "missing `{want_disp}` in headers:\n{hdrs_dl}"
+        );
+        assert!(
+            lower.contains("cache-control: no-store"),
+            "missing `cache-control: no-store` in headers:\n{hdrs_dl}"
+        );
+    }
+
+    // 4. Native `--healthcheck` CLI exits 0 against live server and exits 1 when unreachable.
+    //    Run the child process in `spawn_blocking` so the single-threaded test runtime serves `/healthz`.
+    let bin = env!("CARGO_BIN_EXE_greenlight-telemetry").to_string();
+    let live_addr_str = addr.to_string();
+    let bin_live = bin.clone();
+    let ok_status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(&bin_live)
+            .arg("--healthcheck")
+            .env("LISTEN_ADDR", &live_addr_str)
+            .status()
+            .expect("spawn --healthcheck live")
+    })
+    .await
+    .expect("join live healthcheck");
+    assert_eq!(ok_status.code(), Some(0));
+
+    server.abort();
+    // Bind and drop an ephemeral port so nothing is listening on it.
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind dead");
+    let dead_addr = dead_listener.local_addr().expect("dead addr");
+    drop(dead_listener);
+
+    let dead_addr_str = dead_addr.to_string();
+    let fail_status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(&bin)
+            .arg("--healthcheck")
+            .env("LISTEN_ADDR", &dead_addr_str)
+            .status()
+            .expect("spawn --healthcheck dead")
+    })
+    .await
+    .expect("join dead healthcheck");
+    assert_eq!(fail_status.code(), Some(1));
 }

@@ -38,6 +38,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/upload", post(upload::upload_bundle))
+        .route("/v1/upload/", post(upload::upload_bundle))
         .route("/v1/upload/{filename}", put(upload::upload_bundle_named))
         .route(
             "/v1/upload/{device_id}/{filename}",
@@ -149,8 +150,12 @@ async fn get_bundle_file(
         Ok((bytes, content_type)) => {
             let mut resp = Response::new(Body::from(bytes));
             *resp.status_mut() = StatusCode::OK;
-            resp.headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            let hdrs = resp.headers_mut();
+            hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{file}\"")) {
+                hdrs.insert(header::CONTENT_DISPOSITION, disp);
+            }
             resp
         }
         Err(StorageError::NotFound) => json_error(StatusCode::NOT_FOUND, "not found"),
