@@ -372,6 +372,7 @@ impl WarningsState {
 pub(crate) struct AudioEngineState {
     pub(crate) source: AudioSource,
     pub(crate) usb_drive_state: UsbDriveState,
+    pub(crate) fm_tuner_available: bool,
     pub(crate) fm_mode: FmMode,
     pub(crate) preset_idx: usize,
     pub(crate) tuned_freq: f32,
@@ -386,6 +387,7 @@ impl Default for AudioEngineState {
         Self {
             source: AudioSource::Fm,
             usb_drive_state: UsbDriveState::Ready,
+            fm_tuner_available: true,
             fm_mode: FmMode::Presets,
             preset_idx: 2,
             tuned_freq: 91.5,

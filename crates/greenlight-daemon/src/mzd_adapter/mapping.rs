@@ -28,6 +28,7 @@ pub fn hal_command_label(cmd: &HalCommand) -> &'static str {
         HalCommand::SetVolumeHudHold { .. } => "SetVolumeHudHold",
         HalCommand::TuneRadio { .. } => "TuneRadio",
         HalCommand::SeekRadio { .. } => "SeekRadio",
+        HalCommand::ReleaseTuner => "ReleaseTuner",
         HalCommand::SetBrightness { .. } => "SetBrightness",
         HalCommand::SetNightMode { .. } => "SetNightMode",
         HalCommand::SetNightTrimStep { .. } => "SetNightTrimStep",

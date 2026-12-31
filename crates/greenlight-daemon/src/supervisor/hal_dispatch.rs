@@ -127,6 +127,8 @@ impl SupervisorCtx {
             }
         }
         if disconnected_edge {
+            self.native_fm.reset_hal();
+            self.sync_fm_tuner_availability();
             self.bt.live_devices_authoritative = false;
             self.bt
                 .pairing
@@ -205,6 +207,7 @@ impl SupervisorCtx {
                 fault.as_deref(),
                 clock,
             ),
+            HalEvent::TunerState { state, freq_khz } => self.on_hal_tuner_state(state, freq_khz),
             HalEvent::Tuner {
                 band,
                 freq_khz,
@@ -294,7 +297,6 @@ impl SupervisorCtx {
             | HalEvent::CameraMode(_)
             | HalEvent::DoorUnlockWake
             | HalEvent::WatchdogHeartbeat { .. }
-            | HalEvent::TunerState { .. }
             | HalEvent::FlightRecorder { .. }
             | HalEvent::VehicleCapabilities(_)
             | HalEvent::KeylessAndDriver(_)
@@ -309,6 +311,16 @@ impl SupervisorCtx {
         self.engine.handle_input(input, elapsed_s);
     }
 
+    fn on_hal_tuner_state(&mut self, state: mzd_protocol::TunerState, freq_khz: u32) {
+        if self.live_fm() {
+            self.native_fm
+                .on_tuner_state(state, freq_khz, &mut self.engine);
+        } else {
+            self.native_fm.observe_tuner_state(state);
+        }
+        self.sync_fm_tuner_availability();
+    }
+
     fn handle_hal_tuner(
         &mut self,
         band: RadioBand,
@@ -318,6 +330,10 @@ impl SupervisorCtx {
         pty: Option<String>,
         stereo: bool,
     ) {
+        // Metadata can enrich a confirmed station but never transfers audio ownership.
+        if band == RadioBand::Fm && self.live_fm() && !self.native_fm.accepts_metadata(freq_khz) {
+            return;
+        }
         apply_hal_tuner_event(
             &mut self.engine,
             HalTunerUpdate {

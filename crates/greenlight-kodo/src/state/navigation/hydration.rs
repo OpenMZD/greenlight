@@ -101,6 +101,19 @@ impl KodoEngine {
         self.sync_frame_immediate();
     }
 
+    /// Update whether native FM tuning is currently available on this session.
+    /// When unavailable, the FM screen explains the restriction before offering tuning.
+    pub fn set_fm_tuner_available(&mut self, available: bool) {
+        if self.audio.fm_tuner_available == available {
+            return;
+        }
+        self.audio.fm_tuner_available = available;
+        if !available {
+            self.audio.fm_mode = FmMode::Presets;
+        }
+        self.sync_frame_immediate();
+    }
+
     pub(crate) fn set_audio_source(&mut self, src: AudioSource) {
         let changed = self.audio.source != src;
         self.audio.source = src;

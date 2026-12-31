@@ -20,6 +20,7 @@ mod ctx;
 mod dev_sync;
 mod display_backend;
 mod drm_flip;
+mod fm;
 mod hal_bridge;
 mod hal_dispatch;
 mod hal_lifecycle;

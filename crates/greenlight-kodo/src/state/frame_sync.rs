@@ -319,6 +319,7 @@ impl KodoEngine {
     fn sync_audio_and_volume_frame(&mut self) {
         self.frame.audio.source = self.audio.source;
         self.frame.audio.usb_drive_state = self.audio.usb_drive_state;
+        self.frame.audio.fm_tuner_available = self.audio.fm_tuner_available;
         self.frame.audio.fm_mode = self.audio.fm_mode;
         self.frame.audio.preset_idx = self.audio.preset_idx;
         self.frame.audio.tuned_freq = self.audio.tuned_freq;

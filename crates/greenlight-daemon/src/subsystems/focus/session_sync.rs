@@ -237,6 +237,8 @@ impl CarPlayFocusController {
             modes.on_carplay_disconnected()
         };
         if !connected {
+            self.media_requested = false;
+            self.pending_controller_main_audio_until_ms = None;
             self.pending_foreground_since_ms = None;
             engine.clear_pending_carplay_foreground();
             self.focus = CarPlayFocus::Disconnected {

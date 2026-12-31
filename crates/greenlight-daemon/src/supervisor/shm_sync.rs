@@ -263,6 +263,7 @@ impl SupervisorCtx {
             self.display_cache.last_live_usb_try = live_usb_try_now;
             self.engine
                 .set_live_usb_try(self.display_cache.last_live_usb_try);
+            self.sync_fm_tuner_availability();
         }
         if snap.seq != 0 {
             if let Ok(phase) = PowerPhase::try_from(snap.power_phase) {

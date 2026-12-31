@@ -7,9 +7,10 @@ use crate::renderer::geometry::{BeamSpec, RibbonBatcher};
 use crate::renderer::{KodoRenderer, day_mix};
 use crate::state::{KodoEngine, KodoFrameState, freq_to_x, preset_center_x};
 use crate::tokens::{
-    EDGE_MARGIN_LEFT_X, EDGE_MARGIN_RIGHT_X, FONT_ACTION, FONT_BODY, FONT_BODY_LG, FONT_CTA,
-    FONT_MICRO, FONT_TITLE, HINGE_HOME_Y, RGB_MINT_BRIGHT, RGB_MINT_GLOW, RGB_SILVER_COOL,
-    RGB_TEXT_BODY, RGB_TEXT_MUTED, RGB_WHITE, SUB_HORIZON_Y, rgba,
+    EDGE_MARGIN_LEFT_X, EDGE_MARGIN_RIGHT_X, FONT_ACTION, FONT_BODY, FONT_BODY_LG, FONT_CAPTION,
+    FONT_CTA, FONT_HEADING, FONT_MICRO, FONT_TITLE, HINGE_HOME_Y, RGB_MINT_BRIGHT, RGB_MINT_GLOW,
+    RGB_SILVER_COOL, RGB_TEXT_BODY, RGB_TEXT_HINT, RGB_TEXT_MUTED, RGB_WHITE, SCREEN_CENTER_X,
+    SUB_HORIZON_Y, rgba,
 };
 
 impl KodoRenderer {
@@ -82,6 +83,27 @@ impl KodoRenderer {
                 steps: 20,
             });
         }
+    }
+
+    pub(super) fn draw_fm_unavailable_state(&mut self, f: &KodoFrameState, plane_alpha: f32) {
+        self.text.push_text(
+            "FM Radio Unavailable",
+            SCREEN_CENTER_X,
+            196.0,
+            FontWeight::Medium,
+            FONT_HEADING,
+            TextAlign::Center,
+            rgba(RGB_WHITE, plane_alpha),
+        );
+        self.text.push_text(
+            "Requires Live USB Try with NA tuner & Bose",
+            SCREEN_CENTER_X,
+            SUB_HORIZON_Y,
+            FontWeight::Regular,
+            FONT_CAPTION,
+            TextAlign::Center,
+            rgba(RGB_TEXT_HINT, day_mix(0.86, 0.96, f.day_w) * plane_alpha),
+        );
     }
 
     pub(super) fn draw_fm_hero_and_rds(

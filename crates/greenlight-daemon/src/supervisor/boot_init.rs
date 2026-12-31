@@ -190,6 +190,8 @@ impl SupervisorCtx {
                 active_connect_mac: None,
                 last_active_carplay_mac: None,
             },
+            fm_opt_in: std::env::var("GREENLIGHT_NATIVE_FM").as_deref() == Ok("1"),
+            native_fm: super::fm::NativeFm::default(),
             usb_audio: UsbAudioRuntimeState::default(),
             dev_sync,
             last_1hz_sec: 0,

@@ -117,6 +117,12 @@ impl AudioNavController {
         self.media_muted
     }
 
+    pub(super) const fn can_switch_main_audio(&self) -> bool {
+        self.audio_output_ready
+            && matches!(self.focus.voice_or_call, VoiceOrCallFocus::None)
+            && !self.focus.alt_audio_active
+    }
+
     pub(super) const fn is_call_active(&self) -> bool {
         matches!(self.focus.voice_or_call, VoiceOrCallFocus::Call)
     }

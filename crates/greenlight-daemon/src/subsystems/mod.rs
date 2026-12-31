@@ -277,6 +277,34 @@ impl GuestSubsystems {
         self.focus.focus()
     }
 
+    pub fn take_carplay_media_request(&mut self) -> bool {
+        self.focus.take_media_request()
+    }
+
+    pub fn can_switch_main_audio(&self) -> bool {
+        self.audio_nav.can_switch_main_audio()
+            && !self.modes.is_reverse_active()
+            && self.modes.phone_call_owner().is_none()
+            && self.modes.speech_state().is_none()
+            && !self.carplay_focus().is_borrowed_by_controller()
+            && !self
+                .modes
+                .is_borrowed(greenlight_carplay::ResourceKind::MainAudio)
+    }
+
+    /// Transfer main audio only. Keep video, calls and guidance in the same session.
+    pub fn request_main_audio(&mut self, entity: Entity, now_ms: u64) {
+        if self.modes.carplay_connected() {
+            self.focus.expect_audio_echo(entity, now_ms, &self.modes);
+            self.push_continuity(ContinuityCommand::ChangeModes {
+                request: greenlight_carplay::ModeChangeRequest {
+                    main_audio: Some(focus::take_anytime(entity)),
+                    ..Default::default()
+                },
+            });
+        }
+    }
+
     pub const fn is_carplay_backgrounded(&self) -> bool {
         self.focus.is_backgrounded()
     }

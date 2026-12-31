@@ -488,6 +488,9 @@ impl KodoEngine {
             }
             return;
         }
+        if !self.audio.fm_tuner_available {
+            return;
+        }
 
         if y > AUDIO_BOTTOM_SHELF_TOP_Y {
             let mut best = 0usize;
