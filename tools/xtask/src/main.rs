@@ -4,9 +4,13 @@
 #![forbid(unsafe_code)]
 
 mod container;
+mod local_kit;
+mod lock;
+
+pub use lock::{KitLayer, KitLock, find_cprxd_layer, load_lock};
+use lock::{armhf_image_sha12, cprxd_version, format_lock_env, validate_semver};
 
 use clap::{Args, Parser, Subcommand};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::env;
 use std::error::Error;
@@ -36,6 +40,8 @@ struct Cli {
 enum Cmd {
     /// Cross-compile ARMv7 greenlightd, run mzd-check 4/4, and pack Live-USB via Docker.
     BuildUsb(BuildUsbArgs),
+    /// Print KEY=VALUE tool/layer pins derived from mzd-kit.lock (for CI and release workflows).
+    LockEnv,
 }
 
 #[derive(Args, Default)]
@@ -69,6 +75,9 @@ pub struct LocalFlags {
     /// Clean the warm Cargo target cache before building.
     #[arg(long)]
     pub clean: bool,
+    /// Use a local mzd-kit checkout via Cargo patch.crates-io + local mzd-check/mzd-pack tools.
+    #[arg(long)]
+    pub local_mzd_kit: Option<PathBuf>,
     /// Use a prebuilt local mzd-kit-base-*.tar.zst instead of downloading.
     #[arg(long)]
     pub local_base: Option<PathBuf>,
@@ -104,32 +113,21 @@ pub struct BuildUsbArgs {
     pub local: LocalFlags,
 }
 
-#[derive(Deserialize)]
-pub struct KitLock {
-    pub schema: u32,
-    pub kit_version: String,
-    pub profile: String,
-    pub base_bundle: String,
-    pub base_sha256: String,
-    #[serde(default)]
-    pub layers: Vec<KitLayer>,
-}
-
-#[derive(Deserialize)]
-pub struct KitLayer {
-    pub id: String,
-    pub bundle: String,
-    pub sha256: String,
+pub(crate) fn repo_root() -> DynResult<PathBuf> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "failed to resolve repo root".into())
 }
 
 fn main() -> ExitCode {
-    let Cli {
-        command: Cmd::BuildUsb(args),
-    } = Cli::parse();
-    let res = if args.local.in_container {
-        container::run_in_container(&args)
-    } else {
-        run_on_host(&args)
+    let res = match Cli::parse().command {
+        Cmd::BuildUsb(args) if args.local.in_container => container::run_in_container(&args),
+        Cmd::BuildUsb(args) => run_on_host(&args),
+        Cmd::LockEnv => repo_root()
+            .and_then(|root| format_lock_env(&root))
+            .map(|out| print!("{out}")),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -147,11 +145,7 @@ fn run_on_host(args: &BuildUsbArgs) -> DynResult<()> {
         .is_some_and(|s| !s.trim().is_empty());
     validate_flags(args, in_gha, explicit_epoch)?;
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("failed to resolve repo root")?
-        .to_path_buf();
+    let root = repo_root()?;
     let version = resolve_version(&root, args)?;
     let epoch = resolve_epoch(&root);
     let fast = args.pack.fast || (!args.mode.ci && !args.mode.repro && !in_gha && !explicit_epoch);
@@ -161,11 +155,7 @@ fn run_on_host(args: &BuildUsbArgs) -> DynResult<()> {
     )?;
     let lock = load_lock(&root.join("mzd-kit.lock"))?;
     let cprxd = find_cprxd_layer(&lock)?;
-    let cprxd_ver = cprxd
-        .bundle
-        .strip_prefix("cprxd-layer-")
-        .and_then(|s| s.strip_suffix(".tar.zst"))
-        .ok_or("cannot derive cprxd version from mzd-kit.lock")?;
+    let cprxd_ver = cprxd_version(cprxd)?;
 
     if let Some(meta_out) = &args.meta_out {
         if let Some(p) = meta_out.parent()
@@ -182,7 +172,14 @@ fn run_on_host(args: &BuildUsbArgs) -> DynResult<()> {
         )?;
     }
 
-    let image = ensure_docker_image(&root)?;
+    let local_kit = args
+        .local
+        .local_mzd_kit
+        .as_deref()
+        .map(local_kit::canon_local_mzd_kit)
+        .transpose()?;
+
+    let image = ensure_docker_image(&root, &lock.kit_version)?;
     let (reg, git_vol, tgt) = prepare_cargo_mounts(args.local.clean)?;
     let mut cmd = Command::new("docker");
     cmd.args(["run", "--rm"])
@@ -192,6 +189,9 @@ fn run_on_host(args: &BuildUsbArgs) -> DynResult<()> {
         .args(["-v", &format!("{git_vol}:/usr/local/cargo/git")])
         .args(["-v", &format!("{tgt}:/cache/target")]);
 
+    if let Some(kit) = &local_kit {
+        cmd.args(["-v", &format!("{}:/mzd-kit:ro", kit.display())]);
+    }
     if !args.mode.elf_only {
         mount_bundles(&mut cmd, args, &lock, cprxd, cprxd_ver)?;
     }
@@ -219,6 +219,9 @@ fn run_on_host(args: &BuildUsbArgs) -> DynResult<()> {
             "--source-date-epoch",
             &epoch.to_string(),
         ]);
+    if local_kit.is_some() {
+        cmd.args(["--local-mzd-kit", "/mzd-kit"]);
+    }
     if let Some((u, g)) = current_uid_gid() {
         cmd.args(["--host-uid", &u.to_string(), "--host-gid", &g.to_string()]);
     }
@@ -298,14 +301,29 @@ fn validate_flags(args: &BuildUsbArgs, in_gha: bool, explicit_epoch: bool) -> Dy
             "--fast cannot be combined with --ci, --repro, CI, or SOURCE_DATE_EPOCH".into(),
         );
     }
-    let has_local = args.local.local_base.is_some() || args.local.local_cprxd_layer.is_some();
-    if args.mode.ci && (has_local || args.pack.diag) {
+    let has_local_bundle =
+        args.local.local_base.is_some() || args.local.local_cprxd_layer.is_some();
+    let has_local_any = has_local_bundle || args.local.local_mzd_kit.is_some();
+    if args.mode.ci && (has_local_any || args.pack.diag) {
         return Err("--ci forbids --local-* overrides and --diag".into());
     }
+    if args.mode.repro && args.local.local_mzd_kit.is_some() {
+        return Err(
+            "--repro forbids --local-mzd-kit (reproducible builds require locked crates.io deps)"
+                .into(),
+        );
+    }
     if args.mode.elf_only
-        && (args.pack.zip || args.mode.repro || args.pack.diag || args.pack.fast || has_local)
+        && (args.pack.zip
+            || args.mode.repro
+            || args.pack.diag
+            || args.pack.fast
+            || has_local_bundle)
     {
-        return Err("--elf-only forbids --zip, --repro, --diag, --fast, and --local-*".into());
+        return Err(
+            "--elf-only forbids --zip, --repro, --diag, --fast, --local-base, and --local-cprxd-layer"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -328,22 +346,7 @@ fn resolve_version(root: &Path, args: &BuildUsbArgs) -> DynResult<String> {
             }
         }
     };
-    let (core, pre) = match ver.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (ver.as_str(), None),
-    };
-    let core_ok = core.split('.').count() == 3
-        && core
-            .split('.')
-            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
-    let pre_ok = pre.is_none_or(|p| {
-        !p.is_empty()
-            && p.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-    });
-    if !core_ok || !pre_ok {
-        return Err(format!("invalid --version '{ver}' (expected X.Y.Z[-prerelease])").into());
-    }
+    validate_semver(&ver, "--version")?;
     Ok(ver)
 }
 
@@ -366,24 +369,9 @@ fn resolve_epoch(root: &Path) -> u64 {
         .clamp(MIN_EPOCH, MAX_EPOCH)
 }
 
-pub fn load_lock(path: &Path) -> DynResult<KitLock> {
-    let lock: KitLock = toml::from_str(&fs::read_to_string(path)?)?;
-    if lock.schema != 1 {
-        return Err(format!("unsupported mzd-kit.lock schema {}", lock.schema).into());
-    }
-    Ok(lock)
-}
-
-pub fn find_cprxd_layer(lock: &KitLock) -> DynResult<&KitLayer> {
-    lock.layers
-        .iter()
-        .find(|l| l.id == "cprxd")
-        .ok_or_else(|| "mzd-kit.lock missing cprxd layer".into())
-}
-
-fn ensure_docker_image(root: &Path) -> DynResult<String> {
+fn ensure_docker_image(root: &Path, kit_version: &str) -> DynResult<String> {
     let df = root.join("scripts/Dockerfile.armhf");
-    let sha12 = &sha256_file(&df)?[..12];
+    let sha12 = armhf_image_sha12(root, kit_version)?;
     let img = env::var("GREENLIGHT_ARMHF_IMAGE")
         .ok()
         .filter(|s| !s.is_empty())
@@ -397,7 +385,9 @@ fn ensure_docker_image(root: &Path) -> DynResult<String> {
     if !ok {
         run_ok(
             Command::new("docker")
-                .args(["build", "-f"])
+                .args(["build", "--build-arg"])
+                .arg(format!("MZD_TOOLS_VERSION={kit_version}"))
+                .arg("-f")
                 .arg(&df)
                 .args(["-t", &img])
                 .arg(root.join("scripts")),
@@ -497,7 +487,7 @@ fn canon_file(path: &Path, label: &str) -> DynResult<PathBuf> {
     Ok(c)
 }
 
-fn reject_macos_tmp(path: &Path, label: &str) -> DynResult<()> {
+pub(crate) fn reject_macos_tmp(path: &Path, label: &str) -> DynResult<()> {
     let s = path.to_string_lossy();
     if cfg!(target_os = "macos")
         && (s == "/tmp"
@@ -603,6 +593,21 @@ mod tests {
         d.mode.elf_only = true;
         d.pack.zip = true;
         assert!(validate_flags(&d, false, false).is_err());
+
+        let mut ci_kit = BuildUsbArgs::default();
+        ci_kit.mode.ci = true;
+        ci_kit.local.local_mzd_kit = Some(PathBuf::from("/mzd-kit"));
+        assert!(validate_flags(&ci_kit, false, false).is_err());
+
+        let mut repro_kit = BuildUsbArgs::default();
+        repro_kit.mode.repro = true;
+        repro_kit.local.local_mzd_kit = Some(PathBuf::from("/mzd-kit"));
+        assert!(validate_flags(&repro_kit, false, false).is_err());
+
+        let mut elf_kit = BuildUsbArgs::default();
+        elf_kit.mode.elf_only = true;
+        elf_kit.local.local_mzd_kit = Some(PathBuf::from("/mzd-kit"));
+        assert!(validate_flags(&elf_kit, false, false).is_ok());
     }
 
     #[test]
