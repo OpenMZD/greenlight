@@ -790,9 +790,9 @@ dependencies = [
 
 [[package]]
 name = "mzd-display"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "641c42c37242ee3120b31ca0b3fffc592ad44b9d65f87e46cb76847802cb99d6"
+checksum = "c977e31fb8fe0a27028674a4cc9f9699899643ca9c68a78cf909cb399f87b031"
 dependencies = [
  "libc",
  "mzd-protocol",
@@ -801,9 +801,9 @@ dependencies = [
 
 [[package]]
 name = "mzd-dmabuf-egl"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d37084dd7bf53f742924f9f9f3adee262009b43a81ae894fa70d422ccdd19d3"
+checksum = "63af73340c653e2b2211bd849258ce283c44b35f65a6b83cc0897c0c0cc5931e"
 dependencies = [
  "libc",
  "mzd-protocol",
@@ -812,9 +812,9 @@ dependencies = [
 
 [[package]]
 name = "mzd-protocol"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11527ebc1de5784277cf69effdbebce3619befb4f2cf4bd397ef58c3177d87e7"
+checksum = "64857d00113db9c2f5c1d549fad500a4a9c2dc6ef777a9379618bd2927c64423"
 dependencies = [
  "libc",
  "thiserror",
