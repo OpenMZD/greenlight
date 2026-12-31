@@ -193,18 +193,15 @@ impl GuestSubsystems {
         &self.reconnect_policy
     }
 
-    #[cfg(test)]
-    pub(crate) const fn active_session_id(&self) -> Option<u64> {
+    pub const fn active_session_id(&self) -> Option<u64> {
         self.active_session.active_session_id()
     }
 
-    #[cfg(test)]
-    pub(crate) const fn latest_seen_session_id(&self) -> Option<u64> {
+    pub const fn latest_seen_session_id(&self) -> Option<u64> {
         self.active_session.latest_seen_session_id()
     }
 
-    #[cfg(test)]
-    pub(crate) const fn tearing_down_session_id(&self) -> Option<u64> {
+    pub const fn tearing_down_session_id(&self) -> Option<u64> {
         self.active_session.tearing_down_session_id()
     }
 

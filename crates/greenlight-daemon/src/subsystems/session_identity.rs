@@ -56,7 +56,8 @@ pub(super) struct ActiveSessionIdentity {
     /// Monotonic non-zero `cprxd` session ID of the currently live session (`>= 1`).
     active_session_id: Option<u64>,
     /// Highest non-zero `session_id` observed on the current `/run/cprxd/control.sock` connection
-    /// (reset on Unix EOF because a restarted `cprxd` resets its counter to 1).
+    /// (reset on Unix disconnect, reconnect, or `ContinuityEvent::Hello` because a restarted
+    /// `cprxd` restarts its counter at 1).
     latest_seen_session_id: Option<u64>,
     /// Session ID captured during `force_local_carplay_teardown()` or pairing-window rejection
     /// (cleared on matching `SessionState(false)`, on a strictly newer `session_id`, or on EOF).
@@ -82,6 +83,16 @@ impl ActiveSessionIdentity {
     #[inline]
     pub(super) const fn tearing_down_session_id(&self) -> Option<u64> {
         self.tearing_down_session_id
+    }
+
+    /// Returns `true` when any per-connection session or monotonic `session_id` epoch state is
+    /// currently tracked (`active`, `latest_seen`, `tearing_down`, or non-`None` transport).
+    #[inline]
+    pub(super) const fn has_epoch_state(&self) -> bool {
+        self.active_session_id.is_some()
+            || self.latest_seen_session_id.is_some()
+            || self.tearing_down_session_id.is_some()
+            || !matches!(self.transport, ActiveCarPlayTransport::None)
     }
 
     /// Clear currently active session metadata while preserving monotonic `latest_seen_session_id`
@@ -118,9 +129,10 @@ impl ActiveSessionIdentity {
         self.clear_active();
     }
 
-    /// Reset all active and monotonic per-connection state on `/run/cprxd/control.sock` EOF so a
-    /// restarted `cprxd` starting back at `session_id = 1` connects cleanly.
-    pub(super) fn reset_on_continuity_drop(&mut self) {
+    /// Reset all active and monotonic per-connection state on `/run/cprxd/control.sock` EOF,
+    /// reconnect, or `ContinuityEvent::Hello` so a restarted `cprxd` starting back at
+    /// `session_id = 1` connects cleanly.
+    pub(super) fn reset_epoch(&mut self) {
         self.transport = ActiveCarPlayTransport::None;
         self.active_session_id = None;
         self.latest_seen_session_id = None;

@@ -7,11 +7,45 @@ use super::ctx::SupervisorCtx;
 use super::power::{PowerWakeInput, apply_power_wake_sleep, hal_audio_output_ready_from_snapshot};
 use super::settings_maint::maybe_sync_maint_cluster_plan;
 use crate::clock_sync::PhoneTimeUpdate;
+use crate::subsystems::GuestSubsystems;
+use crate::subsystems::unix_ipc::ContinuityPollResult;
 use greenlight_carplay::ContinuityEvent;
-use greenlight_kodo::state::KodoInput;
+use greenlight_kodo::state::{KodoEngine, KodoInput};
 use mzd_protocol::{HalCommand, MzdFlags, PowerPhase, StateSnapshot};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
+
+/// Apply one [`crate::subsystems::unix_ipc::ContinuityIpcBridge::poll_events`] tick in strict
+/// chronological socket order:
+///
+/// 1. `poll.connected` (`on_continuity_connected`)
+/// 2. every buffered [`ContinuityEvent`] read before EOF (`cont_batch.drain(..)`)
+/// 3. `poll.unix_disconnected` (local video teardown + `on_continuity_disconnected`)
+///
+/// Draining `cont_batch` strictly before `on_continuity_disconnected` ensures a dying `cprxd`'s
+/// final `SessionState { connected: false, session_id }` sent immediately before socket EOF within
+/// the same 60 Hz tick cannot run after `on_continuity_disconnected` and re-populate
+/// `latest_seen_session_id` (which would drop a respawned `cprxd`'s fresh `session_id = 1` as
+/// `CARPLAY_SESSION_STALE_IGNORED`).
+pub(super) fn apply_continuity_poll_batch(
+    poll: ContinuityPollResult,
+    cont_batch: &mut Vec<ContinuityEvent>,
+    clock: FrameClock,
+    subsys: &mut GuestSubsystems,
+    engine: &mut KodoEngine,
+    on_unix_disconnected: impl FnOnce(&mut KodoEngine),
+) {
+    if poll.connected {
+        subsys.on_continuity_connected();
+    }
+    for cev in cont_batch.drain(..) {
+        subsys.on_continuity_event(cev, clock.now_ms, engine, clock.elapsed_s);
+    }
+    if poll.unix_disconnected {
+        on_unix_disconnected(engine);
+        subsys.on_continuity_disconnected(clock.now_ms, engine, clock.elapsed_s);
+    }
+}
 
 /// Refresh the per-tick `StateSnapshot` whenever DRM master reclaim ran (`Ok(true)`), since
 /// `claim_drm_master()` may block up to 250 ms and reconcile Reverse against a fresher post-claim
@@ -87,27 +121,33 @@ impl SupervisorCtx {
             }
         }
         cont_batch.clear();
-        let mut connected = false;
-        let mut unix_disconnected = false;
-        if let Some(ref mut cb) = self.continuity_bridge {
-            let cont_poll = cb.poll_events(cont_batch, 32);
-            connected = cont_poll.connected;
-            unix_disconnected = cont_poll.unix_disconnected;
-        }
-        if connected {
-            self.subsys.on_continuity_connected();
-        }
-        if unix_disconnected {
-            if self.video.is_carplay_live() {
-                self.teardown_local_carplay_video(clock.elapsed_s);
-            }
-            self.subsys
-                .on_continuity_disconnected(clock.now_ms, &mut self.engine, clock.elapsed_s);
-        }
-        for cev in cont_batch.drain(..) {
-            self.subsys
-                .on_continuity_event(cev, clock.now_ms, &mut self.engine, clock.elapsed_s);
-        }
+        let cont_poll = if let Some(ref mut cb) = self.continuity_bridge {
+            cb.poll_events(cont_batch, 32)
+        } else {
+            ContinuityPollResult::default()
+        };
+        let video = &mut self.video;
+        let run_dir = self.hal.run_dir();
+        let waterfall = &self.waterfall;
+        let ui_rec = &self.ui_rec;
+        apply_continuity_poll_batch(
+            cont_poll,
+            cont_batch,
+            clock,
+            &mut self.subsys,
+            &mut self.engine,
+            |engine| {
+                if video.is_carplay_live() {
+                    video.teardown_carplay_video(
+                        engine,
+                        run_dir,
+                        waterfall,
+                        ui_rec,
+                        clock.elapsed_s,
+                    );
+                }
+            },
+        );
         let mut phone_time_changed = false;
         for pt in self.subsys.drain_phone_time_updates() {
             phone_time_changed = true;

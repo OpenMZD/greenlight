@@ -524,3 +524,180 @@ fn same_phone_disconnect_free_reconnect_preserves_background_and_distinct_phone_
     );
     assert!(fg_cmds.contains(&ContinuityCommand::RequestKeyframe));
 }
+
+fn hello_event() -> ContinuityEvent {
+    ContinuityEvent::Hello {
+        rx_version: "cprxd-0.4.9".into(),
+        capabilities: vec!["modes".into(), "pairing_control".into()],
+    }
+}
+
+#[test]
+fn hello_resets_monotonic_session_epoch_after_ended_and_tearing_down_sessions() {
+    let (mut subsys, mut engine) = live_pair();
+    let mac_a = "AA:BB:CC:DD:EE:01";
+    let mac_b = "AA:BB:CC:DD:EE:02";
+
+    // 1. Ended session (`latest_seen=1`) followed directly by `ContinuityEvent::Hello` from a
+    //    respawned `cprxd` (without an intervening `on_continuity_disconnected`): MUST reset
+    //    `latest_seen_session_id`, re-sync initial commands, accept idle replay (`session_id=0`),
+    //    and connect the respawned process's fresh `session_id=1`.
+    subsys.on_continuity_event(
+        session_event(true, Some("Phone A"), true, Some(mac_a), 1),
+        1_000,
+        &mut engine,
+        1.0,
+    );
+    subsys.on_continuity_event(
+        session_event(false, Some("Phone A"), true, Some(mac_a), 1),
+        1_200,
+        &mut engine,
+        1.2,
+    );
+    assert_eq!(subsys.latest_seen_session_id(), Some(1));
+    subsys.outbox_continuity.clear();
+
+    subsys.on_continuity_event(hello_event(), 1_500, &mut engine, 1.5);
+    assert_eq!(subsys.active_session_id(), None);
+    assert_eq!(subsys.latest_seen_session_id(), None);
+    assert_eq!(subsys.tearing_down_session_id(), None);
+    assert!(
+        drain_continuity(&mut subsys)
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::SetNightMode { .. })),
+        "Hello after prior epoch must re-sync initial commands to respawned cprxd"
+    );
+
+    subsys.on_continuity_event(
+        session_event(false, None, false, None, 0),
+        1_510,
+        &mut engine,
+        1.51,
+    );
+    subsys.on_continuity_event(
+        session_event(true, Some("Phone A"), true, Some(mac_a), 1),
+        1_600,
+        &mut engine,
+        1.6,
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(subsys.active_session_id(), Some(1));
+    assert_eq!(subsys.latest_seen_session_id(), Some(1));
+
+    // 2. Tearing-down session (`tearing_down=3, latest_seen=3`) followed directly by `Hello`:
+    //    MUST clear both `tearing_down` and `latest_seen` so fresh `session_id=1` connects.
+    subsys.on_continuity_event(
+        session_event(true, Some("Phone A"), true, Some(mac_a), 3),
+        3_000,
+        &mut engine,
+        3.0,
+    );
+    subsys.on_forget_carplay_device(
+        Some(mac_a.into()),
+        None,
+        ForgetCarPlayScope::ActiveSession,
+        3_100,
+        &mut engine,
+        3.1,
+    );
+    assert_eq!(subsys.tearing_down_session_id(), Some(3));
+    assert_eq!(subsys.latest_seen_session_id(), Some(3));
+
+    subsys.on_continuity_event(hello_event(), 3_500, &mut engine, 3.5);
+    assert_eq!(subsys.tearing_down_session_id(), None);
+    assert_eq!(subsys.latest_seen_session_id(), None);
+    subsys.on_continuity_event(
+        session_event(true, Some("Phone B"), true, Some(mac_b), 1),
+        3_600,
+        &mut engine,
+        3.6,
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(subsys.active_session_id(), Some(1));
+    assert_eq!(subsys.latest_seen_session_id(), Some(1));
+}
+
+#[test]
+fn hello_tears_down_active_session_and_connect_resets_stale_epoch() {
+    let (mut subsys, mut engine) = live_pair();
+    let mac_a = "AA:BB:CC:DD:EE:01";
+    let mac_b = "AA:BB:CC:DD:EE:02";
+
+    // 1. Live active session (`active=2, latest_seen=2`) followed directly by `Hello` from a
+    //    crashed/respawned `cprxd`: MUST tear down stale session 2, return from CarPlay, reset
+    //    the epoch, re-sync initial commands, and accept fresh `session_id=1`.
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), 1.9);
+    subsys.on_continuity_event(
+        session_event(true, Some("Phone B"), true, Some(mac_b), 2),
+        2_000,
+        &mut engine,
+        2.0,
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+    assert_eq!(subsys.active_session_id(), Some(2));
+    subsys.outbox_continuity.clear();
+
+    subsys.on_continuity_event(hello_event(), 2_500, &mut engine, 2.5);
+    assert!(!subsys.modes.carplay_connected());
+    assert_eq!(engine.frame().screen, Screen::Home);
+    assert_eq!(subsys.active_session_id(), None);
+    assert_eq!(subsys.latest_seen_session_id(), None);
+    assert!(
+        drain_continuity(&mut subsys)
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::SetNightMode { .. })),
+        "Hello tearing down active prior-epoch session must re-sync initial commands"
+    );
+
+    subsys.on_continuity_event(
+        session_event(true, Some("Phone B"), true, Some(mac_b), 1),
+        2_600,
+        &mut engine,
+        2.6,
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(subsys.active_session_id(), Some(1));
+    assert_eq!(subsys.latest_seen_session_id(), Some(1));
+
+    // 2. Direct `on_continuity_connected()` after an ended session (`latest_seen=4`) also resets
+    //    monotonic tracking cleanly for the new connection.
+    subsys.on_continuity_event(
+        session_event(true, Some("Phone A"), true, Some(mac_a), 4),
+        4_000,
+        &mut engine,
+        4.0,
+    );
+    subsys.on_continuity_event(
+        session_event(false, Some("Phone A"), true, Some(mac_a), 4),
+        4_100,
+        &mut engine,
+        4.1,
+    );
+    assert_eq!(subsys.latest_seen_session_id(), Some(4));
+
+    subsys.on_continuity_connected();
+    assert_eq!(subsys.latest_seen_session_id(), None);
+    subsys.on_continuity_event(
+        session_event(true, Some("Phone A"), true, Some(mac_a), 1),
+        4_200,
+        &mut engine,
+        4.2,
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(subsys.active_session_id(), Some(1));
+    assert_eq!(subsys.latest_seen_session_id(), Some(1));
+
+    // 3. Initial boot `Hello` arriving after DMABUF-first video live (`modes.carplay_connected()`
+    //    true, no prior `SessionState` epoch yet) MUST NOT spuriously tear down CarPlay.
+    let (mut boot_subsys, mut boot_engine) = live_pair();
+    boot_engine.handle_input(KodoInput::CarPlayVideoReady(true), 0.1);
+    boot_subsys.on_video_stream_live(true, 100, &mut boot_engine, 0.1);
+    assert!(boot_subsys.modes.carplay_connected());
+    assert_eq!(boot_subsys.active_session_id(), None);
+    boot_subsys.outbox_continuity.clear();
+
+    boot_subsys.on_continuity_event(hello_event(), 150, &mut boot_engine, 0.15);
+    assert!(boot_subsys.modes.carplay_connected());
+    assert!(drain_continuity(&mut boot_subsys).is_empty());
+}

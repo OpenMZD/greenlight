@@ -21,7 +21,9 @@ use crate::supervisor::drm_flip::{
     is_direct_overlay_carplay_eligible, wait_for_demand_events,
 };
 use crate::supervisor::hal_dispatch::apply_gnss_maps_action;
-use crate::supervisor::shm_sync::resolve_tick_snapshot_after_reclaim;
+use crate::supervisor::shm_sync::{
+    apply_continuity_poll_batch, resolve_tick_snapshot_after_reclaim,
+};
 use crate::supervisor::video::camera::resolve_reverse_camera_signal;
 use greenlight_kodo::state::{
     KodoEngine, KodoFrameState, KodoInput, LifecycleOpKind, LifecycleOpState, PairedDeviceUi,
@@ -1387,4 +1389,197 @@ fn gl_config_depth16_initializes_cleanly_and_falls_back_to_depth0_when_rejected(
         Err(err) => panic!("GlDisplay::open_sim_shm(depth_bits=16) must initialize cleanly: {err}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn test_cprxd_hello() -> greenlight_carplay::ContinuityEvent {
+    greenlight_carplay::ContinuityEvent::Hello {
+        rx_version: "cprxd-0.4.9".into(),
+        capabilities: vec!["modes".into(), "pairing_control".into()],
+    }
+}
+
+fn test_cprxd_session(
+    connected: bool,
+    name: Option<&str>,
+    mac: Option<&str>,
+    session_id: u64,
+) -> greenlight_carplay::ContinuityEvent {
+    greenlight_carplay::ContinuityEvent::SessionState {
+        connected,
+        device_name: name.map(str::to_string),
+        wireless: connected || mac.is_some(),
+        peer_ip: None,
+        bt_mac: mac.map(str::to_string),
+        session_id,
+    }
+}
+
+#[test]
+fn cprxd_crash_trailing_session_state_and_eof_same_tick_resets_epoch_for_respawn() {
+    use super::make_clock;
+    use crate::subsystems::GuestSubsystems;
+    use crate::subsystems::unix_ipc::{ContinuityIpcBridge, ContinuityPollResult};
+    use greenlight_carplay::{ButtonRouterConfig, ContinuityEnvelope, ContinuityUnixConn};
+    use std::os::unix::net::UnixListener;
+
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        % 1_000_000_000;
+    let dir = PathBuf::from(format!("/tmp/gl-cp-rs-{}-{ns}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = CleanupDir(dir.clone());
+    let sock_path = dir.join("ctl.sock");
+
+    let mut engine = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    let mut batch = Vec::new();
+    let t0 = Instant::now();
+
+    // 1. cprxd #1 connects and establishes session_id=1.
+    let listener1 = UnixListener::bind(&sock_path).unwrap();
+    let mut bridge = ContinuityIpcBridge::connect_at(&sock_path);
+    assert!(bridge.is_connected());
+    subsys.on_continuity_connected();
+    let (stream1, _) = listener1.accept().unwrap();
+    let mut srv1 = ContinuityUnixConn::new(stream1);
+    srv1.send(&ContinuityEnvelope::event(100, test_cprxd_hello()))
+        .unwrap();
+    srv1.send(&ContinuityEnvelope::event(
+        110,
+        test_cprxd_session(true, Some("Phone A"), Some("AA:BB:CC:DD:EE:01"), 1),
+    ))
+    .unwrap();
+
+    let poll1 = bridge.poll_events(&mut batch, 32);
+    assert!(!poll1.unix_disconnected);
+    apply_continuity_poll_batch(
+        poll1,
+        &mut batch,
+        make_clock(t0, 1_000, 1.0),
+        &mut subsys,
+        &mut engine,
+        |_| panic!("must not teardown video while connected"),
+    );
+    assert_eq!(subsys.active_session_id(), Some(1));
+    assert_eq!(subsys.latest_seen_session_id(), Some(1));
+
+    // 2. cprxd #1 emits final SessionState(false, 1) and immediately closes control.sock in the
+    //    same 60 Hz tick -> `poll_events` returns BOTH the trailing event AND `unix_disconnected`.
+    //    `apply_continuity_poll_batch` MUST drain `batch` before `on_continuity_disconnected`.
+    srv1.send(&ContinuityEnvelope::event(
+        200,
+        test_cprxd_session(false, Some("Phone A"), Some("AA:BB:CC:DD:EE:01"), 1),
+    ))
+    .unwrap();
+    drop(srv1);
+    drop(listener1);
+    let _ = std::fs::remove_file(&sock_path);
+
+    let poll2 = bridge.poll_events(&mut batch, 32);
+    assert!(poll2.unix_disconnected);
+    assert_eq!(batch.len(), 1);
+    let mut video_torn_down = false;
+    apply_continuity_poll_batch(
+        poll2,
+        &mut batch,
+        make_clock(t0, 2_000, 2.0),
+        &mut subsys,
+        &mut engine,
+        |_| video_torn_down = true,
+    );
+    assert!(video_torn_down);
+    assert!(!subsys.modes.carplay_connected());
+    assert_eq!(subsys.active_session_id(), None);
+    assert_eq!(subsys.latest_seen_session_id(), None);
+    assert_eq!(subsys.tearing_down_session_id(), None);
+
+    // 3. Respawned cprxd #2 restarts its counter at 1 -> connects cleanly without stale drops.
+    let listener2 = UnixListener::bind(&sock_path).unwrap();
+    assert!(bridge.try_connect());
+    let (stream2, _) = listener2.accept().unwrap();
+    let mut srv2 = ContinuityUnixConn::new(stream2);
+    srv2.send(&ContinuityEnvelope::event(300, test_cprxd_hello()))
+        .unwrap();
+    srv2.send(&ContinuityEnvelope::event(
+        305,
+        test_cprxd_session(false, None, None, 0),
+    ))
+    .unwrap();
+    srv2.send(&ContinuityEnvelope::event(
+        310,
+        test_cprxd_session(true, Some("Phone A"), Some("AA:BB:CC:DD:EE:01"), 1),
+    ))
+    .unwrap();
+
+    let mut poll3 = bridge.poll_events(&mut batch, 32);
+    poll3.connected = true;
+    apply_continuity_poll_batch(
+        poll3,
+        &mut batch,
+        make_clock(t0, 3_000, 3.0),
+        &mut subsys,
+        &mut engine,
+        |_| panic!("must not teardown video on healthy reconnect"),
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(subsys.active_session_id(), Some(1));
+    assert_eq!(subsys.latest_seen_session_id(), Some(1));
+
+    // 4. Crash right after SessionState(true, 2) + EOF in same poll batch: disconnect still runs
+    //    LAST so neither live session state nor `latest_seen=2` survives into respawn #3.
+    srv2.send(&ContinuityEnvelope::event(
+        400,
+        test_cprxd_session(true, Some("Phone B"), Some("AA:BB:CC:DD:EE:02"), 2),
+    ))
+    .unwrap();
+    drop(srv2);
+    drop(listener2);
+
+    let poll4 = bridge.poll_events(&mut batch, 32);
+    assert!(poll4.unix_disconnected);
+    assert_eq!(batch.len(), 1);
+    let mut video_torn_down_2 = false;
+    apply_continuity_poll_batch(
+        poll4,
+        &mut batch,
+        make_clock(t0, 4_000, 4.0),
+        &mut subsys,
+        &mut engine,
+        |_| video_torn_down_2 = true,
+    );
+    assert!(video_torn_down_2);
+    assert!(!subsys.modes.carplay_connected());
+    assert_eq!(subsys.active_session_id(), None);
+    assert_eq!(subsys.latest_seen_session_id(), None);
+
+    batch.push(test_cprxd_hello());
+    batch.push(test_cprxd_session(
+        true,
+        Some("Phone B"),
+        Some("AA:BB:CC:DD:EE:02"),
+        1,
+    ));
+    apply_continuity_poll_batch(
+        ContinuityPollResult {
+            connected: true,
+            unix_disconnected: false,
+        },
+        &mut batch,
+        make_clock(t0, 5_000, 5.0),
+        &mut subsys,
+        &mut engine,
+        |_| panic!("must not teardown video on respawn #3"),
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(subsys.active_session_id(), Some(1));
+    assert_eq!(subsys.latest_seen_session_id(), Some(1));
 }

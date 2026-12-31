@@ -41,6 +41,16 @@ impl GuestSubsystems {
     /// to `/run/cprxd/control.sock` so `cprxd` receives Mazda OEM icons, night mode, audio
     /// readiness, nav gain/split, and pairing state BEFORE the first CarPlay RTSP `/info`.
     pub fn on_continuity_connected(&mut self) {
+        if self.active_session.has_epoch_state() {
+            gl_log!(
+                "CARPLAY_SESSION_EPOCH_RESET_ON_CONNECT: prev_active={} prev_tearing_down={} prev_latest={}",
+                OptU64(self.active_session.active_session_id()),
+                OptU64(self.active_session.tearing_down_session_id()),
+                OptU64(self.active_session.latest_seen_session_id()),
+            );
+            self.active_session.reset_epoch();
+            self.link.clear_session_local();
+        }
         self.link.mark_connected_and_synced();
         let night_enabled = self.night_sync.effective_night_mode();
         let pairing_active = self.is_bt_pairing_active();
@@ -88,7 +98,7 @@ impl GuestSubsystems {
     /// CarPlay session state and immediately restore balanced Wi-Fi/BT radio coexistence in `mzdd`.
     pub fn on_continuity_disconnected(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
         self.link.mark_disconnected();
-        self.active_session.reset_on_continuity_drop();
+        self.active_session.reset_epoch();
         if let Some(ipv4) = self.wifi_evict.on_continuity_disconnected() {
             self.push_hal(HalCommand::EvictWifiSta { ipv4 });
         }
@@ -267,7 +277,31 @@ impl GuestSubsystems {
     ) {
         match ev {
             ContinuityEvent::Hello { .. } => {
-                if !self.link.is_boot_synced() {
+                // `ContinuityEvent::Hello` is sent strictly once on a newly accepted `control.sock`
+                // connection (including after a `cprxd` crash/respawn whose per-process monotonic
+                // `session_id` counter restarts at 1). Reset monotonic session-ID epoch state
+                // whenever prior-epoch state exists, while preserving `is_boot_synced()` dedup on
+                // initial connect + `Hello` before any session has started.
+                if self.active_session.active_session_id().is_some() {
+                    gl_log!(
+                        "CARPLAY_SESSION_EPOCH_RESET_ON_HELLO: prev_active={} prev_tearing_down={} prev_latest={} active_teardown=true",
+                        OptU64(self.active_session.active_session_id()),
+                        OptU64(self.active_session.tearing_down_session_id()),
+                        OptU64(self.active_session.latest_seen_session_id()),
+                    );
+                    self.on_continuity_disconnected(now_ms, engine, now_s);
+                    self.on_continuity_connected();
+                } else if self.active_session.has_epoch_state() {
+                    gl_log!(
+                        "CARPLAY_SESSION_EPOCH_RESET_ON_HELLO: prev_active={} prev_tearing_down={} prev_latest={} active_teardown=false",
+                        OptU64(self.active_session.active_session_id()),
+                        OptU64(self.active_session.tearing_down_session_id()),
+                        OptU64(self.active_session.latest_seen_session_id()),
+                    );
+                    self.active_session.reset_epoch();
+                    self.sync_engine_session_identity(engine);
+                    self.on_continuity_connected();
+                } else if !self.link.is_boot_synced() {
                     self.on_continuity_connected();
                 }
             }
