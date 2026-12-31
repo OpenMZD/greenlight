@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! GLES2 resource handles, triple-buffered streaming VBO ring, shader program descriptors,
 //! lazy GPU slots, and FBO/texture helpers.
 
@@ -111,6 +112,13 @@ pub(super) struct ReverseExtProgram {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct ReverseDeint2dProgram {
+    pub(super) prog: GLuint,
+    pub(super) u_rev_tex: GLint,
+    pub(super) u_deint: GLint,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct UnblurExtProgram {
     pub(super) prog: GLuint,
     pub(super) u_cp_sharp: GLint,
@@ -204,6 +212,7 @@ pub(super) struct LazyPrograms {
     pub(super) blit_2d: LazySlot<Blit2dProgram>,
     pub(super) unblur_ext: LazySlot<UnblurExtProgram>,
     pub(super) reverse_ext: LazySlot<ReverseExtProgram>,
+    pub(super) reverse_deint_2d: LazySlot<ReverseDeint2dProgram>,
     pub(super) ribbon: LazySlot<RibbonProgram>,
     pub(super) mercury: LazySlot<MercuryProgram>,
     pub(super) vol_veil: LazySlot<VolVeilProgram>,
@@ -222,6 +231,7 @@ impl LazyPrograms {
             blit_2d: LazySlot::Uninit,
             unblur_ext: LazySlot::Uninit,
             reverse_ext: LazySlot::Uninit,
+            reverse_deint_2d: LazySlot::Uninit,
             ribbon: LazySlot::Uninit,
             mercury: LazySlot::Uninit,
             vol_veil: LazySlot::Uninit,
@@ -238,6 +248,7 @@ impl LazyPrograms {
             + usize::from(self.blit_2d.is_ready())
             + usize::from(self.unblur_ext.is_ready())
             + usize::from(self.reverse_ext.is_ready())
+            + usize::from(self.reverse_deint_2d.is_ready())
             + usize::from(self.ribbon.is_ready())
             + usize::from(self.mercury.is_ready())
             + usize::from(self.vol_veil.is_ready())
@@ -266,6 +277,9 @@ impl LazyPrograms {
                 (gl.delete_program)(p.prog);
             }
             if let Some(p) = self.reverse_ext.get() {
+                (gl.delete_program)(p.prog);
+            }
+            if let Some(p) = self.reverse_deint_2d.get() {
                 (gl.delete_program)(p.prog);
             }
             if let Some(p) = self.ribbon.get() {

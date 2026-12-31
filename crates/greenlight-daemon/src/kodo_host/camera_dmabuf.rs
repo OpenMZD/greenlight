@@ -3,11 +3,73 @@
 //! CarPlay's DMABUF pool so CarPlay teardown can never evict live Reverse camera `EGLImageKHR`s.
 
 use super::dmabuf_ipc::PacedDmabufClient;
-use greenlight_kodo::renderer::KodoRenderer;
 use greenlight_kodo::renderer::gl::GLuint;
+use greenlight_kodo::renderer::{KodoRenderer, ReverseDeinterlaceState};
 use mzd_dmabuf_egl::{DmabufGeometry, DmabufSlotRing, EglDmabufImporter};
 use mzd_protocol::{DmabufPresent, DmabufRegV2};
 use std::os::fd::OwnedFd;
+
+/// 60 Hz field-phase tracker for 30 Hz interlaced-BT (`V4L2_FIELD_INTERLACED_BT`) Reverse camera
+/// feeds: presents Bottom Field (`0`, odd rows `1,3,5...`) on the VSync a fresh frame arrives and
+/// flips to Top Field (`1`, even rows `0,2,4...`) on the subsequent 60 Hz VSync while the same
+/// DMABUF remains displayed. Saturates at `1` across 29.97/60 cadence slips so motion never steps
+/// backwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReverseFieldPacer {
+    interlaced: bool,
+    field_phase: u8,
+    source_height: u16,
+}
+
+impl Default for ReverseFieldPacer {
+    fn default() -> Self {
+        Self {
+            interlaced: false,
+            field_phase: 0,
+            source_height: 480,
+        }
+    }
+}
+
+impl ReverseFieldPacer {
+    pub(crate) fn set_interlaced(&mut self, interlaced: bool) {
+        self.interlaced = interlaced;
+    }
+
+    pub(crate) fn set_source_height(&mut self, height: u32) {
+        if height == greenlight_kodo::SCREEN_H {
+            self.source_height = height as u16;
+        } else {
+            if self.source_height != 0 {
+                gl_warn!(
+                    "CAMERA_DEINT_NON_480P_PASSTHROUGH: unsupported source height={height} (expected {}); disabling shader deinterlacing",
+                    greenlight_kodo::SCREEN_H
+                );
+            }
+            self.source_height = 0;
+        }
+    }
+
+    pub(crate) fn on_new_frame(&mut self) {
+        self.field_phase = 0;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.field_phase = 0;
+    }
+
+    pub(crate) fn on_reverse_vsync_swapped(&mut self) {
+        self.field_phase = 1;
+    }
+
+    pub(crate) const fn renderer_state(self) -> ReverseDeinterlaceState {
+        ReverseDeinterlaceState {
+            enabled: self.interlaced,
+            field_phase: self.field_phase,
+            source_height: self.source_height,
+        }
+    }
+}
 
 /// Construct the FMVSS 111 Reverse camera IPU2 IC DMABUF slot ring (strict depth-1
 /// latest-frame-wins, minimum latency).

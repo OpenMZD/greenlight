@@ -202,10 +202,11 @@ fn v1_silicon_p0_cold_reverse_boot_compiles_only_composite_zero_home_mist_kawase
     renderer.warm_reverse_path();
     assert_eq!(
         renderer.compiled_shader_count(),
-        1,
-        "warm_reverse_path() must compile ONLY the single-pass composite shader"
+        2,
+        "warm_reverse_path() must compile ONLY composite + minimal 1-sampler reverse_deint_2d"
     );
     assert!(renderer.programs.composite.is_ready());
+    assert!(renderer.programs.reverse_deint_2d.is_ready());
     assert!(renderer.programs.mist.is_uninit());
     assert!(renderer.programs.kawase.is_uninit());
     assert!(renderer.programs.ribbon.is_uninit());
@@ -217,7 +218,7 @@ fn v1_silicon_p0_cold_reverse_boot_compiles_only_composite_zero_home_mist_kawase
 
     // 2. Frame 0 during WarmingUpBlack clears pure black with 0 Home/MSDF shader compiles!
     renderer.render_frame(&engine, 0);
-    assert_eq!(renderer.compiled_shader_count(), 1);
+    assert_eq!(renderer.compiled_shader_count(), 2);
     assert_eq!(renderer.last_stats().draw_calls, 0);
     assert!(!renderer.last_stats().kawase_ran);
 
@@ -235,8 +236,8 @@ fn v1_silicon_p0_cold_reverse_boot_compiles_only_composite_zero_home_mist_kawase
     renderer.render_frame(&engine, 0);
     assert_eq!(
         renderer.compiled_shader_count(),
-        1,
-        "cold Reverse Frame 1 must compile ZERO extra shaders beyond pre-warmed composite"
+        2,
+        "cold Reverse Frame 1 must compile ZERO extra shaders beyond pre-warmed Reverse shaders"
     );
     assert!(renderer.programs.mist.is_uninit());
     assert!(renderer.programs.kawase.is_uninit());
@@ -545,11 +546,11 @@ fn wave22b_boot_veil_renderer_fast_path_transitions_volume_and_zero_fullscreen_b
     );
     assert!(!h.renderer.warm_next_deferred());
 
-    // 2. Post-revealFade warms all 12 shaders + FBOs + VBOs
+    // 2. Post-revealFade warms all 13 shaders + FBOs + VBOs
     h.step_render(20);
     h.warm_all();
     assert!(h.renderer.is_all_warmed());
-    assert_eq!(h.renderer.compiled_shader_count(), 12);
+    assert_eq!(h.renderer.compiled_shader_count(), 13);
 
     // 3. Volume HUD over Boot Veil
     h.engine.handle_input(
@@ -684,7 +685,7 @@ fn wave25_cold_reverse_warms_when_settled_stale_blur_gates_dpfg_and_dark_idr_zer
     let mut eng = KodoEngine::new_live();
     eng.enter_cold_reverse_boot(true, false);
     renderer.warm_reverse_path();
-    assert_eq!(renderer.compiled_shader_count(), 1);
+    assert_eq!(renderer.compiled_shader_count(), 2);
     for _ in 0..20 {
         now += dt as f64;
         eng.step(dt, now);
@@ -774,4 +775,367 @@ fn wave25_cold_reverse_warms_when_settled_stale_blur_gates_dpfg_and_dark_idr_zer
     assert_eq!(renderer.last_stats().draw_calls, 0);
     assert_eq!(renderer.last_stats().active_ui_planes, 0);
     assert!(!renderer.last_stats().probe.boot_veil_drawn);
+}
+
+/// Local test helper mirroring the exact `REVERSE_DEINT_2D_FRAG` snapped-center luma comb formula
+/// (including `GL_LINEAR` evaluation on `480p` textures and optional RGB565 quantization).
+fn eval_luma_deint_2d(
+    width: usize,
+    height: usize,
+    pixels_top_down: &[[f32; 3]],
+    x: usize,
+    row_top_down: usize,
+    deint: [f32; 4],
+) -> [f32; 3] {
+    let luma = |c: [f32; 3]| -> f32 { 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2] };
+    // Exact GL_LINEAR vertical sample at normalized V on a `height`-row texture (`CLAMP_TO_EDGE`).
+    let sample_linear_v = |v: f32| -> [f32; 3] {
+        let f = v.clamp(0.0, 1.0) * height as f32 - 0.5;
+        let r0 = (f.floor().clamp(0.0, (height - 1) as f32)) as usize;
+        let r1 = (r0 + 1).min(height - 1);
+        let frac = (f - r0 as f32).clamp(0.0, 1.0);
+        let a = pixels_top_down[r0 * width + x];
+        let b = pixels_top_down[r1 * width + x];
+        [
+            a[0] + (b[0] - a[0]) * frac,
+            a[1] + (b[1] - a[1]) * frac,
+            a[2] + (b[2] - a[2]) * frac,
+        ]
+    };
+    if deint[0] <= 0.5 {
+        return pixels_top_down[row_top_down * width + x];
+    }
+    let dy = deint[2];
+    let h = deint[3];
+    let row = (row_top_down as f32).clamp(0.0, h - 1.0);
+    let y_curr = (row + 0.5) * dy;
+    let mut curr = sample_linear_v(y_curr);
+    if (row.rem_euclid(2.0) - deint[1]).abs() > 0.5 {
+        let y_above = if row < 1.0 { y_curr + dy } else { y_curr - dy };
+        let y_below = if row > h - 2.0 {
+            y_curr - dy
+        } else {
+            y_curr + dy
+        };
+        let above = sample_linear_v(y_above);
+        let below = sample_linear_v(y_below);
+        let yc = luma(curr);
+        let ya = luma(above);
+        let yb = luma(below);
+        let comb_peak = (yc - ya.max(yb)).max(ya.min(yb) - yc).max(0.0);
+        if comb_peak > 0.055 {
+            let dy2 = dy + dy;
+            let y_above2 = if row < 2.0 {
+                y_curr + dy2
+            } else {
+                y_curr - dy2
+            };
+            let y_below2 = if row > h - 3.0 {
+                y_curr - dy2
+            } else {
+                y_curr + dy2
+            };
+            let ya2 = luma(sample_linear_v(y_above2));
+            let yb2 = luma(sample_linear_v(y_below2));
+            let same_diff = (yc - ya2).abs().min((yc - yb2).abs());
+            let comb = (comb_peak - same_diff).max(0.0);
+            let t = ((comb - 0.055) / (0.16 - 0.055)).clamp(0.0, 1.0);
+            let w = t * t * (3.0 - 2.0 * t);
+            let interp = [
+                0.5 * (above[0] + below[0]),
+                0.5 * (above[1] + below[1]),
+                0.5 * (above[2] + below[2]),
+            ];
+            curr = [
+                curr[0] + (interp[0] - curr[0]) * w,
+                curr[1] + (interp[1] - curr[1]) * w,
+                curr[2] + (interp[2] - curr[2]) * w,
+            ];
+        }
+    }
+    curr
+}
+
+#[test]
+fn reverse_deinterlace_static_1px_lines_rgb565_noise_and_red_comb_behavior() {
+    use crate::renderer::ReverseDeinterlaceState;
+
+    const W: usize = 32;
+    const H: usize = 480;
+    let mut img = vec![[0.10_f32, 0.12, 0.14]; W * H];
+    // 1 px white horizontal lines on even row (10), odd row (15), top edge (0), bottom edge (H-1).
+    for row in [0usize, 10, 15, H - 1] {
+        for x in 0..W {
+            img[row * W + x] = [0.95, 0.95, 0.95];
+        }
+    }
+    // 1 px dark line inside a bright static band (row 40).
+    for row in 36..=44 {
+        for x in 0..W {
+            img[row * W + x] = if row == 40 {
+                [0.05, 0.05, 0.05]
+            } else {
+                [0.85, 0.85, 0.85]
+            };
+        }
+    }
+    // Sharp static horizontal step edge (dark rows 80..99, bright rows 100..119).
+    for row in 100..120 {
+        for x in 0..W {
+            img[row * W + x] = [0.90, 0.88, 0.84];
+        }
+    }
+    // Static 1-LSB RGB565 red/blue quantization flicker (1/31 = 0.03226) on rows 160..176:
+    // must NOT trigger deinterlace blending (`luma` delta <= 0.023 < 0.055 threshold).
+    for row in 160..176 {
+        let delta_rb = if row % 2 == 0 { 1.0 / 31.0 } else { 0.0 };
+        for x in 0..W {
+            img[row * W + x] = [0.40 + delta_rb, 0.40, 0.40 + delta_rb];
+        }
+    }
+
+    let phase0 = ReverseDeinterlaceState {
+        enabled: true,
+        field_phase: 0,
+        source_height: H as u16,
+    }
+    .to_uniform_vec4();
+    let phase1 = ReverseDeinterlaceState {
+        enabled: true,
+        field_phase: 1,
+        source_height: H as u16,
+    }
+    .to_uniform_vec4();
+
+    for row in 0..H {
+        let p0 = eval_luma_deint_2d(W, H, &img, 16, row, phase0);
+        let p1 = eval_luma_deint_2d(W, H, &img, 16, row, phase1);
+        let orig = img[row * W + 16];
+        for c in 0..3 {
+            assert!(
+                (p0[c] - orig[c]).abs() < 1e-4,
+                "row {row} phase0 drifted from static original: {p0:?} vs {orig:?}"
+            );
+            assert!(
+                (p1[c] - orig[c]).abs() < 1e-4,
+                "row {row} phase1 drifted from static original: {p1:?} vs {orig:?}"
+            );
+            assert!(
+                (p0[c] - p1[c]).abs() < 1e-4,
+                "row {row} exhibited vertical bob between phase0 and phase1: {p0:?} vs {p1:?}"
+            );
+        }
+    }
+
+    // Pure-red moving comb (high R in odd rows, dark in even rows) with uncorrelated G/B variation
+    // at y±2 must NOT cancel out (luma comb avoids cross-channel cancellation).
+    let mut red_img = vec![[0.05_f32, 0.05, 0.05]; W * H];
+    for row in 200..220 {
+        for x in 0..W {
+            red_img[row * W + x] = if row % 2 == 1 {
+                [0.95, 0.05, 0.05]
+            } else {
+                [0.05, 0.05, 0.05]
+            };
+        }
+    }
+    let out_even = eval_luma_deint_2d(W, H, &red_img, 8, 208, phase0);
+    assert!(
+        out_even[0] > 0.85,
+        "pure-red combed bar must deinterlace on inactive even row, got {out_even:?}"
+    );
+}
+
+#[test]
+fn reverse_deinterlace_combed_moving_vertical_edge_eliminates_combing_and_advances_phase0_to_phase1()
+ {
+    use crate::renderer::ReverseDeinterlaceState;
+
+    const W: usize = 64;
+    const H: usize = 480;
+    let bg = [0.08_f32, 0.10, 0.12];
+    let fg = [0.92_f32, 0.90, 0.86];
+    let mut img = vec![bg; W * H];
+    // V4L2_FIELD_INTERLACED_BT layout:
+    // - Odd rows (1,3,5...) = Bottom Field (t = 0 ms): bright vertical bar at x in [16, 32).
+    // - Even rows (0,2,4...) = Top Field (t = 16.67 ms): same bar moved +4 px to x in [20, 36).
+    for row in 0..H {
+        let (x0, x1) = if row % 2 == 1 { (16, 32) } else { (20, 36) };
+        for x in x0..x1 {
+            img[row * W + x] = fg;
+        }
+    }
+
+    let phase0 = ReverseDeinterlaceState {
+        enabled: true,
+        field_phase: 0, // Bottom Field (odd rows, t=0)
+        source_height: H as u16,
+    }
+    .to_uniform_vec4();
+    let phase1 = ReverseDeinterlaceState {
+        enabled: true,
+        field_phase: 1, // Top Field (even rows, t=16.67 ms)
+        source_height: H as u16,
+    }
+    .to_uniform_vec4();
+    let passthrough = ReverseDeinterlaceState {
+        enabled: false,
+        field_phase: 0,
+        source_height: H as u16,
+    }
+    .to_uniform_vec4();
+    // Non-480p height must fail closed to passthrough to prevent GL_LINEAR cross-field bleed.
+    let non_480p = ReverseDeinterlaceState {
+        enabled: true,
+        field_phase: 0,
+        source_height: 576,
+    }
+    .to_uniform_vec4();
+    assert_eq!(non_480p, [0.0, 0.0, 0.0, 0.0]);
+
+    for row in [0usize, 1, 2, 100, 101, 239, 240, H - 2, H - 1] {
+        for x in 0..W {
+            let exp0 = if (16..32).contains(&x) { fg } else { bg };
+            let got0 = eval_luma_deint_2d(W, H, &img, x, row, phase0);
+            let exp1 = if (20..36).contains(&x) { fg } else { bg };
+            let got1 = eval_luma_deint_2d(W, H, &img, x, row, phase1);
+            let got_raw = eval_luma_deint_2d(W, H, &img, x, row, passthrough);
+            for c in 0..3 {
+                assert!(
+                    (got0[c] - exp0[c]).abs() < 1e-4,
+                    "phase0 combing at ({x},{row}): got={got0:?} exp={exp0:?}"
+                );
+                assert!(
+                    (got1[c] - exp1[c]).abs() < 1e-4,
+                    "phase1 combing at ({x},{row}): got={got1:?} exp={exp1:?}"
+                );
+                assert_eq!(got_raw[c], img[row * W + x][c]);
+            }
+        }
+    }
+}
+
+#[test]
+fn reverse_deinterlace_2d_shader_dispatch_and_direct_carplay_isolation() {
+    use crate::renderer::ReverseDeinterlaceState;
+    use crate::state::KodoInput;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("mock KodoRenderer init");
+    let mut eng = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0;
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
+    eng.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        now,
+    );
+    for _ in 0..16 {
+        now += dt as f64;
+        eng.step(dt, now);
+    }
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert!(eng.frame().reverse.video_alpha >= 0.999);
+
+    // 1. Settled 2D DMABUF Reverse (`RG16` -> `is_external_oes == false`) with active 480p deint
+    //    routes through dedicated 1-sampler `REVERSE_DEINT_2D_FRAG` (Phase 0: Bottom/odd rows = 1.0).
+    renderer.set_external_reverse_texture(Some((77, false)));
+    renderer.set_reverse_deinterlace(ReverseDeinterlaceState {
+        enabled: true,
+        field_phase: 0,
+        source_height: 480,
+    });
+    mock_gl::reset_last_deint_4f();
+    renderer.render_frame(&eng, 0);
+    assert_eq!(mock_gl::deint_4f_calls(), 1);
+    assert_eq!(
+        mock_gl::last_deint_4f(),
+        [1.0, 1.0, 1.0 / 480.0, 480.0],
+        "2D Reverse phase 0 must select Bottom Field (odd rows)"
+    );
+    assert!(renderer.programs.reverse_deint_2d.is_ready());
+    assert_eq!(renderer.last_stats().fullscreen_passes, 1);
+    assert_eq!(renderer.last_stats().fullscreen_blended_passes, 0);
+
+    // 2. Next VSync Phase 1 (Top Field -> even rows = 0.0).
+    renderer.set_reverse_deinterlace(ReverseDeinterlaceState {
+        enabled: true,
+        field_phase: 1,
+        source_height: 480,
+    });
+    mock_gl::reset_last_deint_4f();
+    renderer.render_frame(&eng, 0);
+    assert_eq!(mock_gl::deint_4f_calls(), 1);
+    assert_eq!(
+        mock_gl::last_deint_4f(),
+        [1.0, 0.0, 1.0 / 480.0, 480.0],
+        "2D Reverse phase 1 must select Top Field (even rows)"
+    );
+
+    // 3. 2D SHM fallback path also routes through `REVERSE_DEINT_2D_FRAG` when active at 480p.
+    renderer.set_external_reverse_texture(None);
+    mock_gl::reset_last_deint_4f();
+    renderer.render_frame(&eng, 0);
+    assert_eq!(mock_gl::deint_4f_calls(), 1);
+    assert_eq!(mock_gl::last_deint_4f(), [1.0, 0.0, 1.0 / 480.0, 480.0]);
+
+    // 4. Progressive capture (`enabled = false`) and non-480p height bypass `REVERSE_DEINT_2D_FRAG`
+    //    completely (`deint_4f_calls == 0`).
+    renderer.set_external_reverse_texture(Some((77, false)));
+    renderer.set_reverse_deinterlace(ReverseDeinterlaceState {
+        enabled: false,
+        field_phase: 1,
+        source_height: 480,
+    });
+    mock_gl::reset_last_deint_4f();
+    renderer.render_frame(&eng, 0);
+    assert_eq!(
+        mock_gl::deint_4f_calls(),
+        0,
+        "progressive Reverse must bypass deinterlace shader"
+    );
+
+    renderer.set_reverse_deinterlace(ReverseDeinterlaceState {
+        enabled: true,
+        field_phase: 0,
+        source_height: 576,
+    });
+    mock_gl::reset_last_deint_4f();
+    renderer.render_frame(&eng, 0);
+    assert_eq!(
+        mock_gl::deint_4f_calls(),
+        0,
+        "non-480p Reverse must fail closed and bypass deinterlace shader"
+    );
+
+    // 5. Direct external-OES CarPlay (`REVERSE_EXT_FRAG`) NEVER touches `uDeint` even when
+    //    `reverse_deint` is active.
+    renderer.set_reverse_deinterlace(ReverseDeinterlaceState {
+        enabled: true,
+        field_phase: 0,
+        source_height: 480,
+    });
+    renderer.set_external_carplay_texture(Some((99, true)));
+    let mut cp_eng = KodoEngine::new_live();
+    cp_eng.handle_input(KodoInput::CarPlayConnected(true), 0.0);
+    cp_eng.handle_input(KodoInput::CarPlayVideoReady(true), 0.0);
+    cp_eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), 0.0);
+    for i in 1..=30 {
+        cp_eng.step(dt, f64::from(i) * f64::from(dt));
+    }
+    assert_eq!(cp_eng.frame().screen, Screen::CarPlay);
+    mock_gl::reset_last_deint_4f();
+    renderer.render_frame(&cp_eng, 0);
+    assert_eq!(
+        mock_gl::deint_4f_calls(),
+        0,
+        "Direct external-OES CarPlay must never invoke Reverse deinterlacing"
+    );
 }

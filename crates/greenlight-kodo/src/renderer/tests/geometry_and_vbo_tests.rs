@@ -37,6 +37,7 @@ fn shaders_are_strict_gles2_without_standard_derivatives_or_pow_ub() {
         shaders::UNBLUR_EXT_FRAG,
         shaders::BLIT_2D_FRAG,
         shaders::REVERSE_EXT_FRAG,
+        shaders::REVERSE_DEINT_2D_FRAG,
         shaders::RIBBON_VERT,
         shaders::RIBBON_FRAG,
         shaders::MERCURY_VERT,
@@ -88,6 +89,9 @@ fn shaders_are_strict_gles2_without_standard_derivatives_or_pow_ub() {
         assert!(ext.contains("#extension GL_OES_EGL_image_external : require"));
         assert!(ext.contains("samplerExternalOES"));
     }
+    assert!(shaders::REVERSE_DEINT_2D_FRAG.contains("uniform vec4 uDeint;"));
+    assert!(!shaders::REVERSE_EXT_FRAG.contains("uDeint"));
+    assert!(!shaders::COMPOSITE_FRAG.contains("uRevDeint"));
 }
 
 #[test]

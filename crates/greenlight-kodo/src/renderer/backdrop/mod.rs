@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! PASS 3: Full-screen base composite (direct external-OES CarPlay, rack-focus un-blur, cached
 //! 160x96 pre-composited backdrop, and full-res 2D composite fallback).
 
 mod kawase;
 mod reverse;
+
+pub use reverse::ReverseDeinterlaceState;
 
 use super::resources::{BackdropCacheKey, Blit2dProgram, CompositeProgram};
 use super::{BackdropDrawKind, KodoRenderer};

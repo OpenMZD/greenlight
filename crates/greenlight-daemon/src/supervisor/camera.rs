@@ -79,6 +79,29 @@ pub(super) fn capture_mode_log_label(
     }
 }
 
+/// True only when the active Reverse camera capture pipeline is verified interlaced-BT (`30i`)
+/// or booted in `Standard` awaiting its first frame (fails closed to passthrough on `vdic_60p`,
+/// `boot == Progressive`/`Auto` before `actual`, `None` after HAL disconnect, and `SimShm`).
+pub(super) const fn camera_capture_is_interlaced(
+    backend: Option<DisplayBackendKind>,
+    status: Option<CameraModeStatus>,
+) -> bool {
+    if matches!(backend, Some(DisplayBackendKind::SimShm)) {
+        return false;
+    }
+    matches!(
+        status,
+        Some(CameraModeStatus {
+            actual: Some(CameraMode::Standard),
+            ..
+        }) | Some(CameraModeStatus {
+            boot: CameraMode::Standard,
+            actual: None,
+            ..
+        })
+    )
+}
+
 fn show_camera_notice(engine: &mut KodoEngine, message: &'static str) {
     if !engine.hw_reverse_engaged() {
         engine.set_status_notice_for(message, 3.0);
@@ -262,6 +285,10 @@ impl CameraControls {
 impl SupervisorCtx {
     pub(super) fn active_capture_mode_label(&self) -> &'static str {
         capture_mode_log_label(self.video.display_backend(), self.camera_controls.status)
+    }
+
+    pub(super) fn is_camera_capture_interlaced(&self) -> bool {
+        camera_capture_is_interlaced(self.video.display_backend(), self.camera_controls.status)
     }
 
     pub(super) fn reset_camera_mode(&mut self) {

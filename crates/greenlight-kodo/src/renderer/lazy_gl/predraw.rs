@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! 1x1 offscreen pre-draw passes for Vivante GC2000 ISA + Tile-Status warmup and external-OES
 //! NV12 shader variant prewarming.
 
@@ -233,6 +234,25 @@ impl KodoRenderer {
                     (gl.active_texture)(GL_TEXTURE0);
                     (gl.bind_texture)(GL_TEXTURE_2D, src_tex);
                     (gl.uniform_1i)(blit.u_tex, 0);
+                    self.draw_static_2d_strip(self.vbo_fs_quad);
+                });
+            }
+            if let Some(deint2d) = self.programs.reverse_deint_2d.get() {
+                let rev_tex = self.textures.active_reverse();
+                self.with_offscreen_predraw_viewport(fbo_c.fbo, 1, 1, false, |gl| unsafe {
+                    (gl.use_program)(deint2d.prog);
+                    (gl.active_texture)(GL_TEXTURE0);
+                    (gl.bind_texture)(GL_TEXTURE_2D, rev_tex);
+                    (gl.uniform_1i)(deint2d.u_rev_tex, 0);
+                    if deint2d.u_deint >= 0 {
+                        (gl.uniform_4f)(
+                            deint2d.u_deint,
+                            1.0,
+                            1.0,
+                            1.0 / SCREEN_H as f32,
+                            SCREEN_H as f32,
+                        );
+                    }
                     self.draw_static_2d_strip(self.vbo_fs_quad);
                 });
             }

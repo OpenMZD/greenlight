@@ -1087,8 +1087,8 @@ fn wave11_stealth_prewake_dark_warms_all_shaders_fbos_vbos_while_staying_dark() 
     );
     assert_eq!(
         renderer.compiled_shader_count(),
-        12,
-        "all 12 GC2000 shaders (including crest_veil + ribbon + msdf!) must be warmed before ACC-ON"
+        13,
+        "all 13 GC2000 shaders (including reverse_deint_2d + crest_veil + ribbon + msdf!) must be warmed before ACC-ON"
     );
 
     // 3. Pre-warm external-OES NV12 variants against a registered CODA960 slot BEFORE any CarPlay
