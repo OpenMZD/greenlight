@@ -10,10 +10,11 @@ use greenlight_sync::{
     store_wifi_cert, wifi_certs_dir,
 };
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static R2_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -509,4 +510,92 @@ fn p2_2_same_origin_host_origin_content_type_and_header_cap_hardening() {
     assert_eq!(st_ok, 200);
 
     srv.shutdown();
+}
+
+#[test]
+fn oversized_unterminated_header_stream_rejects_431_without_buffering_past_cap() {
+    let srv = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            timeout: None,
+            ..SetupServerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let addr = srv.bind_addr();
+
+    // Send > 16 KiB of header bytes WITH NO `\r\n\r\n` terminator and keep the socket open.
+    // The server must reject immediately at the 16 KiB pre-parse cap with 431 instead of
+    // buffering unboundedly or waiting for a terminator / timeout.
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut payload = format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\nX-Pad: ").into_bytes();
+    payload.resize(payload.len() + 17 * 1024, b'A');
+    s.write_all(&payload).unwrap();
+    s.flush().unwrap();
+
+    let t0 = Instant::now();
+    let mut resp = Vec::new();
+    let _ = s.read_to_end(&mut resp);
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "431 rejection waited for timeout instead of rejecting at 16 KiB cap: {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        resp_str.starts_with("HTTP/1.1 431"),
+        "expected 431 Request Header Fields Too Large, got {resp_str:?}"
+    );
+    assert!(
+        resp_str.to_ascii_lowercase().contains("connection: close"),
+        "expected Connection: close on 431 response, got {resp_str:?}"
+    );
+
+    let t_shut = Instant::now();
+    srv.shutdown();
+    assert!(t_shut.elapsed() < Duration::from_millis(500));
+    drop(s);
+}
+
+#[test]
+fn bounded_worker_pool_returns_503_on_flood_and_shuts_down_promptly() {
+    let srv = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            timeout: None,
+            ..SetupServerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let addr = srv.bind_addr();
+
+    // Hold all 8 worker slots busy with partial-header connections.
+    let mut holders = Vec::new();
+    for _ in 0..8 {
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        s.write_all(b"GET /api/state HTTP/1.1\r\n").unwrap();
+        s.flush().unwrap();
+        holders.push(s);
+    }
+    std::thread::sleep(Duration::from_millis(60));
+
+    // 9th concurrent connection must be rejected immediately with 503 Service Busy (no thread leak).
+    let (st_503, head_503, _) = raw_http(
+        addr,
+        format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(st_503, 503);
+    assert!(head_503.to_ascii_lowercase().contains("connection: close"));
+
+    let t_shut = Instant::now();
+    srv.shutdown();
+    assert!(
+        t_shut.elapsed() < Duration::from_millis(500),
+        "shutdown stalled with 8 active partial-header workers: {:?}",
+        t_shut.elapsed()
+    );
+    drop(holders);
 }

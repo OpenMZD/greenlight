@@ -2,12 +2,12 @@
 //! JSON request payload parsing, secret zeroization, and config merging for legacy `POST /save`.
 
 use super::ServerState;
-use super::http::{json_quote, respond_text};
+use super::http::{HttpRequest, json_quote, write_response};
 use crate::config::{ConfigError, DevSyncConfig};
 use crate::crypto::zeroize_string;
 use serde::Deserialize;
+use std::net::TcpStream;
 use std::sync::atomic::Ordering;
-use tiny_http::Request;
 
 #[derive(Default, Deserialize)]
 pub(super) struct SavePayload {
@@ -91,12 +91,16 @@ fn clean_opt(raw: Option<&str>) -> Option<String> {
 }
 
 /// Backward-compatible handler for single-shot JSON `POST /save` setup submissions.
-pub(super) fn handle_legacy_save_post(req: Request, body: &[u8], state: &ServerState) {
-    let payload: SavePayload = match serde_json::from_slice(body) {
+pub(super) fn handle_legacy_save_post(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    state: &ServerState,
+) {
+    let payload: SavePayload = match serde_json::from_slice(&req.body) {
         Ok(p) => p,
         Err(_) => {
-            respond_text(
-                req,
+            let _ = write_response(
+                stream,
                 400,
                 "application/json; charset=utf-8",
                 "{\"ok\":false,\"error\":\"Invalid JSON payload\"}\n",
@@ -113,15 +117,15 @@ pub(super) fn handle_legacy_save_post(req: Request, body: &[u8], state: &ServerS
     let cfg = build_config_from_payload(&payload, &initial);
     if let Err(err) = cfg.validate() {
         let msg = format_safe_validation_error(&err);
-        let err_body = format!("{{\"ok\":false,\"error\":{}}}\n", json_quote(&msg));
-        respond_text(req, 400, "application/json; charset=utf-8", &err_body);
+        let body = format!("{{\"ok\":false,\"error\":{}}}\n", json_quote(&msg));
+        let _ = write_response(stream, 400, "application/json; charset=utf-8", &body);
         return;
     }
 
     let tx_opt = state.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(tx) = tx_opt else {
-        respond_text(
-            req,
+        let _ = write_response(
+            stream,
             409,
             "application/json; charset=utf-8",
             "{\"ok\":false,\"error\":\"Configuration already saved\"}\n",
@@ -131,11 +135,10 @@ pub(super) fn handle_legacy_save_post(req: Request, body: &[u8], state: &ServerS
     *state.config.lock().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
     let _ = tx.send(cfg);
     state.saved.store(true, Ordering::Release);
-    respond_text(
-        req,
+    let _ = write_response(
+        stream,
         200,
         "application/json; charset=utf-8",
         "{\"ok\":true,\"message\":\"Configuration saved\"}\n",
     );
-    state.unblock_server();
 }

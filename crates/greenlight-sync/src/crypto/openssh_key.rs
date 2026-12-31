@@ -69,11 +69,7 @@ pub fn generate_openssh_ed25519_keypair(comment: &str) -> io::Result<(String, St
 
 /// Deterministically encode an Ed25519 32-byte seed into an OpenSSH v1 private key PEM
 /// (`PROTOCOL.key` format, cipher `"none"`, kdf `"none"`, 8-byte block padding).
-pub fn format_openssh_ed25519_private_pem(
-    seed: &[u8; 32],
-    _check_int: u32,
-    comment: &str,
-) -> String {
+pub fn format_openssh_ed25519_private_pem(seed: &[u8; 32], comment: &str) -> String {
     let keypair = Ed25519Keypair::from_seed(seed);
     let priv_key = PrivateKey::new(KeypairData::from(keypair), comment)
         .expect("Ed25519 OpenSSH private key construction is infallible");

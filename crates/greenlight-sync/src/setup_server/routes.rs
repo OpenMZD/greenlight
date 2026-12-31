@@ -13,43 +13,43 @@ use super::api::{
 use super::api_networks::{handle_api_delete_network, handle_api_post_network};
 use super::api_update::{handle_api_clear_boot_error, handle_api_post_update};
 use super::http::{
-    MAX_HTTP_HEADER_BYTES, ReadReqError, accepts_gzip, header_bytes_total, header_count,
-    header_value, read_buffered_body, respond_companion_html, respond_text,
+    HttpRequestHead, ReadReqError, accepts_gzip, read_buffered_body, read_http_head,
+    write_companion_html_response, write_response,
 };
 use super::payload::handle_legacy_save_post;
-use std::net::SocketAddr;
+use std::collections::BTreeMap;
+use std::net::{SocketAddr, TcpStream};
 use std::time::Instant;
-use tiny_http::{Header, Method, Request};
 
 const COMPANION_UI_HTML: &str = include_str!("companion_ui.html");
 
-pub(super) fn handle_request(mut req: Request, state: &ServerState, req_deadline: Instant) {
-    if let Err(status) = validate_request_hygiene(&req) {
-        respond_text(
-            req,
-            status,
-            "text/plain; charset=utf-8",
-            "Request Rejected\n",
-        );
-        return;
-    }
+pub(super) fn handle_client(stream: &mut TcpStream, state: &ServerState, req_deadline: Instant) {
+    let head = match read_http_head(stream, &state.cancel, &state.saved, req_deadline) {
+        Ok(h) => h,
+        Err(ReadReqError::Cancelled) => return,
+        Err(ReadReqError::StorageFull) => {
+            send_json_error(stream, 507, "Not enough free storage on car");
+            return;
+        }
+        Err(ReadReqError::HttpStatus(status)) => {
+            let _ = write_response(
+                stream,
+                status,
+                "text/plain; charset=utf-8",
+                "Request Rejected\n",
+            );
+            return;
+        }
+    };
 
-    let path = req
-        .url()
-        .split_once('?')
-        .map_or(req.url(), |(p, _)| p)
-        .to_string();
-    let is_api = path.starts_with("/api/") || path == "/save";
-    let is_mutating = matches!(
-        req.method(),
-        Method::Post | Method::Delete | Method::Put | Method::Patch
-    );
-    if let Err(reason) = check_same_origin(req.headers(), state.bind_addr, is_api || is_mutating) {
+    let is_api = head.path.starts_with("/api/") || head.path == "/save";
+    let is_mutating = matches!(head.method.as_str(), "POST" | "DELETE" | "PUT" | "PATCH");
+    if let Err(reason) = check_same_origin(&head, state.bind_addr, is_api || is_mutating) {
         if is_api {
-            send_json_error(req, 403, reason);
+            send_json_error(stream, 403, reason);
         } else {
-            respond_text(
-                req,
+            let _ = write_response(
+                stream,
                 403,
                 "text/plain; charset=utf-8",
                 &format!("{reason}\n"),
@@ -58,32 +58,24 @@ pub(super) fn handle_request(mut req: Request, state: &ServerState, req_deadline
         return;
     }
 
-    if *req.method() == Method::Post && path == "/api/update" {
-        handle_api_post_update(req, state);
+    if head.method == "POST" && head.path == "/api/update" {
+        handle_api_post_update(stream, head, state);
         return;
     }
 
-    let body = match read_buffered_body(&mut req, &state.cancel, &state.saved, req_deadline) {
-        Ok(b) => b,
-        Err(ReadReqError::Cancelled) => {
-            respond_text(
-                req,
-                503,
-                "text/plain; charset=utf-8",
-                "Service Unavailable\n",
-            );
-            return;
-        }
+    let req = match read_buffered_body(stream, head, &state.cancel, &state.saved, req_deadline) {
+        Ok(r) => r,
+        Err(ReadReqError::Cancelled) => return,
         Err(ReadReqError::StorageFull) => {
-            send_json_error(req, 507, "Not enough free storage on car");
+            send_json_error(stream, 507, "Not enough free storage on car");
             return;
         }
         Err(ReadReqError::HttpStatus(status)) => {
             if is_api {
-                send_json_error(req, status, "Request Rejected");
+                send_json_error(stream, status, "Request Rejected");
             } else {
-                respond_text(
-                    req,
+                let _ = write_response(
+                    stream,
                     status,
                     "text/plain; charset=utf-8",
                     "Request Rejected\n",
@@ -93,110 +85,87 @@ pub(super) fn handle_request(mut req: Request, state: &ServerState, req_deadline
         }
     };
 
-    dispatch_route(req, &path, &body.0, state);
-}
-
-fn dispatch_route(req: Request, path: &str, body: &[u8], state: &ServerState) {
-    match (req.method().clone(), path) {
-        (Method::Get, "/") => {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => {
             state.mark_client_connected();
-            let use_gzip = accepts_gzip(req.headers());
-            respond_companion_html(req, COMPANION_UI_HTML, use_gzip);
+            let _ = write_companion_html_response(
+                stream,
+                COMPANION_UI_HTML,
+                accepts_gzip(&req.headers),
+                &state.cancel,
+                &state.saved,
+            );
         }
-        (Method::Get, "/api/state") => {
+        ("GET", "/api/state") => {
             state.mark_client_connected();
-            handle_api_get_state(req, state);
+            handle_api_get_state(stream, state);
         }
-        (Method::Get, "/api/wifi/scan") => {
+        ("GET", "/api/wifi/scan") => {
             state.mark_client_connected();
-            handle_api_wifi_scan(req, state);
+            handle_api_wifi_scan(stream, state);
         }
-        (Method::Get, "/api/logs/latest") => {
+        ("GET", "/api/logs/latest") => {
             state.mark_client_connected();
-            handle_api_logs_latest(req, state);
+            handle_api_logs_latest(stream, state);
         }
-        (Method::Post, "/api/networks") => {
-            if !has_json_content_type(req.headers()) {
-                send_json_error(req, 415, "Content-Type must be application/json");
+        ("POST", "/api/networks") => {
+            if !require_json_content_type(stream, &req.headers) {
                 return;
             }
             state.mark_client_connected();
-            handle_api_post_network(req, body, state);
+            handle_api_post_network(stream, &req, state);
         }
-        (Method::Post, "/api/settings") => {
-            if !has_json_content_type(req.headers()) {
-                send_json_error(req, 415, "Content-Type must be application/json");
+        ("POST", "/api/settings") => {
+            if !require_json_content_type(stream, &req.headers) {
                 return;
             }
             state.mark_client_connected();
-            handle_api_post_settings(req, body, state);
+            handle_api_post_settings(stream, &req, state);
         }
-        (Method::Post, "/api/upload-now") => {
-            if !has_json_content_type(req.headers()) {
-                send_json_error(req, 415, "Content-Type must be application/json");
+        ("POST", "/api/upload-now") => {
+            if !require_json_content_type(stream, &req.headers) {
                 return;
             }
             state.mark_client_connected();
-            handle_api_upload_now(req, state);
+            handle_api_upload_now(stream, state);
         }
-        (Method::Post, "/api/clear-boot-error") => {
-            if !has_json_content_type(req.headers()) {
-                send_json_error(req, 415, "Content-Type must be application/json");
+        ("POST", "/api/clear-boot-error") => {
+            if !require_json_content_type(stream, &req.headers) {
                 return;
             }
             state.mark_client_connected();
-            handle_api_clear_boot_error(req, state);
+            handle_api_clear_boot_error(stream, state);
         }
-        (Method::Delete, p) if p.starts_with("/api/networks/") => {
-            if !has_json_content_type(req.headers()) {
-                send_json_error(req, 415, "Content-Type must be application/json");
+        ("DELETE", p) if p.starts_with("/api/networks/") => {
+            if !require_json_content_type(stream, &req.headers) {
                 return;
             }
             state.mark_client_connected();
             let slot_id = &p["/api/networks/".len()..];
-            handle_api_delete_network(req, slot_id, state);
+            handle_api_delete_network(stream, slot_id, state);
         }
-        (Method::Post, "/save") => {
-            if !has_json_content_type(req.headers()) {
-                send_json_error(req, 415, "Content-Type must be application/json");
+        ("POST", "/save") => {
+            if !require_json_content_type(stream, &req.headers) {
                 return;
             }
-            handle_legacy_save_post(req, body, state);
+            handle_legacy_save_post(stream, &req, state);
         }
         _ => {
-            respond_text(req, 404, "text/plain; charset=utf-8", "Not Found\n");
+            let _ = write_response(stream, 404, "text/plain; charset=utf-8", "Not Found\n");
         }
     }
 }
 
-fn validate_request_hygiene(req: &Request) -> Result<(), u16> {
-    if header_bytes_total(req) > MAX_HTTP_HEADER_BYTES {
-        return Err(431);
+fn require_json_content_type(stream: &mut TcpStream, headers: &BTreeMap<String, String>) -> bool {
+    if has_json_content_type(headers) {
+        return true;
     }
-    let headers = req.headers();
-    if header_count(headers, "Transfer-Encoding") > 0 {
-        return Err(501);
-    }
-    for singleton in [
-        "Host",
-        "Origin",
-        "Sec-Fetch-Site",
-        "Content-Type",
-        "Content-Length",
-    ] {
-        if header_count(headers, singleton) > 1 {
-            return Err(400);
-        }
-    }
-    let url = req.url();
-    if !url.starts_with('/') || url.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
-        return Err(400);
-    }
-    Ok(())
+    send_json_error(stream, 415, "Content-Type must be application/json");
+    false
 }
 
-fn has_json_content_type(headers: &[Header]) -> bool {
-    let Some(ct) = header_value(headers, "Content-Type") else {
+fn has_json_content_type(headers: &BTreeMap<String, String>) -> bool {
+    let Some(ct) = headers.get("content-type") else {
         return false;
     };
     let media_type = ct.split(';').next().unwrap_or("").trim();
@@ -206,22 +175,22 @@ fn has_json_content_type(headers: &[Header]) -> bool {
 /// Enforce DNS-rebinding (`Host`) and cross-origin browser tab (`Origin` / `Sec-Fetch-Site`)
 /// isolation without rotating cookies or tokens.
 fn check_same_origin(
-    headers: &[Header],
+    req: &HttpRequestHead,
     bind_addr: SocketAddr,
     enforce_fetch_site: bool,
 ) -> Result<(), &'static str> {
-    let Some(host_hdr) = header_value(headers, "Host") else {
+    let Some(host_hdr) = req.headers.get("host") else {
         return Err("Forbidden: Host header required");
     };
     if !is_allowed_authority(host_hdr, bind_addr, false) {
         return Err("Forbidden: invalid Host header");
     }
-    if let Some(origin_hdr) = header_value(headers, "Origin")
+    if let Some(origin_hdr) = req.headers.get("origin")
         && !is_allowed_origin(origin_hdr, bind_addr)
     {
         return Err("Forbidden: cross-origin request rejected");
     }
-    if enforce_fetch_site && let Some(sfs) = header_value(headers, "Sec-Fetch-Site") {
+    if enforce_fetch_site && let Some(sfs) = req.headers.get("sec-fetch-site") {
         let v = sfs.trim();
         if !v.eq_ignore_ascii_case("same-origin") && !v.eq_ignore_ascii_case("none") {
             return Err("Forbidden: cross-site request rejected");

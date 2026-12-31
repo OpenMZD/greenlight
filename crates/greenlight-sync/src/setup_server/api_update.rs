@@ -4,18 +4,20 @@
 
 use super::ServerState;
 use super::api::{refresh_non_companion_fields_from_disk, send_json_error, send_state_json};
-use super::http::{ReadReqError, header_value, respond_text, stream_body_to_writer};
+use super::http::{HttpRequestHead, ReadReqError, stream_body_to_writer, write_response};
 use crate::ota::{
     MAX_STAGED_UPDATE_ZIP_BYTES, MIN_STAGED_UPDATE_FREE_BYTES, OtaError,
     check_staged_update_free_space, cleanup_stale_staged_dirs, clear_last_boot_error,
     remove_staged_update_dir, stage_zip_update_to_p4_with_min_free_cancelable,
 };
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::TcpStream;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tiny_http::{Header, Request};
 
 /// Overall streaming deadline for up to 64 MiB `.zip` uploads over 2.4 GHz CarPlay SoftAP.
 const UPDATE_UPLOAD_DEADLINE: Duration = Duration::from_secs(180);
@@ -43,11 +45,11 @@ impl Drop for UploadTempGuard {
     }
 }
 
-pub(super) fn handle_api_clear_boot_error(req: Request, state: &ServerState) {
+pub(super) fn handle_api_clear_boot_error(stream: &mut TcpStream, state: &ServerState) {
     if let Some(dir) = state.mzd_persist_dir.as_deref()
         && let Err(e) = clear_last_boot_error(dir)
     {
-        send_json_error(req, 500, &format!("failed clearing boot error: {e}"));
+        send_json_error(stream, 500, &format!("failed clearing boot error: {e}"));
         return;
     }
 
@@ -57,13 +59,17 @@ pub(super) fn handle_api_clear_boot_error(req: Request, state: &ServerState) {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     refresh_non_companion_fields_from_disk(state.state_dir.as_deref(), &mut cfg);
-    send_state_json(req, &cfg, state);
+    send_state_json(stream, &cfg, state);
 }
 
-pub(super) fn handle_api_post_update(mut req: Request, state: &ServerState) {
-    if !has_zip_upload_content_type(req.headers()) {
+pub(super) fn handle_api_post_update(
+    stream: &mut TcpStream,
+    head: HttpRequestHead,
+    state: &ServerState,
+) {
+    if !has_zip_upload_content_type(&head.headers) {
         send_json_error(
-            req,
+            stream,
             415,
             "Content-Type must be application/zip or application/octet-stream",
         );
@@ -73,40 +79,39 @@ pub(super) fn handle_api_post_update(mut req: Request, state: &ServerState) {
     let persist_root = match state.check_can_install_update() {
         Ok(dir) => dir.to_path_buf(),
         Err(reason) => {
-            send_json_error(req, 409, &reason);
+            send_json_error(stream, 409, &reason);
             return;
         }
     };
 
-    let content_len = req.body_length().unwrap_or(0) as u64;
-    if content_len == 0 {
-        send_json_error(req, 400, "Update archive is empty");
+    if head.content_len == 0 {
+        send_json_error(stream, 400, "Update archive is empty");
         return;
     }
-    if content_len > MAX_STAGED_UPDATE_ZIP_BYTES {
-        send_json_error(req, 413, "Update archive exceeds 64 MiB limit");
+    if head.content_len > MAX_STAGED_UPDATE_ZIP_BYTES {
+        send_json_error(stream, 413, "Update archive exceeds 64 MiB limit");
         return;
     }
 
     let Ok(_update_guard) = state.update_lock.try_lock() else {
-        send_json_error(req, 409, "Another system update is already in progress");
+        send_json_error(stream, 409, "Another system update is already in progress");
         return;
     };
 
     // Reclaim any interrupted upload files AND stale staged-update.{tmp,prev} directories strictly
     // before measuring free space so prior ACC-OFF power cuts never lock out future updates.
     if let Err(msg) = reclaim_stale_update_temps(&persist_root) {
-        send_json_error(req, 500, &msg);
+        send_json_error(stream, 500, &msg);
         return;
     }
 
     let min_free = state
         .min_update_free_bytes
         .unwrap_or(MIN_STAGED_UPDATE_FREE_BYTES);
-    let upfront_required = content_len.saturating_add(min_free);
+    let upfront_required = head.content_len.saturating_add(min_free);
     if let Err(e) = check_staged_update_free_space(&persist_root, upfront_required) {
         let (status, msg) = map_ota_error_to_http(&e);
-        send_json_error(req, status, &msg);
+        send_json_error(stream, status, &msg);
         return;
     }
 
@@ -115,7 +120,7 @@ pub(super) fn handle_api_post_update(mut req: Request, state: &ServerState) {
     let (tmp_path, mut tmp_file) = match create_upload_temp_file(&persist_root) {
         Ok(pair) => pair,
         Err(msg) => {
-            send_json_error(req, 500, &msg);
+            send_json_error(stream, 500, &msg);
             return;
         }
     };
@@ -123,16 +128,25 @@ pub(super) fn handle_api_post_update(mut req: Request, state: &ServerState) {
         path: tmp_path.clone(),
     };
 
+    if head
+        .headers
+        .get("expect")
+        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+        && (stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || stream.flush().is_err())
+    {
+        return;
+    }
+
     let upload_deadline = Instant::now() + UPDATE_UPLOAD_DEADLINE;
     if let Err(err) = stream_body_to_writer(
-        &mut req,
-        content_len,
+        stream,
+        &head,
         &mut tmp_file,
         &state.cancel,
         &state.saved,
         upload_deadline,
     ) {
-        respond_upload_stream_error(req, err);
+        respond_upload_stream_error(stream, err);
         return;
     }
     drop(tmp_file);
@@ -144,13 +158,10 @@ pub(super) fn handle_api_post_update(mut req: Request, state: &ServerState) {
         Some(&state.cancel),
     ) {
         Ok(r) => r,
-        Err(OtaError::Cancelled) => {
-            send_json_error(req, 409, "System update cancelled");
-            return;
-        }
+        Err(OtaError::Cancelled) => return,
         Err(e) => {
             let (status, msg) = map_ota_error_to_http(&e);
-            send_json_error(req, status, &msg);
+            send_json_error(stream, status, &msg);
             return;
         }
     };
@@ -158,12 +169,12 @@ pub(super) fn handle_api_post_update(mut req: Request, state: &ServerState) {
 
     if let Err(reason) = state.check_can_install_update() {
         let _ = remove_staged_update_dir(&persist_root);
-        send_json_error(req, 409, &reason);
+        send_json_error(stream, 409, &reason);
         return;
     }
     let Some(ref trigger) = state.on_apply_staged_update else {
         let _ = remove_staged_update_dir(&persist_root);
-        send_json_error(req, 409, "System update trigger is unavailable");
+        send_json_error(stream, 409, "System update trigger is unavailable");
         return;
     };
     // Synchronous Layer-1 verification & commit trigger: only report `200 OK { rebooting: true }`
@@ -172,40 +183,44 @@ pub(super) fn handle_api_post_update(mut req: Request, state: &ServerState) {
     if let Err(err) = trigger(&receipt) {
         let _ = remove_staged_update_dir(&persist_root);
         match err {
-            ApplyStagedUpdateError::Unavailable(msg) => send_json_error(req, 409, &msg),
-            ApplyStagedUpdateError::Internal(msg) => send_json_error(req, 500, &msg),
+            ApplyStagedUpdateError::Unavailable(msg) => send_json_error(stream, 409, &msg),
+            ApplyStagedUpdateError::Internal(msg) => send_json_error(stream, 500, &msg),
         }
         return;
     }
 
-    respond_text(
-        req,
+    let _ = write_response(
+        stream,
         200,
         "application/json; charset=utf-8",
         "{\"ok\":true,\"rebooting\":true}\n",
     );
 }
 
-fn respond_upload_stream_error(req: Request, err: ReadReqError) {
+fn respond_upload_stream_error(stream: &mut TcpStream, err: ReadReqError) {
     match err {
-        ReadReqError::Cancelled => send_json_error(req, 409, "System update cancelled"),
+        ReadReqError::Cancelled => {}
         ReadReqError::StorageFull => {
-            send_json_error(req, 507, "Not enough free storage on car for system update")
+            send_json_error(
+                stream,
+                507,
+                "Not enough free storage on car for system update",
+            );
         }
         ReadReqError::HttpStatus(408) => {
-            send_json_error(req, 408, "Upload timed out before completion");
+            send_json_error(stream, 408, "Upload timed out before completion");
         }
         ReadReqError::HttpStatus(400) => {
-            send_json_error(req, 400, "Connection closed before upload completed");
+            send_json_error(stream, 400, "Connection closed before upload completed");
         }
         ReadReqError::HttpStatus(status) => {
-            send_json_error(req, status, "Failed receiving update archive");
+            send_json_error(stream, status, "Failed receiving update archive");
         }
     }
 }
 
-fn has_zip_upload_content_type(headers: &[Header]) -> bool {
-    let Some(ct) = header_value(headers, "Content-Type") else {
+fn has_zip_upload_content_type(headers: &BTreeMap<String, String>) -> bool {
+    let Some(ct) = headers.get("content-type") else {
         return false;
     };
     let media = ct.split(';').next().unwrap_or("").trim();

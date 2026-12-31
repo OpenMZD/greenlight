@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -543,4 +543,183 @@ fn companion_http_update_handles_expect_100_continue_only_after_validation() {
         "expected 200 OK after 100 Continue body stream, got {final_str:?}"
     );
     exp_srv.shutdown();
+}
+
+#[test]
+fn companion_http_update_stalled_body_shuts_down_promptly() {
+    let td = TempDir::new("http-stalled");
+    let persist = td.path().join("persist");
+    fs::create_dir_all(&persist).unwrap();
+
+    let srv = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            mzd_persist_dir: Some(persist.clone()),
+            min_update_free_bytes: Some(0),
+            status: CompanionStatusSnapshot {
+                can_install_update: true,
+                ..CompanionStatusSnapshot::default()
+            },
+            on_apply_staged_update: Some(Arc::new(|_| Ok(()))),
+            ..SetupServerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let addr = srv.bind_addr();
+
+    // Stream headers + 64 bytes of a declared 1 MiB body and keep the socket open (stalled upload).
+    let mut stalled = TcpStream::connect(addr).unwrap();
+    stalled
+        .write_all(
+            format!(
+                "POST /api/update HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/zip\r\nContent-Length: 1048576\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    stalled.write_all(&[0x50u8; 64]).unwrap();
+    stalled.flush().unwrap();
+
+    // Wait until the server worker has created the temp file and entered the body read loop.
+    let wait_start = Instant::now();
+    let has_tmp = || {
+        fs::read_dir(&persist).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".upload-update.zip.tmp.")
+        })
+    };
+    while !has_tmp() && wait_start.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        has_tmp(),
+        "expected in-flight upload temp file before shutdown"
+    );
+
+    let t_shut = Instant::now();
+    srv.shutdown();
+    assert!(
+        t_shut.elapsed() < Duration::from_millis(500),
+        "shutdown stalled on in-flight /api/update body: {:?}",
+        t_shut.elapsed()
+    );
+    assert!(
+        !has_tmp(),
+        "aborted upload must clean up .upload-update.zip.tmp.* on shutdown"
+    );
+    drop(stalled);
+}
+
+fn send_expect_headers_keep_open(addr: SocketAddr, req: &str) -> (TcpStream, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    s.write_all(req.as_bytes()).unwrap();
+    s.flush().unwrap();
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    (s, String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[test]
+fn companion_http_update_expect_100_continue_rejections_never_hang_shutdown() {
+    let td = TempDir::new("http-expect-rej");
+    let persist = td.path().join("persist");
+    fs::create_dir_all(&persist).unwrap();
+
+    let srv_ok = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            mzd_persist_dir: Some(persist.clone()),
+            min_update_free_bytes: Some(0),
+            status: CompanionStatusSnapshot {
+                can_install_update: true,
+                ..CompanionStatusSnapshot::default()
+            },
+            on_apply_staged_update: Some(Arc::new(|_| Ok(()))),
+            ..SetupServerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let addr_ok = srv_ok.bind_addr();
+
+    // Persistent HTTP/1.1 Expect: 100-continue rejections (headers only, no Connection: close,
+    // no body sent, sockets kept open) must respond immediately with 415/413 and never stall shutdown.
+    let (s415, r415) = send_expect_headers_keep_open(
+        addr_ok,
+        &format!(
+            "POST /api/update HTTP/1.1\r\nHost: {addr_ok}\r\nContent-Type: text/plain\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n"
+        ),
+    );
+    assert!(
+        r415.starts_with("HTTP/1.1 415"),
+        "expected 415, got {r415:?}"
+    );
+    assert!(!r415.contains("100 Continue"));
+    assert!(r415.to_ascii_lowercase().contains("connection: close"));
+
+    let (s413, r413) = send_expect_headers_keep_open(
+        addr_ok,
+        &format!(
+            "POST /api/update HTTP/1.1\r\nHost: {addr_ok}\r\nContent-Type: application/zip\r\nExpect: 100-continue\r\nContent-Length: 100000000\r\n\r\n"
+        ),
+    );
+    assert!(
+        r413.starts_with("HTTP/1.1 413"),
+        "expected 413, got {r413:?}"
+    );
+    assert!(!r413.contains("100 Continue"));
+    assert!(r413.to_ascii_lowercase().contains("connection: close"));
+
+    let t_shut_ok = Instant::now();
+    srv_ok.shutdown();
+    assert!(
+        t_shut_ok.elapsed() < Duration::from_millis(500),
+        "shutdown stalled after rejected Expect: 100-continue (415/413): {:?}",
+        t_shut_ok.elapsed()
+    );
+    drop((s415, s413));
+
+    // Also cover 409 Conflict (update unavailable) with persistent Expect: 100-continue socket held open.
+    let srv_unavail = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            mzd_persist_dir: Some(persist),
+            min_update_free_bytes: Some(0),
+            status: CompanionStatusSnapshot {
+                can_install_update: false,
+                install_update_reason: Some("Park vehicle to install updates".to_string()),
+                ..CompanionStatusSnapshot::default()
+            },
+            on_apply_staged_update: Some(Arc::new(|_| Ok(()))),
+            ..SetupServerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let addr_unavail = srv_unavail.bind_addr();
+
+    let (s409, r409) = send_expect_headers_keep_open(
+        addr_unavail,
+        &format!(
+            "POST /api/update HTTP/1.1\r\nHost: {addr_unavail}\r\nContent-Type: application/zip\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n"
+        ),
+    );
+    assert!(
+        r409.starts_with("HTTP/1.1 409"),
+        "expected 409, got {r409:?}"
+    );
+    assert!(!r409.contains("100 Continue"));
+    assert!(r409.to_ascii_lowercase().contains("connection: close"));
+
+    let t_shut_unavail = Instant::now();
+    srv_unavail.shutdown();
+    assert!(
+        t_shut_unavail.elapsed() < Duration::from_millis(500),
+        "shutdown stalled after rejected Expect: 100-continue (409): {:?}",
+        t_shut_unavail.elapsed()
+    );
+    drop(s409);
 }

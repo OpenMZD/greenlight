@@ -14,7 +14,7 @@ use greenlight_sync::{
     render_erofs_udhcpc_script, render_sshd_config, select_sta_iface,
 };
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -854,6 +854,9 @@ fn setup_server_handles_safari_preconnect_fast_cancel_and_strict_http_framing() 
     );
     assert_eq!(st_dup_host, 400);
 
+    let (st_bad_ver, _) = raw_http_exchange(addr, "GET / HTTP/2.0\r\nHost: localhost\r\n\r\n");
+    assert_eq!(st_bad_ver, 400);
+
     let (st_bad_reqline, _) = raw_http_exchange(addr, "GET / BADPROTO\r\nHost: localhost\r\n\r\n");
     assert_eq!(st_bad_reqline, 400);
 
@@ -908,4 +911,58 @@ fn setup_server_handles_safari_preconnect_fast_cancel_and_strict_http_framing() 
         "Drop::join() blocked on Slowloris client: {:?}",
         t_cancel.elapsed()
     );
+}
+
+#[test]
+fn setup_server_rejects_chunked_smuggled_second_request_without_executing_it() {
+    let loopback_zero = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let srv = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: loopback_zero,
+            timeout: None,
+            initial_config: DevSyncConfig::default(),
+            ..SetupServerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let addr = srv.bind_addr();
+
+    let smuggled_body = "{\"developer_mode_enabled\":true}";
+    let raw = format!(
+        "POST /save HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n\
+         POST /save HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{smuggled_body}",
+        smuggled_body.len()
+    );
+
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    s.write_all(raw.as_bytes()).unwrap();
+    s.flush().unwrap();
+
+    let mut resp = Vec::new();
+    let _ = s.read_to_end(&mut resp);
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(
+        resp_str.starts_with("HTTP/1.1 501"),
+        "expected 501 Not Implemented for chunked request, got {resp_str:?}"
+    );
+    assert!(
+        resp_str.to_ascii_lowercase().contains("connection: close"),
+        "expected Connection: close on 501 rejection, got {resp_str:?}"
+    );
+    assert!(
+        !resp_str.contains("200 OK"),
+        "smuggled second request must never produce a 200 OK response: {resp_str:?}"
+    );
+
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(
+        srv.try_recv_config().is_err(),
+        "smuggled POST /save after rejected Transfer-Encoding: chunked must never execute"
+    );
+
+    let t_shut = Instant::now();
+    srv.shutdown();
+    assert!(t_shut.elapsed() < Duration::from_millis(500));
 }

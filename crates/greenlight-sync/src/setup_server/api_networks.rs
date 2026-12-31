@@ -7,6 +7,7 @@ use super::api::{
     CompanionEvent, clean_opt, refresh_non_companion_fields_from_disk, send_json_error,
     send_state_json,
 };
+use super::http::HttpRequest;
 use crate::config::{
     ConfigError, DevSyncConfig, MAX_SAVED_WIFI_NETWORKS, SavedWifiNetwork, WifiAuth, WifiCertKind,
     WifiConnectMode, next_slot_cert_path, prune_unused_slot_certs, store_wifi_cert_at_path,
@@ -15,8 +16,8 @@ use crate::config::{
 use crate::crypto::{base64_decode_strict, zeroize_bytes, zeroize_string};
 use crate::wifi::remove_wpa_config_secure;
 use serde::Deserialize;
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use tiny_http::Request;
 
 #[derive(Default, Deserialize)]
 struct NetworkInput {
@@ -136,16 +137,20 @@ impl Drop for StagedCerts {
     }
 }
 
-pub(super) fn handle_api_post_network(req: Request, body: &[u8], state: &ServerState) {
-    let input: NetworkInput = match serde_json::from_slice(body) {
+pub(super) fn handle_api_post_network(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    state: &ServerState,
+) {
+    let input: NetworkInput = match serde_json::from_slice(&req.body) {
         Ok(inp) => inp,
         Err(_) => {
-            send_json_error(req, 400, "Invalid network JSON payload");
+            send_json_error(stream, 400, "Invalid network JSON payload");
             return;
         }
     };
     if let Err(e) = validate_ssid_utf8(&input.ssid) {
-        send_json_error(req, 400, &e.to_string());
+        send_json_error(stream, 400, &e.to_string());
         return;
     }
 
@@ -156,7 +161,7 @@ pub(super) fn handle_api_post_network(req: Request, body: &[u8], state: &ServerS
     let slot_id = match resolve_slot_id(&input.id, &next_cfg) {
         Ok(id) => id,
         Err(msg) => {
-            send_json_error(req, 400, &msg);
+            send_json_error(stream, 400, &msg);
             return;
         }
     };
@@ -166,7 +171,7 @@ pub(super) fn handle_api_post_network(req: Request, body: &[u8], state: &ServerS
         .find(|n| n.id == slot_id)
         .cloned();
     if existing.is_none() && next_cfg.saved_networks.len() >= MAX_SAVED_WIFI_NETWORKS {
-        send_json_error(req, 400, "Maximum of 5 saved Wi-Fi networks reached");
+        send_json_error(stream, 400, "Maximum of 5 saved Wi-Fi networks reached");
         return;
     }
 
@@ -180,7 +185,7 @@ pub(super) fn handle_api_post_network(req: Request, body: &[u8], state: &ServerS
     ) {
         Ok(a) => a,
         Err(msg) => {
-            send_json_error(req, 400, &msg);
+            send_json_error(stream, 400, &msg);
             return;
         }
     };
@@ -193,14 +198,14 @@ pub(super) fn handle_api_post_network(req: Request, body: &[u8], state: &ServerS
     };
     refresh_non_companion_fields_from_disk(state.state_dir.as_deref(), &mut next_cfg);
     if let Err(e) = next_cfg.upsert_network(net) {
-        send_json_error(req, 400, &e.to_string());
+        send_json_error(stream, 400, &e.to_string());
         return;
     }
     if let Some(ref dir) = state.state_dir {
         let written = match staged.commit(dir) {
             Ok(paths) => paths,
             Err(msg) => {
-                send_json_error(req, 500, &msg);
+                send_json_error(stream, 500, &msg);
                 return;
             }
         };
@@ -210,7 +215,7 @@ pub(super) fn handle_api_post_network(req: Request, body: &[u8], state: &ServerS
             for p in &written {
                 let _ = remove_wpa_config_secure(p);
             }
-            send_json_error(req, 500, &format!("failed saving config: {e}"));
+            send_json_error(stream, 500, &format!("failed saving config: {e}"));
             return;
         }
         let keep = auth.cert_paths();
@@ -220,12 +225,16 @@ pub(super) fn handle_api_post_network(req: Request, body: &[u8], state: &ServerS
     *guard = next_cfg.clone();
     drop(guard);
     state.emit_event(CompanionEvent::ConfigUpdated(next_cfg.clone()));
-    send_state_json(req, &next_cfg, state);
+    send_state_json(stream, &next_cfg, state);
 }
 
-pub(super) fn handle_api_delete_network(req: Request, slot_id: &str, state: &ServerState) {
+pub(super) fn handle_api_delete_network(
+    stream: &mut TcpStream,
+    slot_id: &str,
+    state: &ServerState,
+) {
     if let Err(e) = validate_slot_id(slot_id) {
-        send_json_error(req, 400, &e.to_string());
+        send_json_error(stream, 400, &e.to_string());
         return;
     }
 
@@ -236,15 +245,15 @@ pub(super) fn handle_api_delete_network(req: Request, slot_id: &str, state: &Ser
     // `<state_dir>/wifi-certs/` files after save succeeds.
     match next_cfg.remove_network_in_dir(slot_id, state.state_dir.as_deref()) {
         Ok(false) => {
-            send_json_error(req, 404, "Network slot not found");
+            send_json_error(stream, 404, "Network slot not found");
             return;
         }
         Err(ConfigError::Io(e)) => {
-            send_json_error(req, 500, &format!("failed saving config: {e}"));
+            send_json_error(stream, 500, &format!("failed saving config: {e}"));
             return;
         }
         Err(e) => {
-            send_json_error(req, 400, &e.to_string());
+            send_json_error(stream, 400, &e.to_string());
             return;
         }
         Ok(true) => {}
@@ -253,7 +262,7 @@ pub(super) fn handle_api_delete_network(req: Request, slot_id: &str, state: &Ser
     *guard = next_cfg.clone();
     drop(guard);
     state.emit_event(CompanionEvent::ConfigUpdated(next_cfg.clone()));
-    send_state_json(req, &next_cfg, state);
+    send_state_json(stream, &next_cfg, state);
 }
 
 fn resolve_slot_id(raw_id: &Option<String>, cfg: &DevSyncConfig) -> Result<String, String> {
