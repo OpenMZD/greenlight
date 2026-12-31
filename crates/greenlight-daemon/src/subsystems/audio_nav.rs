@@ -302,8 +302,8 @@ impl AudioNavController {
     }
 
     /// Reset Nav gain, Bose Nav split, and entertainment mute dedup caches and emit the initial
-    /// commands sent after `SetNightMode` on `/run/cprxd/control.sock` connect.
-    pub(super) fn sync_nav_and_split_on_connect(
+    /// audio control commands sent after `SetNightMode` on `/run/cprxd/control.sock` connect.
+    pub(super) fn sync_audio_controls_on_connect(
         &mut self,
         mut push_continuity: impl FnMut(ContinuityCommand),
     ) {

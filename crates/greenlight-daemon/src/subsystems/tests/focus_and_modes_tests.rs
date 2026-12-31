@@ -2387,3 +2387,309 @@ fn sync_local_screen_owner_carplay_reclaim_emits_request_ui_alongside_take_contr
     assert_eq!(cmds[1], ContinuityCommand::RequestUi { url: String::new() });
     assert_eq!(cmds[2], ContinuityCommand::RequestKeyframe);
 }
+
+#[test]
+fn same_phone_session_replacement_preserves_backgrounded_and_clears_stale_state() {
+    use super::base_route_guidance;
+    use greenlight_carplay::{
+        CallDirection, CallStatus, CarPlayCallState, CarPlayManeuverType, CarPlayRouteState,
+        NmeaSentenceMask,
+    };
+    use mzd_protocol::{HalCommand, HudGuidanceSource};
+
+    let mac_a = "02:00:00:00:00:AA";
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    eng.step(0.5, 0.5);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.on_continuity_connected();
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 0.9);
+
+    // 1. Connect Phone A (session_id=1), back out to FM Radio (CarPlayFocus::Backgrounded), and
+    //    attach active call + HUD guidance + location streaming on the superseded session.
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac_a.into()),
+            session_id: 1,
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    subsys.return_from_carplay(1_100, &mut eng, 1.1);
+    eng.handle_input(KodoInput::GoScreen(Screen::Fm), 1.2);
+    subsys.sync_local_screen_owner(Screen::Fm, 1_200, &mut eng, 1.2);
+    assert_eq!(eng.frame().screen, Screen::Fm);
+    assert!(subsys.is_carplay_backgrounded());
+
+    subsys.on_continuity_event(
+        ContinuityEvent::CallState {
+            call: CarPlayCallState {
+                status: CallStatus::Active,
+                call_uuid: Some("c1".into()),
+                display_name: Some("Caller".into()),
+                started_mono_ms: Some(1_250),
+                direction: Some(CallDirection::Incoming),
+                muted: false,
+            },
+        },
+        1_250,
+        &mut eng,
+        1.25,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance {
+            guidance: base_route_guidance(CarPlayRouteState::Active, CarPlayManeuverType::Left),
+        },
+        1_300,
+        &mut eng,
+        1.3,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::LocationControl {
+            active: true,
+            mask: NmeaSentenceMask::all(),
+        },
+        1_350,
+        &mut eng,
+        1.35,
+    );
+    assert!(subsys.is_call_active());
+    assert!(subsys.is_location_streaming());
+    subsys.outbox_continuity.clear();
+    subsys.outbox_hal.clear();
+    subsys.outbox_directives.clear();
+
+    // 2. Same phone reconnects disconnect-free (session_id 1 -> 2, same bt_mac):
+    //    MUST clear superseded call/HUD/location state, re-send SetNightMode + Take(Accessory),
+    //    keep Screen::Fm + Backgrounded (#73), and NOT emit StopNativeUsbAudio!
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac_a.into()),
+            session_id: 2,
+        },
+        2_000,
+        &mut eng,
+        2.0,
+    );
+    assert_eq!(eng.frame().screen, Screen::Fm);
+    assert!(subsys.is_carplay_backgrounded());
+    assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
+    assert!(!subsys.is_call_active());
+    assert_eq!(eng.frame().volume.active_call_secs, None);
+    assert!(!subsys.is_location_streaming());
+    assert_eq!(subsys.latest_session_id(), 2);
+    assert_eq!(subsys.last_carplay_bt_mac(), Some(mac_a));
+    let cont_cmds: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+    assert!(
+        cont_cmds
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::SetNightMode { .. })),
+        "replacement RTSP session must re-send SetNightMode: {cont_cmds:?}"
+    );
+    assert!(
+        has_accessory_screen_take(&cont_cmds),
+        "backgrounded same-phone replacement must emit Take(Accessory) for new RTSP session: {cont_cmds:?}"
+    );
+    assert!(
+        !subsys
+            .outbox_directives
+            .contains(&DaemonDirective::StopNativeUsbAudio),
+        "backgrounded same-phone replacement must never stop Native USB audio"
+    );
+    assert!(subsys.outbox_hal.iter().any(|c| matches!(
+        c,
+        HalCommand::ClearHud {
+            source: HudGuidanceSource::Carplay
+        }
+    )));
+}
+
+#[test]
+fn same_phone_borrow_replacement_restores_screen_and_nameless_mac_clears_stale_last_mac() {
+    let mac_a = "02:00:00:00:00:AA";
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    eng.step(0.5, 0.5);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.on_continuity_connected();
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 0.9);
+
+    // 1. Connect Phone A, back out to FM Radio, then transiently borrow screen for a call.
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac_a.into()),
+            session_id: 1,
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    subsys.return_from_carplay(1_100, &mut eng, 1.1);
+    eng.handle_input(KodoInput::GoScreen(Screen::Fm), 1.2);
+    subsys.sync_local_screen_owner(Screen::Fm, 1_200, &mut eng, 1.2);
+
+    let mut call_borrow = mode_snapshot(Entity::Controller, Entity::Accessory, true);
+    call_borrow.phone_call = Some(Entity::Controller);
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: call_borrow,
+        },
+        2_200,
+        &mut eng,
+        2.2,
+    );
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(subsys.carplay_focus().is_borrowed_by_controller());
+    subsys.outbox_continuity.clear();
+    subsys.outbox_directives.clear();
+
+    // 2. Same-phone disconnect-free replacement while BorrowedByController restores Screen::Fm
+    //    and remains Backgrounded without stopping Native USB audio.
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac_a.into()),
+            session_id: 2,
+        },
+        2_500,
+        &mut eng,
+        2.5,
+    );
+    assert_eq!(eng.frame().screen, Screen::Fm);
+    assert!(subsys.is_carplay_backgrounded());
+    assert!(!subsys.carplay_focus().is_borrowed_by_controller());
+    assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
+    assert!(
+        !subsys
+            .outbox_directives
+            .contains(&DaemonDirective::StopNativeUsbAudio)
+    );
+
+    // 3. Same-name disconnect-free replacement with bt_mac=None clears stale last_bt_mac.
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+            session_id: 3,
+        },
+        3_000,
+        &mut eng,
+        3.0,
+    );
+    assert_eq!(subsys.active_wireless_bt_mac(), None);
+    assert_eq!(subsys.last_carplay_bt_mac(), None);
+}
+
+#[test]
+fn unexpected_hello_while_session_active_tears_down_before_epoch_reset() {
+    use super::base_route_guidance;
+    use crate::clock_sync::PhoneTimeUpdate;
+    use greenlight_carplay::{
+        CallDirection, CallStatus, CarPlayCallState, CarPlayManeuverType, CarPlayRouteState,
+    };
+    use mzd_protocol::{HalCommand, HudGuidanceSource};
+
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    eng.step(0.5, 0.5);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.on_continuity_connected();
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 0.9);
+
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: Some("02:00:00:00:00:AA".into()),
+            session_id: 3,
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::CallState {
+            call: CarPlayCallState {
+                status: CallStatus::Active,
+                call_uuid: Some("c3".into()),
+                display_name: Some("Caller".into()),
+                started_mono_ms: Some(1_100),
+                direction: Some(CallDirection::Incoming),
+                muted: false,
+            },
+        },
+        1_100,
+        &mut eng,
+        1.1,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance {
+            guidance: base_route_guidance(CarPlayRouteState::Active, CarPlayManeuverType::Right),
+        },
+        1_150,
+        &mut eng,
+        1.15,
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert!(subsys.is_call_active());
+    subsys.outbox_hal.clear();
+    let _ = subsys.drain_phone_time_updates().count();
+
+    // Unexpected Hello without intervening disconnect tears down local session cleanly and resets epoch.
+    subsys.on_continuity_event(
+        ContinuityEvent::Hello {
+            rx_version: "cprxd-0.4.9".into(),
+            capabilities: vec![],
+        },
+        2_000,
+        &mut eng,
+        2.0,
+    );
+    assert!(!subsys.modes.carplay_connected());
+    assert!(!subsys.is_call_active());
+    assert_eq!(subsys.active_wireless_bt_mac(), None);
+    assert_eq!(subsys.latest_session_id(), 0);
+    assert!(subsys.outbox_hal.iter().any(|c| matches!(
+        c,
+        HalCommand::ClearHud {
+            source: HudGuidanceSource::Carplay
+        }
+    )));
+    assert!(
+        subsys
+            .drain_phone_time_updates()
+            .any(|u| matches!(u, PhoneTimeUpdate::Disconnected))
+    );
+
+    // Fresh session_id=1 from the restarted cprxd attaches cleanly.
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+            session_id: 1,
+        },
+        2_100,
+        &mut eng,
+        2.1,
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(subsys.latest_session_id(), 1);
+}

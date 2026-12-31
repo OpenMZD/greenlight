@@ -4,7 +4,7 @@
 
 use super::FrameClock;
 use super::ctx::SupervisorCtx;
-use super::power::{PowerWakeInput, apply_power_wake_sleep, resolve_audio_output_ready};
+use super::power::{PowerWakeInput, apply_power_wake_sleep};
 use super::settings_maint::maybe_sync_maint_cluster_plan;
 use crate::clock_sync::PhoneTimeUpdate;
 use crate::subsystems::GuestSubsystems;
@@ -265,14 +265,6 @@ impl SupervisorCtx {
                 .set_live_usb_try(self.display_cache.last_live_usb_try);
         }
         if snap.seq != 0 {
-            self.subsys.set_media_muted(snap.is_muted());
-            if snap.has_flag(MzdFlags::HAS_AUDIO_OUTPUT_READY) {
-                self.subsys
-                    .set_audio_output_ready(resolve_audio_output_ready(
-                        snap,
-                        self.power_sync.is_power_awake(),
-                    ));
-            }
             if let Ok(phase) = PowerPhase::try_from(snap.power_phase) {
                 self.motion.last_power_phase = phase;
             }
@@ -304,11 +296,6 @@ impl SupervisorCtx {
         if !woke {
             return;
         }
-        self.subsys
-            .set_audio_output_ready(resolve_audio_output_ready(
-                snap,
-                self.power_sync.is_power_awake(),
-            ));
         if !self.engine.frame().awake {
             self.apply_wake_sleep_now(true, snap, clock);
         }

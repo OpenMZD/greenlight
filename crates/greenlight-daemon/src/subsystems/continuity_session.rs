@@ -5,7 +5,7 @@
 
 use super::audio_nav::VoiceOrCallFocus;
 use super::explicit_target::{ActiveCarPlayTransport, SessionEventDecision, TargetMatch};
-use super::focus::{FocusClock, FocusOutboxes, SessionConnectContext};
+use super::focus::{ConnectKind, FocusClock, FocusOutboxes, SessionConnectContext};
 use super::reconnect::is_valid_bt_mac;
 use super::{GuestSubsystems, push_bounded};
 use crate::clock_sync::{PhoneTimeObservation, PhoneTimeUpdate};
@@ -45,7 +45,7 @@ impl GuestSubsystems {
             "continuity",
         );
         self.audio_nav
-            .sync_nav_and_split_on_connect(|cmd| push_bounded(out, cmd, "continuity"));
+            .sync_audio_controls_on_connect(|cmd| push_bounded(out, cmd, "continuity"));
         if pairing_active {
             push_bounded(
                 out,
@@ -113,13 +113,20 @@ impl GuestSubsystems {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
-        self.on_carplay_connected_inner(connected, false, false, now_ms, engine, now_s);
+        self.on_carplay_connected_inner(
+            connected,
+            ConnectKind::Normal,
+            false,
+            now_ms,
+            engine,
+            now_s,
+        );
     }
 
     fn on_carplay_connected_inner(
         &mut self,
         connected: bool,
-        distinct_device: bool,
+        connect_kind: ConnectKind,
         target_mismatch: bool,
         now_ms: u64,
         engine: &mut KodoEngine,
@@ -129,10 +136,12 @@ impl GuestSubsystems {
             return;
         }
         let was_connected = self.modes.carplay_connected();
-        let replaced_distinct_device = connected && was_connected && distinct_device;
-        if replaced_distinct_device {
-            // Drop the displaced phone's Controller-owned app states before reconciling focus
-            // for the replacement phone so stale PhoneCall/Speech borrows do not leak across peers.
+        let replaced_active_session =
+            connected && was_connected && connect_kind.forces_fresh_session();
+        if replaced_active_session {
+            // Drop the displaced session's Controller-owned app states before reconciling focus
+            // for the replacement session so stale PhoneCall/Speech borrows do not leak across
+            // RTSP sessions.
             if self.modes.phone_call_owner() == Some(Entity::Controller) {
                 let _ = self.modes.set_phone_call(None);
             }
@@ -143,7 +152,7 @@ impl GuestSubsystems {
                 let _ = self.modes.set_turn_by_turn(None);
             }
         }
-        let will_be_fresh = connected && (!was_connected || distinct_device);
+        let will_be_fresh = connected && (!was_connected || connect_kind.forces_fresh_session());
         let night_cmd_slot = will_be_fresh.then(|| self.night_sync.on_carplay_connected());
         let icon_cmd = will_be_fresh
             .then(|| self.oem_icons.command_if_present())
@@ -163,7 +172,7 @@ impl GuestSubsystems {
             self.focus.on_carplay_connection_changed(
                 connected,
                 SessionConnectContext {
-                    distinct_device,
+                    connect_kind,
                     target_mismatch,
                     bt_pairing_active,
                     clock: FocusClock { now_ms, now_s },
@@ -180,10 +189,20 @@ impl GuestSubsystems {
             self.location.clear_streaming();
             self.focus.reset_on_carplay_disconnect();
             self.clear_session_voice_call_and_hud(engine, now_s, "session_disconnect");
-        } else if replaced_distinct_device {
-            // Disconnect-free 2-phone takeover: drop the previous phone's call/speech/nav focus,
-            // call timer, and HUD turn so stale state never leaks into the replacement session.
-            self.clear_session_voice_call_and_hud(engine, now_s, "distinct_device_takeover");
+        } else if replaced_active_session {
+            // Disconnect-free session replacement (same-phone RTSP reconnect or 2-phone takeover):
+            // drop the superseded session's call/speech/nav focus, call timer, location stream,
+            // and HUD turn so stale state never leaks into the replacement session.
+            self.location.clear_streaming();
+            self.clear_session_voice_call_and_hud(
+                engine,
+                now_s,
+                if connect_kind.is_distinct_device() {
+                    "distinct_device_takeover"
+                } else {
+                    "session_replaced"
+                },
+            );
         }
     }
 
@@ -238,6 +257,16 @@ impl GuestSubsystems {
     ) {
         match ev {
             ContinuityEvent::Hello { .. } => {
+                if self.modes.carplay_connected() || self.link.is_session_active() {
+                    gl_warn!(
+                        "CARPLAY_HELLO_WITH_ACTIVE_SESSION: tearing down stale local session before epoch reset"
+                    );
+                    self.force_local_carplay_teardown(now_ms, engine, now_s);
+                    if let Some(cmd) = self.hud_nav.clear_if_active("continuity_hello_reset") {
+                        self.push_hal(cmd);
+                    }
+                    self.push_phone_time(PhoneTimeUpdate::Disconnected);
+                }
                 self.active_session.reset_for_connection();
                 self.sync_engine_session_identity(engine);
                 if !self.link.is_boot_synced() {
@@ -390,7 +419,14 @@ impl GuestSubsystems {
                     now_s,
                 );
             }
-            self.on_carplay_connected_inner(false, false, false, now_ms, engine, now_s);
+            self.on_carplay_connected_inner(
+                false,
+                ConnectKind::Normal,
+                false,
+                now_ms,
+                engine,
+                now_s,
+            );
             if let Some(cmd) = self.hud_nav.clear_if_active("session_disconnect") {
                 self.push_hal(cmd);
             }
@@ -446,13 +482,20 @@ impl GuestSubsystems {
         self.reconnect_policy
             .on_session_connected(self.is_audio_output_ready(), valid_wireless_mac.as_deref());
         self.video_watchdog.clear_suppression();
+        let session_replaced = decision == SessionEventDecision::DistinctSession;
         let eval = self.explicit_target.evaluate_and_record_incoming(
             state.device_name.as_deref(),
             valid_wireless_mac.as_deref(),
+            session_replaced,
             now_ms,
         );
-        let distinct_device =
-            eval.distinct_device || decision == SessionEventDecision::DistinctSession;
+        let connect_kind = if eval.distinct_device {
+            ConnectKind::DistinctDevice
+        } else if session_replaced {
+            ConnectKind::SamePhoneReplacement
+        } else {
+            ConnectKind::Normal
+        };
         let target_mismatch = match eval.target_match {
             TargetMatch::WrongPhone => true,
             TargetMatch::MatchedTarget | TargetMatch::AllowedUnverified | TargetMatch::NoTarget => {
@@ -470,14 +513,7 @@ impl GuestSubsystems {
                 now_s,
             );
         }
-        self.on_carplay_connected_inner(
-            true,
-            distinct_device,
-            target_mismatch,
-            now_ms,
-            engine,
-            now_s,
-        );
+        self.on_carplay_connected_inner(true, connect_kind, target_mismatch, now_ms, engine, now_s);
     }
 
     fn handle_same_session_identity_refresh(

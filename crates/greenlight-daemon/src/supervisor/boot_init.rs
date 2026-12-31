@@ -289,7 +289,7 @@ fn initial_motion_cache(init_snap: &StateSnapshot) -> VehicleMotionCache {
     }
 }
 
-fn init_engine_from_snapshot(
+pub(super) fn init_engine_from_snapshot(
     init_snap: &StateSnapshot,
     storage: &GuestStorage,
 ) -> (
@@ -304,7 +304,6 @@ fn init_engine_from_snapshot(
     let last_max_vol = init_snap.max_volume.max(1);
     let mut last_latched_mzd_stream = None;
     if init_snap.seq != 0 {
-        subsys.set_media_muted(init_snap.is_muted());
         let mzd_stream =
             MzdAudioStream::try_from(init_snap.active_stream).unwrap_or(MzdAudioStream::Media);
         last_latched_mzd_stream = Some(mzd_stream);
@@ -328,6 +327,7 @@ fn init_engine_from_snapshot(
     subsys.set_audio_output_ready(resolve_audio_output_ready(
         init_snap,
         power_sync.is_power_awake(),
+        None,
     ));
     if init_snap.scrim_alpha != 0 {
         engine.handle_input(
@@ -355,6 +355,7 @@ fn init_engine_from_snapshot(
         last_hud_hold: false,
         last_max_vol,
         last_latched_mzd_stream,
+        last_hal_audio_output_ready: None,
         last_battery_mv,
         last_utc_day: None,
     };

@@ -563,4 +563,9 @@ impl GuestSubsystems {
     pub(crate) fn active_location_mask(&self) -> greenlight_carplay::NmeaSentenceMask {
         self.location.active_mask()
     }
+
+    #[cfg(test)]
+    pub(crate) fn last_carplay_bt_mac(&self) -> Option<&str> {
+        self.explicit_target.last_bt_mac()
+    }
 }

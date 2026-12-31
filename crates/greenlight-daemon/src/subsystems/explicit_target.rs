@@ -228,6 +228,11 @@ impl ExplicitTargetTracker {
         self.last_device.as_deref()
     }
 
+    #[cfg(test)]
+    pub(super) fn last_bt_mac(&self) -> Option<&str> {
+        self.last_bt_mac.as_deref()
+    }
+
     pub(super) fn clear_target(&mut self) {
         self.target = None;
     }
@@ -315,6 +320,7 @@ impl ExplicitTargetTracker {
         &mut self,
         incoming_name: Option<&str>,
         incoming_bt_mac: Option<&str>,
+        session_replaced: bool,
         now_ms: u64,
     ) -> IncomingDeviceEval {
         let target_match = self.evaluate_target(incoming_name, incoming_bt_mac, now_ms);
@@ -362,9 +368,9 @@ impl ExplicitTargetTracker {
         }
         if let Some(mac) = incoming_bt_mac {
             self.last_bt_mac = Some(mac.to_string());
-        } else if distinct_device {
-            // New wireless phone arrived before `disableBluetooth` verified its MAC; clear the
-            // previous session's stale MAC so later enrichment compares cleanly.
+        } else if distinct_device || session_replaced {
+            // New or replacement wireless session arrived before `disableBluetooth` verified its
+            // MAC; clear the prior session's stale MAC so later enrichment compares cleanly.
             self.last_bt_mac = None;
         }
 

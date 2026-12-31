@@ -2296,7 +2296,24 @@ fn continuity_session_state_lockstep_session_id_and_bt_mac_roundtrip() {
     assert_eq!(ser_idle.trim(), raw_idle);
     assert!(!ser_idle.contains("bt_mac"));
 
-    // 3. Latest-only lockstep ABI: missing required `session_id` fails closed (zero serde(default)).
-    let raw_missing_id = r#"{"v":1,"ts_ms":2102,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true}}"#;
+    // 3. Real `cprxd` wire JSON includes additive `peer_ip` field; forward-compatible decode succeeds.
+    let raw_with_peer_ip = r#"{"v":1,"ts_ms":2102,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true,"peer_ip":"192.0.2.10","bt_mac":"AA:BB:CC:DD:EE:FF","session_id":8}}"#;
+    let parsed_with_peer_ip = ContinuityEnvelope::from_ndjson_line(raw_with_peer_ip).unwrap();
+    assert_eq!(
+        parsed_with_peer_ip,
+        ContinuityEnvelope::event(
+            2102,
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Driver iPhone".into()),
+                wireless: true,
+                bt_mac: Some("AA:BB:CC:DD:EE:FF".into()),
+                session_id: 8,
+            },
+        )
+    );
+
+    // 4. Latest-only lockstep ABI: missing required `session_id` fails closed (zero serde(default)).
+    let raw_missing_id = r#"{"v":1,"ts_ms":2103,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true}}"#;
     assert!(ContinuityEnvelope::from_ndjson_line(raw_missing_id).is_err());
 }

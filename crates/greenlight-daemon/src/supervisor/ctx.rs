@@ -59,6 +59,7 @@ pub(super) struct VehicleDisplayCache {
     pub(super) last_hud_hold: bool,
     pub(super) last_max_vol: u8,
     pub(super) last_latched_mzd_stream: Option<MzdAudioStream>,
+    pub(super) last_hal_audio_output_ready: Option<bool>,
     pub(super) last_battery_mv: Option<u16>,
     pub(super) last_utc_day: Option<u32>,
 }

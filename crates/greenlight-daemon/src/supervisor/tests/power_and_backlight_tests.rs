@@ -969,6 +969,12 @@ fn display_power_sync_screen_off_wake_recovers_audio_output_ready() {
         &mut engine,
         &mut subsys,
     );
+    // Supervisor reconciles audio_output_ready once per tick after HAL dispatch.
+    subsys.set_audio_output_ready(crate::supervisor::power::resolve_audio_output_ready(
+        &snap,
+        sync.is_power_awake(),
+        None,
+    ));
     assert!(subsys.is_audio_output_ready());
     assert!(
         subsys
@@ -1295,7 +1301,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
     );
     subsys.outbox_continuity.clear();
 
-    // ACC wakes: SetAudioOutputReady(true) emits immediately; ConnectSession waits AP_SETTLE_MS.
+    // ACC wakes: post-batch reconciliation emits SetAudioOutputReady(true); ConnectSession waits AP_SETTLE_MS.
     snap.seq = 2;
     let (wake_opt, _) = power_sync.on_power_event(DisplayPowerMode::Awake, &snap);
     assert_eq!(wake_opt, Some(true));
@@ -1306,6 +1312,11 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
         &mut engine,
         &mut subsys,
     );
+    subsys.set_audio_output_ready(crate::supervisor::power::resolve_audio_output_ready(
+        &snap,
+        power_sync.is_power_awake(),
+        None,
+    ));
     assert!(!subsys.tick_cancelled_quiesce_recovery(
         3_000,
         power_sync.is_power_awake(),
@@ -1747,7 +1758,8 @@ fn typed_power_display_state_tracks_prewake_awake_crank_quiescing_and_screen_off
 fn resolve_audio_output_ready_honors_layer1_shm_flag_and_power_gate() {
     use crate::supervisor::power::resolve_audio_output_ready;
 
-    // 1. Authoritative Layer-1 bit 23 set with bit 24 cleared (bare bench / TAU booting): false even when Awake!
+    // 1. Authoritative Layer-1 bit 23 set with bit 24 cleared (bare bench / TAU booting):
+    //    stays false even when Awake AND beats stale last_hal_audio_ready=Some(true).
     let unready = StateSnapshot {
         seq: 1,
         flags: MzdFlags::ACC_ON
@@ -1756,10 +1768,12 @@ fn resolve_audio_output_ready_honors_layer1_shm_flag_and_power_gate() {
         display_power_mode: DisplayPowerMode::Awake as u8,
         ..Default::default()
     };
-    assert!(!resolve_audio_output_ready(&unready, true));
-    assert!(!resolve_audio_output_ready(&unready, false));
+    assert!(!resolve_audio_output_ready(&unready, true, None));
+    assert!(!resolve_audio_output_ready(&unready, true, Some(true)));
+    assert!(!resolve_audio_output_ready(&unready, false, Some(true)));
 
-    // 2. Authoritative Layer-1 bit 23 + bit 24 set (TAU online): true when awake, false if power quiescing.
+    // 2. Authoritative Layer-1 bit 23 + bit 24 set (TAU online):
+    //    true when awake (even over stale last_hal=Some(false)), false when power quiescing.
     let ready = StateSnapshot {
         seq: 2,
         flags: MzdFlags::ACC_ON
@@ -1769,36 +1783,158 @@ fn resolve_audio_output_ready_honors_layer1_shm_flag_and_power_gate() {
         display_power_mode: DisplayPowerMode::Awake as u8,
         ..Default::default()
     };
-    assert!(resolve_audio_output_ready(&ready, true));
-    assert!(!resolve_audio_output_ready(&ready, false));
+    assert!(resolve_audio_output_ready(&ready, true, None));
+    assert!(resolve_audio_output_ready(&ready, true, Some(false)));
+    assert!(!resolve_audio_output_ready(&ready, false, Some(true)));
 
-    // 3. apply_power_wake_sleep keeps audio_output_ready=false while HAS_AUDIO_OUTPUT_READY bit 24 is 0.
-    let mut engine = KodoEngine::new_live();
-    engine.handle_input(KodoInput::WakeSleep { awake: false }, 0.0);
-    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
-    subsys.set_audio_output_ready(false);
-    subsys.on_continuity_connected();
-    subsys.outbox_continuity.clear();
-    let wf = BootWaterfall::new(FlightEmitter::new("audio-ready-flag-test"));
-    let mut acc_emitted = false;
-    apply_power_wake_sleep(
-        wake_input(false, 1_000, 1.0, &unready, 80),
-        &mut acc_emitted,
-        &wf,
-        &mut engine,
-        &mut subsys,
-    );
-    assert!(!subsys.is_audio_output_ready());
-    assert!(subsys.outbox_continuity.is_empty());
-
-    // 4. Legacy pre-0.4.9 snapshot (bit 23 unset) falls back to power_awake.
+    // 3. Legacy pre-0.4.9 snapshot (bit 23 unset) falls back to last_hal_audio_ready -> true.
     let legacy = StateSnapshot {
         seq: 3,
         flags: MzdFlags::ACC_ON,
         ..Default::default()
     };
-    assert!(resolve_audio_output_ready(&legacy, true));
-    assert!(!resolve_audio_output_ready(&legacy, false));
+    assert!(resolve_audio_output_ready(&legacy, true, None));
+    assert!(resolve_audio_output_ready(&legacy, true, Some(true)));
+    assert!(!resolve_audio_output_ready(&legacy, true, Some(false)));
+    assert!(!resolve_audio_output_ready(&legacy, false, Some(true)));
+}
+
+#[test]
+fn single_post_batch_audio_output_ready_reconciliation_avoids_wire_oscillation() {
+    use crate::supervisor::power::resolve_audio_output_ready;
+
+    // Race 1: stale queued HalEvent::Audio(ready=true) followed by HalEvent::Power(Quiescing)
+    // while state.shm already cleared AUDIO_OUTPUT_READY -> strictly 1 false edge (zero bounce).
+    let awake_ready = StateSnapshot {
+        seq: 1,
+        flags: MzdFlags::ACC_ON
+            | MzdFlags::HAS_DISPLAY_POWER_MODE
+            | MzdFlags::HAS_AUDIO_OUTPUT_READY
+            | MzdFlags::AUDIO_OUTPUT_READY,
+        display_power_mode: DisplayPowerMode::Awake as u8,
+        ..Default::default()
+    };
+    let mut sync = DisplayPowerSync::from_initial_snapshot(&awake_ready);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.set_audio_output_ready(resolve_audio_output_ready(
+        &awake_ready,
+        sync.is_power_awake(),
+        None,
+    ));
+    subsys.on_continuity_connected();
+    subsys.outbox_continuity.clear();
+
+    let fresh_quiescing = StateSnapshot {
+        seq: 2,
+        flags: MzdFlags::QUIESCING
+            | MzdFlags::HAS_DISPLAY_POWER_MODE
+            | MzdFlags::HAS_AUDIO_OUTPUT_READY,
+        power_phase: PowerPhase::Quiescing as u8,
+        display_power_mode: DisplayPowerMode::Quiescing as u8,
+        ..Default::default()
+    };
+    let last_hal_audio_ready = Some(true);
+    let _ = sync.on_power_event(DisplayPowerMode::Quiescing, &awake_ready);
+    assert!(
+        subsys.outbox_continuity.is_empty(),
+        "mid-batch HAL updates must not emit SetAudioOutputReady directly"
+    );
+    subsys.set_audio_output_ready(resolve_audio_output_ready(
+        &fresh_quiescing,
+        sync.is_power_awake(),
+        last_hal_audio_ready,
+    ));
+    assert_eq!(
+        subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
+        vec![ContinuityCommand::SetAudioOutputReady { ready: false }]
+    );
+
+    // Race 2: pre-drain snap had AUDIO_OUTPUT_READY=1; before Step 5c, TAU dropped (fresh_snap
+    // has AUDIO_OUTPUT_READY=0) and hal.sock queued Audio(false) then Power(Awake).
+    let mut sync2 = DisplayPowerSync::from_initial_snapshot(&awake_ready);
+    let mut subsys2 = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys2.set_audio_output_ready(resolve_audio_output_ready(
+        &awake_ready,
+        sync2.is_power_awake(),
+        None,
+    ));
+    subsys2.on_continuity_connected();
+    subsys2.outbox_continuity.clear();
+
+    let fresh_tau_lost = StateSnapshot {
+        seq: 3,
+        flags: MzdFlags::ACC_ON
+            | MzdFlags::HAS_DISPLAY_POWER_MODE
+            | MzdFlags::HAS_AUDIO_OUTPUT_READY,
+        display_power_mode: DisplayPowerMode::Awake as u8,
+        ..Default::default()
+    };
+    let last_hal_audio_ready2 = Some(false);
+    let _ = sync2.on_power_event(DisplayPowerMode::Awake, &awake_ready);
+    subsys2.set_audio_output_ready(resolve_audio_output_ready(
+        &fresh_tau_lost,
+        sync2.is_power_awake(),
+        last_hal_audio_ready2,
+    ));
+    assert_eq!(
+        subsys2.outbox_continuity.drain(..).collect::<Vec<_>>(),
+        vec![ContinuityCommand::SetAudioOutputReady { ready: false }]
+    );
+}
+
+#[test]
+fn boot_init_and_media_muted_ignore_shm_stealth_and_nav_focus_mute_flag() {
+    use super::tmp_storage;
+    use crate::supervisor::boot_init::init_engine_from_snapshot;
+
+    // 1. Stealth Pre-Wake sets MzdFlags::MUTED in state.shm (stealth_muted=true, music_muted=false).
+    //    boot_init MUST NOT seed media_muted=true from state.shm!
+    let stealth_snap = StateSnapshot {
+        seq: 1,
+        flags: MzdFlags::STEALTH_DARK | MzdFlags::MUTED | MzdFlags::HAS_DISPLAY_POWER_MODE,
+        power_phase: PowerPhase::PreWake as u8,
+        display_power_mode: DisplayPowerMode::StealthDark as u8,
+        max_volume: 63,
+        ..Default::default()
+    };
+    let storage = tmp_storage("stealth-mute");
+    let (mut engine, mut subsys, _, _) = init_engine_from_snapshot(&stealth_snap, &storage);
+    assert!(!subsys.is_media_muted());
+    subsys.on_continuity_connected();
+    assert!(
+        subsys
+            .outbox_continuity
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::SetMediaMuted { muted: false })),
+        "Stealth Pre-Wake connect must sync SetMediaMuted(false), got {:?}",
+        subsys.outbox_continuity
+    );
+    subsys.outbox_continuity.clear();
+
+    // 2. Driver mutes music -> authoritative HalEvent::Audio / VolumeUi sets SetMediaMuted(true).
+    //    CarPlay spoken Nav prompt activates Nav focus (which clears state.shm MzdFlags::MUTED in
+    //    mzdd), yet SetMediaMuted MUST stay true with zero unmute oscillation!
+    subsys.set_media_muted(true);
+    assert_eq!(
+        subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
+        vec![ContinuityCommand::SetMediaMuted { muted: true }]
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::AltAudioState { active: true },
+        2_000,
+        &mut engine,
+        2.0,
+    );
+    assert!(subsys.is_media_muted());
+    assert!(subsys.outbox_continuity.is_empty());
+
+    // 3. Explicit driver unmute emits SetMediaMuted(false).
+    subsys.set_media_muted(false);
+    assert_eq!(
+        subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
+        vec![ContinuityCommand::SetMediaMuted { muted: false }]
+    );
+    let _ = std::fs::remove_dir_all(storage.dir());
 }
 
 #[test]
