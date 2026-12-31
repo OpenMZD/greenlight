@@ -182,6 +182,15 @@ impl DevSyncController {
         }
     }
 
+    /// True when `wlan0` is leased for Home Wi-Fi STA sync/SSH, tearing down/restoring SoftAP,
+    /// or post-drive `PowerHold` is in progress (so `CmdEvictWifiSta` must be suppressed).
+    pub(super) fn is_sta_sync_or_power_hold_active(&self) -> bool {
+        !matches!(
+            self.wlan0,
+            Wlan0RadioState::ApIdle | Wlan0RadioState::ApCompanion(_)
+        ) || !matches!(self.hold_state, PostDriveHoldState::Idle)
+    }
+
     /// Build Kodo's initial or refreshed [`DevSyncConfigUi`] snapshot.
     pub(super) fn config_snapshot(&self) -> DevSyncConfigUi {
         let queued = self.queued_drives_count();

@@ -97,6 +97,10 @@ impl NativeFm {
         self.observed == Some(TunerState::Unavailable)
     }
 
+    pub(super) fn is_active(&self) -> bool {
+        self.observed == Some(TunerState::Tuned)
+    }
+
     pub(super) fn observe_tuner_state(&mut self, state: TunerState) {
         self.observed = Some(state);
     }
@@ -428,8 +432,10 @@ impl SupervisorCtx {
     }
 
     pub(super) fn sync_fm_tuner_availability(&mut self) {
-        self.engine
-            .set_fm_tuner_available(self.fm_tuner_available());
+        let available = self.fm_tuner_available();
+        self.engine.set_fm_tuner_available(available);
+        self.subsys
+            .set_native_fm_active(available && self.native_fm.is_active());
     }
 
     pub(super) fn show_fm_disabled_notice(&mut self) {

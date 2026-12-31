@@ -698,6 +698,7 @@ fn setup_prewake_carplay_session(
             connected: true,
             device_name: Some("Alexander’s iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1179,6 +1180,7 @@ fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1191,6 +1193,7 @@ fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1252,6 +1255,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1280,6 +1284,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1292,6 +1297,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1460,6 +1466,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some(mac.into()),
             session_id: 1,
         },
@@ -1474,6 +1481,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1537,6 +1545,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some(mac.into()),
             session_id: 2,
         },
@@ -1551,6 +1560,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 2,
         },
@@ -1599,6 +1609,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some(mac.into()),
             session_id: 1,
         },
@@ -1635,6 +1646,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1664,6 +1676,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some(mac.into()),
             session_id: 2,
         },
@@ -1676,6 +1689,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 2,
         },
@@ -1956,6 +1970,7 @@ fn continuity_poll_drains_trailing_events_before_eof_teardown_resets_session_id(
         connected: true,
         device_name: Some("Driver iPhone".into()),
         wireless: true,
+        peer_ip: None,
         bt_mac: None,
         session_id: 4,
     }];
@@ -1981,6 +1996,7 @@ fn continuity_poll_drains_trailing_events_before_eof_teardown_resets_session_id(
         connected: false,
         device_name: None,
         wireless: true,
+        peer_ip: None,
         bt_mac: None,
         session_id: 4,
     }];
@@ -1998,4 +2014,46 @@ fn continuity_poll_drains_trailing_events_before_eof_teardown_resets_session_id(
     assert!(tore_down_video);
     assert!(!subsys.modes.carplay_connected());
     assert_eq!(subsys.latest_session_id(), 0);
+}
+
+#[test]
+fn supervisor_wifi_sta_evict_gate_blocks_active_carplay_reverse_power_hold_and_sta_sync() {
+    use crate::mzd_adapter::hal_command_label;
+    use crate::supervisor::kodo_actions::{WifiStaEvictGate, can_evict_wifi_sta};
+    use mzd_protocol::{HalCommand, PowerPhase};
+
+    assert_eq!(
+        hal_command_label(&HalCommand::EvictWifiSta { ipv4: [0, 0, 0, 0] }),
+        "EvictWifiSta"
+    );
+
+    let ok = WifiStaEvictGate {
+        reverse_engaged: false,
+        carplay_active: false,
+        sta_sync_or_power_hold_active: false,
+        power_phase: PowerPhase::Running,
+    };
+    assert!(can_evict_wifi_sta(ok));
+    assert!(!can_evict_wifi_sta(WifiStaEvictGate {
+        reverse_engaged: true,
+        ..ok
+    }));
+    assert!(!can_evict_wifi_sta(WifiStaEvictGate {
+        carplay_active: true,
+        ..ok
+    }));
+    assert!(!can_evict_wifi_sta(WifiStaEvictGate {
+        sta_sync_or_power_hold_active: true,
+        ..ok
+    }));
+    for phase in [
+        PowerPhase::PowerHold,
+        PowerPhase::Quiescing,
+        PowerPhase::PoweringDown,
+    ] {
+        assert!(!can_evict_wifi_sta(WifiStaEvictGate {
+            power_phase: phase,
+            ..ok
+        }));
+    }
 }

@@ -41,6 +41,7 @@ pub fn hal_command_label(cmd: &HalCommand) -> &'static str {
         HalCommand::SetVehicleSetting { .. } => "SetVehicleSetting",
         HalCommand::MaintenanceAction(_) => "MaintenanceAction",
         HalCommand::SetRadioCoex { .. } => "SetRadioCoex",
+        HalCommand::EvictWifiSta { .. } => "EvictWifiSta",
         HalCommand::BtStartPairing => "BtStartPairing",
         HalCommand::BtCancelPairing => "BtCancelPairing",
         HalCommand::BtDisconnect { .. } => "BtDisconnect",

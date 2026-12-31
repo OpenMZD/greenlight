@@ -6,7 +6,7 @@
 use super::audio_nav::VoiceOrCallFocus;
 use super::explicit_target::{ActiveCarPlayTransport, SessionEventDecision, TargetMatch};
 use super::focus::{ConnectKind, FocusClock, FocusOutboxes, SessionConnectContext};
-use super::reconnect::is_valid_bt_mac;
+use super::reconnect::{CarPlayReconnectPolicy, is_valid_bt_mac, parse_ap_client_ipv4};
 use super::{GuestSubsystems, push_bounded};
 use crate::clock_sync::{PhoneTimeObservation, PhoneTimeUpdate};
 use greenlight_carplay::{ContinuityCommand, ContinuityEvent, Entity};
@@ -17,6 +17,7 @@ struct SessionStateInput {
     connected: bool,
     device_name: Option<String>,
     wireless: bool,
+    peer_ip: Option<String>,
     bt_mac: Option<String>,
     session_id: u64,
 }
@@ -134,6 +135,9 @@ impl GuestSubsystems {
     ) {
         if connected && self.is_bt_pairing_active() {
             return;
+        }
+        if connected {
+            self.sta_evict.on_session_connected();
         }
         let was_connected = self.modes.carplay_connected();
         let replaced_active_session =
@@ -277,6 +281,7 @@ impl GuestSubsystems {
                 connected,
                 device_name,
                 wireless,
+                peer_ip,
                 bt_mac,
                 session_id,
             } => self.handle_session_state(
@@ -284,6 +289,7 @@ impl GuestSubsystems {
                     connected,
                     device_name,
                     wireless,
+                    peer_ip,
                     bt_mac,
                     session_id,
                 },
@@ -400,37 +406,7 @@ impl GuestSubsystems {
         }
 
         if !state.connected {
-            let latest = self.active_session.latest_session_id();
-            if state.session_id < latest {
-                gl_warn!(
-                    "CARPLAY_SESSION_STALE: ignoring stale SessionState(connected=false, session_id={} < latest_session_id={})",
-                    state.session_id,
-                    latest
-                );
-                return;
-            }
-            self.link.on_session_state(false);
-            self.active_session
-                .record_ended_or_rejected(state.session_id);
-            self.sync_engine_session_identity(engine);
-            if let Some(name) = state.device_name {
-                engine.handle_input(
-                    KodoInput::CarPlayDeviceName(StackStr::from_str_trunc(&name)),
-                    now_s,
-                );
-            }
-            self.on_carplay_connected_inner(
-                false,
-                ConnectKind::Normal,
-                false,
-                now_ms,
-                engine,
-                now_s,
-            );
-            if let Some(cmd) = self.hud_nav.clear_if_active("session_disconnect") {
-                self.push_hal(cmd);
-            }
-            self.push_phone_time(PhoneTimeUpdate::Disconnected);
+            self.handle_session_disconnected(state, now_ms, engine, now_s);
             return;
         }
 
@@ -465,10 +441,12 @@ impl GuestSubsystems {
 
         self.link.on_session_state(true);
         let valid_wireless_mac = state.bt_mac.filter(|m| is_valid_bt_mac(m));
+        let peer_ipv4 = parse_ap_client_ipv4(state.peer_ip.as_deref());
         if decision == SessionEventDecision::SameSessionRefresh {
             self.handle_same_session_identity_refresh(
                 state.device_name,
                 valid_wireless_mac,
+                peer_ipv4,
                 now_ms,
                 engine,
                 now_s,
@@ -477,7 +455,8 @@ impl GuestSubsystems {
         }
 
         self.active_session
-            .set_new(state.session_id, valid_wireless_mac.clone());
+            .set_new(state.session_id, valid_wireless_mac.clone(), peer_ipv4);
+        self.sta_evict.on_session_connected();
         self.sync_engine_session_identity(engine);
         self.reconnect_policy
             .on_session_connected(self.is_audio_output_ready(), valid_wireless_mac.as_deref());
@@ -516,10 +495,63 @@ impl GuestSubsystems {
         self.on_carplay_connected_inner(true, connect_kind, target_mismatch, now_ms, engine, now_s);
     }
 
+    fn handle_session_disconnected(
+        &mut self,
+        state: SessionStateInput,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        let latest = self.active_session.latest_session_id();
+        if state.session_id < latest {
+            gl_warn!(
+                "CARPLAY_SESSION_STALE: ignoring stale SessionState(connected=false, session_id={} < latest_session_id={})",
+                state.session_id,
+                latest
+            );
+            return;
+        }
+        let was_active = self.active_session.is_active() || self.modes.carplay_connected();
+        let prev_peer_ipv4 = self.active_session.peer_ipv4();
+        self.link.on_session_state(false);
+        self.active_session
+            .record_ended_or_rejected(state.session_id);
+        self.sync_engine_session_identity(engine);
+        if let Some(name) = state.device_name {
+            engine.handle_input(
+                KodoInput::CarPlayDeviceName(StackStr::from_str_trunc(&name)),
+                now_s,
+            );
+        }
+        self.on_carplay_connected_inner(false, ConnectKind::Normal, false, now_ms, engine, now_s);
+        if let Some(cmd) = self.hud_nav.clear_if_active("session_disconnect") {
+            self.push_hal(cmd);
+        }
+        self.push_phone_time(PhoneTimeUpdate::Disconnected);
+        if was_active && self.reconnect_policy == CarPlayReconnectPolicy::Auto {
+            let target_ip = parse_ap_client_ipv4(state.peer_ip.as_deref()).or(prev_peer_ipv4);
+            if let Some(ipv4) =
+                self.sta_evict
+                    .on_abnormal_teardown(target_ip, engine.hw_reverse_engaged(), now_ms)
+            {
+                gl_log!(
+                    "WIFI_STA_EVICT: reason=abnormal_teardown ipv4={}.{}.{}.{} session_id={}",
+                    ipv4[0],
+                    ipv4[1],
+                    ipv4[2],
+                    ipv4[3],
+                    state.session_id
+                );
+                self.push_hal(HalCommand::EvictWifiSta { ipv4 });
+            }
+        }
+    }
+
     fn handle_same_session_identity_refresh(
         &mut self,
         device_name: Option<String>,
         valid_wireless_mac: Option<String>,
+        peer_ipv4: Option<[u8; 4]>,
         now_ms: u64,
         engine: &mut KodoEngine,
         now_s: f64,
@@ -529,7 +561,9 @@ impl GuestSubsystems {
             .transport()
             .wireless_bt_mac()
             .map(str::to_string);
-        let changed = self.active_session.enrich_same_session(valid_wireless_mac);
+        let changed = self
+            .active_session
+            .enrich_same_session(valid_wireless_mac, peer_ipv4);
         let effective_mac = self
             .active_session
             .transport()

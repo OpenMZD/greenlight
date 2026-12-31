@@ -101,6 +101,8 @@ pub(super) struct ActiveSessionIdentity {
     latest_session_id: u64,
     /// Active live session ID (`Some(id >= 1)` while connected, `None` when idle).
     active_session_id: Option<u64>,
+    /// Validated local SoftAP client IPv4 (`192.168.100.100..=200`) of the active session.
+    peer_ipv4: Option<[u8; 4]>,
     transport: ActiveCarPlayTransport,
 }
 
@@ -108,6 +110,16 @@ impl ActiveSessionIdentity {
     #[inline]
     pub(super) const fn latest_session_id(&self) -> u64 {
         self.latest_session_id
+    }
+
+    #[inline]
+    pub(super) const fn is_active(&self) -> bool {
+        self.active_session_id.is_some()
+    }
+
+    #[inline]
+    pub(super) const fn peer_ipv4(&self) -> Option<[u8; 4]> {
+        self.peer_ipv4
     }
 
     #[inline]
@@ -119,6 +131,7 @@ impl ActiveSessionIdentity {
     pub(super) fn reset_for_connection(&mut self) {
         self.latest_session_id = 0;
         self.active_session_id = None;
+        self.peer_ipv4 = None;
         self.transport = ActiveCarPlayTransport::None;
     }
 
@@ -126,6 +139,7 @@ impl ActiveSessionIdentity {
     /// lagging events from the torn-down session remain rejected as stale.
     pub(super) fn clear_active(&mut self) {
         self.active_session_id = None;
+        self.peer_ipv4 = None;
         self.transport = ActiveCarPlayTransport::None;
     }
 
@@ -135,6 +149,7 @@ impl ActiveSessionIdentity {
     pub(super) fn record_ended_or_rejected(&mut self, session_id: u64) {
         self.latest_session_id = self.latest_session_id.max(session_id);
         self.active_session_id = None;
+        self.peer_ipv4 = None;
         self.transport = ActiveCarPlayTransport::None;
     }
 
@@ -165,17 +180,30 @@ impl ActiveSessionIdentity {
     }
 
     /// Record a fresh or replacement live wireless session.
-    pub(super) fn set_new(&mut self, session_id: u64, valid_wireless_mac: Option<String>) {
+    pub(super) fn set_new(
+        &mut self,
+        session_id: u64,
+        valid_wireless_mac: Option<String>,
+        peer_ipv4: Option<[u8; 4]>,
+    ) {
         self.latest_session_id = self.latest_session_id.max(session_id);
         self.active_session_id = Some(session_id);
+        self.peer_ipv4 = peer_ipv4;
         self.transport = ActiveCarPlayTransport::Wireless {
             bt_mac: valid_wireless_mac,
         };
     }
 
-    /// Monotonically enrich/refresh the active session's Bluetooth MAC without downgrading a
-    /// verified `bt_mac: Some(..)` to `None`. Returns `true` when `bt_mac` actually changed.
-    pub(super) fn enrich_same_session(&mut self, valid_wireless_mac: Option<String>) -> bool {
+    /// Monotonically enrich/refresh the active session's Bluetooth MAC and peer IPv4 without
+    /// downgrading verified fields to `None`. Returns `true` when `bt_mac` actually changed.
+    pub(super) fn enrich_same_session(
+        &mut self,
+        valid_wireless_mac: Option<String>,
+        peer_ipv4: Option<[u8; 4]>,
+    ) -> bool {
+        if peer_ipv4.is_some() {
+            self.peer_ipv4 = peer_ipv4;
+        }
         if let ActiveCarPlayTransport::Wireless { bt_mac } = &mut self.transport
             && let Some(new_mac) = valid_wireless_mac
             && bt_mac

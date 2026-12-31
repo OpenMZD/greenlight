@@ -20,10 +20,32 @@ use greenlight_kodo::state::{
     KodoSettingValue, VolHudPhase,
 };
 use mzd_protocol::{
-    AudioEqParam, HalCommand, MAINT_ACTION_SET_OIL_MONITOR_MODE, MaintenanceAction, RadioBand,
-    UsbUpdateMode, VehicleSettingKey, VehicleSettingValue,
+    AudioEqParam, HalCommand, MAINT_ACTION_SET_OIL_MONITOR_MODE, MaintenanceAction, PowerPhase,
+    RadioBand, UsbUpdateMode, VehicleSettingKey, VehicleSettingValue,
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Inputs for the supervisor-level `HalCommand::EvictWifiSta` safety gate.
+#[derive(Clone, Copy)]
+pub(super) struct WifiStaEvictGate {
+    pub(super) reverse_engaged: bool,
+    pub(super) carplay_active: bool,
+    pub(super) sta_sync_or_power_hold_active: bool,
+    pub(super) power_phase: PowerPhase,
+}
+
+/// Fail-closed supervisor gate ensuring `CmdEvictWifiSta` is never dispatched while CarPlay is
+/// live, during FMVSS 111 Reverse, or during PowerHold / Home Wi-Fi STA sync / shutdown.
+#[inline]
+pub(super) const fn can_evict_wifi_sta(gate: WifiStaEvictGate) -> bool {
+    !gate.reverse_engaged
+        && !gate.carplay_active
+        && !gate.sta_sync_or_power_hold_active
+        && !matches!(
+            gate.power_phase,
+            PowerPhase::PowerHold | PowerPhase::Quiescing | PowerPhase::PoweringDown
+        )
+}
 
 pub(super) fn stop_usb_audio_if_leaving(
     src: AudioSource,
@@ -408,6 +430,15 @@ impl SupervisorCtx {
         }
     }
 
+    pub(super) fn can_evict_wifi_sta(&self) -> bool {
+        can_evict_wifi_sta(WifiStaEvictGate {
+            reverse_engaged: self.is_reverse_engaged(),
+            carplay_active: self.subsys.modes.carplay_connected() || self.video.is_carplay_live(),
+            sta_sync_or_power_hold_active: self.dev_sync.is_sta_sync_or_power_hold_active(),
+            power_phase: self.motion.last_power_phase,
+        })
+    }
+
     fn flush_post_step_outboxes(&mut self, clock: FrameClock) {
         let ef_vol = self.engine.frame();
         let hud_hold = ef_vol.volume.phase != VolHudPhase::Hidden;
@@ -452,15 +483,23 @@ impl SupervisorCtx {
                 if live_fm {
                     if self.fm_tuner_available() {
                         self.native_fm.seek(up, &mut self.engine);
-                    } else {
-                        self.show_fm_disabled_notice();
                     }
                     continue;
                 }
                 if !self.fm_tuner_available() {
-                    self.show_fm_disabled_notice();
                     continue;
                 }
+            }
+            if matches!(cmd, HalCommand::EvictWifiSta { .. }) && !self.can_evict_wifi_sta() {
+                gl_log!(
+                    "WIFI_STA_EVICT_SUPPRESSED: rev={} cp_conn={} cp_vid={} sta_sync={} phase={:?}",
+                    rev_hw,
+                    self.subsys.modes.carplay_connected(),
+                    self.video.is_carplay_live(),
+                    self.dev_sync.is_sta_sync_or_power_hold_active(),
+                    self.motion.last_power_phase,
+                );
+                continue;
             }
             if rev_hw && matches!(cmd, HalCommand::SetHudNav { .. }) {
                 self.subsys.defer_hud_nav_while_reverse(cmd);

@@ -25,6 +25,7 @@ fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wi
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -77,6 +78,7 @@ fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wi
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 2,
         },
@@ -156,6 +158,7 @@ fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wi
             connected: true,
             device_name: Some("New iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -184,6 +187,7 @@ fn usb_os_modal_over_carplay_routes_commander_to_kodo_and_preserves_carplay_audi
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -328,6 +332,7 @@ fn walkup3_hold_home_on_greenlight_home_enters_and_stays_in_carplay_and_hold_ret
             connected: true,
             device_name: Some("Alex's iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -468,6 +473,7 @@ fn wave8_stateful_long_press_home_and_short_press_home_rules() {
             connected: true,
             device_name: Some("Alex's iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -581,6 +587,7 @@ fn wave17a_modes_changed_syncs_main_audio_unlocking_carplay_swc_tracks_and_music
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -655,7 +662,8 @@ fn wave17a_modes_changed_syncs_main_audio_unlocking_carplay_swc_tracks_and_music
     );
     subsys.on_reverse_changed(false, 1_700, &mut eng, 1.7);
 
-    // 4. ModesChanged returns mainAudio to Accessory -> SwcTrackNext seeks native FM cleanly!
+    // 4. ModesChanged returns mainAudio to Accessory -> SwcTrackNext seeks native FM ONLY when
+    //    FM tuner is available and active (never spuriously on installed CMUs without FM!).
     subsys.on_continuity_event(
         ContinuityEvent::ModesChanged {
             snapshot: mode_snapshot(Entity::Controller, Entity::Controller, false),
@@ -667,6 +675,14 @@ fn wave17a_modes_changed_syncs_main_audio_unlocking_carplay_swc_tracks_and_music
     assert_eq!(subsys.modes.main_audio_owner(), Entity::Accessory);
     subsys.outbox_continuity.clear();
     subsys.outbox_hal.clear();
+    subsys.handle_button(CarKey::SwcTrackNext, true, 1_850, &mut eng, 1.85);
+    assert!(
+        subsys.outbox_hal.is_empty(),
+        "unavailable/inactive FM must not emit spurious SeekRadio"
+    );
+
+    eng.set_fm_tuner_available(true);
+    subsys.set_native_fm_active(true);
     subsys.handle_button(CarKey::SwcTrackNext, true, 1_900, &mut eng, 1.9);
     assert_eq!(
         subsys.outbox_hal.iter().cloned().collect::<Vec<_>>(),
@@ -707,10 +723,24 @@ fn wave17a_native_fm_and_usb_swc_track_next_prev_routing() {
         assert!(!is_logged_hard_button(key), "{key:?} should not spam logs");
     }
 
-    // 1. Native FM (CarPlay disconnected): SwcTrackNext/Prev emit SeekRadio up/down.
+    // 1a. Installed CMU (`fm_tuner_available == false`): SwcTrackNext/Prev must NOT emit SeekRadio
+    //     on Home or even Screen::Fm (prevents spurious 'FM requires Live USB Try' flashes).
     eng.set_audio_source_silent(AudioSource::Fm);
+    subsys.handle_button(CarKey::SwcTrackNext, true, 900, &mut eng, 0.9);
+    subsys.handle_button(CarKey::SwcTrackPrev, true, 950, &mut eng, 0.95);
+    assert!(subsys.outbox_hal.is_empty());
+
+    // 1b. Live USB Try (`fm_tuner_available == true`) but FM inactive on Home (e.g. post-CarPlay
+    //     disconnect): SwcTrackNext/Prev must still NOT emit SeekRadio.
+    eng.set_fm_tuner_available(true);
     subsys.handle_button(CarKey::SwcTrackNext, true, 1_000, &mut eng, 1.0);
-    subsys.handle_button(CarKey::SwcTrackPrev, true, 1_100, &mut eng, 1.1);
+    subsys.handle_button(CarKey::SwcTrackPrev, true, 1_050, &mut eng, 1.05);
+    assert!(subsys.outbox_hal.is_empty());
+
+    // 1c. Native FM active (`fm_tuner_available == true` and tuned or on Screen::Fm): emits SeekRadio.
+    subsys.set_native_fm_active(true);
+    subsys.handle_button(CarKey::SwcTrackNext, true, 1_100, &mut eng, 1.1);
+    subsys.handle_button(CarKey::SwcTrackPrev, true, 1_150, &mut eng, 1.15);
     assert_eq!(
         subsys.outbox_hal.iter().cloned().collect::<Vec<_>>(),
         vec![
@@ -719,6 +749,19 @@ fn wave17a_native_fm_and_usb_swc_track_next_prev_routing() {
         ]
     );
     subsys.outbox_hal.clear();
+
+    // Screen::Fm itself also allows seeking when FM tuner is available (even before Tuned confirm).
+    subsys.set_native_fm_active(false);
+    eng.handle_input(KodoInput::GoScreen(Screen::Fm), 1.16);
+    subsys.handle_button(CarKey::SwcTrackNext, true, 1_170, &mut eng, 1.17);
+    assert_eq!(
+        subsys.outbox_hal.iter().cloned().collect::<Vec<_>>(),
+        vec![HalCommand::SeekRadio { up: true }]
+    );
+    subsys.outbox_hal.clear();
+    eng.set_fm_tuner_available(false);
+    subsys.handle_button(CarKey::SwcTrackNext, true, 1_190, &mut eng, 1.19);
+    assert!(subsys.outbox_hal.is_empty());
 
     // 2. Native USB with empty library: cleanly no-op without panic or HAL seek.
     eng.set_audio_source_silent(AudioSource::Usb);
@@ -803,6 +846,7 @@ fn forget_unrelated_carplay_device_preserves_active_wireless_and_rejects_wired()
             connected: true,
             device_name: Some("Alex's iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some("02:00:00:00:00:AA".into()),
             session_id: 1,
         },
@@ -874,6 +918,7 @@ fn forget_unrelated_carplay_device_preserves_active_wireless_and_rejects_wired()
             connected: true,
             device_name: Some("Work USB iPhone".into()),
             wireless: false,
+            peer_ip: None,
             bt_mac: None,
             session_id: 2,
         },
@@ -974,6 +1019,7 @@ fn music_nav_and_plain_enter_carplay_preserve_request_ui_deeplink_in_one_press()
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1090,6 +1136,7 @@ fn focus_carplay_explicit_deeplink_not_suppressed_by_same_ms_dedup_or_pending_fo
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1177,4 +1224,212 @@ fn focus_carplay_explicit_deeplink_not_suppressed_by_same_ms_dedup_or_pending_fo
             }),
         "explicit Some(Maps) must never be suppressed by same-ms dedup"
     );
+}
+
+fn drain_evict_wifi_sta(subsys: &mut GuestSubsystems) -> Vec<[u8; 4]> {
+    subsys
+        .outbox_hal
+        .drain(..)
+        .filter_map(|c| match c {
+            HalCommand::EvictWifiSta { ipv4 } => Some(ipv4),
+            _ => None,
+        })
+        .collect()
+}
+
+fn session_state_ev(
+    connected: bool,
+    device_name: Option<&str>,
+    peer_ip: Option<&str>,
+    bt_mac: Option<&str>,
+    session_id: u64,
+) -> ContinuityEvent {
+    ContinuityEvent::SessionState {
+        connected,
+        device_name: device_name.map(str::to_string),
+        wireless: true,
+        peer_ip: peer_ip.map(str::to_string),
+        bt_mac: bt_mac.map(str::to_string),
+        session_id,
+    }
+}
+
+#[test]
+fn wifi_sta_evict_on_abnormal_teardown_and_stalled_connect_retry() {
+    let mut eng = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.on_continuity_connected();
+
+    // 1. Abnormal teardown of an active wireless session evicts its targeted AP peer IPv4.
+    subsys.on_continuity_event(
+        session_state_ev(
+            true,
+            Some("Driver iPhone"),
+            Some("192.168.100.103"),
+            Some("02:00:00:00:00:AA"),
+            1,
+        ),
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    assert!(drain_evict_wifi_sta(&mut subsys).is_empty());
+
+    subsys.on_continuity_event(
+        session_state_ev(false, None, None, None, 1),
+        20_000,
+        &mut eng,
+        20.0,
+    );
+    assert_eq!(
+        drain_evict_wifi_sta(&mut subsys),
+        vec![[192, 168, 100, 103]]
+    );
+
+    // 2. Immediate Connect retry within cooldown is suppressed; retry after cooldown evicts 0.0.0.0.
+    let req = ConnectCarPlayRequest {
+        target_bt_mac: Some("02:00:00:00:00:AA".into()),
+        target_device_name: Some("Driver iPhone".into()),
+        active_bt_mac_to_preempt: None,
+        force_local_teardown: false,
+    };
+    subsys.on_connect_carplay_session(req.clone(), 23_000, &mut eng, 23.0);
+    assert!(drain_evict_wifi_sta(&mut subsys).is_empty());
+
+    subsys.on_connect_carplay_session(req, 20_000 + WIFI_STA_EVICT_COOLDOWN_MS, &mut eng, 30.0);
+    assert_eq!(
+        drain_evict_wifi_sta(&mut subsys),
+        vec![WIFI_STA_EVICT_ALL_NON_SERVICE]
+    );
+
+    // 3. Abnormal teardown without usable AP peer_ip (e.g. None / sim IP) falls back to 0.0.0.0.
+    subsys.on_continuity_event(
+        session_state_ev(
+            true,
+            Some("Driver iPhone"),
+            Some("192.0.2.10"),
+            Some("02:00:00:00:00:AA"),
+            2,
+        ),
+        35_000,
+        &mut eng,
+        35.0,
+    );
+    assert!(drain_evict_wifi_sta(&mut subsys).is_empty());
+    subsys.on_continuity_event(
+        session_state_ev(false, None, None, None, 2),
+        45_000,
+        &mut eng,
+        45.0,
+    );
+    assert_eq!(
+        drain_evict_wifi_sta(&mut subsys),
+        vec![WIFI_STA_EVICT_ALL_NON_SERVICE]
+    );
+}
+
+#[test]
+fn wifi_sta_evict_suppressed_on_clean_disconnect_shutdown_switch_and_reverse() {
+    let mut eng = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.on_continuity_connected();
+
+    // 1. Clean user disconnect must not evict.
+    subsys.on_continuity_event(
+        session_state_ev(
+            true,
+            Some("Driver iPhone"),
+            Some("192.168.100.104"),
+            Some("02:00:00:00:00:AA"),
+            1,
+        ),
+        10_000,
+        &mut eng,
+        10.0,
+    );
+    subsys.on_disconnect_carplay_session(
+        Some("02:00:00:00:00:AA".into()),
+        false,
+        true,
+        15_000,
+        &mut eng,
+        15.0,
+    );
+    subsys.on_continuity_event(
+        session_state_ev(false, None, None, None, 1),
+        15_100,
+        &mut eng,
+        15.1,
+    );
+    assert!(drain_evict_wifi_sta(&mut subsys).is_empty());
+
+    // 2. Shutdown quiesce teardown must not evict.
+    subsys.on_continuity_event(
+        session_state_ev(
+            true,
+            Some("Driver iPhone"),
+            Some("192.168.100.105"),
+            Some("02:00:00:00:00:AA"),
+            2,
+        ),
+        30_000,
+        &mut eng,
+        30.0,
+    );
+    subsys.on_shutdown_carplay_disconnect_sent(true);
+    subsys.on_continuity_event(
+        session_state_ev(false, None, None, None, 2),
+        30_100,
+        &mut eng,
+        30.1,
+    );
+    assert!(drain_evict_wifi_sta(&mut subsys).is_empty());
+
+    // 3. Active CarPlay 2-phone switch must not evict.
+    subsys.on_continuity_event(
+        session_state_ev(
+            true,
+            Some("Driver iPhone"),
+            Some("192.168.100.106"),
+            Some("02:00:00:00:00:AA"),
+            3,
+        ),
+        50_000,
+        &mut eng,
+        50.0,
+    );
+    subsys.on_connect_carplay_session(
+        ConnectCarPlayRequest {
+            target_bt_mac: Some("02:00:00:00:00:BB".into()),
+            target_device_name: Some("Passenger iPhone".into()),
+            active_bt_mac_to_preempt: Some("02:00:00:00:00:AA".into()),
+            force_local_teardown: true,
+        },
+        65_000,
+        &mut eng,
+        65.0,
+    );
+    assert!(drain_evict_wifi_sta(&mut subsys).is_empty());
+
+    // 4. Reverse must block abnormal teardown eviction.
+    subsys.on_continuity_event(
+        session_state_ev(
+            true,
+            Some("Passenger iPhone"),
+            Some("192.168.100.107"),
+            Some("02:00:00:00:00:BB"),
+            4,
+        ),
+        70_000,
+        &mut eng,
+        70.0,
+    );
+    subsys.on_reverse_changed(true, 80_000, &mut eng, 80.0);
+    subsys.on_continuity_event(
+        session_state_ev(false, None, None, None, 4),
+        85_000,
+        &mut eng,
+        85.0,
+    );
+    assert!(drain_evict_wifi_sta(&mut subsys).is_empty());
 }

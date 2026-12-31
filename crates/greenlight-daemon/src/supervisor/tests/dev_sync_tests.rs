@@ -2305,11 +2305,13 @@ fn radio_fsm_exclusive_wlan0_transitions_and_draining_invariants() {
     let mut ctrl = h.build_controller();
     let vctx = parked_running();
     assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApIdle);
+    assert!(!ctrl.is_sta_sync_or_power_hold_active());
     assert_eq!(ctrl.aux_wlan1_state(), AuxWlan1Tag::Idle);
 
     // ApIdle -> ApCompanion
     let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
     assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApCompanion);
+    assert!(!ctrl.is_sta_sync_or_power_hold_active());
 
     // Single-radio manual upload NEVER preempts ApCompanion or tears down wlan0 CarPlay AP!
     let up_skip = ctrl.handle_action(DevSyncAction::TriggerDevUploadNow, vctx, Instant::now());
@@ -2331,6 +2333,7 @@ fn radio_fsm_exclusive_wlan0_transitions_and_draining_invariants() {
         Instant::now(),
     );
     assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::StaLiveSsh);
+    assert!(ctrl.is_sta_sync_or_power_hold_active());
     let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |_, o| {
         o.kodo_inputs.iter().any(|k| {
             matches!(
@@ -2363,6 +2366,7 @@ fn radio_fsm_exclusive_wlan0_transitions_and_draining_invariants() {
         c.wlan0_state() == Wlan0RadioTag::PausedForSleep
     });
     assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::PausedForSleep);
+    assert!(ctrl.is_sta_sync_or_power_hold_active());
 
     // Wake to PowerPhase::Running moves PausedForSleep -> RestoringAp -> ApIdle.
     let _ = ctrl.poll(vctx, Instant::now());
@@ -2374,6 +2378,7 @@ fn radio_fsm_exclusive_wlan0_transitions_and_draining_invariants() {
         c.wlan0_state() == Wlan0RadioTag::ApIdle
     });
     assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApIdle);
+    assert!(!ctrl.is_sta_sync_or_power_hold_active());
     ctrl.shutdown_all();
 }
 
