@@ -31,7 +31,16 @@ Greenlight OS is a pure-Rust **Layer-2 automotive infotainment Guest** running o
 
 **Design Principle Boundary:** Per [`mzd-kit`'s Design Principles](https://github.com/OpenMZD/mzd-kit/blob/main/docs/NORTH_STAR.md#design-principles), Layer 1 absorbs Mazda hardware quirks below `/run/mzd/*`, reports normalized observations without encoding UX taste, leaves standard Linux subsystems (DRM, ALSA, system clock) plain Linux, and keeps baseline car safety on by default (explicit opt-out). Greenlight owns Guest policy and presentation: explicitly opting into `GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI | GUEST_CAP_EXTENDED_TELEMETRY | GUEST_CAP_BT_PAIRING_EVENTS` on live display surfaces (`DrmKms` and `mzd-vm` `SimShm`, while keeping `caps = 0` safe-by-default when headless), gating UI controls on verified capabilities, and testing strictly against the normalized API (`mzd-vm`).
 
-## 2. Key Layer-2 Subsystems
+## 2. Non-Goals (Out of Scope)
+
+Greenlight is a focused, OEM-grade automotive infotainment OS rather than a general-purpose phone or desktop replacement:
+
+- **No general-purpose Bluetooth stack:** Bluetooth is used strictly for the minimum required by Wireless CarPlay and Wireless Android Auto. No standalone A2DP streaming, native Bluetooth phone dialer, contacts/PBAP sync, SMS/MAP, or general host HFP stack.
+- **No app store, web browser, video player, or third-party widget/plugin runtime:** Zero webviews or open app ecosystems; phone projection (`cprxd` / `aarxd`) owns phone apps, while Greenlight owns instant projection plus self-contained automotive essentials (offline navigation, FM/RDS, lossless USB audio, OEM vehicle/HUD/i-ELOOP controls, and FMVSS 111 backup camera).
+- **No feature-for-feature Mazda Connect cloning:** Keep what genuinely belongs on the dash and drop legacy Mazda Connect bloat.
+- **No hardware/engineering jargon in consumer Settings:** Top-level Kodo Settings are strictly for everyday drivers; hardware A/B toggles and live pipeline diagnostics belong in `Developer Options` or logs/telemetry.
+
+## 3. Key Layer-2 Subsystems
 
 | Subsystem | Architecture |
 |---|---|
@@ -42,7 +51,7 @@ Greenlight OS is a pure-Rust **Layer-2 automotive infotainment Guest** running o
 | **Quiet Kodo Companion & Standing Developer Mode SSH** (`greenlight-sync`, `supervisor/dev_sync/`) | User-facing `Settings -> System -> Wi-Fi & Updates` (`NavRoute::SettingsWifi`) renders a pure-Rust V1..=V4 Smooth Liquid QR with Mazda crest cutout (`crates/greenlight-kodo/src/qr/`) for parked phone onboarding (`http://192.168.100.1` port `80` setup server, live nearby Wi-Fi scanning via WL1285Q multi-role `scan0` concurrent managed VIF doing 11x 1-ch 2.4 GHz sweeps in `~670 ms` with zero CarPlay disconnect and fail-closed gating on single-role kernels, Home Wi-Fi STA sync keeping `wlan0` IPv4-only across STA -> AP, Ed25519-signed OTA staging). 7-tap `Developer Options` (`NavRoute::SettingsDeveloper`) runs standing all-interface OpenSSH `sshd` (`0.0.0.0:22` across `eth0`, CarPlay AP `192.168.100.1`, Home Wi-Fi STA, `wlan1`) whenever Developer Mode is ON with at least one trusted key/CA or an active parked Authorize Window / Home Wi-Fi SSH session (staying stopped when Developer Mode is OFF, when `0` keys/CAs are trusted, or during shutdown/power-hold), backed natively by `0600` `/var/lib/mzd/guest/greenlight/authorized_keys` (`AuthorizedKeysFile` before `AuthorizedKeysCommand`, supporting plain keys and `cert-authority`/`principals`), optional `HostCertificate` (`/var/lib/mzd/guest/greenlight/ssh_host_ed25519_key-cert.pub`, detected at standing `sshd` start on installed boots; first install requires restarting `sshd` / toggling Developer Mode, while subsequent in-place renewals reload via native `SIGHUP` to `sshd`), strictly parked 60 s interactive ADB-style dash approval (`ConfirmKind::ApproveSshKey`), RAM-only ephemeral Live-USB Try isolation, and `eth0` auto-DHCP (`metric 200` default route + automatic cold-boot UDP SNTP fallback when `< 2025`). |
 | **Offline Maps, USB Audio, Storage & Telemetry** | `greenlight-maps` renders `.glmap` vector cartography with `openat(O_NOFOLLOW)` pack loading; `greenlight-media` decodes native USB FLAC/MP3/WAV into ALSA via `gl-usb-media`; `guest_storage/` writes atomic JSON (`O_NOFOLLOW` + `fsync`) inside `$MZD_GUEST_DIR` synced via `HalCommand::SyncGuestStorage`; `greenlight-recorder` emits `.glrec` telemetry; `services/greenlight-telemetry` provides an optional standalone hardened HTTP bundle collector. |
 
-## 3. Repository & Workspace Map
+## 4. Repository & Workspace Map
 
 | Area | Paths | Role |
 |---|---|---|
@@ -52,7 +61,7 @@ Greenlight OS is a pure-Rust **Layer-2 automotive infotainment Guest** running o
 | **Companion, SSH, Sync & Recorder** | `crates/greenlight-sync`, `crates/greenlight-recorder`, `services/greenlight-telemetry` | Parked Wi-Fi setup server & `scan0` scanner, Home Wi-Fi STA sync, Ed25519 OTA, standing Dev Mode `sshd` + ADB-style SSH auth broker, `.glrec` flight recorder, and standalone HTTP telemetry collector |
 | **Packaging, Bakers & Gates** | `mzd-guest.toml`, `mzd-kit.lock`, `assets/carplay-oem/`, `tools/{xtask,kodo-atlas-baker,kodo-car-baker,bench-probes}`, `scripts/Dockerfile.armhf` | `mzd-pack` manifests & OEM CarPlay icons, offline MSDF & `.glcar` bakers, unified `cargo xtask build-usb` builder, pinned ARMv7 Docker builder, and `mzd-check` 4/4 + Clippy CI gates |
 
-## 4. Technical Documentation
+## 5. Technical Documentation
 
 - **Layer-2 Guest Guides:** [`docs/architecture.md`](docs/architecture.md) · [`docs/developing.md`](docs/developing.md) · [`docs/quickstart.md`](docs/quickstart.md) · [`docs/carplay-continuity.md`](docs/carplay-continuity.md) · [`docs/CUSTOM_CAR_MODELS.md`](docs/CUSTOM_CAR_MODELS.md) · [`docs/offline-maps.md`](docs/offline-maps.md) · [`docs/usb-media.md`](docs/usb-media.md) · [`docs/experiments.md`](docs/experiments.md)
 - **Layer-1 Platform & SDK:** [`openmzd.github.io/mzd-kit`](https://openmzd.github.io/mzd-kit/) · [`OpenMZD/mzd-kit`](https://github.com/OpenMZD/mzd-kit) · [`FACTORY_RECOVERY.md`](https://github.com/OpenMZD/mzd-kit/blob/main/docs/FACTORY_RECOVERY.md) · crates.io: [`mzd-protocol`](https://crates.io/crates/mzd-protocol), [`mzd-dmabuf-egl`](https://crates.io/crates/mzd-dmabuf-egl), [`mzd-display`](https://crates.io/crates/mzd-display)
