@@ -195,6 +195,7 @@ impl KodoRenderer {
                             u_day_w: self.gl.uniform_loc(prog, "uDayW"),
                             u_rev_w: self.gl.uniform_loc(prog, "uRevW"),
                             u_transition: self.gl.uniform_loc(prog, "uTransition"),
+                            u_rev_deint: self.gl.uniform_loc(prog, "uRevDeint"),
                             prog,
                         };
                         self.log_lazy_ms("composite", t0);
@@ -309,6 +310,7 @@ impl KodoRenderer {
                         let p = ReverseExtProgram {
                             u_rev_tex: self.gl.uniform_loc(prog, "uReverseTex"),
                             u_rev_alpha: self.gl.uniform_loc(prog, "uRevAlpha"),
+                            u_deint: self.gl.uniform_loc(prog, "uDeint"),
                             prog,
                         };
                         self.log_lazy_ms("reverse_ext", t0);

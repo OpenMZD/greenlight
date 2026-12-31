@@ -709,12 +709,25 @@ unsafe extern "C" fn mock_get_string(name: GLenum) -> *const u8 {
 pub static URIPPLE_1F_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static URIPPLE_4F_CALLS: AtomicUsize = AtomicUsize::new(0);
 const LOC_URIPPLE: GLint = 11;
+const LOC_UDEINT: GLint = 12;
+pub static LAST_DEINT_4F: std::sync::Mutex<[f32; 4]> = std::sync::Mutex::new([-1.0; 4]);
+
+pub fn reset_last_deint_4f() {
+    *LAST_DEINT_4F.lock().unwrap_or_else(|e| e.into_inner()) = [-1.0; 4];
+}
+
+pub fn last_deint_4f() -> [f32; 4] {
+    *LAST_DEINT_4F.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 unsafe extern "C" fn mock_get_uniform_location(_: GLuint, name: *const GLchar) -> GLint {
     if !name.is_null() {
         let s = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
         if s == b"uRipple" {
             return LOC_URIPPLE;
+        }
+        if s == b"uDeint" || s == b"uRevDeint" {
+            return LOC_UDEINT;
         }
     }
     0
@@ -829,9 +842,11 @@ unsafe extern "C" fn mock_uniform_1i(_: GLint, _: GLint) {}
 unsafe extern "C" fn mock_uniform_2f(_: GLint, _: GLfloat, _: GLfloat) {}
 unsafe extern "C" fn mock_uniform_3f(_: GLint, _: GLfloat, _: GLfloat, _: GLfloat) {}
 unsafe extern "C" fn mock_uniform_3fv(_: GLint, _: GLsizei, _: *const GLfloat) {}
-unsafe extern "C" fn mock_uniform_4f(loc: GLint, _: GLfloat, _: GLfloat, _: GLfloat, _: GLfloat) {
+unsafe extern "C" fn mock_uniform_4f(loc: GLint, x: GLfloat, y: GLfloat, z: GLfloat, w: GLfloat) {
     if loc == LOC_URIPPLE {
         URIPPLE_4F_CALLS.fetch_add(1, Ordering::SeqCst);
+    } else if loc == LOC_UDEINT {
+        *LAST_DEINT_4F.lock().unwrap_or_else(|e| e.into_inner()) = [x, y, z, w];
     }
 }
 unsafe extern "C" fn mock_uniform_matrix_4fv(

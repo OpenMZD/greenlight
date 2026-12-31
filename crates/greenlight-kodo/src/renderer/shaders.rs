@@ -222,20 +222,49 @@ uniform float uWake;
 uniform float uDayW;
 uniform float uRevW;
 uniform vec4  uTransition; // x=revBlurMix (when uRevW>0.5) or modalScrimW, y=zoomOverride, z=smokeOverride, w=dstBlurDissolve
+uniform vec4  uRevDeint;   // x=enable (0/1), y=activeRowParity (1.0=Bottom/odd, 0.0=Top/even), z=dy (1/H), w=H
+
+vec3 sampleDeint2D(sampler2D tex, vec2 uvTop, vec4 deint) {
+    vec3 curr = texture2D(tex, uvTop).rgb;
+    if (deint.x > 0.5) {
+        float rowParity = mod(floor(uvTop.y * deint.w), 2.0);
+        if (abs(rowParity - deint.y) > 0.5) {
+            float dy = deint.z;
+            float yAbove = (uvTop.y < dy) ? (uvTop.y + dy) : (uvTop.y - dy);
+            float yBelow = (uvTop.y > 1.0 - dy) ? (uvTop.y - dy) : (uvTop.y + dy);
+            vec3 above = texture2D(tex, vec2(uvTop.x, yAbove)).rgb;
+            vec3 below = texture2D(tex, vec2(uvTop.x, yBelow)).rgb;
+            vec3 over = max(max(curr - max(above, below), min(above, below) - curr), vec3(0.0));
+            float combPeak = max(over.r, max(over.g, over.b));
+            if (combPeak > 0.03) {
+                float dy2 = dy + dy;
+                float yAbove2 = (uvTop.y < dy2) ? (uvTop.y + dy2) : (uvTop.y - dy2);
+                float yBelow2 = (uvTop.y > 1.0 - dy2) ? (uvTop.y - dy2) : (uvTop.y + dy2);
+                vec3 dA2 = abs(curr - texture2D(tex, vec2(uvTop.x, yAbove2)).rgb);
+                vec3 dB2 = abs(curr - texture2D(tex, vec2(uvTop.x, yBelow2)).rgb);
+                float sameDiff = min(max(dA2.r, max(dA2.g, dA2.b)), max(dB2.r, max(dB2.g, dB2.b)));
+                float comb = max(combPeak - sameDiff, 0.0);
+                float w = smoothstep(0.03, 0.12, comb);
+                curr = mix(curr, 0.5 * (above + below), w);
+            }
+        }
+    }
+    return curr;
+}
 
 void main() {
     // Flip V for top-down 2D texture uploads (`uCarPlaySharp` / `uReverseTex`) vs bottom-up GL FBOs (`uMistTex` / `uCarPlayBlur`).
     vec2 uvTop = vec2(vUv.x, 1.0 - vUv.y);
 
     // Single-pass GL_BLEND-OFF Reverse feed & optical blur transitions (Drive #8, locked 60.0 fps):
-    // - Settled LiveVideo (bm<=0.001): 1 texture fetch (uReverseTex)
+    // - Settled LiveVideo (bm<=0.001): 1 texture fetch (or motion-adaptive 60p deinterlace on 30i)
     // - Blurred Reverse hold (bm>=0.999): 1 100x60 texture fetch (uCarPlayBlur)
     // - 200 ms entry / 160 ms exit blur: 1 single non-blended mix pass (0 overdraw!)
     if (uRevW > 0.5) {
         float bm = clamp(uTransition.x, 0.0, 1.0);
         vec3 col;
         if (bm <= 0.001) {
-            col = texture2D(uReverseTex, uvTop).rgb;
+            col = sampleDeint2D(uReverseTex, uvTop, uRevDeint);
         } else {
             float rz = max(uTransition.y, 1.0);
             vec2 zBlurUv = clamp((vUv - 0.5) / rz + 0.5, 0.0, 1.0);
@@ -387,8 +416,11 @@ void main() {
 }
 "#;
 
-/// Pass 3c (ARMv7 Etnaviv zero-copy ADV7180 CSI EGLImage): Direct 0ms FMVSS 111 Reverse cut
-/// sampling live camera feed via `GL_OES_EGL_image_external` (`samplerExternalOES`).
+/// Pass 3c (ARMv7 Etnaviv zero-copy ADV7180 CSI EGLImage & Direct CarPlay OES): Direct 0ms
+/// FMVSS 111 Reverse cut sampling live camera feed via `GL_OES_EGL_image_external`, with single-pass
+/// motion-adaptive 60p deinterlacing (`uDeint`) for 800x480 `V4L2_FIELD_INTERLACED_BT` camera feeds.
+/// `uDeint`: `x = enable (0/1)`, `y = activeRowParity (1.0=Bottom/odd, 0.0=Top/even)`,
+/// `z = dy (1.0/H)`, `w = H`. Direct CarPlay blits always pass `uDeint.x = 0.0` (passthrough).
 pub const REVERSE_EXT_FRAG: &str = r#"
 #extension GL_OES_EGL_image_external : require
 #ifdef GL_ES
@@ -402,11 +434,36 @@ precision mediump float;
 varying vec2 vUv;
 uniform samplerExternalOES uReverseTex;
 uniform float uRevAlpha;
+uniform vec4 uDeint;
 
 void main() {
     vec2 uvTop = vec2(vUv.x, 1.0 - vUv.y);
     float a = clamp(uRevAlpha, 0.0, 1.0);
-    gl_FragColor = vec4(texture2D(uReverseTex, uvTop).rgb * a, a);
+    vec3 curr = texture2D(uReverseTex, uvTop).rgb;
+    if (uDeint.x > 0.5) {
+        float rowParity = mod(floor(uvTop.y * uDeint.w), 2.0);
+        if (abs(rowParity - uDeint.y) > 0.5) {
+            float dy = uDeint.z;
+            float yAbove = (uvTop.y < dy) ? (uvTop.y + dy) : (uvTop.y - dy);
+            float yBelow = (uvTop.y > 1.0 - dy) ? (uvTop.y - dy) : (uvTop.y + dy);
+            vec3 above = texture2D(uReverseTex, vec2(uvTop.x, yAbove)).rgb;
+            vec3 below = texture2D(uReverseTex, vec2(uvTop.x, yBelow)).rgb;
+            vec3 over = max(max(curr - max(above, below), min(above, below) - curr), vec3(0.0));
+            float combPeak = max(over.r, max(over.g, over.b));
+            if (combPeak > 0.03) {
+                float dy2 = dy + dy;
+                float yAbove2 = (uvTop.y < dy2) ? (uvTop.y + dy2) : (uvTop.y - dy2);
+                float yBelow2 = (uvTop.y > 1.0 - dy2) ? (uvTop.y - dy2) : (uvTop.y + dy2);
+                vec3 dA2 = abs(curr - texture2D(uReverseTex, vec2(uvTop.x, yAbove2)).rgb);
+                vec3 dB2 = abs(curr - texture2D(uReverseTex, vec2(uvTop.x, yBelow2)).rgb);
+                float sameDiff = min(max(dA2.r, max(dA2.g, dA2.b)), max(dB2.r, max(dB2.g, dB2.b)));
+                float comb = max(combPeak - sameDiff, 0.0);
+                float w = smoothstep(0.03, 0.12, comb);
+                curr = mix(curr, 0.5 * (above + below), w);
+            }
+        }
+    }
+    gl_FragColor = vec4(curr * a, a);
 }
 "#;
 

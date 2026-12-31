@@ -664,3 +664,57 @@ fn carplay_dmabuf_enqueue_present_warns_once_per_unregistered_epoch_and_resets_o
     assert!(pool.has_pending());
     assert!(!pool.has_warned_unregistered_present());
 }
+
+#[test]
+fn reverse_field_pacer_alternates_bottom_then_top_and_holds_across_cadence_slip() {
+    use linux_gles::TestReverseFieldPacer;
+
+    let mut pacer = TestReverseFieldPacer::default();
+    assert!(!pacer.renderer_state().enabled);
+    assert_eq!(
+        pacer.renderer_state().to_uniform_vec4(),
+        [0.0, 0.0, 0.0, 0.0]
+    );
+
+    // Enable interlaced 30i capture (`weave_30i`, 800x480).
+    pacer.set_interlaced(true);
+    pacer.set_source_height(480);
+
+    // VSync 0: fresh 30 Hz DMABUF arrives -> Bottom Field (`field_phase = 0`, odd rows = 1.0).
+    pacer.on_new_frame();
+    assert_eq!(pacer.renderer_state().field_phase, 0);
+    assert_eq!(
+        pacer.renderer_state().to_uniform_vec4(),
+        [1.0, 1.0, 1.0 / 480.0, 480.0]
+    );
+
+    // VSync 1 (post-swap): same DMABUF still displayed -> Top Field (`field_phase = 1`, even rows = 0.0).
+    pacer.on_reverse_vsync_swapped();
+    assert_eq!(pacer.renderer_state().field_phase, 1);
+    assert_eq!(
+        pacer.renderer_state().to_uniform_vec4(),
+        [1.0, 0.0, 1.0 / 480.0, 480.0]
+    );
+
+    // VSync 2 (29.97/60 cadence slip): stays pinned on Top Field (`1`) — never steps backwards!
+    pacer.on_reverse_vsync_swapped();
+    assert_eq!(pacer.renderer_state().field_phase, 1);
+
+    // VSync 3: next fresh 30 Hz DMABUF arrives -> resets to Bottom Field (`0`).
+    pacer.on_new_frame();
+    assert_eq!(pacer.renderer_state().field_phase, 0);
+
+    // Switching to progressive `vdic_60p` forces passthrough `[0, 0, 0, 0]`.
+    pacer.set_interlaced(false);
+    assert_eq!(
+        pacer.renderer_state().to_uniform_vec4(),
+        [0.0, 0.0, 0.0, 0.0]
+    );
+
+    // Re-enabling and clearing stream resets phase cleanly to 0.
+    pacer.set_interlaced(true);
+    pacer.on_reverse_vsync_swapped();
+    assert_eq!(pacer.renderer_state().field_phase, 1);
+    pacer.reset();
+    assert_eq!(pacer.renderer_state().field_phase, 0);
+}

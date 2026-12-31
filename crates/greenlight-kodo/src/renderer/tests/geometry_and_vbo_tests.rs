@@ -88,6 +88,8 @@ fn shaders_are_strict_gles2_without_standard_derivatives_or_pow_ub() {
         assert!(ext.contains("#extension GL_OES_EGL_image_external : require"));
         assert!(ext.contains("samplerExternalOES"));
     }
+    assert!(shaders::REVERSE_EXT_FRAG.contains("uniform vec4 uDeint;"));
+    assert!(shaders::COMPOSITE_FRAG.contains("uniform vec4  uRevDeint;"));
 }
 
 #[test]

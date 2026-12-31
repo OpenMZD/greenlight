@@ -101,6 +101,7 @@ pub(super) struct CompositeProgram {
     pub(super) u_day_w: GLint,
     pub(super) u_rev_w: GLint,
     pub(super) u_transition: GLint,
+    pub(super) u_rev_deint: GLint,
 }
 
 #[derive(Clone, Copy)]
@@ -108,6 +109,7 @@ pub(super) struct ReverseExtProgram {
     pub(super) prog: GLuint,
     pub(super) u_rev_tex: GLint,
     pub(super) u_rev_alpha: GLint,
+    pub(super) u_deint: GLint,
 }
 
 #[derive(Clone, Copy)]

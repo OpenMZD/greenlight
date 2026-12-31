@@ -775,3 +775,238 @@ fn wave25_cold_reverse_warms_when_settled_stale_blur_gates_dpfg_and_dark_idr_zer
     assert_eq!(renderer.last_stats().active_ui_planes, 0);
     assert!(!renderer.last_stats().probe.boot_veil_drawn);
 }
+
+#[test]
+fn reverse_deinterlace_static_1px_horizontal_lines_have_zero_bob_across_phases() {
+    use crate::renderer::ReverseDeinterlaceState;
+    use crate::renderer::backdrop::eval_reverse_deinterlace_rgb;
+
+    const W: usize = 32;
+    const H: usize = 480;
+    let mut img = vec![[0.10_f32, 0.12, 0.14]; W * H];
+    // 1 px white horizontal lines on even row (10), odd row (15), top edge (0), bottom edge (H-1).
+    for row in [0usize, 10, 15, H - 1] {
+        for x in 0..W {
+            img[row * W + x] = [0.95, 0.95, 0.95];
+        }
+    }
+    // 1 px dark line inside a bright static band (row 40).
+    for row in 36..=44 {
+        for x in 0..W {
+            img[row * W + x] = if row == 40 {
+                [0.05, 0.05, 0.05]
+            } else {
+                [0.85, 0.85, 0.85]
+            };
+        }
+    }
+    // Sharp static horizontal step edge (dark rows 80..99, bright rows 100..119).
+    for row in 100..120 {
+        for x in 0..W {
+            img[row * W + x] = [0.90, 0.88, 0.84];
+        }
+    }
+
+    let phase0 = ReverseDeinterlaceState {
+        enabled: true,
+        field_phase: 0,
+        source_height: H as u16,
+    }
+    .to_uniform_vec4();
+    let phase1 = ReverseDeinterlaceState {
+        enabled: true,
+        field_phase: 1,
+        source_height: H as u16,
+    }
+    .to_uniform_vec4();
+
+    for row in 0..H {
+        let p0 = eval_reverse_deinterlace_rgb(W, H, &img, 16, row, phase0);
+        let p1 = eval_reverse_deinterlace_rgb(W, H, &img, 16, row, phase1);
+        let orig = img[row * W + 16];
+        for c in 0..3 {
+            assert!(
+                (p0[c] - orig[c]).abs() < 1e-6,
+                "row {row} phase0 drifted from static original: {p0:?} vs {orig:?}"
+            );
+            assert!(
+                (p1[c] - orig[c]).abs() < 1e-6,
+                "row {row} phase1 drifted from static original: {p1:?} vs {orig:?}"
+            );
+            assert!(
+                (p0[c] - p1[c]).abs() < 1e-6,
+                "row {row} exhibited vertical bob between phase0 and phase1: {p0:?} vs {p1:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reverse_deinterlace_combed_moving_vertical_edge_eliminates_combing_and_advances_phase0_to_phase1()
+ {
+    use crate::renderer::ReverseDeinterlaceState;
+    use crate::renderer::backdrop::eval_reverse_deinterlace_rgb;
+
+    const W: usize = 64;
+    const H: usize = 480;
+    let bg = [0.08_f32, 0.10, 0.12];
+    let fg = [0.92_f32, 0.90, 0.86];
+    let mut img = vec![bg; W * H];
+    // V4L2_FIELD_INTERLACED_BT layout:
+    // - Odd rows (1,3,5...) = Bottom Field (t = 0 ms): bright vertical bar at x in [16, 32).
+    // - Even rows (0,2,4...) = Top Field (t = 16.67 ms): same bar moved +4 px to x in [20, 36).
+    for row in 0..H {
+        let (x0, x1) = if row % 2 == 1 { (16, 32) } else { (20, 36) };
+        for x in x0..x1 {
+            img[row * W + x] = fg;
+        }
+    }
+
+    let phase0 = ReverseDeinterlaceState {
+        enabled: true,
+        field_phase: 0, // Bottom Field (odd rows, t=0)
+        source_height: H as u16,
+    }
+    .to_uniform_vec4();
+    let phase1 = ReverseDeinterlaceState {
+        enabled: true,
+        field_phase: 1, // Top Field (even rows, t=16.67 ms)
+        source_height: H as u16,
+    }
+    .to_uniform_vec4();
+    let passthrough = ReverseDeinterlaceState {
+        enabled: false,
+        field_phase: 0,
+        source_height: H as u16,
+    }
+    .to_uniform_vec4();
+
+    // Check interior scanlines and both top/bottom edges:
+    for row in [0usize, 1, 2, 100, 101, 239, 240, H - 2, H - 1] {
+        for x in 0..W {
+            // Phase 0 (Bottom Field, t=0): uncombed vertical bar strictly at [16, 32).
+            let exp0 = if (16..32).contains(&x) { fg } else { bg };
+            let got0 = eval_reverse_deinterlace_rgb(W, H, &img, x, row, phase0);
+            // Phase 1 (Top Field, t=16.67 ms): bar smoothly advanced +4 px to [20, 36) with 0 combing.
+            let exp1 = if (20..36).contains(&x) { fg } else { bg };
+            let got1 = eval_reverse_deinterlace_rgb(W, H, &img, x, row, phase1);
+            // Passthrough (progressive / simulator): exact raw pixel untouched.
+            let got_raw = eval_reverse_deinterlace_rgb(W, H, &img, x, row, passthrough);
+            for c in 0..3 {
+                assert!(
+                    (got0[c] - exp0[c]).abs() < 1e-5,
+                    "phase0 combing at ({x},{row}): got={got0:?} exp={exp0:?}"
+                );
+                assert!(
+                    (got1[c] - exp1[c]).abs() < 1e-5,
+                    "phase1 combing at ({x},{row}): got={got1:?} exp={exp1:?}"
+                );
+                assert_eq!(got_raw[c], img[row * W + x][c]);
+            }
+        }
+    }
+}
+
+#[test]
+fn reverse_deinterlace_uniform_plumbing_reverse_oes_2d_and_direct_carplay_passthrough() {
+    use crate::renderer::ReverseDeinterlaceState;
+    use crate::state::KodoInput;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("mock KodoRenderer init");
+    let mut eng = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0;
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
+    eng.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        now,
+    );
+    for _ in 0..16 {
+        now += dt as f64;
+        eng.step(dt, now);
+    }
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert!(eng.frame().reverse.video_alpha >= 0.999);
+
+    // 1. Settled external-OES Reverse with deinterlace Phase 0 (Bottom Field -> odd rows = 1.0).
+    renderer.set_external_reverse_texture(Some((77, false)));
+    renderer.set_reverse_deinterlace(ReverseDeinterlaceState {
+        enabled: true,
+        field_phase: 0,
+        source_height: 480,
+    });
+    mock_gl::reset_last_deint_4f();
+    renderer.render_frame(&eng, 0);
+    assert_eq!(
+        mock_gl::last_deint_4f(),
+        [1.0, 1.0, 1.0 / 480.0, 480.0],
+        "Reverse OES phase 0 must select Bottom Field (odd rows)"
+    );
+    assert_eq!(renderer.last_stats().fullscreen_passes, 1);
+    assert_eq!(renderer.last_stats().fullscreen_blended_passes, 0);
+
+    // 2. Next VSync Phase 1 (Top Field -> even rows = 0.0).
+    renderer.set_reverse_deinterlace(ReverseDeinterlaceState {
+        enabled: true,
+        field_phase: 1,
+        source_height: 480,
+    });
+    mock_gl::reset_last_deint_4f();
+    renderer.render_frame(&eng, 0);
+    assert_eq!(
+        mock_gl::last_deint_4f(),
+        [1.0, 0.0, 1.0 / 480.0, 480.0],
+        "Reverse OES phase 1 must select Top Field (even rows)"
+    );
+    assert_eq!(renderer.last_stats().fullscreen_passes, 1);
+    assert_eq!(renderer.last_stats().fullscreen_blended_passes, 0);
+
+    // 3. 2D SHM fallback path also honors uRevDeint.
+    renderer.set_external_reverse_texture(None);
+    mock_gl::reset_last_deint_4f();
+    renderer.render_frame(&eng, 0);
+    assert_eq!(mock_gl::last_deint_4f(), [1.0, 0.0, 1.0 / 480.0, 480.0]);
+
+    // 4. Progressive capture (`enabled = false`) forces passthrough `[0, 0, 0, 0]`.
+    renderer.set_external_reverse_texture(Some((77, false)));
+    renderer.set_reverse_deinterlace(ReverseDeinterlaceState {
+        enabled: false,
+        field_phase: 1,
+        source_height: 480,
+    });
+    mock_gl::reset_last_deint_4f();
+    renderer.render_frame(&eng, 0);
+    assert_eq!(mock_gl::last_deint_4f(), [0.0, 0.0, 0.0, 0.0]);
+
+    // 5. Direct external-OES CarPlay (which shares REVERSE_EXT_FRAG) MUST stay passthrough even
+    //    when reverse_deint.enabled == true!
+    renderer.set_reverse_deinterlace(ReverseDeinterlaceState {
+        enabled: true,
+        field_phase: 0,
+        source_height: 480,
+    });
+    renderer.set_external_carplay_texture(Some((99, true)));
+    let mut cp_eng = KodoEngine::new_live();
+    cp_eng.handle_input(KodoInput::CarPlayConnected(true), 0.0);
+    cp_eng.handle_input(KodoInput::CarPlayVideoReady(true), 0.0);
+    cp_eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), 0.0);
+    for i in 1..=30 {
+        cp_eng.step(dt, f64::from(i) * f64::from(dt));
+    }
+    assert_eq!(cp_eng.frame().screen, Screen::CarPlay);
+    mock_gl::reset_last_deint_4f();
+    renderer.render_frame(&cp_eng, 0);
+    assert_eq!(
+        mock_gl::last_deint_4f(),
+        [0.0, 0.0, 0.0, 0.0],
+        "Direct external-OES CarPlay must never enable Reverse deinterlacing"
+    );
+}

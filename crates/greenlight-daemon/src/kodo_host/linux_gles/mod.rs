@@ -5,7 +5,7 @@
 
 mod frame_swap;
 
-use super::camera_dmabuf::CameraDmabufPool;
+use super::camera_dmabuf::{CameraDmabufPool, ReverseFieldPacer};
 use super::carplay_dmabuf::CarPlayDmabufPool;
 use super::dmabuf_ipc::PacedDmabufClient;
 use greenlight_kodo::msdf::MsdfAtlas;
@@ -22,7 +22,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
-pub(crate) use super::camera_dmabuf::new_camera_dmabuf_ring;
+pub(crate) use super::camera_dmabuf::{
+    ReverseFieldPacer as TestReverseFieldPacer, new_camera_dmabuf_ring,
+};
 #[cfg(test)]
 pub(crate) use super::carplay_dmabuf::{
     CARPLAY_DMABUF_MAX_PENDING, Nv12PrewarmAction, Nv12PrewarmPacer,
@@ -85,6 +87,7 @@ pub struct KodoGlesHost {
     renderer: KodoRenderer,
     carplay: CarPlayDmabufPool,
     camera: CameraDmabufPool,
+    camera_field: ReverseFieldPacer,
     display: GlDisplay,
     has_depth_buffer: bool,
     profile_init: bool,
@@ -161,6 +164,7 @@ impl KodoGlesHost {
             renderer,
             carplay,
             camera,
+            camera_field: ReverseFieldPacer::default(),
             display,
             has_depth_buffer,
             profile_init: profile,
@@ -311,6 +315,16 @@ impl KodoGlesHost {
             .bind_pending(ipc, force_bind, &mut self.renderer)
     }
 
+    pub(super) fn sync_camera_deinterlace(&mut self) {
+        self.renderer
+            .set_reverse_deinterlace(self.camera_field.renderer_state());
+    }
+
+    pub fn set_camera_interlaced(&mut self, interlaced: bool) {
+        self.camera_field.set_interlaced(interlaced);
+        self.sync_camera_deinterlace();
+    }
+
     pub fn camera_dmabuf_stream_live(&self) -> bool {
         self.camera.stream_live()
     }
@@ -321,14 +335,21 @@ impl KodoGlesHost {
         fds: Vec<OwnedFd>,
         cam_ipc: Option<&PacedDmabufClient>,
     ) {
+        self.camera_field.set_source_height(info.height);
+        self.camera_field.reset();
+        self.sync_camera_deinterlace();
         self.camera.register(info, fds, cam_ipc, &mut self.renderer);
     }
 
     pub fn clear_camera_dmabufs(&mut self, cam_ipc: Option<&PacedDmabufClient>) -> bool {
+        self.camera_field.reset();
+        self.sync_camera_deinterlace();
         self.camera.clear(cam_ipc, &mut self.renderer)
     }
 
     pub fn release_active_camera_dmabufs(&mut self, cam_ipc: Option<&PacedDmabufClient>) {
+        self.camera_field.reset();
+        self.sync_camera_deinterlace();
         self.camera.release_active(cam_ipc, &mut self.renderer);
     }
 
@@ -348,21 +369,34 @@ impl KodoGlesHost {
         &mut self,
         cam_ipc: Option<&PacedDmabufClient>,
     ) -> Option<u32> {
-        self.camera.bind_pending(cam_ipc, &mut self.renderer)
+        let bound = self.camera.bind_pending(cam_ipc, &mut self.renderer);
+        if bound.is_some() {
+            self.camera_field.on_new_frame();
+            self.sync_camera_deinterlace();
+        }
+        bound
     }
 
     pub fn upload_camera_bgra(&mut self, words: &[u32]) {
+        self.camera_field.set_source_height(480);
+        self.camera_field.on_new_frame();
+        self.sync_camera_deinterlace();
         self.renderer.set_external_reverse_texture(None);
         self.renderer.upload_reverse_bgra_words(words);
     }
 
     pub fn upload_camera_rgb565(&mut self, width: u32, height: u32, rgb565_bytes: &[u8]) {
+        self.camera_field.set_source_height(height);
+        self.camera_field.on_new_frame();
+        self.sync_camera_deinterlace();
         self.renderer.set_external_reverse_texture(None);
         self.renderer
             .upload_reverse_rgb565(width, height, rgb565_bytes);
     }
 
     pub fn clear_camera_to_black(&mut self) {
+        self.camera_field.reset();
+        self.sync_camera_deinterlace();
         self.renderer.reset_reverse_to_black();
     }
 }

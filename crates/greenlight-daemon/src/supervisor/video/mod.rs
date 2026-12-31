@@ -88,6 +88,7 @@ impl std::fmt::Display for DisplayModeLog {
 pub(super) struct VideoDrainRefs<'a> {
     pub(super) last_night: bool,
     pub(super) power_awake: bool,
+    pub(super) camera_interlaced: bool,
     pub(super) camera_capture_mode: &'static str,
     pub(super) bt_devices: &'a [mzd_protocol::BluetoothDevice],
     pub(super) active_connect_mac: Option<&'a str>,

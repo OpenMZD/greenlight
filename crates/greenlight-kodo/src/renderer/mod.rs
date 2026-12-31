@@ -36,6 +36,7 @@ pub(crate) mod vehicle_3d;
 #[cfg(test)]
 mod tests;
 
+pub use backdrop::ReverseDeinterlaceState;
 pub use boot_veil::{CrestLightState, compute_crest_light_state};
 #[cfg(any(test, feature = "preview"))]
 pub use demo_textures::{fill_demo_carplay_rgba, fill_demo_reverse_rgba};
@@ -189,6 +190,7 @@ pub struct KodoRenderer {
     rev_blur: ReverseBlurState,
     mist_state: MistCacheState,
     vol_frost: VolFrostState,
+    reverse_deint: ReverseDeinterlaceState,
     skip_bg_cp_bind: bool,
 
     ribbons: RibbonBatcher,
@@ -261,6 +263,7 @@ impl KodoRenderer {
             rev_blur: ReverseBlurState::new(),
             mist_state: MistCacheState::new(),
             vol_frost: VolFrostState::new(),
+            reverse_deint: ReverseDeinterlaceState::default(),
             skip_bg_cp_bind: false,
             ribbons: RibbonBatcher::new(MAX_RIBBON_VERTS),
             text: TextBatcher::new(atlas, MAX_TEXT_GLYPHS),
@@ -277,6 +280,17 @@ impl KodoRenderer {
 
     pub fn last_stats(&self) -> FrameDrawStats {
         self.last_stats
+    }
+
+    /// Configure single-pass motion-adaptive 60p deinterlacing for the Reverse camera pass.
+    #[inline]
+    pub fn set_reverse_deinterlace(&mut self, state: ReverseDeinterlaceState) {
+        self.reverse_deint = state;
+    }
+
+    #[inline]
+    pub const fn reverse_deinterlace(&self) -> ReverseDeinterlaceState {
+        self.reverse_deint
     }
 
     /// Returns `true` when the renderer is on a non-CarPlay native screen with a valid frozen

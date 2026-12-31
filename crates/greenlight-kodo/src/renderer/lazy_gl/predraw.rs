@@ -172,6 +172,9 @@ impl KodoRenderer {
                 if comp.u_transition >= 0 {
                     (gl.uniform_4f)(comp.u_transition, 0.0, 0.0, 1.0, 0.0);
                 }
+                if comp.u_rev_deint >= 0 {
+                    (gl.uniform_4f)(comp.u_rev_deint, 0.0, 0.0, 0.0, 0.0);
+                }
                 self.draw_static_2d_strip(self.vbo_fs_quad);
             });
             self.cp_blur.backdrop_cache = None;
@@ -310,6 +313,9 @@ impl KodoRenderer {
                     (gl.uniform_1i)(rev_ext.u_rev_tex, 0);
                     if rev_ext.u_rev_alpha >= 0 {
                         (gl.uniform_1f)(rev_ext.u_rev_alpha, 1.0);
+                    }
+                    if rev_ext.u_deint >= 0 {
+                        (gl.uniform_4f)(rev_ext.u_deint, 0.0, 0.0, 0.0, 0.0);
                     }
                     self.draw_static_2d_strip(self.vbo_fs_quad);
                     (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);

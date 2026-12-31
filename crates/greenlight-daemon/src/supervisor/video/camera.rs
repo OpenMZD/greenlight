@@ -198,6 +198,9 @@ impl VideoPresentationPipeline {
             self.cam_video.last_shm_retry = Some(Instant::now());
             self.cam_reader = CameraShmReader::open_readonly(&self.cam_video.shm_path).ok();
         }
+        if let Some(ref mut host) = self.host {
+            host.set_camera_interlaced(refs.camera_interlaced);
+        }
         if cam_visible_pre
             && !self.demand_flip.is_in_flight()
             && let Some(ref mut host) = self.host
