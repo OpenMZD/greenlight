@@ -131,6 +131,8 @@ impl SupervisorCtx {
                 .pairing
                 .reset_on_hal_disconnect(&mut self.engine, clock.elapsed_s);
             self.motion.ignition_observed = false;
+            self.hal
+                .fail_pending_apply_staged("Mazda HAL disconnected while verifying system update.");
             self.dev_sync.on_hal_disconnected();
             self.engine
                 .handle_input(KodoInput::ClearVehicleWarnings, clock.elapsed_s);

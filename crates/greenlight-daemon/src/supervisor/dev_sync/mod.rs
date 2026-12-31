@@ -19,6 +19,7 @@ use env::{DevSyncEnv, build_config_ui, load_config_logged, read_live_ap_ssid};
 use greenlight_kodo::state::{DevSyncConfigUi, KodoInput, SshAuthDecision as KodoSshAuthDecision};
 use greenlight_sync::{DevSyncConfig, SetupServerHandle};
 use mzd_protocol::{HalCommand, PowerPhase, ShutdownReason};
+pub(in crate::supervisor) use qr_session::{ApplyStagedReplyTx, ApplyStagedUpdateRequest};
 #[cfg(not(test))]
 use radio_fsm::PostDriveHoldState;
 use radio_fsm::{AuxWlan1Job, Wlan0RadioState};
@@ -119,6 +120,7 @@ pub(super) struct DevSyncOutputs {
     pub(super) kodo_inputs: Vec<KodoInput>,
     pub(super) hal_cmds: Vec<HalCommand>,
     pub(super) disconnect_carplay: bool,
+    pub(super) apply_staged_update: Option<ApplyStagedUpdateRequest>,
 }
 
 /// Cohesive Layer-2 controller uniting `greenlight-sync` with `greenlight-kodo` and `mzdd`.
@@ -178,9 +180,10 @@ impl DevSyncController {
         )
     }
 
-    /// Clear latched PowerHold arm state when `/run/mzd/hal.sock` drops so reconnect re-syncs.
+    /// Clear latched PowerHold arm state and Companion HAL live flag when `/run/mzd/hal.sock` drops.
     pub(super) fn on_hal_disconnected(&mut self) {
         self.last_sent_power_hold = None;
+        self.notify_qr_hal_disconnected();
     }
 
     /// Reload config from a newly adopted `EvtHello.guest_storage.path` directory and return the

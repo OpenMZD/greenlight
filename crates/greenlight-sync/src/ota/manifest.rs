@@ -23,39 +23,7 @@ pub const DEFAULT_MAX_RAM_STAGE_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum signed manifest envelope size (256 KiB).
 pub const MAX_MANIFEST_ENVELOPE_BYTES: u64 = 256 * 1024;
 
-/// Atomic A/B OS partition slots per `docs/boot-spec.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BootSlot {
-    /// Partition 2 (`p2` = `/dev/sda2`)
-    SlotA,
-    /// Partition 3 (`p3` = `/dev/sda3`)
-    SlotB,
-}
-
-impl BootSlot {
-    pub fn other(self) -> Self {
-        match self {
-            Self::SlotA => Self::SlotB,
-            Self::SlotB => Self::SlotA,
-        }
-    }
-
-    pub fn boot_subdir(self) -> &'static str {
-        match self {
-            Self::SlotA => "boot-a",
-            Self::SlotB => "boot-b",
-        }
-    }
-
-    pub fn root_device(self) -> &'static str {
-        match self {
-            Self::SlotA => "/dev/sda2",
-            Self::SlotB => "/dev/sda3",
-        }
-    }
-}
-
-/// Asset categories supported by Home Wi-Fi signed sync (Issue #4 Milestone 2).
+/// Asset categories supported by Home Wi-Fi signed sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum OtaAssetKind {
     KexecModule,
@@ -178,7 +146,7 @@ impl Default for OtaVerifyPolicy {
     }
 }
 
-/// Errors produced during OTA verification, RAM staging, or A/B commit.
+/// Errors produced during OTA verification, RAM staging, or Two-Stage `p4` ZIP extraction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OtaError {
     UntrustedKeyId(String),
@@ -223,7 +191,13 @@ pub enum OtaError {
         expected: String,
         actual: String,
     },
+    InvalidZip(String),
     IncompleteBootBundle(String),
+    InsufficientSpace {
+        available_bytes: u64,
+        required_bytes: u64,
+    },
+    Cancelled,
     Transport(String),
     Io(String),
 }
@@ -283,7 +257,16 @@ impl fmt::Display for OtaError {
                 f,
                 "OTA asset `{rel_path}` SHA-256 mismatch: expected {expected}, got {actual}"
             ),
-            Self::IncompleteBootBundle(s) => write!(f, "incomplete A/B boot bundle: {s}"),
+            Self::InvalidZip(s) => write!(f, "invalid update ZIP archive: {s}"),
+            Self::IncompleteBootBundle(s) => write!(f, "incomplete update bundle: {s}"),
+            Self::InsufficientSpace {
+                available_bytes,
+                required_bytes,
+            } => write!(
+                f,
+                "insufficient free space on persistent storage ({available_bytes} bytes available, {required_bytes} required)"
+            ),
+            Self::Cancelled => write!(f, "update operation cancelled"),
             Self::Transport(s) => write!(f, "OTA transport error: {s}"),
             Self::Io(s) => write!(f, "OTA I/O error: {s}"),
         }

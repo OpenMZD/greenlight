@@ -67,33 +67,18 @@ fn sample_ssh_wire_key(key_type: &str, body_len: usize, comment: &str) -> String
 }
 
 fn extract_tar_gz_entries(gz: &[u8]) -> BTreeMap<String, Vec<u8>> {
-    let mut dec = GzDecoder::new(gz);
-    let mut tar = Vec::new();
-    dec.read_to_end(&mut tar).expect("valid gzip stream");
+    let mut archive = tar::Archive::new(GzDecoder::new(gz));
     let mut out = BTreeMap::new();
-    let mut off = 0usize;
-    while off + 512 <= tar.len() {
-        let hdr = &tar[off..off + 512];
-        if hdr.iter().all(|&b| b == 0) {
-            break;
-        }
-        let name_end = hdr[0..100].iter().position(|&b| b == 0).unwrap_or(100);
-        let name = std::str::from_utf8(&hdr[0..name_end]).unwrap();
-        let pref_end = hdr[345..500].iter().position(|&b| b == 0).unwrap_or(155);
-        let prefix = std::str::from_utf8(&hdr[345..345 + pref_end]).unwrap();
-        let full = if prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let sz_raw = std::str::from_utf8(&hdr[124..136])
-            .unwrap()
-            .trim_matches(|c: char| c == '\0' || c == ' ');
-        let sz = usize::from_str_radix(sz_raw, 8).expect("valid octal size");
-        off += 512;
-        assert!(off + sz <= tar.len(), "tar entry truncated");
-        out.insert(full, tar[off..off + sz].to_vec());
-        off += sz.div_ceil(512) * 512;
+    for entry in archive.entries().expect("valid tar.gz stream") {
+        let mut entry = entry.expect("valid tar entry");
+        let path = entry
+            .path()
+            .expect("valid tar path")
+            .to_string_lossy()
+            .into_owned();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).expect("read tar entry");
+        out.insert(path, bytes);
     }
     out
 }

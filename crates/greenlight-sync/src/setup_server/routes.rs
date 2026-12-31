@@ -11,9 +11,10 @@ use super::api::{
     handle_api_wifi_scan, send_json_error,
 };
 use super::api_networks::{handle_api_delete_network, handle_api_post_network};
+use super::api_update::{handle_api_clear_boot_error, handle_api_post_update};
 use super::http::{
-    HttpRequest, ReadReqError, accepts_gzip, read_http_request, write_companion_html_response,
-    write_response,
+    HttpRequestHead, ReadReqError, accepts_gzip, read_buffered_body, read_http_head,
+    write_companion_html_response, write_response,
 };
 use super::payload::handle_legacy_save_post;
 use std::collections::BTreeMap;
@@ -23,9 +24,13 @@ use std::time::Instant;
 const COMPANION_UI_HTML: &str = include_str!("companion_ui.html");
 
 pub(super) fn handle_client(stream: &mut TcpStream, state: &ServerState, req_deadline: Instant) {
-    let req = match read_http_request(stream, &state.cancel, &state.saved, req_deadline) {
-        Ok(r) => r,
+    let head = match read_http_head(stream, &state.cancel, &state.saved, req_deadline) {
+        Ok(h) => h,
         Err(ReadReqError::Cancelled) => return,
+        Err(ReadReqError::StorageFull) => {
+            send_json_error(stream, 507, "Not enough free storage on car");
+            return;
+        }
         Err(ReadReqError::HttpStatus(status)) => {
             let _ = write_response(
                 stream,
@@ -37,9 +42,9 @@ pub(super) fn handle_client(stream: &mut TcpStream, state: &ServerState, req_dea
         }
     };
 
-    let is_api = req.path.starts_with("/api/") || req.path == "/save";
-    let is_mutating = matches!(req.method.as_str(), "POST" | "DELETE" | "PUT" | "PATCH");
-    if let Err(reason) = check_same_origin(&req, state.bind_addr, is_api || is_mutating) {
+    let is_api = head.path.starts_with("/api/") || head.path == "/save";
+    let is_mutating = matches!(head.method.as_str(), "POST" | "DELETE" | "PUT" | "PATCH");
+    if let Err(reason) = check_same_origin(&head, state.bind_addr, is_api || is_mutating) {
         if is_api {
             send_json_error(stream, 403, reason);
         } else {
@@ -52,6 +57,33 @@ pub(super) fn handle_client(stream: &mut TcpStream, state: &ServerState, req_dea
         }
         return;
     }
+
+    if head.method == "POST" && head.path == "/api/update" {
+        handle_api_post_update(stream, head, state);
+        return;
+    }
+
+    let req = match read_buffered_body(stream, head, &state.cancel, &state.saved, req_deadline) {
+        Ok(r) => r,
+        Err(ReadReqError::Cancelled) => return,
+        Err(ReadReqError::StorageFull) => {
+            send_json_error(stream, 507, "Not enough free storage on car");
+            return;
+        }
+        Err(ReadReqError::HttpStatus(status)) => {
+            if is_api {
+                send_json_error(stream, status, "Request Rejected");
+            } else {
+                let _ = write_response(
+                    stream,
+                    status,
+                    "text/plain; charset=utf-8",
+                    "Request Rejected\n",
+                );
+            }
+            return;
+        }
+    };
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
@@ -95,6 +127,13 @@ pub(super) fn handle_client(stream: &mut TcpStream, state: &ServerState, req_dea
             state.mark_client_connected();
             handle_api_upload_now(stream, state);
         }
+        ("POST", "/api/clear-boot-error") => {
+            if !require_json_content_type(stream, &req.headers) {
+                return;
+            }
+            state.mark_client_connected();
+            handle_api_clear_boot_error(stream, state);
+        }
         ("DELETE", p) if p.starts_with("/api/networks/") => {
             if !require_json_content_type(stream, &req.headers) {
                 return;
@@ -134,7 +173,7 @@ fn has_json_content_type(headers: &BTreeMap<String, String>) -> bool {
 /// Enforce DNS-rebinding (`Host`) and cross-origin browser tab (`Origin` / `Sec-Fetch-Site`)
 /// isolation without rotating cookies or tokens.
 fn check_same_origin(
-    req: &HttpRequest,
+    req: &HttpRequestHead,
     bind_addr: SocketAddr,
     enforce_fetch_site: bool,
 ) -> Result<(), &'static str> {

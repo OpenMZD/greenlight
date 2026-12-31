@@ -225,7 +225,7 @@ pub(super) fn handle_api_post_network(
     *guard = next_cfg.clone();
     drop(guard);
     state.emit_event(CompanionEvent::ConfigUpdated(next_cfg.clone()));
-    send_state_json(stream, &next_cfg, &state.status, state.can_scan_wifi());
+    send_state_json(stream, &next_cfg, state);
 }
 
 pub(super) fn handle_api_delete_network(
@@ -262,7 +262,7 @@ pub(super) fn handle_api_delete_network(
     *guard = next_cfg.clone();
     drop(guard);
     state.emit_event(CompanionEvent::ConfigUpdated(next_cfg.clone()));
-    send_state_json(stream, &next_cfg, &state.status, state.can_scan_wifi());
+    send_state_json(stream, &next_cfg, state);
 }
 
 fn resolve_slot_id(raw_id: &Option<String>, cfg: &DevSyncConfig) -> Result<String, String> {

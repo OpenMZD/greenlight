@@ -2,13 +2,12 @@
 //! including full audit remediation regressions for all 5 P0s, 7 P1s, and 8 P2s).
 
 use greenlight_sync::{
-    BootSlot, CryptoError, CurlOtaConfig, CurlOtaTransport, DEFAULT_WPA_CONF_PATH,
-    Ed25519PublicKey, Ed25519Signature, Ed25519SigningKey, HomeWifiProfile,
-    MAX_CURL_CONNECT_TIMEOUT_SECS, MAX_CURL_MAX_REDIRS, MAX_CURL_MAX_TIME_SECS,
-    MAX_MANIFEST_ENVELOPE_BYTES, MAZDA_GEN1_BOARD_ID, MockOtaTransport, MockWifiPlatform,
-    OTA_SCHEMA_V1, OtaAsset, OtaAssetKind, OtaError, OtaManifest, OtaTransport, OtaVerifyPolicy,
-    Sha256, Sha512, SignedOtaEnvelope, StaLease, TrustedKeyring, WifiError, WifiOp, WifiPlatform,
-    WifiStaController, commit_staged_release_to_cmuboot, enforce_iface_ipv4_only_at,
+    CryptoError, CurlOtaConfig, CurlOtaTransport, DEFAULT_WPA_CONF_PATH, Ed25519PublicKey,
+    Ed25519Signature, Ed25519SigningKey, HomeWifiProfile, MAX_CURL_CONNECT_TIMEOUT_SECS,
+    MAX_CURL_MAX_REDIRS, MAX_CURL_MAX_TIME_SECS, MAX_MANIFEST_ENVELOPE_BYTES, MAZDA_GEN1_BOARD_ID,
+    MockOtaTransport, MockWifiPlatform, OTA_SCHEMA_V1, OtaAsset, OtaAssetKind, OtaError,
+    OtaManifest, OtaTransport, OtaVerifyPolicy, Sha256, Sha512, SignedOtaEnvelope, StaLease,
+    TrustedKeyring, WifiError, WifiOp, WifiPlatform, WifiStaController, enforce_iface_ipv4_only_at,
     ensure_secure_dir, remove_wpa_config_secure, stage_verified_release_in_ram, validate_https_url,
     verify_signed_envelope, write_wpa_config_secure,
 };
@@ -654,18 +653,10 @@ fn build_signed_v2_release_transport() -> (TrustedKeyring, MockOtaTransport, Vec
 }
 
 #[test]
-fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
+fn signed_ota_streams_in_ram_and_cleans_up_on_hash_mismatch() {
     let (keyring, mut transport, kernel_bytes) = build_signed_v2_release_transport();
 
     let ram_stage = TempDir::new("ram-stage");
-    let cmuboot = TempDir::new("cmuboot-sd");
-    // Place an exhausted/stale cmu-boot.state to confirm commit resets it cleanly (P1-4)!
-    let stale_state = cmuboot.path().join("cmu-boot.state");
-    fs::write(
-        &stale_state,
-        "schema=1\nstatus=unsettled\nremaining_attempts=0\nmax_attempts=2\nboot_count=5\n",
-    )
-    .unwrap();
 
     let policy = OtaVerifyPolicy {
         expected_board: MAZDA_GEN1_BOARD_ID.into(),
@@ -691,52 +682,10 @@ fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
     for a in &staged.assets {
         assert_eq!(fs::metadata(&a.staged_path).unwrap().mode() & 0o777, 0o600);
     }
-
-    // Phase 2: Commit onto inactive slot (SlotA -> SlotB)
-    let committed =
-        commit_staged_release_to_cmuboot(&staged, cmuboot.path(), BootSlot::SlotA).unwrap();
-    assert_eq!(committed.target_slot, BootSlot::SlotB);
-    assert!(
-        !stale_state.exists(),
-        "commit must reset stale cmu-boot.state"
-    );
-    let toml = fs::read_to_string(&committed.manifest_path).unwrap();
-    assert!(toml.contains("schema = 1"));
-    assert!(toml.contains("kexec_module = \"boot-b/oc_kexec_greenlight-v2.ko\""));
-    assert!(toml.contains("root=/dev/sda3"));
-    assert!(toml.contains("max_unsettled_boots = 2"));
-    assert!(toml.contains("defer_on_reverse = true"));
-    assert!(toml.contains("escape_hatch = \"hold-back\""));
     assert_eq!(
-        fs::read(cmuboot.path().join("boot-b/zImage-7.3.8-greenlight")).unwrap(),
+        fs::read(ram_stage.path().join("zImage-7.3.8-greenlight")).unwrap(),
         kernel_bytes
     );
-
-    // P1-4: Conflicting root=/dev/sda2 in manifest.cmdline when committing to SlotB MUST fail!
-    let mut bad_root_staged = staged.clone();
-    bad_root_staged.manifest.cmdline =
-        Some("console=ttymxc1,115200 root=/dev/sda2 ro rdinit=/init".into());
-    assert!(matches!(
-        commit_staged_release_to_cmuboot(&bad_root_staged, cmuboot.path(), BootSlot::SlotA),
-        Err(OtaError::InvalidManifestField { ref field, .. }) if field == "cmdline"
-    ));
-
-    // Matching root=/dev/sda3 in manifest.cmdline succeeds
-    let mut good_root_staged = staged.clone();
-    good_root_staged.manifest.cmdline =
-        Some("console=ttymxc1,115200 root=/dev/sda3 ro rdinit=/init".into());
-    assert!(
-        commit_staged_release_to_cmuboot(&good_root_staged, cmuboot.path(), BootSlot::SlotA)
-            .is_ok()
-    );
-
-    // P0-4: Direct commit with injected newline in release_id MUST fail closed even if verify was bypassed!
-    let mut inj_staged = staged;
-    inj_staged.manifest.release_id = "bad\ndefer_on_reverse = false".into();
-    assert!(matches!(
-        commit_staged_release_to_cmuboot(&inj_staged, cmuboot.path(), BootSlot::SlotA),
-        Err(OtaError::InvalidManifestField { ref field, .. }) if field == "release_id"
-    ));
 
     // Tampered asset download -> RAII drop-guard wipes RAM staging dir!
     transport.responses.insert(
@@ -783,7 +732,7 @@ fn assert_ota_injection_clock_and_duplicate_guards(
         ));
     }
     let mut bad_cmd = base.clone();
-    bad_cmd.cmdline = Some("root=/dev/sda3\n[safety]\ndefer_on_reverse = false".into());
+    bad_cmd.cmdline = Some("console=ttymxc1,115200\n[safety]\ndefer_on_reverse = false".into());
     let env_cmd = SignedOtaEnvelope::sign("rel", sk, &bad_cmd).unwrap();
     assert!(matches!(
         verify_signed_envelope(&env_cmd, keyring, policy),

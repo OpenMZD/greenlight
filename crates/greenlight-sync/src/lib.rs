@@ -9,7 +9,7 @@
 //! - [`crypto`]: Pure-Rust FIPS 180-4 SHA-256/SHA-512, RFC 8032 Ed25519, Base64, OpenSSH keygen
 //! - [`logs`]: Sanitized RAM-to-`.tar.gz` drive log bundler, bounded away-from-home `p4` queue,
 //!   and pure-Rust `ureq 3` + `rustls` HTTP/HTTPS uploader
-//! - [`ota`]: Ed25519-signed OTA manifest verifier, HTTPS transport, RAM-first A/B staging
+//! - [`ota`]: Ed25519-signed OTA manifest verifier, Two-Stage `p4` `.zip` staging, and `last-boot-error.txt` helpers
 //! - [`setup_server`]: Parked-only Quiet Kodo Companion micro-HTTP server (`192.168.100.1:80`)
 //! - [`ssh`]: Standard OpenSSH `sshd` debug manager (all-interface `0.0.0.0:22` or single-IP bind)
 //! - [`wifi`]: Per-interface AP/STA controller with dual-radio USB STA support, EROFS DNS,
@@ -64,31 +64,35 @@ pub use logs::{
     validate_bundle_filename,
 };
 pub use ota::{
-    AbCommitResult, BootSlot, CurlOtaConfig, CurlOtaTransport, DEFAULT_CURL_BIN,
-    DEFAULT_CURL_CONNECT_TIMEOUT_SECS, DEFAULT_CURL_MAX_REDIRS, DEFAULT_CURL_MAX_TIME_SECS,
-    DEFAULT_MAX_RAM_STAGE_BYTES, MAX_CURL_CONNECT_TIMEOUT_SECS, MAX_CURL_MAX_REDIRS,
-    MAX_CURL_MAX_TIME_SECS, MAX_MANIFEST_ENVELOPE_BYTES, MAZDA_GEN1_BOARD_ID, MockOtaTransport,
+    CurlOtaConfig, CurlOtaTransport, DEFAULT_CURL_BIN, DEFAULT_CURL_CONNECT_TIMEOUT_SECS,
+    DEFAULT_CURL_MAX_REDIRS, DEFAULT_CURL_MAX_TIME_SECS, DEFAULT_MAX_RAM_STAGE_BYTES,
+    DEFAULT_MZD_PERSIST_DIR, LAST_BOOT_ERROR_FILENAME, MAX_CURL_CONNECT_TIMEOUT_SECS,
+    MAX_CURL_MAX_REDIRS, MAX_CURL_MAX_TIME_SECS, MAX_LAST_BOOT_ERROR_BYTES,
+    MAX_MANIFEST_ENVELOPE_BYTES, MAX_STAGED_UNCOMPRESSED_BYTES, MAX_STAGED_UPDATE_ZIP_BYTES,
+    MAX_STAGED_ZIP_ENTRIES, MAZDA_GEN1_BOARD_ID, MIN_STAGED_UPDATE_FREE_BYTES, MockOtaTransport,
     OTA_SCHEMA_V1, OtaAsset, OtaAssetKind, OtaError, OtaManifest, OtaTransport, OtaVerifyPolicy,
-    SignedOtaEnvelope, StagedAsset, StagedRelease, TrustedKeyring, atomic_write_sync,
-    commit_staged_release_to_cmuboot, stage_verified_release_in_ram, validate_https_url,
-    validate_safe_rel_path, verify_signed_envelope,
+    STAGED_UPDATE_DIRNAME, SignedOtaEnvelope, StagedAsset, StagedBundleReceipt, StagedRelease,
+    TrustedKeyring, atomic_write_sync, clear_last_boot_error, read_last_boot_error,
+    stage_verified_release_in_ram, stage_zip_update_to_p4, stage_zip_update_to_p4_cancelable,
+    stage_zip_update_to_p4_with_min_free, stage_zip_update_to_p4_with_min_free_cancelable,
+    validate_https_url, validate_safe_rel_path, verify_signed_envelope,
 };
 pub use setup_server::{
-    COMPANION_MDNS_HOSTNAME, COMPANION_MDNS_URL, CONCURRENT_24GHZ_SCAN_FREQS_MHZ,
-    CONCURRENT_CHANNEL_SCAN_TIMEOUT, CONCURRENT_SCAN_PASSES, CONCURRENT_SCAN_TIMEOUT,
-    CompanionEvent, CompanionStatusSnapshot, DEDICATED_SCAN_TIMEOUT, DEFAULT_CONCURRENT_SCAN_VIF,
-    DEFAULT_SETUP_SERVER_PORT, IW_EXIT_EBUSY, IW_EXIT_ENOENT, MDNS_A_RESPONSE_LEN,
-    MDNS_LEGACY_UNICAST_RESPONSE_LEN, MDNS_LEGACY_UNICAST_TTL_SECS, MDNS_MULTICAST_V4, MDNS_PORT,
-    MDNS_RECORD_TTL_SECS, MDNS_STARTUP_ANNOUNCE_COUNT, MDNS_STARTUP_ANNOUNCE_INTERVAL,
-    MdnsQueryMatch, MdnsResponderHandle, SCAN_ABORT_TIMEOUT, ScannedWifiNetwork, SetupServerConfig,
-    SetupServerError, SetupServerHandle, WifiScanBackend, WifiScanMode, WifiScanOutcome,
-    WifiScanSecurity, WifiScannerFn, build_iw_scan_abort_args, build_iw_scan_args,
-    build_mdns_a_response, build_mdns_legacy_unicast_a_response, choose_mdns_reply_target,
-    classify_iw_scan_abort_exit, default_setup_bind_addr, format_companion_setup_url,
-    parse_iw_scan_networks, parse_iw_scan_networks_excluding, parse_iw_scan_ssids,
-    parse_mdns_query, scan_nearby_networks, scan_nearby_networks_with_backend,
-    scan_nearby_networks_with_backend_timeout, scan_nearby_ssids, scan_nearby_ssids_cancelable,
-    unescape_iw_ssid,
+    ApplyStagedUpdateError, ApplyStagedUpdateFn, COMPANION_MDNS_HOSTNAME, COMPANION_MDNS_URL,
+    CONCURRENT_24GHZ_SCAN_FREQS_MHZ, CONCURRENT_CHANNEL_SCAN_TIMEOUT, CONCURRENT_SCAN_PASSES,
+    CONCURRENT_SCAN_TIMEOUT, CompanionEvent, CompanionStatusSnapshot, DEDICATED_SCAN_TIMEOUT,
+    DEFAULT_CONCURRENT_SCAN_VIF, DEFAULT_SETUP_SERVER_PORT, IW_EXIT_EBUSY, IW_EXIT_ENOENT,
+    MDNS_A_RESPONSE_LEN, MDNS_LEGACY_UNICAST_RESPONSE_LEN, MDNS_LEGACY_UNICAST_TTL_SECS,
+    MDNS_MULTICAST_V4, MDNS_PORT, MDNS_RECORD_TTL_SECS, MDNS_STARTUP_ANNOUNCE_COUNT,
+    MDNS_STARTUP_ANNOUNCE_INTERVAL, MdnsQueryMatch, MdnsResponderHandle, SCAN_ABORT_TIMEOUT,
+    ScannedWifiNetwork, SetupServerConfig, SetupServerError, SetupServerHandle,
+    UpdateInstallGateFn, WifiScanBackend, WifiScanMode, WifiScanOutcome, WifiScanSecurity,
+    WifiScannerFn, build_iw_scan_abort_args, build_iw_scan_args, build_mdns_a_response,
+    build_mdns_legacy_unicast_a_response, choose_mdns_reply_target, classify_iw_scan_abort_exit,
+    default_setup_bind_addr, format_companion_setup_url, parse_iw_scan_networks,
+    parse_iw_scan_networks_excluding, parse_iw_scan_ssids, parse_mdns_query, scan_nearby_networks,
+    scan_nearby_networks_with_backend, scan_nearby_networks_with_backend_timeout,
+    scan_nearby_ssids, scan_nearby_ssids_cancelable, unescape_iw_ssid,
 };
 pub use sntp::{
     DEFAULT_SNTP_SERVERS, DEFAULT_SNTP_TOTAL_TIMEOUT, MAX_VALID_UTC_SECS, MIN_VALID_UTC_SECS,

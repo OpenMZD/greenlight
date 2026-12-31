@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Pure-Rust POSIX ustar + gzip (`.tar.gz`) archive writer using `flate2` (`rust_backend`),
+//! Bounded `.tar.gz` archive writer using the standard `tar` and `flate2` crates,
 //! enforcing a strict compressed output ceiling (`<= 2 MiB` default) without corrupting trailers.
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use std::io::{self, Write};
+use std::io;
+use tar::{Builder, EntryType, Header};
 
 /// Default compressed `.tar.gz` bundle cap (2 MiB).
 pub const DEFAULT_MAX_BUNDLE_COMPRESSED_BYTES: usize = 2 * 1024 * 1024;
@@ -70,54 +71,23 @@ pub fn build_bounded_tar_gz(
 
 /// Encode `entries` into a deterministic POSIX ustar `.tar.gz` byte vector.
 pub fn encode_ustar_gz(entries: &[ArchiveEntry]) -> io::Result<Vec<u8>> {
-    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    let gz = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = Builder::new(gz);
     for entry in entries {
-        write_ustar_entry(&mut gz, &entry.path, &entry.bytes, entry.mtime_secs)?;
+        let clean_path = sanitize_archive_path(&entry.path)?;
+        let mut header = Header::new_ustar();
+        header.set_entry_type(EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(entry.mtime_secs);
+        header.set_size(entry.bytes.len() as u64);
+        header.set_username("root")?;
+        header.set_groupname("root")?;
+        builder.append_data(&mut header, &clean_path, entry.bytes.as_slice())?;
     }
-    // Standard POSIX tar EOF marker: two 512-byte zero blocks.
-    gz.write_all(&[0u8; 1024])?;
+    let gz = builder.into_inner()?;
     gz.finish()
-}
-
-fn write_ustar_entry<W: Write>(
-    writer: &mut W,
-    raw_path: &str,
-    data: &[u8],
-    mtime_secs: u64,
-) -> io::Result<()> {
-    let clean_path = sanitize_archive_path(raw_path)?;
-    let (prefix, name) = split_ustar_path(&clean_path)?;
-
-    let mut hdr = [0u8; 512];
-    hdr[0..name.len()].copy_from_slice(name.as_bytes());
-    write_octal(&mut hdr[100..108], 0o644);
-    write_octal(&mut hdr[108..116], 0);
-    write_octal(&mut hdr[116..124], 0);
-    write_octal(&mut hdr[124..136], data.len() as u64);
-    write_octal(&mut hdr[136..148], mtime_secs);
-    hdr[148..156].fill(b' ');
-    hdr[156] = b'0';
-    hdr[257..263].copy_from_slice(b"ustar\0");
-    hdr[263..265].copy_from_slice(b"00");
-    hdr[265..269].copy_from_slice(b"root");
-    hdr[297..301].copy_from_slice(b"root");
-    if !prefix.is_empty() {
-        hdr[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
-    }
-
-    let checksum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
-    let cksum_str = format!("{checksum:06o}\0 ");
-    hdr[148..156].copy_from_slice(cksum_str.as_bytes());
-
-    writer.write_all(&hdr)?;
-    writer.write_all(data)?;
-
-    let rem = data.len() % 512;
-    if rem != 0 {
-        let pad = [0u8; 512];
-        writer.write_all(&pad[..512 - rem])?;
-    }
-    Ok(())
 }
 
 fn sanitize_archive_path(raw: &str) -> io::Result<String> {
@@ -133,39 +103,4 @@ fn sanitize_archive_path(raw: &str) -> io::Result<String> {
         ));
     }
     Ok(trimmed.to_string())
-}
-
-fn split_ustar_path(path: &str) -> io::Result<(&str, &str)> {
-    if path.len() <= 100 {
-        return Ok(("", path));
-    }
-    if path.len() > 255 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("tar entry path exceeds 255 bytes: {path:?}"),
-        ));
-    }
-    for (idx, b) in path.bytes().enumerate() {
-        if b == b'/' {
-            let prefix = &path[..idx];
-            let name = &path[idx + 1..];
-            if !prefix.is_empty() && prefix.len() <= 155 && !name.is_empty() && name.len() <= 100 {
-                return Ok((prefix, name));
-            }
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!("cannot split tar entry path into ustar prefix/name: {path:?}"),
-    ))
-}
-
-fn write_octal(field: &mut [u8], value: u64) {
-    let digits = field.len().saturating_sub(1);
-    let mut v = value;
-    for slot in field[..digits].iter_mut().rev() {
-        *slot = b'0' + (v & 7) as u8;
-        v >>= 3;
-    }
-    field[digits] = 0;
 }

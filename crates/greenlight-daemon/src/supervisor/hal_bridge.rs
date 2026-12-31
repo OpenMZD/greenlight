@@ -5,11 +5,13 @@
 //! reconnect disconnect-edge detection, and vehicle-warning log deduplication behind a single
 //! `send_hal()` entrypoint so callers never thread raw `(mzd, ack_tracker)` pairs.
 
+use super::dev_sync::ApplyStagedUpdateRequest;
 use super::settings_maint::{enter_boot_menu_ack_error_notice, reboot_stock_ack_error_notice};
 use super::vehicle_echo::{PendingHalAckTracker, send_hal_cmd_tracked, signal_guest_ready_tracked};
 use crate::guest_storage::GuestStorage;
 use crate::mzd_adapter::MzdGuestClient;
 use greenlight_kodo::state::{ConfirmKind, KodoEngine};
+use greenlight_sync::ApplyStagedUpdateError;
 use mzd_protocol::{
     AckStatus, HalAck, HalCommand, HalFrame, InputClient, StateSnapshot, UsbUpdateMode,
 };
@@ -23,9 +25,16 @@ pub(super) struct HalBridge {
     ack_tracker: PendingHalAckTracker,
     was_connected: bool,
     pending_usb_update_cmd_id: Option<u32>,
+    pending_apply_staged: Option<(u32, ApplyStagedUpdateRequest)>,
     pending_boot_menu_cmd_id: Option<u32>,
     pending_reboot_stock_cmd_id: Option<u32>,
     last_warnings_log_sig: (u64, bool),
+}
+
+impl Drop for HalBridge {
+    fn drop(&mut self) {
+        self.fail_pending_apply_staged("Greenlight supervisor shutting down.");
+    }
 }
 
 impl HalBridge {
@@ -47,6 +56,22 @@ impl HalBridge {
             ack_tracker: PendingHalAckTracker::default(),
             was_connected,
             pending_usb_update_cmd_id: None,
+            pending_apply_staged: None,
+            pending_boot_menu_cmd_id: None,
+            pending_reboot_stock_cmd_id: None,
+            last_warnings_log_sig: (0, false),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_client_for_test(mzd: MzdGuestClient) -> Self {
+        let was_connected = mzd.is_connected();
+        Self {
+            mzd,
+            ack_tracker: PendingHalAckTracker::default(),
+            was_connected,
+            pending_usb_update_cmd_id: None,
+            pending_apply_staged: None,
             pending_boot_menu_cmd_id: None,
             pending_reboot_stock_cmd_id: None,
             last_warnings_log_sig: (0, false),
@@ -117,8 +142,45 @@ impl HalBridge {
     pub(super) fn clear_ack_tracker(&mut self) {
         self.ack_tracker.clear();
         self.pending_usb_update_cmd_id = None;
+        self.fail_pending_apply_staged("Mazda HAL connection reset while verifying system update.");
         self.pending_boot_menu_cmd_id = None;
         self.pending_reboot_stock_cmd_id = None;
+    }
+
+    pub(super) fn fail_pending_apply_staged(&mut self, msg: &str) {
+        if let Some((_, req)) = self.pending_apply_staged.take() {
+            req.resolve(Err(ApplyStagedUpdateError::Unavailable(msg.to_string())));
+        }
+    }
+
+    /// Dispatch a Layer-1 staged-update apply command and track its deferred honest
+    /// `HalFrame::Ack` (resolved strictly inside [`Self::handle_lifecycle_ack`] or failed closed
+    /// on HAL disconnect/reset).
+    pub(super) fn request_apply_staged_update(
+        &mut self,
+        mode: Option<UsbUpdateMode>,
+        req: ApplyStagedUpdateRequest,
+    ) -> Result<u32, &'static str> {
+        if self.pending_apply_staged.is_some() {
+            req.resolve(Err(ApplyStagedUpdateError::Unavailable(
+                "Another system update is already verifying.".to_string(),
+            )));
+            return Err("System update already in progress");
+        }
+        let Some(mode) = mode else {
+            req.resolve(Err(ApplyStagedUpdateError::Unavailable(
+                "Layer-1 mzd-protocol does not yet expose UsbUpdateMode::ApplyStaged.".to_string(),
+            )));
+            return Err("Staged update ready; Layer-1 ApplyStaged unavailable");
+        };
+        let Some(id) = self.send_hal(HalCommand::UsbUpdate { mode }) else {
+            req.resolve(Err(ApplyStagedUpdateError::Unavailable(
+                "Mazda HAL unavailable; could not start staged update.".to_string(),
+            )));
+            return Err("Mazda HAL unavailable");
+        };
+        self.pending_apply_staged = Some((id, req));
+        Ok(id)
     }
 
     pub(super) fn take_ack_label(&mut self, id: u32) -> Option<&'static str> {
@@ -166,6 +228,51 @@ impl HalBridge {
                     "USB action unavailable"
                 };
                 engine.set_status_notice_for(msg, 3.0);
+            }
+        }
+        if self
+            .pending_apply_staged
+            .as_ref()
+            .is_some_and(|(cid, _)| *cid == id)
+            && let Some((_, req)) = self.pending_apply_staged.take()
+        {
+            gl_log!(
+                "MZD_APPLY_STAGED_ACK: id={id} status={:?} detail={}",
+                ack.status,
+                ack.detail
+            );
+            if ack.status == AckStatus::Ok {
+                let detail = ack.detail.trim();
+                let ver = (!detail.is_empty()).then(|| detail.to_string());
+                req.resolve(Ok(ver));
+            } else {
+                let detail = ack.detail.trim();
+                let (notice, msg) = match ack.status {
+                    AckStatus::BlockedByInterlock | AckStatus::InhibitedByReverse => (
+                        "Shift to Park to Update",
+                        if detail.is_empty() {
+                            "Shift to Park to install a system update.".to_string()
+                        } else {
+                            detail.to_string()
+                        },
+                    ),
+                    _ => (
+                        if detail.is_empty() {
+                            "System update rejected"
+                        } else {
+                            detail
+                        },
+                        if detail.is_empty() {
+                            format!("Layer-1 rejected system update ({:?}).", ack.status)
+                        } else {
+                            detail.to_string()
+                        },
+                    ),
+                };
+                if !rev_hw {
+                    engine.set_status_notice_for(notice, 4.0);
+                }
+                req.resolve(Err(ApplyStagedUpdateError::Unavailable(msg)));
             }
         }
         if self.pending_boot_menu_cmd_id == Some(id) {

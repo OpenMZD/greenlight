@@ -14,6 +14,7 @@ use crate::config::{
 };
 use crate::crypto::zeroize_string;
 use crate::logs::{LogBundleError, LogBundleSources, build_ram_log_bundle_cancelable};
+use crate::ota::read_last_boot_error;
 use serde::{Deserialize, Serialize};
 use std::net::TcpStream;
 use std::path::Path;
@@ -31,6 +32,10 @@ pub struct CompanionStatusSnapshot {
     pub wifi_scan_mode: Option<WifiScanMode>,
     /// Active CarPlay SoftAP SSID excluded from nearby scan results.
     pub ap_ssid: Option<String>,
+    /// Whether this boot supports staging & installing `.zip` system updates.
+    pub can_install_update: bool,
+    /// Optional human-readable reason when `can_install_update` is false.
+    pub install_update_reason: Option<String>,
 }
 
 impl Default for CompanionStatusSnapshot {
@@ -44,6 +49,8 @@ impl Default for CompanionStatusSnapshot {
             wifi_scan_iface: None,
             wifi_scan_mode: None,
             ap_ssid: None,
+            can_install_update: false,
+            install_update_reason: None,
         }
     }
 }
@@ -96,12 +103,21 @@ struct CompanionToggles {
 }
 
 #[derive(Serialize)]
+struct UpdateCapability {
+    can_install_update: bool,
+    install_update_reason: Option<String>,
+}
+
+#[derive(Serialize)]
 struct StateResponse<'a> {
     can_scan_wifi: bool,
     max_networks: usize,
     networks: Vec<NetworkView>,
     #[serde(flatten)]
     toggles: CompanionToggles,
+    #[serde(flatten)]
+    update: UpdateCapability,
+    last_boot_error: Option<String>,
     developer_mode_enabled: bool,
     upload_url: String,
     default_upload_url: &'static str,
@@ -164,7 +180,7 @@ pub(super) fn handle_api_get_state(stream: &mut TcpStream, state: &ServerState) 
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     refresh_non_companion_fields_from_disk(state.state_dir.as_deref(), &mut cfg);
-    send_state_json(stream, &cfg, &state.status, state.can_scan_wifi());
+    send_state_json(stream, &cfg, state);
 }
 
 #[derive(Serialize)]
@@ -335,7 +351,7 @@ pub(super) fn handle_api_post_settings(
     *guard = next_cfg.clone();
     drop(guard);
     state.emit_event(CompanionEvent::ConfigUpdated(next_cfg.clone()));
-    send_state_json(stream, &next_cfg, &state.status, state.can_scan_wifi());
+    send_state_json(stream, &next_cfg, state);
 }
 
 pub(super) fn handle_api_upload_now(stream: &mut TcpStream, state: &ServerState) {
@@ -379,19 +395,23 @@ pub(super) fn handle_api_logs_latest(stream: &mut TcpStream, state: &ServerState
     }
 }
 
-pub(super) fn send_state_json(
-    stream: &mut TcpStream,
-    cfg: &DevSyncConfig,
-    status: &CompanionStatusSnapshot,
-    can_scan_wifi: bool,
-) {
+pub(super) fn send_state_json(stream: &mut TcpStream, cfg: &DevSyncConfig, state: &ServerState) {
+    let status = &state.status;
     let networks = cfg
         .effective_networks()
         .into_iter()
         .map(network_to_view)
         .collect();
+    let (can_install_update, install_update_reason) = match state.check_can_install_update() {
+        Ok(_) => (true, None),
+        Err(reason) => (false, Some(reason)),
+    };
+    let last_boot_error = state
+        .mzd_persist_dir
+        .as_deref()
+        .and_then(|dir| read_last_boot_error(dir).ok().flatten());
     let payload = StateResponse {
-        can_scan_wifi,
+        can_scan_wifi: state.can_scan_wifi(),
         max_networks: MAX_SAVED_WIFI_NETWORKS,
         networks,
         toggles: CompanionToggles {
@@ -400,6 +420,11 @@ pub(super) fn send_state_json(
             scrub_public_uploads: cfg.scrub_public_uploads(),
             auto_upload_on_park: cfg.auto_upload_on_park,
         },
+        update: UpdateCapability {
+            can_install_update,
+            install_update_reason,
+        },
+        last_boot_error,
         developer_mode_enabled: cfg.developer_mode_enabled,
         upload_url: cfg.upload_url.clone().unwrap_or_default(),
         default_upload_url: DEFAULT_TELEMETRY_UPLOAD_URL,

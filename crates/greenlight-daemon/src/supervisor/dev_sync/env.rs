@@ -12,12 +12,13 @@ use greenlight_kodo::state::{
 #[cfg(target_os = "linux")]
 use greenlight_sync::LinuxWifiPlatform;
 use greenlight_sync::{
-    DEFAULT_AP_IFACE, DEFAULT_CA_BUNDLE_PATH, DEFAULT_DIAG_QUEUE_DIR, DEFAULT_SSH_AUTH_CMD_BIN,
-    DEFAULT_SSH_AUTH_SOCK_PATH, DEFAULT_SSH_PORT, DEFAULT_SSH_RUNTIME_DIR, DEFAULT_SSHD_BIN,
-    DEFAULT_UPLOAD_CONNECT_TIMEOUT_SECS, DEFAULT_WPA_CONF_PATH, DevSyncConfig, DiagQueue,
-    DiagQueueConfig, HttpLogUploader, HttpUploadConfig, LogBundleSources, LogUploader,
-    SSH_AUTH_SOCK_ENV, UploadMethod, UploadUrlPolicy, WifiPlatform, WifiScanBackend, WifiScannerFn,
-    default_setup_bind_addr, detect_wlan_ifaces_at,
+    DEFAULT_AP_IFACE, DEFAULT_CA_BUNDLE_PATH, DEFAULT_DIAG_QUEUE_DIR, DEFAULT_MZD_PERSIST_DIR,
+    DEFAULT_SSH_AUTH_CMD_BIN, DEFAULT_SSH_AUTH_SOCK_PATH, DEFAULT_SSH_PORT,
+    DEFAULT_SSH_RUNTIME_DIR, DEFAULT_SSHD_BIN, DEFAULT_UPLOAD_CONNECT_TIMEOUT_SECS,
+    DEFAULT_WPA_CONF_PATH, DevSyncConfig, DiagQueue, DiagQueueConfig, HttpLogUploader,
+    HttpUploadConfig, LogBundleSources, LogUploader, SSH_AUTH_SOCK_ENV, UploadMethod,
+    UploadUrlPolicy, WifiPlatform, WifiScanBackend, WifiScannerFn, default_setup_bind_addr,
+    detect_wlan_ifaces_at,
 };
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
@@ -74,6 +75,8 @@ pub(in crate::supervisor) struct DevSyncEnv {
     pub(in crate::supervisor) setup_bind_addr: SocketAddr,
     pub(in crate::supervisor) ap_iface: String,
     pub(in crate::supervisor) hostapd_conf_path: PathBuf,
+    pub(in crate::supervisor) mzd_persist_dir: PathBuf,
+    pub(in crate::supervisor) staged_update_supported: bool,
     pub(in crate::supervisor) dev_diag_ram_marker: PathBuf,
     pub(in crate::supervisor) diag_queue_dir: PathBuf,
     pub(in crate::supervisor) ssh_runtime_dir: PathBuf,
@@ -117,6 +120,9 @@ impl DevSyncEnv {
             setup_bind_addr,
             ap_iface: env_string_or("GREENLIGHT_AP_IFACE", DEFAULT_AP_IFACE),
             hostapd_conf_path: env_path_or("MZD_WIFI_AP_HOSTAPD_CONF", DEFAULT_HOSTAPD_CONF_PATH),
+            mzd_persist_dir: env_path_or("GREENLIGHT_MZD_PERSIST_DIR", DEFAULT_MZD_PERSIST_DIR),
+            // Flipped to `true` once Layer-1 `mzd-protocol` exposes `UsbUpdateMode::ApplyStaged`.
+            staged_update_supported: false,
             dev_diag_ram_marker: env_path_or(
                 "GREENLIGHT_DEV_DIAG_RAM_MARKER",
                 DEFAULT_DEV_DIAG_RAM_MARKER,
