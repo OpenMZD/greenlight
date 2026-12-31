@@ -2,14 +2,15 @@
 //! Unit tests for Bose/non-Bose Nav gain & split hold, ACC speaker audio readiness,
 //! CarPlay route-guidance HUD formatting/dedup, and phone wall-clock updates.
 
-use super::base_route_guidance;
+use super::{base_route_guidance, mode_snapshot};
 use crate::clock_sync::{PhoneTimeObservation, PhoneTimeUpdate};
 use crate::subsystems::*;
 use greenlight_carplay::{
-    ButtonRouterConfig, CarPlayManeuverType, CarPlayRouteState, ContinuityCommand, ContinuityEvent,
+    ButtonRouterConfig, CallDirection, CallStatus, CarPlayCallState, CarPlayManeuverType,
+    CarPlayRouteState, ContinuityCommand, ContinuityEvent, Entity, SpeechMode, SpeechState,
 };
 use greenlight_kodo::state::KodoEngine;
-use mzd_protocol::{HalCommand, HudGuidanceSource};
+use mzd_protocol::{AudioStream as MzdAudioStream, HalCommand, HudGuidanceSource};
 
 #[test]
 fn wave19c_bose_nav_gain_unity_and_nav_split_hold_with_80ms_tail() {
@@ -1004,4 +1005,507 @@ fn hud_nav_restores_active_guidance_after_reverse_with_zero_or_identical_updates
     assert!(subsys.outbox_hal.is_empty());
     subsys.sync_reverse_state(false, 600, &mut eng, 0.60);
     assert!(subsys.outbox_hal.is_empty());
+}
+
+fn call_state_event(status: CallStatus, started_mono_ms: Option<u64>) -> ContinuityEvent {
+    ContinuityEvent::CallState {
+        call: CarPlayCallState {
+            status,
+            call_uuid: Some("call-1".into()),
+            display_name: Some("Mom".into()),
+            started_mono_ms,
+            direction: Some(CallDirection::Outgoing),
+            muted: false,
+        },
+    }
+}
+
+fn connect_carplay_session(subsys: &mut GuestSubsystems, eng: &mut KodoEngine) {
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+        },
+        100,
+        eng,
+        0.1,
+    );
+    subsys.outbox_hal.clear();
+    subsys.outbox_directives.clear();
+}
+
+fn drain_audio_focus(subsys: &mut GuestSubsystems) -> Vec<(MzdAudioStream, bool)> {
+    subsys
+        .outbox_hal
+        .drain(..)
+        .filter_map(|cmd| match cmd {
+            HalCommand::SetAudioFocus { stream, active } => Some((stream, active)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn drain_usb_audio_directives(subsys: &mut GuestSubsystems) -> Vec<DaemonDirective> {
+    subsys
+        .outbox_directives
+        .drain(..)
+        .filter(|d| {
+            matches!(
+                d,
+                DaemonDirective::PauseNativeUsbAudio | DaemonDirective::ResumeNativeUsbAudio
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn call_dial_out_with_modes_speech_and_phone_call_skips_transient_voice_focus() {
+    let mut eng = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    connect_carplay_session(&mut subsys, &mut eng);
+
+    // 1. iOS dial-out sends ModesChanged with BOTH phone_call=Controller and speech=Speaking
+    //    before iAP2 0x4155 CallState(Dialing) arrives -> must jump straight to Call focus with
+    //    zero transient Voice focus command.
+    let mut dial_modes = mode_snapshot(Entity::Controller, Entity::Controller, true);
+    dial_modes.phone_call = Some(Entity::Controller);
+    dial_modes.speech = Some(SpeechState {
+        entity: Entity::Controller,
+        mode: SpeechMode::Speaking,
+    });
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: dial_modes,
+        },
+        200,
+        &mut eng,
+        0.2,
+    );
+    assert_eq!(
+        drain_audio_focus(&mut subsys),
+        vec![(MzdAudioStream::Call, true)]
+    );
+    assert_eq!(
+        drain_usb_audio_directives(&mut subsys),
+        vec![DaemonDirective::PauseNativeUsbAudio]
+    );
+    assert!(subsys.is_call_active());
+
+    // 2. Async iAP2 CallState(Dialing -> Active) arrives later -> deduplicated (0 HAL focus
+    //    commands, 0 duplicate USB pause directives), while CallTimerTracker tracks Active timer.
+    subsys.on_continuity_event(
+        call_state_event(CallStatus::Dialing, None),
+        250,
+        &mut eng,
+        0.25,
+    );
+    assert!(drain_audio_focus(&mut subsys).is_empty());
+    assert!(drain_usb_audio_directives(&mut subsys).is_empty());
+
+    subsys.on_continuity_event(
+        call_state_event(CallStatus::Active, Some(1_000)),
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    assert!(drain_audio_focus(&mut subsys).is_empty());
+    assert!(drain_usb_audio_directives(&mut subsys).is_empty());
+    assert_eq!(eng.frame().volume.active_call_secs, Some(0));
+}
+
+#[test]
+fn call_hangup_race_never_flashes_voice_focus_when_call_state_clears_before_modes() {
+    let mut eng = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    connect_carplay_session(&mut subsys, &mut eng);
+
+    let mut active_call_modes = mode_snapshot(Entity::Controller, Entity::Controller, true);
+    active_call_modes.phone_call = Some(Entity::Controller);
+    active_call_modes.speech = Some(SpeechState {
+        entity: Entity::Controller,
+        mode: SpeechMode::Speaking,
+    });
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: active_call_modes,
+        },
+        200,
+        &mut eng,
+        0.2,
+    );
+    subsys.on_continuity_event(
+        call_state_event(CallStatus::Active, Some(250)),
+        250,
+        &mut eng,
+        0.25,
+    );
+    subsys.outbox_hal.clear();
+    subsys.outbox_directives.clear();
+
+    // 1. iAP2 CallState clears (Disconnecting -> Idle) BEFORE ModesChanged clears phone_call/speech:
+    //    Call focus stays asserted and Voice focus must NOT flash.
+    subsys.on_continuity_event(
+        call_state_event(CallStatus::Disconnecting, None),
+        5_000,
+        &mut eng,
+        5.0,
+    );
+    subsys.on_continuity_event(
+        call_state_event(CallStatus::Idle, None),
+        5_020,
+        &mut eng,
+        5.02,
+    );
+    assert!(drain_audio_focus(&mut subsys).is_empty());
+    assert!(drain_usb_audio_directives(&mut subsys).is_empty());
+    assert!(subsys.is_call_active());
+
+    // 2. ModesChanged clears phone_call + speech -> releases Call directly to Media with zero
+    //    Voice focus transition and resumes native USB audio once.
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Controller, Entity::Controller, false),
+        },
+        5_060,
+        &mut eng,
+        5.06,
+    );
+    assert_eq!(
+        drain_audio_focus(&mut subsys),
+        vec![(MzdAudioStream::Call, false)]
+    );
+    assert_eq!(
+        drain_usb_audio_directives(&mut subsys),
+        vec![DaemonDirective::ResumeNativeUsbAudio]
+    );
+    assert!(!subsys.is_call_active());
+}
+
+#[test]
+fn siri_to_call_handoff_raises_call_before_dropping_voice_and_reverse_raises_voice_first() {
+    let mut eng = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    connect_carplay_session(&mut subsys, &mut eng);
+
+    // 1. Siri invoked ("Call Mom"): phone_call=None, speech=Recognizing -> Voice(true) and pauses
+    //    Native USB Audio once so USB music cannot blast over Siri at Voice volume 30.
+    let mut siri_modes = mode_snapshot(Entity::Controller, Entity::Accessory, true);
+    siri_modes.speech = Some(SpeechState {
+        entity: Entity::Controller,
+        mode: SpeechMode::Recognizing,
+    });
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: siri_modes,
+        },
+        300,
+        &mut eng,
+        0.3,
+    );
+    assert_eq!(
+        drain_audio_focus(&mut subsys),
+        vec![(MzdAudioStream::Voice, true)]
+    );
+    assert_eq!(
+        drain_usb_audio_directives(&mut subsys),
+        vec![DaemonDirective::PauseNativeUsbAudio]
+    );
+
+    // 2. Siri hands off into outbound call (phone_call=Controller, speech=Speaking):
+    //    MUST assert Call(true) strictly BEFORE releasing Voice(false) so TAU never dips to Media,
+    //    and MUST NOT duplicate PauseNativeUsbAudio or prematurely resume USB audio.
+    let mut handoff_modes = mode_snapshot(Entity::Controller, Entity::Controller, true);
+    handoff_modes.phone_call = Some(Entity::Controller);
+    handoff_modes.speech = Some(SpeechState {
+        entity: Entity::Controller,
+        mode: SpeechMode::Speaking,
+    });
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: handoff_modes,
+        },
+        900,
+        &mut eng,
+        0.9,
+    );
+    assert_eq!(
+        drain_audio_focus(&mut subsys),
+        vec![(MzdAudioStream::Call, true), (MzdAudioStream::Voice, false)]
+    );
+    assert!(drain_usb_audio_directives(&mut subsys).is_empty());
+
+    // 3. Reverse edge (call ends directly into standalone Siri):
+    //    MUST assert Voice(true) strictly BEFORE releasing Call(false) with zero Media dip,
+    //    and MUST NOT prematurely resume Native USB Audio while Siri is still active.
+    let mut call_to_siri = mode_snapshot(Entity::Controller, Entity::Accessory, true);
+    call_to_siri.phone_call = None;
+    call_to_siri.speech = Some(SpeechState {
+        entity: Entity::Controller,
+        mode: SpeechMode::Recognizing,
+    });
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: call_to_siri,
+        },
+        1_500,
+        &mut eng,
+        1.5,
+    );
+    assert_eq!(
+        drain_audio_focus(&mut subsys),
+        vec![(MzdAudioStream::Voice, true), (MzdAudioStream::Call, false)]
+    );
+    assert!(
+        drain_usb_audio_directives(&mut subsys).is_empty(),
+        "Call -> Voice handoff must keep Native USB Audio paused while Siri is active"
+    );
+
+    // 4. Siri finishes -> drops Voice(false) and resumes Native USB Audio exactly once.
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Accessory, Entity::Accessory, false),
+        },
+        2_000,
+        &mut eng,
+        2.0,
+    );
+    assert_eq!(
+        drain_audio_focus(&mut subsys),
+        vec![(MzdAudioStream::Voice, false)]
+    );
+    assert_eq!(
+        drain_usb_audio_directives(&mut subsys),
+        vec![DaemonDirective::ResumeNativeUsbAudio]
+    );
+}
+
+#[test]
+fn standalone_siri_without_phone_call_uses_voice_focus_and_pauses_resumes_usb_audio() {
+    let mut eng = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    connect_carplay_session(&mut subsys, &mut eng);
+
+    let mut siri_start = mode_snapshot(Entity::Controller, Entity::Accessory, true);
+    siri_start.speech = Some(SpeechState {
+        entity: Entity::Controller,
+        mode: SpeechMode::Speaking,
+    });
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: siri_start,
+        },
+        400,
+        &mut eng,
+        0.4,
+    );
+    assert_eq!(
+        drain_audio_focus(&mut subsys),
+        vec![(MzdAudioStream::Voice, true)]
+    );
+    assert_eq!(
+        drain_usb_audio_directives(&mut subsys),
+        vec![DaemonDirective::PauseNativeUsbAudio]
+    );
+    assert!(!subsys.is_call_active());
+
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Accessory, Entity::Accessory, false),
+        },
+        900,
+        &mut eng,
+        0.9,
+    );
+    assert_eq!(
+        drain_audio_focus(&mut subsys),
+        vec![(MzdAudioStream::Voice, false)]
+    );
+    assert_eq!(
+        drain_usb_audio_directives(&mut subsys),
+        vec![DaemonDirective::ResumeNativeUsbAudio]
+    );
+}
+
+#[test]
+fn voip_callkit_phone_call_mode_without_iap2_call_state_acquires_and_releases_call_focus() {
+    let mut eng = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    connect_carplay_session(&mut subsys, &mut eng);
+
+    // VoIP/CallKit call sets ModesChanged phone_call=Controller (with or without speech) and
+    // never emits cellular iAP2 0x4155 CallStateUpdate.
+    let mut voip_start = mode_snapshot(Entity::Controller, Entity::Controller, true);
+    voip_start.phone_call = Some(Entity::Controller);
+    voip_start.speech = Some(SpeechState {
+        entity: Entity::Controller,
+        mode: SpeechMode::Speaking,
+    });
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: voip_start,
+        },
+        500,
+        &mut eng,
+        0.5,
+    );
+    assert_eq!(
+        drain_audio_focus(&mut subsys),
+        vec![(MzdAudioStream::Call, true)]
+    );
+    assert_eq!(
+        drain_usb_audio_directives(&mut subsys),
+        vec![DaemonDirective::PauseNativeUsbAudio]
+    );
+    assert!(subsys.is_call_active());
+
+    // End VoIP call via ModesChanged -> releases Call focus and resumes native USB audio.
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: mode_snapshot(Entity::Controller, Entity::Controller, false),
+        },
+        4_500,
+        &mut eng,
+        4.5,
+    );
+    assert_eq!(
+        drain_audio_focus(&mut subsys),
+        vec![(MzdAudioStream::Call, false)]
+    );
+    assert_eq!(
+        drain_usb_audio_directives(&mut subsys),
+        vec![DaemonDirective::ResumeNativeUsbAudio]
+    );
+    assert!(!subsys.is_call_active());
+
+    // Disconnect mid-VoIP-call resets all focus inputs cleanly AND emits ResumeNativeUsbAudio
+    // so Native USB Audio cannot stay permanently stuck paused after disconnect.
+    let mut voip_again = mode_snapshot(Entity::Controller, Entity::Controller, true);
+    voip_again.phone_call = Some(Entity::Controller);
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: voip_again,
+        },
+        5_000,
+        &mut eng,
+        5.0,
+    );
+    subsys.outbox_hal.clear();
+    subsys.outbox_directives.clear();
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: true,
+            bt_mac: None,
+        },
+        5_200,
+        &mut eng,
+        5.2,
+    );
+    assert!(!subsys.is_call_active());
+    assert_eq!(
+        drain_audio_focus(&mut subsys),
+        vec![
+            (MzdAudioStream::Call, false),
+            (MzdAudioStream::Voice, false),
+            (MzdAudioStream::Nav, false),
+        ]
+    );
+    assert_eq!(
+        drain_usb_audio_directives(&mut subsys),
+        vec![DaemonDirective::ResumeNativeUsbAudio]
+    );
+}
+
+#[test]
+fn distinct_device_takeover_resets_focus_and_accessory_modes_never_assert_carplay_focus() {
+    let mut eng = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // 1. Connect Phone A and enter an active call with active call timer.
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Phone A".into()),
+            wireless: true,
+            bt_mac: Some("AA:BB:CC:DD:EE:01".into()),
+        },
+        100,
+        &mut eng,
+        0.1,
+    );
+    let mut phone_a_call = mode_snapshot(Entity::Controller, Entity::Controller, true);
+    phone_a_call.phone_call = Some(Entity::Controller);
+    phone_a_call.speech = Some(SpeechState {
+        entity: Entity::Controller,
+        mode: SpeechMode::Speaking,
+    });
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: phone_a_call,
+        },
+        200,
+        &mut eng,
+        0.2,
+    );
+    subsys.on_continuity_event(
+        call_state_event(CallStatus::Active, Some(250)),
+        250,
+        &mut eng,
+        0.25,
+    );
+    assert!(subsys.is_call_active());
+    assert_eq!(eng.frame().volume.active_call_secs, Some(0));
+    subsys.outbox_hal.clear();
+    subsys.outbox_directives.clear();
+
+    // 2. Disconnect-free takeover by Phone B (no intervening SessionState(false)):
+    //    MUST reset Phone A's Call/Voice/Nav focus, clear call timer, and resume Native USB Audio.
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Phone B".into()),
+            wireless: true,
+            bt_mac: Some("AA:BB:CC:DD:EE:02".into()),
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    assert!(!subsys.is_call_active());
+    assert_eq!(eng.frame().volume.active_call_secs, None);
+    assert_eq!(
+        drain_audio_focus(&mut subsys),
+        vec![
+            (MzdAudioStream::Call, false),
+            (MzdAudioStream::Voice, false),
+            (MzdAudioStream::Nav, false),
+        ]
+    );
+    assert_eq!(
+        drain_usb_audio_directives(&mut subsys),
+        vec![DaemonDirective::ResumeNativeUsbAudio]
+    );
+
+    // 3. Entity::Accessory for phone_call and speech on Phone B must NEVER assert CarPlay Call or
+    //    Voice focus or pause Native USB Audio.
+    let mut acc_modes = mode_snapshot(Entity::Accessory, Entity::Accessory, false);
+    acc_modes.phone_call = Some(Entity::Accessory);
+    acc_modes.speech = Some(SpeechState {
+        entity: Entity::Accessory,
+        mode: SpeechMode::Speaking,
+    });
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: acc_modes,
+        },
+        1_500,
+        &mut eng,
+        1.5,
+    );
+    assert!(!subsys.audio_nav.is_call_active());
+    assert!(drain_audio_focus(&mut subsys).is_empty());
+    assert!(drain_usb_audio_directives(&mut subsys).is_empty());
 }
