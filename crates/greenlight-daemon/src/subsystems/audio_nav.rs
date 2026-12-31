@@ -2,6 +2,7 @@
 //! Owned CarPlay audio focus, ACC speaker readiness (`SetAudioOutputReady`), Bose L/R nav split
 //! (`SetNavSplit` with 80 ms HUD release tail), and Mazda software Nav gain (`SetNavGain`).
 
+use super::buttons::DaemonDirective;
 use greenlight_carplay::{ContinuityCommand, MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB};
 use mzd_protocol::{AudioStream as MzdAudioStream, HalCommand};
 
@@ -40,9 +41,9 @@ impl NavSplitHoldState {
     }
 }
 
-/// Mutually exclusive `Voice` / `Call` HAL audio focus currently asserted to `mzdd`.
+/// Mutually exclusive `Voice` / `Call` HAL audio focus asserted to `mzdd`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum VoiceOrCallFocus {
+pub(super) enum VoiceOrCallFocus {
     #[default]
     None,
     Voice,
@@ -59,15 +60,11 @@ impl VoiceOrCallFocus {
     }
 }
 
-/// Active Layer-1 HAL audio focus inputs and emitted edge states mirrored from CarPlay
-/// `CallState`, `ModesChanged`, and `AltAudioState`.
+/// Active Layer-1 HAL audio focus state mirrored to `mzdd`.
 #[derive(Debug, Default)]
 struct CarPlayAudioFocus {
-    call_state_active: bool,
-    modes_phone_call_active: bool,
-    modes_speech_active: bool,
+    voice_or_call: VoiceOrCallFocus,
     alt_audio_active: bool,
-    emitted_voice_or_call: VoiceOrCallFocus,
 }
 
 /// Owned controller for CarPlay audio output readiness, Bose/non-Bose Nav gain & split,
@@ -112,7 +109,7 @@ impl AudioNavController {
     }
 
     pub(super) const fn is_call_active(&self) -> bool {
-        matches!(self.focus.emitted_voice_or_call, VoiceOrCallFocus::Call)
+        matches!(self.focus.voice_or_call, VoiceOrCallFocus::Call)
     }
 
     fn emit_audio_output_ready_if_changed(
@@ -301,18 +298,15 @@ impl AudioNavController {
         self.last_sent_audio_output_ready = None;
     }
 
-    fn reconcile_voice_and_call_focus(
+    /// Reconcile the mutually exclusive `Voice` / `Call` HAL audio focus with `want` (derived from
+    /// `ModeArbitrator` and `CallTimerTracker`). Returns `Some(DaemonDirective)` strictly on
+    /// transient interruption entry (`PauseNativeUsbAudio`) or exit (`ResumeNativeUsbAudio`).
+    pub(super) fn sync_voice_and_call_focus(
         &mut self,
+        want: VoiceOrCallFocus,
         mut push_hal: impl FnMut(HalCommand),
-    ) -> Option<bool> {
-        let want = if self.focus.call_state_active || self.focus.modes_phone_call_active {
-            VoiceOrCallFocus::Call
-        } else if self.focus.modes_speech_active {
-            VoiceOrCallFocus::Voice
-        } else {
-            VoiceOrCallFocus::None
-        };
-        let prev = self.focus.emitted_voice_or_call;
+    ) -> Option<DaemonDirective> {
+        let prev = self.focus.voice_or_call;
         if want == prev {
             return None;
         }
@@ -330,34 +324,15 @@ impl AudioNavController {
                 active: false,
             });
         }
-        self.focus.emitted_voice_or_call = want;
-        let prev_busy = prev != VoiceOrCallFocus::None;
-        let want_busy = want != VoiceOrCallFocus::None;
-        (want_busy != prev_busy).then_some(want_busy)
-    }
-
-    /// Update CarPlay `ModesChanged` speech and phone-call audio focus inputs.
-    /// Returns `Some(active)` strictly on transient `Voice`/`Call` interruption edge transitions.
-    pub(super) fn on_modes_audio_changed(
-        &mut self,
-        speech_active: bool,
-        phone_call_active: bool,
-        push_hal: impl FnMut(HalCommand),
-    ) -> Option<bool> {
-        self.focus.modes_speech_active = speech_active;
-        self.focus.modes_phone_call_active = phone_call_active;
-        self.reconcile_voice_and_call_focus(push_hal)
-    }
-
-    /// Update iAP2 `CallState` audio focus input.
-    /// Returns `Some(active)` strictly on transient `Voice`/`Call` interruption edge transitions.
-    pub(super) fn on_call_state_changed(
-        &mut self,
-        active: bool,
-        push_hal: impl FnMut(HalCommand),
-    ) -> Option<bool> {
-        self.focus.call_state_active = active;
-        self.reconcile_voice_and_call_focus(push_hal)
+        self.focus.voice_or_call = want;
+        match (
+            prev == VoiceOrCallFocus::None,
+            want == VoiceOrCallFocus::None,
+        ) {
+            (true, false) => Some(DaemonDirective::PauseNativeUsbAudio),
+            (false, true) => Some(DaemonDirective::ResumeNativeUsbAudio),
+            _ => None,
+        }
     }
 
     pub(super) fn on_alt_audio_changed(&mut self, active: bool) -> Option<HalCommand> {
@@ -371,19 +346,17 @@ impl AudioNavController {
         None
     }
 
-    /// Clear all CarPlay audio focus inputs/emitted state on disconnect or distinct-device takeover.
-    /// Returns `true` iff a transient `Voice` or `Call` focus interruption was active (so the caller
-    /// can emit `ResumeNativeUsbAudio`).
+    /// Clear all CarPlay audio focus state on disconnect or distinct-device takeover.
+    /// Returns `Some(DaemonDirective::ResumeNativeUsbAudio)` iff a `Voice` or `Call` interruption
+    /// was active.
     pub(super) fn reset_focus_on_carplay_disconnect(
         &mut self,
         mut push_hal: impl FnMut(HalCommand),
-    ) -> bool {
-        let was_voice_or_call = self.focus.emitted_voice_or_call != VoiceOrCallFocus::None;
-        self.focus.call_state_active = false;
-        self.focus.modes_phone_call_active = false;
-        self.focus.modes_speech_active = false;
+    ) -> Option<DaemonDirective> {
+        let resume_usb = (self.focus.voice_or_call != VoiceOrCallFocus::None)
+            .then_some(DaemonDirective::ResumeNativeUsbAudio);
+        self.focus.voice_or_call = VoiceOrCallFocus::None;
         self.focus.alt_audio_active = false;
-        self.focus.emitted_voice_or_call = VoiceOrCallFocus::None;
         for stream in [
             MzdAudioStream::Call,
             MzdAudioStream::Voice,
@@ -394,7 +367,7 @@ impl AudioNavController {
                 active: false,
             });
         }
-        was_voice_or_call
+        resume_usb
     }
 
     pub(super) fn tick_nav_split_tail(
