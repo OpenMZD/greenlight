@@ -109,7 +109,7 @@ fn stage_zip_extracts_flat_and_wrapper_reclaims_stale_dirs_and_swaps_atomically(
     fs::create_dir_all(persist.join("staged-update.prev")).unwrap();
     fs::write(persist.join("staged-update.prev/old.bin"), b"stale-prev").unwrap();
 
-    // 1. Flat archive with nested subdir (mirrors real greenlight-*-live-usb.zip layout).
+    // 1. Flat archive with nested subdir (mirrors real greenlight-*-usb.zip / .mzd layout).
     let flat_zip = write_zip(
         td.path(),
         "flat.zip",
@@ -369,7 +369,16 @@ fn companion_http_update_reclaims_stale_temps_enforces_sync_trigger_and_clears_b
     let srv = SetupServerHandle::start(cfg, None).unwrap();
     let addr = srv.bind_addr();
 
-    // 1. GET /api/state surfaces last_boot_error + can_install_update; POST /api/clear-boot-error clears it.
+    // 1. GET / serves Companion UI with .mzd/.zip picker; GET /api/state surfaces
+    //    last_boot_error + can_install_update; POST /api/clear-boot-error clears it.
+    let (st_ui, ui_html) = http_send(
+        addr,
+        format!("GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(st_ui, 200);
+    assert!(ui_html.contains("accept=\".mzd,.zip,application/zip,application/octet-stream\""));
+    assert!(ui_html.contains("Install System Update (.mzd)"));
+
     let (st, body) = http_send(
         addr,
         format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
@@ -414,7 +423,7 @@ fn companion_http_update_reclaims_stale_temps_enforces_sync_trigger_and_clears_b
         ("zImage", b"KERNEL-HTTP", None),
     ]);
     let mut raw_req = format!(
-        "POST /api/update HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /api/update HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         zip_bytes.len()
     )
     .into_bytes();

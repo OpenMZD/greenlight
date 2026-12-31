@@ -37,6 +37,6 @@ MZD_REQUIRE_REAL_3PROC_TEST=1 \
 # 3. Bookworm ARMv7 Clippy, release ELF & mzd-check 4/4 (Docker SSOT)
 cargo xtask build-usb --elf-only
 
-# 4. Full Live-USB + Two-Stage bundle (fast local zstd -3; --ci --repro uses zstd -19)
-cargo xtask build-usb --zip
+# 4. Full Live-USB + Companion .mzd bundle (greenlight-<ver>-usb.zip, greenlight-<ver>.mzd, SHA256SUMS)
+cargo xtask build-usb
 ```

@@ -79,10 +79,25 @@ impl DevSyncController {
             push_qr_failed(out, &ap_ssid, "Shift to Park to set up Internet Wi-Fi");
             return;
         }
-        match &self.wlan0 {
+        let ssh_configured = self.effective_trusted_ssh_count(vctx) > 0;
+        match &mut self.wlan0 {
             Wlan0RadioState::ApIdle => {}
             Wlan0RadioState::ApCompanion(old) => {
                 if !old.handle.is_finished() {
+                    if old.deferred_stop {
+                        old.deferred_stop = false;
+                        let url = old.handle.setup_url();
+                        out.kodo_inputs
+                            .push(KodoInput::DevWifiSetupUpdate(DevWifiSetupUi {
+                                phase: DevQrPhase::Waiting,
+                                ap_ssid: StackStr::from_str_trunc(&old.ap_ssid),
+                                url: StackStr::from_str_trunc(&url),
+                                host_port: StackStr::from_str_trunc(&old.host_port),
+                                saved_ssid: StackStr::new(),
+                                ssh_configured,
+                                error: StackStr::new(),
+                            }));
+                    }
                     return;
                 }
                 if let Wlan0RadioState::ApCompanion(done) =
@@ -121,6 +136,7 @@ impl DevSyncController {
             .unwrap_or_else(|| "Never".to_string());
         let hal_live = Arc::new(AtomicBool::new(vctx.hal_connected));
         let qr_cancel = Arc::new(AtomicBool::new(false));
+        let apply_in_flight = Arc::new(AtomicBool::new(false));
         let (apply_tx, apply_rx) = mpsc::channel::<ApplyStagedReplyTx>();
         let (can_install_update, install_update_reason) = self.update_install_policy(vctx);
         let update_install_gate: Option<UpdateInstallGateFn> = if can_install_update {
@@ -139,6 +155,7 @@ impl DevSyncController {
             Some(build_synchronous_apply_trigger(
                 Arc::clone(&hal_live),
                 Arc::clone(&qr_cancel),
+                Arc::clone(&apply_in_flight),
                 apply_tx,
             ))
         } else {
@@ -195,6 +212,8 @@ impl DevSyncController {
                     host_port,
                     ap_ssid,
                     hal_live,
+                    apply_in_flight,
+                    deferred_stop: false,
                     apply_staged_rx: apply_rx,
                 });
             }
@@ -231,6 +250,26 @@ impl DevSyncController {
             handles.push(qr.handle);
         }
         handles
+    }
+
+    /// Handle parked dash dismissal (`StopDevWifiSetup`). If Layer-1 `ApplyStaged` verification is
+    /// already in flight while parked and awake, defer Companion teardown until `HalAck` resolves
+    /// (or a real safety interlock / shutdown interrupts immediately) so the phone never sees a
+    /// false `409 cancelled` error while `mzdd` continues verifying and rebooting.
+    pub(super) fn stop_qr_setup_from_ui(
+        &mut self,
+        vctx: DevSyncVehicleCtx,
+        out: &mut DevSyncOutputs,
+    ) {
+        if vctx.is_parked_awake()
+            && let Wlan0RadioState::ApCompanion(ref mut qr) = self.wlan0
+            && qr.apply_in_flight.load(Ordering::Acquire)
+        {
+            qr.deferred_stop = true;
+            gl_log!("DEV_SYNC_QR_STOP_DEFERRED_FOR_APPLY_STAGED");
+            return;
+        }
+        self.stop_qr_setup(false, out);
     }
 
     pub(super) fn stop_qr_setup(&mut self, notify_kodo: bool, out: &mut DevSyncOutputs) {
@@ -272,6 +311,7 @@ impl DevSyncController {
         let mut apply_replies = Vec::new();
         let mut legacy_saved = None;
         let mut finished = false;
+        let mut deferred_stop_ready = false;
         let mut meta = None;
 
         if let Wlan0RadioState::ApCompanion(ref qr) = self.wlan0 {
@@ -287,6 +327,7 @@ impl DevSyncController {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
             }
             finished = qr.handle.is_finished();
+            deferred_stop_ready = qr.deferred_stop && !qr.apply_in_flight.load(Ordering::Acquire);
             meta = Some((qr.ap_ssid.clone(), qr.host_port.clone()));
         }
 
@@ -358,8 +399,10 @@ impl DevSyncController {
                     ..DevWifiSetupUi::default()
                 }));
             self.stop_qr_setup(false, out);
-        } else if finished && matches!(self.wlan0, Wlan0RadioState::ApCompanion(_)) {
-            self.stop_qr_setup(true, out);
+        } else if (finished || (deferred_stop_ready && apply_replies.is_empty()))
+            && matches!(self.wlan0, Wlan0RadioState::ApCompanion(_))
+        {
+            self.stop_qr_setup(finished && !deferred_stop_ready, out);
         }
 
         for reply_tx in apply_replies {
@@ -378,12 +421,6 @@ impl DevSyncController {
             return (
                 false,
                 Some("Mazda HAL is offline; cannot install system update.".to_string()),
-            );
-        }
-        if !self.env.staged_update_supported {
-            return (
-                false,
-                Some("System update installation requires a newer Layer-1 runtime.".to_string()),
             );
         }
         (true, None)
@@ -414,12 +451,6 @@ impl DevSyncController {
             )));
             return;
         }
-        if !self.env.staged_update_supported {
-            req.resolve(Err(ApplyStagedUpdateError::Unavailable(
-                "Layer-1 mzd-protocol does not yet expose UsbUpdateMode::ApplyStaged.".to_string(),
-            )));
-            return;
-        }
         if out.apply_staged_update.is_some() {
             req.resolve(Err(ApplyStagedUpdateError::Unavailable(
                 "Another system update request is already pending.".to_string(),
@@ -430,13 +461,24 @@ impl DevSyncController {
     }
 }
 
+struct ApplyInFlightGuard(Arc<AtomicBool>);
+
+impl Drop for ApplyInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 fn build_synchronous_apply_trigger(
     hal_live: Arc<AtomicBool>,
     qr_cancel: Arc<AtomicBool>,
+    apply_in_flight: Arc<AtomicBool>,
     apply_tx: mpsc::Sender<ApplyStagedReplyTx>,
 ) -> ApplyStagedUpdateFn {
     let req_tx = Arc::new(Mutex::new(apply_tx));
     Arc::new(move |_receipt: &StagedBundleReceipt| {
+        apply_in_flight.store(true, Ordering::Release);
+        let _in_flight_guard = ApplyInFlightGuard(Arc::clone(&apply_in_flight));
         if qr_cancel.load(Ordering::Acquire) {
             return Err(ApplyStagedUpdateError::Unavailable(
                 "System update cancelled before Layer-1 confirmed.".to_string(),

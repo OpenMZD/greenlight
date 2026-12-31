@@ -360,7 +360,6 @@ impl TestHarness {
             ap_iface: "wlan0".to_string(),
             hostapd_conf_path: hostapd_conf,
             mzd_persist_dir,
-            staged_update_supported: false,
             dev_diag_ram_marker: sys_dir.join("dev-diag-ram"),
             diag_queue_dir,
             ssh_runtime_dir,
@@ -3568,7 +3567,9 @@ fn hal_bridge_apply_staged_resolves_only_on_deferred_ack_and_fails_on_disconnect
     use crate::supervisor::dev_sync::ApplyStagedUpdateRequest;
     use crate::supervisor::hal_bridge::HalBridge;
     use greenlight_sync::ApplyStagedUpdateError;
-    use mzd_protocol::{AckStatus, HAL_SOCK_FILE, HalAck, HalServer, UsbUpdateMode};
+    use mzd_protocol::{
+        AckStatus, HAL_SOCK_FILE, HalAck, HalCommand, HalFrame, HalServer, UsbUpdateMode,
+    };
     use std::sync::mpsc;
 
     let td = TempDirGuard::new("hal-staged-ack");
@@ -3576,7 +3577,7 @@ fn hal_bridge_apply_staged_resolves_only_on_deferred_ack_and_fails_on_disconnect
     let mut client = MzdGuestClient::new(td.path());
     assert!(client.connect_with_wait(Duration::from_secs(1)));
     let dl = Instant::now() + Duration::from_secs(2);
-    let _srv_conn = loop {
+    let mut srv_conn = loop {
         if let Ok(Some(c)) = hal_srv.accept_nonblocking() {
             break c;
         }
@@ -3586,39 +3587,32 @@ fn hal_bridge_apply_staged_resolves_only_on_deferred_ack_and_fails_on_disconnect
     let mut bridge = HalBridge::from_client_for_test(client);
     let mut engine = KodoEngine::new();
 
-    // 1. `mode = None` fails closed immediately without queuing any ACK.
-    let (tx0, rx0) = mpsc::sync_channel(1);
-    assert!(
-        bridge
-            .request_apply_staged_update(None, ApplyStagedUpdateRequest::new(Some(tx0)))
-            .is_err()
-    );
-    assert!(matches!(
-        rx0.try_recv(),
-        Ok(Err(ApplyStagedUpdateError::Unavailable(_)))
-    ));
-
-    // 2. Live dispatch defers resolution strictly until matching HalFrame::Ack(Ok).
+    // 1. Live dispatch emits `HalCommand::UsbUpdate { mode: UsbUpdateMode::ApplyStaged }` with
+    //    `want_ack: true` and defers resolution strictly until matching `HalFrame::Ack(Ok)`.
     let (tx1, rx1) = mpsc::sync_channel(1);
     let cmd_id = bridge
-        .request_apply_staged_update(
-            Some(UsbUpdateMode::Install),
-            ApplyStagedUpdateRequest::new(Some(tx1)),
-        )
+        .request_apply_staged_update(ApplyStagedUpdateRequest::new(Some(tx1)))
         .unwrap();
     assert!(
         rx1.try_recv().is_err(),
         "must not resolve before HalFrame::Ack arrives"
     );
+    assert_eq!(
+        srv_conn.recv().unwrap(),
+        HalFrame::Command {
+            id: cmd_id,
+            want_ack: true,
+            cmd: HalCommand::UsbUpdate {
+                mode: UsbUpdateMode::ApplyStaged,
+            },
+        }
+    );
 
-    // Second concurrent request while verifying is rejected immediately.
+    // Second concurrent request while verifying is rejected immediately without sending a frame.
     let (tx_dup, rx_dup) = mpsc::sync_channel(1);
     assert!(
         bridge
-            .request_apply_staged_update(
-                Some(UsbUpdateMode::Install),
-                ApplyStagedUpdateRequest::new(Some(tx_dup)),
-            )
+            .request_apply_staged_update(ApplyStagedUpdateRequest::new(Some(tx_dup)))
             .is_err()
     );
     assert!(matches!(
@@ -3652,14 +3646,21 @@ fn hal_bridge_apply_staged_resolves_only_on_deferred_ack_and_fails_on_disconnect
     );
     assert_eq!(rx1.try_recv().unwrap(), Ok(()));
 
-    // 3. Matching BlockedByInterlock ACK fails closed with Unavailable.
+    // 2. Matching BlockedByInterlock ACK fails closed with Unavailable.
     let (tx2, rx2) = mpsc::sync_channel(1);
     let cmd_id2 = bridge
-        .request_apply_staged_update(
-            Some(UsbUpdateMode::Install),
-            ApplyStagedUpdateRequest::new(Some(tx2)),
-        )
+        .request_apply_staged_update(ApplyStagedUpdateRequest::new(Some(tx2)))
         .unwrap();
+    assert_eq!(
+        srv_conn.recv().unwrap(),
+        HalFrame::Command {
+            id: cmd_id2,
+            want_ack: true,
+            cmd: HalCommand::UsbUpdate {
+                mode: UsbUpdateMode::ApplyStaged,
+            },
+        }
+    );
     bridge.handle_lifecycle_ack(
         cmd_id2,
         &HalAck {
@@ -3677,14 +3678,21 @@ fn hal_bridge_apply_staged_resolves_only_on_deferred_ack_and_fails_on_disconnect
         ))
     );
 
-    // 4. HAL disconnect (`fail_pending_apply_staged`) fails closed immediately.
+    // 3. HAL disconnect (`fail_pending_apply_staged`) fails closed immediately.
     let (tx3, rx3) = mpsc::sync_channel(1);
-    let _cmd_id3 = bridge
-        .request_apply_staged_update(
-            Some(UsbUpdateMode::Install),
-            ApplyStagedUpdateRequest::new(Some(tx3)),
-        )
+    let cmd_id3 = bridge
+        .request_apply_staged_update(ApplyStagedUpdateRequest::new(Some(tx3)))
         .unwrap();
+    assert_eq!(
+        srv_conn.recv().unwrap(),
+        HalFrame::Command {
+            id: cmd_id3,
+            want_ack: true,
+            cmd: HalCommand::UsbUpdate {
+                mode: UsbUpdateMode::ApplyStaged,
+            },
+        }
+    );
     bridge.fail_pending_apply_staged("Mazda HAL disconnected");
     assert_eq!(
         rx3.try_recv().unwrap(),
@@ -3696,8 +3704,7 @@ fn hal_bridge_apply_staged_resolves_only_on_deferred_ack_and_fails_on_disconnect
 
 #[test]
 fn companion_update_policy_gates_live_usb_and_routes_synchronous_apply_trigger() {
-    let mut h = TestHarness::new("comp-upd-sync", vec!["wlan0".into()], false, false);
-    h.env.staged_update_supported = true;
+    let h = TestHarness::new("comp-upd-sync", vec!["wlan0".into()], false, false);
     fs::write(
         h.env
             .mzd_persist_dir
@@ -3706,7 +3713,7 @@ fn companion_update_policy_gates_live_usb_and_routes_synchronous_apply_trigger()
     )
     .unwrap();
 
-    // Live-USB Try disables update install even when staged_update_supported is true.
+    // Live-USB Try disables update install.
     let mut live_vctx = parked_running();
     live_vctx.storage = StorageTarget::LiveUsbTry;
     let mut ctrl_live = h.build_controller();
@@ -3839,4 +3846,82 @@ fn companion_update_policy_gates_live_usb_and_routes_synchronous_apply_trigger()
     assert!(resp2.starts_with("HTTP/1.1 409 Conflict"));
     assert!(resp2.contains("System update cancelled before Layer-1 confirmed"));
     ctrl2.shutdown_all();
+}
+
+#[test]
+fn companion_update_parked_stop_defers_until_apply_staged_settles() {
+    let h = TestHarness::new("comp-upd-defer", vec!["wlan0".into()], false, false);
+    let vctx = parked_running();
+    let mut ctrl = h.build_controller();
+    let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+    let addr: SocketAddr = ctrl
+        .setup_url()
+        .unwrap()
+        .strip_prefix("HTTP://")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let mut cur = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cur);
+        zw.start_file("cmu-boot.toml", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"schema = 1\nversion = \"2.0.1\"\n").unwrap();
+        zw.finish().unwrap();
+    }
+    let zip_bytes = cur.into_inner();
+    let mut raw_post = format!(
+        "POST /api/update HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        zip_bytes.len()
+    )
+    .into_bytes();
+    raw_post.extend_from_slice(&zip_bytes);
+
+    let t = thread::spawn(move || {
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(&raw_post).unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    });
+    let mut pending = None;
+    let dl = Instant::now() + Duration::from_secs(3);
+    while pending.is_none() && Instant::now() < dl {
+        let out = ctrl.poll(vctx, Instant::now());
+        if out.apply_staged_update.is_some() {
+            pending = out.apply_staged_update;
+        } else {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let req = pending.expect("ApplyStagedUpdateRequest");
+
+    // Parked dash dismissal (`StopDevWifiSetup`) keeps ApCompanion alive & waiter open.
+    let _ = ctrl.handle_action(DevSyncAction::StopDevWifiSetup, vctx, Instant::now());
+    let _ = ctrl.poll(vctx, Instant::now());
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApCompanion);
+    thread::sleep(Duration::from_millis(40));
+    assert!(
+        !t.is_finished(),
+        "parked StopDevWifiSetup must not falsely abort in-flight ApplyStaged HTTP waiter"
+    );
+
+    // Once Layer-1 Ack(Ok) arrives, HTTP returns 200 OK and deferred teardown completes cleanly.
+    req.resolve(Ok(()));
+    let resp = t.join().unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(resp.contains("\"rebooting\":true"));
+    let dl_stop = Instant::now() + Duration::from_secs(2);
+    while ctrl.wlan0_state() != Wlan0RadioTag::ApIdle && Instant::now() < dl_stop {
+        let _ = ctrl.poll(vctx, Instant::now());
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        ctrl.wlan0_state(),
+        Wlan0RadioTag::ApIdle,
+        "deferred StopDevWifiSetup must complete once ApplyStaged settles"
+    );
+    ctrl.shutdown_all();
 }

@@ -174,7 +174,7 @@ jobs:
           rm -rf "$OUT_DIR"
           cargo xtask build-usb --ci --elf-only --out-dir "$OUT_DIR"
           ls -lh "$OUT_DIR"
-          cat "${OUT_DIR}/greenlight-SHA256SUMS.txt"
+          cat "${OUT_DIR}/SHA256SUMS"
 
       - name: Prepare ARMv7 Cargo Cache for Save
         if: steps.armhf_cargo_cache.outputs.cache-hit != 'true'

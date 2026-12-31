@@ -170,12 +170,11 @@ impl HalBridge {
         }
     }
 
-    /// Dispatch a Layer-1 staged-update apply command and track its deferred honest
-    /// `HalFrame::Ack` (resolved strictly inside [`Self::handle_lifecycle_ack`] or failed closed
-    /// on HAL disconnect/reset).
+    /// Dispatch `HalCommand::UsbUpdate { mode: UsbUpdateMode::ApplyStaged }` and track its
+    /// deferred honest `HalFrame::Ack` (resolved strictly inside [`Self::handle_lifecycle_ack`] or
+    /// failed closed on HAL disconnect/reset).
     pub(super) fn request_apply_staged_update(
         &mut self,
-        mode: Option<UsbUpdateMode>,
         req: ApplyStagedUpdateRequest,
     ) -> Result<u32, &'static str> {
         if self.pending_apply_staged.is_some() {
@@ -184,13 +183,9 @@ impl HalBridge {
             )));
             return Err("System update already in progress");
         }
-        let Some(mode) = mode else {
-            req.resolve(Err(ApplyStagedUpdateError::Unavailable(
-                "Layer-1 mzd-protocol does not yet expose UsbUpdateMode::ApplyStaged.".to_string(),
-            )));
-            return Err("Staged update ready; Layer-1 ApplyStaged unavailable");
-        };
-        let Some(id) = self.send_hal(HalCommand::UsbUpdate { mode }) else {
+        let Some(id) = self.send_hal(HalCommand::UsbUpdate {
+            mode: UsbUpdateMode::ApplyStaged,
+        }) else {
             req.resolve(Err(ApplyStagedUpdateError::Unavailable(
                 "Mazda HAL unavailable; could not start staged update.".to_string(),
             )));
@@ -263,7 +258,7 @@ impl HalBridge {
             } else {
                 let detail = ack.detail.trim();
                 let (notice, msg) = match ack.status {
-                    AckStatus::BlockedByInterlock | AckStatus::InhibitedByReverse => (
+                    AckStatus::InhibitedByReverse => (
                         "Shift to Park to Update",
                         if detail.is_empty() {
                             "Shift to Park to install a system update.".to_string()
@@ -271,6 +266,18 @@ impl HalBridge {
                             detail.to_string()
                         },
                     ),
+                    AckStatus::BlockedByInterlock => {
+                        let generic =
+                            detail.is_empty() || detail.eq_ignore_ascii_case("usb_update blocked");
+                        if generic {
+                            (
+                                "Park with engine on (>11V)",
+                                "Car must be parked with sufficient battery (>11V) to install a system update.".to_string(),
+                            )
+                        } else {
+                            ("Shift to Park to Update", detail.to_string())
+                        }
+                    }
                     _ => (
                         if detail.is_empty() {
                             "System update rejected"
