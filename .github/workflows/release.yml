@@ -28,7 +28,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN_VERSION: "1.100.1"
-  MZD_TOOLS_VERSION: "0.4.8"
   MAX_BINARY_BYTES: "6291456"
 
 jobs:
@@ -117,27 +116,25 @@ jobs:
         with:
           key: linux-xtask
 
-      - name: Verify Dockerfile.armhf Matches Pinned MZD_TOOLS_VERSION
-        run: |
-          grep -Fq "ARG MZD_TOOLS_VERSION=${MZD_TOOLS_VERSION}" scripts/Dockerfile.armhf
+      - name: Load Pinned Tool Versions & Image Tag from mzd-kit.lock
+        run: cargo xtask lock-env >> "$GITHUB_ENV"
 
       - name: Restore Cached ARMv7 Docker Builder Image
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/greenlight-armhf-image.tar.zst
-          key: greenlight-armhf-img-${{ hashFiles('scripts/Dockerfile.armhf') }}
+          key: greenlight-armhf-img-${{ env.GREENLIGHT_ARMHF_IMAGE_SHA12 }}
 
       - name: Load or Build Pinned ARMv7 Docker Builder Image
         run: |
           set -euo pipefail
-          IMG_SHA12="$(sha256sum scripts/Dockerfile.armhf | awk '{print substr($1,1,12)}')"
-          IMG="greenlight-armhf:${IMG_SHA12}"
+          IMG="greenlight-armhf:${GREENLIGHT_ARMHF_IMAGE_SHA12}"
           CACHE_TAR="${RUNNER_TEMP}/greenlight-armhf-image.tar.zst"
           if [ -f "$CACHE_TAR" ]; then
             zstd -dc "$CACHE_TAR" | docker load
           fi
           if ! docker image inspect "$IMG" >/dev/null 2>&1; then
-            docker build -f scripts/Dockerfile.armhf -t "$IMG" scripts
+            docker build --build-arg "MZD_TOOLS_VERSION=${MZD_TOOLS_VERSION}" -f scripts/Dockerfile.armhf -t "$IMG" scripts
             docker save "$IMG" | zstd -3 -T0 -o "$CACHE_TAR"
           fi
 
@@ -231,7 +228,7 @@ jobs:
 
           ### Reproducibility & Conformance Attestation
           - Built twice from independent clean directory paths via \`cargo xtask build-usb --ci --repro --zip\` inside pinned \`scripts/Dockerfile.armhf\` (\`mirror.gcr.io/library/rust:${RUST_TOOLCHAIN_VERSION}-slim-bookworm\`, \`--locked --offline\`, commit \`SOURCE_DATE_EPOCH\`, \`--remap-path-prefix\`, deterministic USTAR + \`zstd -19 -T1\`, and deterministic deflated ZIP) and verified byte-for-byte identical.
-          - Passed \`mzd-check ${MZD_TOOLS_VERSION}\` \`elf --max-glibc 2.34\`, \`glsl\`, \`manifest\`, and \`package\` gates (zero \`MZD_COMPAT_WARN\`) and \`mzd-pack ${MZD_TOOLS_VERSION} verify\` across the unified zero-gap multi-frame \`guest-initramfs-hw11-fastboot.cpio.zst\`.
+          - Passed \`mzd-check ${KIT_VERSION}\` \`elf --max-glibc 2.34\`, \`glsl\`, \`manifest\`, and \`package\` gates (zero \`MZD_COMPAT_WARN\`) and \`mzd-pack ${KIT_VERSION} verify\` across the unified zero-gap multi-frame \`guest-initramfs-hw11-fastboot.cpio.zst\`.
 
           \`\`\`text
           $(cat greenlight-SHA256SUMS.txt)
