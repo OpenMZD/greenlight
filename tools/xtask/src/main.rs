@@ -38,7 +38,7 @@ enum Cmd {
     BuildUsb(BuildUsbArgs),
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct ModeFlags {
     /// Fail-closed CI/Release mode (forbids --diag, --fast, and --local-* overrides).
     #[arg(long)]
@@ -51,7 +51,7 @@ pub struct ModeFlags {
     pub repro: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct PackFlags {
     /// Also create a deterministic flat .zip archive for FAT32 USB extraction.
     #[arg(long)]
@@ -64,7 +64,7 @@ pub struct PackFlags {
     pub fast: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct LocalFlags {
     /// Clean the warm Cargo target cache before building.
     #[arg(long)]
@@ -85,7 +85,7 @@ pub struct LocalFlags {
     pub host_gid: Option<u32>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct BuildUsbArgs {
     #[command(flatten)]
     pub mode: ModeFlags,
@@ -565,4 +565,143 @@ pub fn run_capture(cmd: &mut Command, label: &str) -> DynResult<String> {
         return Err(format!("{label} failed ({}):\n{text}", out.status).into());
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::container::{write_tar_zst, write_zip, zip_compression_for};
+    use std::os::unix::fs::symlink;
+    use zip::{CompressionMethod, ZipArchive};
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = env::temp_dir().join(format!("gl-xtask-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).expect("mkdir tmp");
+        d
+    }
+
+    #[test]
+    fn validate_flags_enforces_ci_and_elf_only_invariants() {
+        let mut a = BuildUsbArgs::default();
+        a.mode.ci = true;
+        a.pack.fast = true;
+        assert!(validate_flags(&a, false, false).is_err());
+
+        let mut b = BuildUsbArgs::default();
+        b.pack.fast = true;
+        assert!(validate_flags(&b, true, false).is_err());
+        assert!(validate_flags(&b, false, true).is_err());
+        assert!(validate_flags(&b, false, false).is_ok());
+
+        let mut c = BuildUsbArgs::default();
+        c.mode.ci = true;
+        c.local.local_base = Some(PathBuf::from("base.tar.zst"));
+        assert!(validate_flags(&c, false, false).is_err());
+
+        let mut d = BuildUsbArgs::default();
+        d.mode.elf_only = true;
+        d.pack.zip = true;
+        assert!(validate_flags(&d, false, false).is_err());
+    }
+
+    #[test]
+    fn resolve_version_validates_semver_and_defaults_from_cargo_toml() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repo root");
+        let local_ver = resolve_version(root, &BuildUsbArgs::default()).expect("default local");
+        assert!(local_ver.ends_with("-local"));
+
+        let mut ci = BuildUsbArgs::default();
+        ci.mode.ci = true;
+        let ci_ver = resolve_version(root, &ci).expect("default ci");
+        assert!(!ci_ver.ends_with("-local"));
+
+        let ok = BuildUsbArgs {
+            version: Some("2.0.0-rc9".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_version(root, &ok).expect("rc9"), "2.0.0-rc9");
+
+        for bad in ["2.0", "v2.0.0", "2.0.0-", "2.0.0-bad/ver", "foo.bar.baz"] {
+            let arg = BuildUsbArgs {
+                version: Some(bad.to_owned()),
+                ..Default::default()
+            };
+            assert!(
+                resolve_version(root, &arg).is_err(),
+                "expected err for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn archives_are_deterministic_select_stored_for_precompressed_and_reject_symlinks() {
+        assert_eq!(
+            zip_compression_for("guest-initramfs-hw11-fastboot.cpio.zst"),
+            CompressionMethod::Stored
+        );
+        assert_eq!(
+            zip_compression_for("stage2-overlay.cpio.gz"),
+            CompressionMethod::Stored
+        );
+        assert_eq!(
+            zip_compression_for("slot-initramfs-hw11.cpio.LZ4"),
+            CompressionMethod::Stored
+        );
+        assert_eq!(
+            zip_compression_for("cmu-boot.toml"),
+            CompressionMethod::Deflated
+        );
+        assert_eq!(zip_compression_for("zImage"), CompressionMethod::Deflated);
+
+        let dir = tmp_dir("archives");
+        let bundle = dir.join("live-usb");
+        fs::create_dir_all(bundle.join("boot")).expect("mkdir boot");
+        fs::write(bundle.join("boot/install-tips.txt"), b"tip\n").expect("tip");
+        fs::write(bundle.join("cmu-boot.toml"), b"version = \"2.0.0\"\n").expect("toml");
+        fs::write(
+            bundle.join("guest-initramfs-hw11-fastboot.cpio.zst"),
+            b"\x28\xb5\x2f\xfdprecompressed",
+        )
+        .expect("zst");
+
+        let (t1, t2) = (dir.join("a.tar.zst"), dir.join("b.tar.zst"));
+        write_tar_zst(&bundle, &t1, 1_700_000_000, false).expect("tar1");
+        write_tar_zst(&bundle, &t2, 1_700_000_000, false).expect("tar2");
+        assert_eq!(fs::read(&t1).expect("t1"), fs::read(&t2).expect("t2"));
+
+        let (z1, z2) = (dir.join("a.zip"), dir.join("b.zip"));
+        write_zip(&bundle, &z1, 1_700_000_000).expect("zip1");
+        write_zip(&bundle, &z2, 1_700_000_000).expect("zip2");
+        assert_eq!(fs::read(&z1).expect("z1"), fs::read(&z2).expect("z2"));
+
+        let mut za = ZipArchive::new(File::open(&z1).expect("open zip")).expect("zip archive");
+        assert_eq!(
+            za.by_name("guest-initramfs-hw11-fastboot.cpio.zst")
+                .expect("zst entry")
+                .compression(),
+            CompressionMethod::Stored
+        );
+        assert_eq!(
+            za.by_name("cmu-boot.toml")
+                .expect("toml entry")
+                .compression(),
+            CompressionMethod::Deflated
+        );
+        assert_eq!(
+            za.by_name("boot/install-tips.txt")
+                .expect("tip entry")
+                .compression(),
+            CompressionMethod::Deflated
+        );
+
+        symlink("cmu-boot.toml", bundle.join("escape")).expect("symlink");
+        assert!(write_zip(&bundle, &dir.join("bad.zip"), 1_700_000_000).is_err());
+        assert!(write_tar_zst(&bundle, &dir.join("bad.tar.zst"), 1_700_000_000, false).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

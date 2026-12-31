@@ -22,8 +22,8 @@ and
 [`mzd-kit/docs/MZD_BOOT_GUIDE.md`](https://github.com/OpenMZD/mzd-kit/blob/main/docs/MZD_BOOT_GUIDE.md)).
 
 All changes inside `OpenMZD/greenlight` are held to the following Layer-2
-Guest invariants (enforced automatically via
-`./scripts/check-safety-invariants.sh --strict` 10/10 and CI):
+Guest invariants (enforced via `mzd-check` 4/4, `cargo clippy -D warnings`,
+and CI):
 
 1. **Strict Layer-2 Isolation:** Zero direct access to internal Mazda hardware,
    flash, or vehicle-bus paths (`/dev/spidev*`, `/sys/class/gpio*`,

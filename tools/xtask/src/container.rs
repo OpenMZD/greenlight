@@ -7,11 +7,11 @@ use crate::{
 };
 use std::env;
 use std::fs::{self, File, Permissions};
-use std::io::Write;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, PrimitiveDateTime};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
 
@@ -379,62 +379,84 @@ fn stage_guest_toml(src: &Path, stage: &Path, ver: &str) -> DynResult<PathBuf> {
     Ok(dst)
 }
 
-fn write_tar_zst(dir: &Path, out: &Path, epoch: u64, fast: bool) -> DynResult<()> {
+pub(crate) fn write_tar_zst(dir: &Path, out: &Path, epoch: u64, fast: bool) -> DynResult<()> {
     let mut enc = zstd::Encoder::new(File::create(out)?, if fast { 3 } else { 19 })?;
-    if fast {
-        enc.multithread(0)?;
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    if fast && workers > 1 {
+        enc.multithread(workers)?;
     }
     let mut tb = tar::Builder::new(enc);
     tb.mode(tar::HeaderMode::Deterministic);
-    for (name, mode, data) in sorted_files(dir)? {
+    for (name, path, mode, size) in sorted_files(dir)? {
         let mut h = tar::Header::new_ustar();
-        h.set_size(data.len() as u64);
+        h.set_size(size);
         h.set_mode(mode);
         h.set_uid(0);
         h.set_gid(0);
         h.set_mtime(epoch);
         h.set_entry_type(tar::EntryType::Regular);
-        h.set_cksum();
-        tb.append_data(&mut h, name, data.as_slice())?;
+        let mut file = File::open(&path)?;
+        tb.append_data(&mut h, name, &mut file)?;
     }
     tb.into_inner()?.finish()?;
     Ok(())
 }
 
-fn write_zip(dir: &Path, out: &Path, epoch: u64) -> DynResult<()> {
-    let dt = DateTime::try_from(OffsetDateTime::from_unix_timestamp(epoch as i64)?)?;
+pub(crate) fn zip_compression_for(name: &str) -> CompressionMethod {
+    let lower = name.to_ascii_lowercase();
+    if [".zst", ".gz", ".lz4", ".xz", ".zip"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        CompressionMethod::Stored
+    } else {
+        CompressionMethod::Deflated
+    }
+}
+
+pub(crate) fn write_zip(dir: &Path, out: &Path, epoch: u64) -> DynResult<()> {
+    let odt = OffsetDateTime::from_unix_timestamp(epoch as i64)?;
+    let dt = DateTime::try_from(PrimitiveDateTime::new(odt.date(), odt.time()))?;
     let mut zw = ZipWriter::new(File::create(out)?);
-    for (name, mode, data) in sorted_files(dir)? {
+    for (name, path, mode, _) in sorted_files(dir)? {
         let opts = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
+            .compression_method(zip_compression_for(&name))
             .last_modified_time(dt)
             .unix_permissions(mode);
-        zw.start_file(name, opts)?;
-        zw.write_all(&data)?;
+        zw.start_file(&name, opts)?;
+        let mut file = File::open(&path)?;
+        io::copy(&mut file, &mut zw)?;
     }
     zw.finish()?;
     Ok(())
 }
 
-fn sorted_files(root: &Path) -> DynResult<Vec<(String, u32, Vec<u8>)>> {
-    fn walk(root: &Path, cur: &Path, out: &mut Vec<(String, u32, Vec<u8>)>) -> DynResult<()> {
+fn sorted_files(root: &Path) -> DynResult<Vec<(String, PathBuf, u32, u64)>> {
+    fn walk(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf, u32, u64)>) -> DynResult<()> {
         for entry in fs::read_dir(cur)? {
             let entry = entry?;
             let path = entry.path();
-            let ft = entry.file_type()?;
-            if ft.is_dir() {
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlink in bundle: {}", path.display()).into());
+            }
+            if meta.is_dir() {
                 walk(root, &path, out)?;
-            } else if ft.is_file() {
+            } else if meta.is_file() {
                 let rel = path
                     .strip_prefix(root)?
                     .to_string_lossy()
                     .replace('\\', "/");
-                let mode = if (entry.metadata()?.permissions().mode() & 0o111) != 0 {
+                let mode = if (meta.permissions().mode() & 0o111) != 0 {
                     0o755
                 } else {
                     0o644
                 };
-                out.push((rel, mode, fs::read(&path)?));
+                out.push((rel, path, mode, meta.len()));
+            } else {
+                return Err(
+                    format!("unsupported special file in bundle: {}", path.display()).into(),
+                );
             }
         }
         Ok(())
