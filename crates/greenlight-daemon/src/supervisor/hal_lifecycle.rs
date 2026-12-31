@@ -182,8 +182,13 @@ impl SupervisorCtx {
     ) {
         let ack_cmd_label = self.hal.take_ack_label(id);
         let handled_by_live_fm = if self.live_fm() {
-            self.native_fm
-                .on_ack(id, ack, clock.now_ms, &mut self.engine)
+            let handled = self
+                .native_fm
+                .on_ack(id, ack, clock.now_ms, &mut self.engine);
+            if handled {
+                self.sync_fm_tuner_availability();
+            }
+            handled
         } else {
             false
         };

@@ -47,7 +47,8 @@ pub use oem_icons::{
 pub use reconnect::{
     CANCELLED_QUIESCE_AP_SETTLE_MS, CancelledQuiesceAction, CancelledQuiescePoll,
     CarPlayReconnectPolicy, PairingCoexState, PairingHandoffState, RecoveryDeferReason,
-    RecoveryPowerReadiness, is_valid_bt_mac,
+    RecoveryPowerReadiness, WIFI_STA_CONNECT_STALL_MS, WIFI_STA_EVICT_ALL_NON_SERVICE,
+    WIFI_STA_EVICT_COOLDOWN_MS, is_valid_bt_mac, parse_ap_client_ipv4,
 };
 
 use audio_nav::AudioNavController;
@@ -58,6 +59,7 @@ use hud_nav::CarPlayHudNavController;
 use link_video::{CarPlayVideoWatchdog, ContinuityLinkState, VideoWatchdogStep};
 use location::LocationFeedController;
 use oem_icons::OemIconStore;
+use reconnect::WifiStaEvictGuard;
 
 use crate::clock_sync::PhoneTimeUpdate;
 use greenlight_carplay::{
@@ -97,6 +99,7 @@ pub struct GuestSubsystems {
     video_watchdog: CarPlayVideoWatchdog,
     pairing_coex: PairingCoexState,
     reconnect_policy: CarPlayReconnectPolicy,
+    sta_evict: WifiStaEvictGuard,
     active_session: ActiveSessionIdentity,
     explicit_target: ExplicitTargetTracker,
     focus: CarPlayFocusController,
@@ -104,6 +107,7 @@ pub struct GuestSubsystems {
     audio_nav: AudioNavController,
     hud_nav: CarPlayHudNavController,
     location: LocationFeedController,
+    native_fm_active: bool,
 
     pub outbox_continuity: VecDeque<ContinuityCommand>,
     pub outbox_hal: VecDeque<HalCommand>,
@@ -123,6 +127,7 @@ impl GuestSubsystems {
             video_watchdog: CarPlayVideoWatchdog::default(),
             pairing_coex: PairingCoexState::Idle,
             reconnect_policy: CarPlayReconnectPolicy::Auto,
+            sta_evict: WifiStaEvictGuard::default(),
             active_session: ActiveSessionIdentity::default(),
             explicit_target: ExplicitTargetTracker::default(),
             focus: CarPlayFocusController::default(),
@@ -130,6 +135,7 @@ impl GuestSubsystems {
             audio_nav: AudioNavController::new(),
             hud_nav: CarPlayHudNavController::default(),
             location: LocationFeedController::new(),
+            native_fm_active: false,
             outbox_continuity: VecDeque::new(),
             outbox_hal: VecDeque::new(),
             outbox_directives: VecDeque::new(),
@@ -163,6 +169,10 @@ impl GuestSubsystems {
 
     pub const fn is_media_muted(&self) -> bool {
         self.audio_nav.is_media_muted()
+    }
+
+    pub fn set_native_fm_active(&mut self, active: bool) {
+        self.native_fm_active = active;
     }
 
     pub const fn latest_session_id(&self) -> u64 {

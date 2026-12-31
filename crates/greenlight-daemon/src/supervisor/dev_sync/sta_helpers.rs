@@ -78,8 +78,7 @@ impl ApRestoreHandle {
 }
 
 /// Wait on a background STA worker thread for any preempted or draining `wlan0` Companion
-/// `SetupServerHandle`s to finish cancelling any in-flight transient `scan0` VIF and exit
-/// strictly before touching `iw` or `mzd-wifi-ap`.
+/// `SetupServerHandle`s to finish shutting down strictly before touching `iw` or `mzd-wifi-ap`.
 pub(super) fn drain_pre_sta_qr(handles: Vec<SetupServerHandle>) {
     for handle in handles {
         handle.shutdown();

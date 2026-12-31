@@ -4,7 +4,8 @@
 use super::{
     CANCELLED_QUIESCE_AP_SETTLE_MS, CancelledQuiesceAction, CancelledQuiescePoll,
     CarPlayReconnectPolicy, PairingCoexState, RecoveryDeferReason, RecoveryPowerReadiness,
-    is_valid_bt_mac,
+    WIFI_STA_CONNECT_STALL_MS, WIFI_STA_EVICT_ALL_NON_SERVICE, WIFI_STA_EVICT_COOLDOWN_MS,
+    WifiStaEvictGuard, is_valid_bt_mac, parse_ap_client_ipv4,
 };
 use crate::subsystems::{
     PAIRING_HANDOFF_COEX_GUARD_MS, PAIRING_HANDOFF_EARLY_DROP_MIN_MS, PAIRING_HANDOFF_TIMEOUT_MS,
@@ -362,4 +363,64 @@ fn pairing_coex_post_bond_handoff_releases_on_bt_detach_or_timeout() {
     assert!(coex.is_handoff_active());
     assert!(!coex.finish_handoff_on_session_connected());
     assert_eq!(coex, PairingCoexState::Idle);
+}
+
+#[test]
+fn wifi_sta_evict_guard_parses_ap_ipv4_and_enforces_stall_and_cooldown() {
+    assert_eq!(
+        parse_ap_client_ipv4(Some("192.168.100.100")),
+        Some([192, 168, 100, 100])
+    );
+    assert_eq!(
+        parse_ap_client_ipv4(Some(" ::ffff:192.168.100.200 ")),
+        Some([192, 168, 100, 200])
+    );
+    for bad in [
+        None,
+        Some(""),
+        Some("192.168.100.1"),
+        Some("192.168.100.99"),
+        Some("192.168.100.201"),
+        Some("192.0.2.10"),
+        Some("fe80::1"),
+        Some("0.0.0.0"),
+    ] {
+        assert_eq!(parse_ap_client_ipv4(bad), None, "must reject {bad:?}");
+    }
+
+    let mut guard = WifiStaEvictGuard::default();
+    // Fresh first connect arms stall detection without evicting; rapid double-tap before stall does not evict.
+    assert_eq!(guard.on_explicit_connect(false, false, 1_000), None);
+    assert_eq!(
+        guard.on_explicit_connect(false, false, 1_000 + WIFI_STA_CONNECT_STALL_MS - 1),
+        None
+    );
+    // Stalled retry emits clear-all 0.0.0.0; repeated taps inside cooldown are suppressed.
+    let retry_t = 1_000 + WIFI_STA_CONNECT_STALL_MS;
+    assert_eq!(
+        guard.on_explicit_connect(false, false, retry_t),
+        Some(WIFI_STA_EVICT_ALL_NON_SERVICE)
+    );
+    assert_eq!(
+        guard.on_explicit_connect(false, false, retry_t + WIFI_STA_EVICT_COOLDOWN_MS - 1),
+        None
+    );
+    assert_eq!(
+        guard.on_explicit_connect(false, true, retry_t + WIFI_STA_EVICT_COOLDOWN_MS),
+        None
+    );
+    assert_eq!(
+        guard.on_explicit_connect(false, false, retry_t + WIFI_STA_EVICT_COOLDOWN_MS),
+        Some(WIFI_STA_EVICT_ALL_NON_SERVICE)
+    );
+
+    // Explicit Cancel of a stalled attempt makes immediate retry eligible once cooldown passes.
+    guard.on_session_connected();
+    let base = 40_000;
+    assert_eq!(guard.on_explicit_connect(false, false, base), None);
+    guard.on_connect_cancelled();
+    assert_eq!(
+        guard.on_explicit_connect(false, false, base + 500),
+        Some(WIFI_STA_EVICT_ALL_NON_SERVICE)
+    );
 }

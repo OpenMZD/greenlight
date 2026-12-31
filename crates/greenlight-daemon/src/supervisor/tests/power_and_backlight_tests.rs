@@ -698,6 +698,7 @@ fn setup_prewake_carplay_session(
             connected: true,
             device_name: Some("Alexander’s iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1179,6 +1180,7 @@ fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1191,6 +1193,7 @@ fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1252,6 +1255,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1280,6 +1284,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1292,6 +1297,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1460,6 +1466,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some(mac.into()),
             session_id: 1,
         },
@@ -1474,6 +1481,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1537,6 +1545,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some(mac.into()),
             session_id: 2,
         },
@@ -1551,6 +1560,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 2,
         },
@@ -1599,6 +1609,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some(mac.into()),
             session_id: 1,
         },
@@ -1635,6 +1646,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 1,
         },
@@ -1664,6 +1676,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some(mac.into()),
             session_id: 2,
         },
@@ -1676,6 +1689,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 2,
         },
@@ -1956,6 +1970,7 @@ fn continuity_poll_drains_trailing_events_before_eof_teardown_resets_session_id(
         connected: true,
         device_name: Some("Driver iPhone".into()),
         wireless: true,
+        peer_ip: None,
         bt_mac: None,
         session_id: 4,
     }];
@@ -1981,6 +1996,7 @@ fn continuity_poll_drains_trailing_events_before_eof_teardown_resets_session_id(
         connected: false,
         device_name: None,
         wireless: true,
+        peer_ip: None,
         bt_mac: None,
         session_id: 4,
     }];
@@ -1998,4 +2014,120 @@ fn continuity_poll_drains_trailing_events_before_eof_teardown_resets_session_id(
     assert!(tore_down_video);
     assert!(!subsys.modes.carplay_connected());
     assert_eq!(subsys.latest_session_id(), 0);
+}
+
+#[test]
+fn supervisor_wifi_sta_evict_gate_blocks_active_carplay_reverse_pairing_power_hold_and_sta_sync() {
+    use crate::mzd_adapter::hal_command_label;
+    use crate::supervisor::kodo_actions::{
+        WifiStaEvictGate, can_evict_wifi_sta, is_evict_pairing_active,
+    };
+    use mzd_protocol::{HalCommand, PowerPhase};
+
+    assert_eq!(
+        hal_command_label(&HalCommand::EvictWifiSta { ipv4: [0, 0, 0, 0] }),
+        "EvictWifiSta"
+    );
+
+    let ok = WifiStaEvictGate {
+        reverse_engaged: false,
+        carplay_active: false,
+        pairing_active: false,
+        sta_sync_or_power_hold_active: false,
+        power_phase: PowerPhase::Running,
+    };
+    assert!(can_evict_wifi_sta(ok));
+    assert!(!can_evict_wifi_sta(WifiStaEvictGate {
+        reverse_engaged: true,
+        ..ok
+    }));
+    assert!(!can_evict_wifi_sta(WifiStaEvictGate {
+        carplay_active: true,
+        ..ok
+    }));
+    assert!(!can_evict_wifi_sta(WifiStaEvictGate {
+        pairing_active: true,
+        ..ok
+    }));
+    assert!(!can_evict_wifi_sta(WifiStaEvictGate {
+        sta_sync_or_power_hold_active: true,
+        ..ok
+    }));
+    for phase in [
+        PowerPhase::PowerHold,
+        PowerPhase::Quiescing,
+        PowerPhase::PoweringDown,
+    ] {
+        assert!(!can_evict_wifi_sta(WifiStaEvictGate {
+            power_phase: phase,
+            ..ok
+        }));
+    }
+
+    // (a) Same-frame SessionState(false) -> StartBtPairing race: abnormal teardown queues
+    //     EvictWifiSta earlier in the frame, then StartBtPairing activates pairing before
+    //     flush_post_step_outboxes -> supervisor gate suppresses the queued EvictWifiSta.
+    let mut engine = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.on_continuity_connected();
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            peer_ip: Some("192.168.100.103".into()),
+            bt_mac: Some("02:00:00:00:00:AA".into()),
+            session_id: 1,
+        },
+        1_000,
+        &mut engine,
+        1.0,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: true,
+            peer_ip: None,
+            bt_mac: None,
+            session_id: 1,
+        },
+        20_000,
+        &mut engine,
+        20.0,
+    );
+    assert!(subsys.outbox_hal.iter().any(|c| matches!(
+        c,
+        HalCommand::EvictWifiSta {
+            ipv4: [192, 168, 100, 103]
+        }
+    )));
+    subsys.on_set_pairing_mode(true);
+    engine.set_pairing_state(true, 120.0, false, "Mazda Greenlight");
+    let gate_after_start_pairing = WifiStaEvictGate {
+        pairing_active: is_evict_pairing_active(
+            subsys.is_bt_pairing_active(),
+            engine.frame().pairing.session.is_active(),
+            false,
+        ),
+        ..ok
+    };
+    assert!(!can_evict_wifi_sta(gate_after_start_pairing));
+
+    // (b) Inbound unsolicited BtSspRequest (`pending_ssp_addr.is_some()`): even with pairing
+    //     window closed, supervisor gate blocks EvictWifiSta while SSP confirmation is active.
+    subsys.on_set_pairing_mode(false);
+    engine.set_pairing_state(false, 0.0, false, "Mazda Greenlight");
+    assert!(!subsys.is_bt_pairing_active());
+    assert!(!engine.frame().pairing.session.is_active());
+    let pending_ssp_addr = Some("02:00:00:00:00:CC".to_string());
+    let gate_unsolicited_ssp = WifiStaEvictGate {
+        pairing_active: is_evict_pairing_active(
+            subsys.is_bt_pairing_active(),
+            engine.frame().pairing.session.is_active(),
+            pending_ssp_addr.is_some(),
+        ),
+        ..ok
+    };
+    assert!(!can_evict_wifi_sta(gate_unsolicited_ssp));
 }

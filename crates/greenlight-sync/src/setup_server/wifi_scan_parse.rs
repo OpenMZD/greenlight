@@ -131,7 +131,7 @@ impl BssAcc {
 /// Parse one raw `iw dev <iface> scan` output chunk and merge its BSS records into `best`,
 /// deduplicating by strongest RSSI (and strongest security on tie) while excluding `MZD-AP` and
 /// caller-specified `exclude_ssids`.
-pub(super) fn merge_iw_scan_networks_excluding(
+fn merge_iw_scan_networks_excluding(
     best: &mut BTreeMap<String, (i32, WifiScanSecurity)>,
     raw: &str,
     exclude_ssids: &[&str],
@@ -215,7 +215,7 @@ pub(super) fn merge_iw_scan_networks_excluding(
 
 /// Finalize a deduplicated network map into the top 24 networks sorted by strongest RSSI (descending)
 /// and SSID (ascending).
-pub(super) fn finalize_scanned_networks(
+fn finalize_scanned_networks(
     best: BTreeMap<String, (i32, WifiScanSecurity)>,
 ) -> Vec<ScannedWifiNetwork> {
     let mut items: Vec<ScannedWifiNetwork> = best

@@ -255,6 +255,7 @@ fn seek_requires_confirmed_fm_and_updates_dial_on_tuned() {
     fm.dispatched(Some(1), 100, &mut engine);
     assert!(fm.on_ack(1, &ok_ack(), 101, &mut engine));
     fm.on_tuner_state(TunerState::Tuning, 0, &mut engine);
+    assert!(!fm.is_active());
     fm.seek(true, &mut engine);
     assert!(
         fm.update(&mut engine, &mut subsys, None, None, 102)
@@ -267,6 +268,7 @@ fn seek_requires_confirmed_fm_and_updates_dial_on_tuned() {
 
     // Once Tuned, Seek queues HalCommand::SeekRadio and accepts the new confirmed frequency.
     fm.on_tuner_state(TunerState::Tuned, 98_700, &mut engine);
+    assert!(fm.is_active());
     assert!(
         fm.update(&mut engine, &mut subsys, None, None, 103)
             .is_none()

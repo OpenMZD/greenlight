@@ -16,6 +16,27 @@ use super::{
 /// giving `mzdd`'s async `mzd-ap-recover` (~750 ms `hostapd` bring-up) time to finish before
 /// `cprxd` pages the phone over Bluetooth.
 pub const CANCELLED_QUIESCE_AP_SETTLE_MS: u64 = 1_000;
+/// Minimum interval (`ms`) between consecutive `HalCommand::EvictWifiSta` emissions so rapid
+/// disconnect/retry bursts never thrash `hostapd` deauthentications.
+pub const WIFI_STA_EVICT_COOLDOWN_MS: u64 = 10_000;
+/// Minimum stall duration (`ms`) after an unconnected Connect attempt or clean disconnect before
+/// a manual Connect retry evicts stale non-service STAs (`0.0.0.0`).
+pub const WIFI_STA_CONNECT_STALL_MS: u64 = 5_000;
+/// Clear-all non-service STA sentinel for `HalCommand::EvictWifiSta` (`mzdd` protects `:80`/`:22`).
+pub const WIFI_STA_EVICT_ALL_NON_SERVICE: [u8; 4] = [0, 0, 0, 0];
+
+/// Parse a dotted-quad IPv4 (or IPv4-mapped IPv6) peer address strictly inside `mzdd`'s local
+/// SoftAP DHCP client range (`192.168.100.100..=200`).
+pub fn parse_ap_client_ipv4(raw: Option<&str>) -> Option<[u8; 4]> {
+    let ip: std::net::IpAddr = raw?.trim().parse().ok()?;
+    let v4 = match ip {
+        std::net::IpAddr::V4(v4) => v4,
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped()?,
+    };
+    let octets = v4.octets();
+    (octets[0] == 192 && octets[1] == 168 && octets[2] == 100 && (100..=200).contains(&octets[3]))
+        .then_some(octets)
+}
 
 /// Validate canonical 17-character Bluetooth MAC (`XX:XX:XX:XX:XX:XX`).
 ///
@@ -542,6 +563,84 @@ impl PairingCoexState {
             *self = Self::Idle;
         }
         flush
+    }
+}
+
+/// Minimal rate-limited gate for emitting `HalCommand::EvictWifiSta` on abnormal CarPlay teardown
+/// or stalled manual Connect retries (never while CarPlay is live, or during Reverse / pairing).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WifiStaEvictGuard {
+    last_evict_ms: Option<u64>,
+    retry_eligible_at_ms: Option<u64>,
+}
+
+impl WifiStaEvictGuard {
+    #[inline]
+    fn cooldown_elapsed(&self, now_ms: u64) -> bool {
+        self.last_evict_ms
+            .is_none_or(|prev| now_ms.saturating_sub(prev) >= WIFI_STA_EVICT_COOLDOWN_MS)
+    }
+
+    #[inline]
+    pub(super) fn on_session_connected(&mut self) {
+        self.retry_eligible_at_ms = None;
+    }
+
+    #[inline]
+    pub(super) fn on_clean_disconnect(&mut self, now_ms: u64) {
+        let at = now_ms.saturating_add(WIFI_STA_CONNECT_STALL_MS);
+        self.retry_eligible_at_ms = Some(self.retry_eligible_at_ms.map_or(at, |prev| prev.min(at)));
+    }
+
+    #[inline]
+    pub(super) fn on_connect_cancelled(&mut self) {
+        if self.retry_eligible_at_ms.is_some() {
+            self.retry_eligible_at_ms = Some(0);
+        }
+    }
+
+    #[inline]
+    pub(super) fn on_shutdown_or_pairing(&mut self) {
+        self.retry_eligible_at_ms = None;
+    }
+
+    /// Trigger 1: Unsolicited / abnormal CarPlay teardown (`was_active && policy == Auto`).
+    pub(super) fn on_abnormal_teardown(
+        &mut self,
+        peer_ipv4: Option<[u8; 4]>,
+        reverse_engaged: bool,
+        now_ms: u64,
+    ) -> Option<[u8; 4]> {
+        self.retry_eligible_at_ms = Some(now_ms);
+        if reverse_engaged || !self.cooldown_elapsed(now_ms) {
+            return None;
+        }
+        self.last_evict_ms = Some(now_ms);
+        Some(peer_ipv4.unwrap_or(WIFI_STA_EVICT_ALL_NON_SERVICE))
+    }
+
+    /// Trigger 2: Explicit user Connect tap while no CarPlay session is active.
+    pub(super) fn on_explicit_connect(
+        &mut self,
+        carplay_active: bool,
+        blocked: bool,
+        now_ms: u64,
+    ) -> Option<[u8; 4]> {
+        if carplay_active {
+            self.retry_eligible_at_ms = Some(now_ms.saturating_add(WIFI_STA_CONNECT_STALL_MS));
+            return None;
+        }
+        let eligible = self.retry_eligible_at_ms.is_some_and(|at| now_ms >= at);
+        if !eligible {
+            self.retry_eligible_at_ms
+                .get_or_insert_with(|| now_ms.saturating_add(WIFI_STA_CONNECT_STALL_MS));
+            return None;
+        }
+        if blocked || !self.cooldown_elapsed(now_ms) {
+            return None;
+        }
+        self.last_evict_ms = Some(now_ms);
+        Some(WIFI_STA_EVICT_ALL_NON_SERVICE)
     }
 }
 

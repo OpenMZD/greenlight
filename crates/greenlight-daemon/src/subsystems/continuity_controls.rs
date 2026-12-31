@@ -19,6 +19,7 @@ impl GuestSubsystems {
         now_ms: u64,
     ) {
         self.reconnect_policy.on_explicit_connect_or_pair();
+        self.sta_evict.on_shutdown_or_pairing();
         if !self.link.is_connected() {
             self.video_watchdog.clear_suppression();
         }
@@ -50,6 +51,26 @@ impl GuestSubsystems {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
+        let carplay_was_active = req.force_local_teardown
+            || self.modes.carplay_connected()
+            || self.active_session.is_active();
+        let pairing_active =
+            self.is_bt_pairing_active() || engine.frame().pairing.session.is_active();
+        if let Some(ipv4) = self.sta_evict.on_explicit_connect(
+            carplay_was_active,
+            engine.hw_reverse_engaged() || pairing_active,
+            now_ms,
+        ) {
+            gl_log!(
+                "WIFI_STA_EVICT: reason=connect_retry ipv4={}.{}.{}.{} target_bt_mac={}",
+                ipv4[0],
+                ipv4[1],
+                ipv4[2],
+                ipv4[3],
+                req.target_bt_mac.as_deref().unwrap_or("<none>")
+            );
+            self.push_hal(HalCommand::EvictWifiSta { ipv4 });
+        }
         self.pairing_coex.clear_handoff();
         self.reconnect_policy.on_explicit_connect_or_pair();
         let target_mac = req.target_bt_mac;
@@ -78,6 +99,7 @@ impl GuestSubsystems {
             return;
         }
         self.on_cancel_carplay_connect();
+        self.sta_evict.on_connect_cancelled();
         self.reconnect_policy.on_user_forget_or_cancel();
         self.push_continuity(ContinuityCommand::DisconnectSession {
             clear_bt_last: false,
@@ -97,6 +119,7 @@ impl GuestSubsystems {
     }
 
     pub fn on_shutdown_carplay_disconnect_sent(&mut self, sent_disconnect: bool) {
+        self.sta_evict.on_shutdown_or_pairing();
         let target_bt_mac = self
             .active_session
             .transport()
@@ -119,6 +142,9 @@ impl GuestSubsystems {
         self.explicit_target.clear_target();
         self.focus.clear_pending_foreground();
         self.reconnect_policy.on_user_disconnect_session();
+        if !self.is_bt_pairing_active() {
+            self.sta_evict.on_clean_disconnect(now_ms);
+        }
         engine.clear_pending_carplay_foreground();
         let mark_bg =
             force_local_teardown || self.modes.carplay_connected() || !self.is_bt_pairing_active();
@@ -141,6 +167,7 @@ impl GuestSubsystems {
         if active {
             self.pairing_coex.enter_pairing_window();
             self.reconnect_policy.enter_pairing_window();
+            self.sta_evict.on_shutdown_or_pairing();
             self.focus.clear_pending_foreground();
             self.video_watchdog.suppress_stale();
         } else {
@@ -269,6 +296,7 @@ impl GuestSubsystems {
         self.explicit_target.clear_target();
         self.focus.clear_pending_foreground();
         self.reconnect_policy.on_user_forget_or_cancel();
+        self.sta_evict.on_shutdown_or_pairing();
         engine.clear_pending_carplay_foreground();
         self.focus
             .mark_backgrounded_after_disconnect_intent(self.modes.carplay_connected(), false);

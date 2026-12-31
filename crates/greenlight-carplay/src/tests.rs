@@ -2268,6 +2268,7 @@ fn continuity_session_state_lockstep_session_id_and_bt_mac_roundtrip() {
             connected: true,
             device_name: Some("Driver iPhone".into()),
             wireless: true,
+            peer_ip: None,
             bt_mac: Some("AA:BB:CC:DD:EE:FF".into()),
             session_id: 7,
         },
@@ -2287,6 +2288,7 @@ fn continuity_session_state_lockstep_session_id_and_bt_mac_roundtrip() {
             connected: false,
             device_name: None,
             wireless: true,
+            peer_ip: None,
             bt_mac: None,
             session_id: 0,
         },
@@ -2295,8 +2297,9 @@ fn continuity_session_state_lockstep_session_id_and_bt_mac_roundtrip() {
     let ser_idle = parsed_idle.to_ndjson_line().unwrap();
     assert_eq!(ser_idle.trim(), raw_idle);
     assert!(!ser_idle.contains("bt_mac"));
+    assert!(!ser_idle.contains("peer_ip"));
 
-    // 3. Real `cprxd` wire JSON includes additive `peer_ip` field; forward-compatible decode succeeds.
+    // 3. Real `cprxd` wire JSON includes `peer_ip` field; decode and round-trip preserve it.
     let raw_with_peer_ip = r#"{"v":1,"ts_ms":2102,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true,"peer_ip":"192.0.2.10","bt_mac":"AA:BB:CC:DD:EE:FF","session_id":8}}"#;
     let parsed_with_peer_ip = ContinuityEnvelope::from_ndjson_line(raw_with_peer_ip).unwrap();
     assert_eq!(
@@ -2307,10 +2310,15 @@ fn continuity_session_state_lockstep_session_id_and_bt_mac_roundtrip() {
                 connected: true,
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
+                peer_ip: Some("192.0.2.10".into()),
                 bt_mac: Some("AA:BB:CC:DD:EE:FF".into()),
                 session_id: 8,
             },
         )
+    );
+    assert_eq!(
+        parsed_with_peer_ip.to_ndjson_line().unwrap().trim(),
+        raw_with_peer_ip
     );
 
     // 4. Latest-only lockstep ABI: missing required `session_id` fails closed (zero serde(default)).

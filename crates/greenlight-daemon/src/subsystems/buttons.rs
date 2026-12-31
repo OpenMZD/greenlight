@@ -308,9 +308,15 @@ impl GuestSubsystems {
         let up = key == CarKey::SwcTrackNext;
         match engine.frame().audio.source {
             AudioSource::Fm => {
+                let frame = engine.frame();
+                if !frame.audio.fm_tuner_available
+                    || (frame.screen != Screen::Fm && !self.native_fm_active)
+                {
+                    return false;
+                }
                 gl_log!(
                     "BUTTON_ROUTE: key={key:?} pressed=true action=NativeFmSeek(up={up}) screen={:?} cp_conn={} main_audio=Accessory",
-                    engine.frame().screen,
+                    frame.screen,
                     self.modes.carplay_connected(),
                 );
                 self.push_hal(HalCommand::SeekRadio { up });
