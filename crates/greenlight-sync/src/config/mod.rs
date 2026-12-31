@@ -355,7 +355,7 @@ impl DevSyncConfig {
     pub fn is_custom_upload_url(&self) -> bool {
         self.upload_url
             .as_deref()
-            .is_some_and(|u| !u.is_empty() && u != DEFAULT_TELEMETRY_UPLOAD_URL)
+            .is_some_and(|u| !is_default_telemetry_url(u))
     }
 
     /// Ensure an anonymous persistent UUIDv4 `device_id` exists, generating one via OS CSPRNG if absent.
@@ -513,6 +513,25 @@ impl DevSyncConfig {
         zeroize_string(&mut json);
         write_res
     }
+}
+
+/// Return `true` when `raw` is blank or normalizes to [`DEFAULT_TELEMETRY_UPLOAD_URL`]
+/// (ignoring host case, explicit `:443`, and trailing slash differences).
+pub fn is_default_telemetry_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Ok(default_parsed) = validate_upload_url(DEFAULT_TELEMETRY_UPLOAD_URL) else {
+        return trimmed.eq_ignore_ascii_case(DEFAULT_TELEMETRY_UPLOAD_URL);
+    };
+    let Ok(cand) = validate_upload_url(trimmed) else {
+        return false;
+    };
+    cand.scheme == default_parsed.scheme
+        && cand.host == default_parsed.host
+        && cand.port == default_parsed.port
+        && cand.path.trim_end_matches('/') == default_parsed.path.trim_end_matches('/')
 }
 
 pub fn config_path(state_dir: &Path) -> PathBuf {

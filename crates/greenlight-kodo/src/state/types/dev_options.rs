@@ -65,6 +65,18 @@ pub enum DevLiveSshState {
     Failed,
 }
 
+/// Verified hardware Wi-Fi topology governing manual parked diagnostic uploads on the dash.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ManualUploadTransport {
+    /// Stock single-radio `wlan0`: active CarPlay SoftAP is never torn down; tapping Upload
+    /// Diagnostics opens Companion QR directly for zero-disruption phone LTE/5G relay.
+    #[default]
+    CompanionRelayOnly,
+    /// Dual-radio (`wlan0` + dedicated secondary USB `wlan1`): manual parked uploads run directly
+    /// over `wlan1` without disrupting `wlan0` CarPlay SoftAP.
+    DedicatedSecondaryWifi,
+}
+
 /// Hydrated Wi-Fi, Updates, and Developer Options configuration snapshot from `greenlight-daemon`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DevSyncConfigUi {
@@ -77,6 +89,7 @@ pub struct DevSyncConfigUi {
     pub trusted_ssh_count: u16,
     pub queued_drives: u8,
     pub ap_ssid: StackStr<32>,
+    pub manual_upload_transport: ManualUploadTransport,
 }
 
 /// Live parked iPhone QR setup update pushed from `greenlight-daemon`.
@@ -169,6 +182,7 @@ pub struct DevSettingsState {
     /// Standing SSH / Authorize Window failure surfaced directly on Row 1 (`DevAuthorizeSsh`).
     pub ssh_auth_error: StackStr<48>,
     pub ssh_auth_window_s: f32,
+    pub manual_upload_transport: ManualUploadTransport,
     pub qr: DevQrSessionState,
 }
 

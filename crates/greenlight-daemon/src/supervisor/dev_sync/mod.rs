@@ -16,7 +16,9 @@ mod upload_hold;
 mod upload_worker;
 
 use env::{DevSyncEnv, build_config_ui, load_config_logged, read_live_ap_ssid};
-use greenlight_kodo::state::{DevSyncConfigUi, KodoInput, SshAuthDecision as KodoSshAuthDecision};
+use greenlight_kodo::state::{
+    DevSyncConfigUi, KodoInput, ManualUploadTransport, SshAuthDecision as KodoSshAuthDecision,
+};
 use greenlight_sync::{DevSyncConfig, SetupServerHandle};
 use mzd_protocol::{HalCommand, PowerPhase, ShutdownReason};
 pub(in crate::supervisor) use qr_session::{ApplyStagedReplyTx, ApplyStagedUpdateRequest};
@@ -168,6 +170,18 @@ impl DevSyncController {
         }
     }
 
+    /// Verified Wi-Fi topology reported to Kodo for parked manual diagnostic uploads.
+    pub(super) fn manual_upload_transport(&self) -> ManualUploadTransport {
+        let ifaces = self.env.available_wlan_ifaces();
+        if greenlight_sync::select_sta_iface(&self.env.ap_iface, &ifaces, false)
+            != self.env.ap_iface
+        {
+            ManualUploadTransport::DedicatedSecondaryWifi
+        } else {
+            ManualUploadTransport::CompanionRelayOnly
+        }
+    }
+
     /// Build Kodo's initial or refreshed [`DevSyncConfigUi`] snapshot.
     pub(super) fn config_snapshot(&self) -> DevSyncConfigUi {
         let queued = self.queued_drives_count();
@@ -177,6 +191,7 @@ impl DevSyncController {
             queued,
             &ap_ssid,
             self.trusted_ssh_count_for_ui(),
+            self.manual_upload_transport(),
         )
     }
 

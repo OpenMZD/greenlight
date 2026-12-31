@@ -14,7 +14,7 @@ use greenlight_kodo::state::{
 use greenlight_sync::{
     ApplyStagedUpdateError, ApplyStagedUpdateFn, CompanionEvent, CompanionStatusSnapshot,
     DEFAULT_CONCURRENT_SCAN_VIF, SetupServerConfig, SetupServerHandle, StagedBundleReceipt,
-    UpdateInstallGateFn, WifiScanMode, select_sta_iface,
+    UpdateInstallGateFn, WifiScanMode, format_companion_sync_age, select_sta_iface,
 };
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,7 +113,8 @@ impl DevSyncController {
 
         let ifaces = self.env.available_wlan_ifaces();
         let scan_iface = select_sta_iface(&self.env.ap_iface, &ifaces, false);
-        let (wifi_scan_iface, wifi_scan_mode) = if scan_iface != self.env.ap_iface {
+        let has_dedicated_sta_wifi = scan_iface != self.env.ap_iface;
+        let (wifi_scan_iface, wifi_scan_mode) = if has_dedicated_sta_wifi {
             // Dedicated non-AP STA radio (e.g. USB wlan1): scan directly without touching AP.
             (
                 Some(scan_iface.clone()),
@@ -134,11 +135,10 @@ impl DevSyncController {
             (None, None)
         };
         let (queued_count, queued_bytes) = self.queued_stats();
-        let last_sync = if self.last_upload_at.is_some() {
-            format_upload_age(self.last_upload_at, now)
-        } else {
-            "Never".to_string()
-        };
+        let last_sync = self
+            .last_upload_at
+            .map(|t| format_companion_sync_age(now.saturating_duration_since(t)))
+            .unwrap_or_else(|| "Never".to_string());
         let hal_live = Arc::new(AtomicBool::new(vctx.hal_connected));
         let qr_cancel = Arc::new(AtomicBool::new(false));
         let (apply_tx, apply_rx) = mpsc::channel::<ApplyStagedReplyTx>();
@@ -183,6 +183,7 @@ impl DevSyncController {
                 },
                 wifi_scan_iface,
                 wifi_scan_mode,
+                has_dedicated_sta_wifi,
                 ap_ssid: Some(ap_ssid.clone()),
                 can_install_update,
                 install_update_reason,

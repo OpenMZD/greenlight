@@ -3,8 +3,8 @@
 
 use greenlight_kodo::state::{
     DevLiveSshState, DevLiveSshUi, DevSyncConfigUi, DevUploadState, DevUploadStatusUi, HardKey,
-    KodoEngine, KodoInput, NavRoute, PairedDeviceUi, Screen, SettingCategoryId, SettingRowId,
-    StackStr,
+    KodoEngine, KodoInput, ManualUploadTransport, NavRoute, PairedDeviceUi, Screen,
+    SettingCategoryId, SettingRowId, StackStr,
 };
 use mzd_protocol::{IgnitionState, VehicleGear};
 
@@ -56,6 +56,7 @@ fn make_base_engine(wt: &mut f64, configured_wifi: bool, queued_drives: u8) -> K
             trusted_ssh_count: if configured_wifi { 2 } else { 0 },
             queued_drives,
             ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
+            manual_upload_transport: ManualUploadTransport::CompanionRelayOnly,
         }),
         *wt,
     );

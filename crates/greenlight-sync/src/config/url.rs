@@ -130,10 +130,12 @@ impl ParsedUploadUrl {
         }
     }
 
-    /// Render the Fetch / CSP origin string (`https://<host>` or `http://<ip>:<port>`).
+    /// Render the canonical WHATWG / CSP3 origin string (`https://<host>`, `http://<ip>` on port 80,
+    /// or `http://<ip>:<port>` on non-80 ports).
     pub fn origin_string(&self) -> String {
         match self.scheme {
             UploadScheme::Https => format!("https://{}", self.host),
+            UploadScheme::HttpLan if self.port == 80 => format!("http://{}", self.host),
             UploadScheme::HttpLan => format!("http://{}:{}", self.host, self.port),
         }
     }

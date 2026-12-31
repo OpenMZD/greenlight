@@ -61,6 +61,8 @@ impl DevSyncController {
                 "DEV_SYNC_MANUAL_UPLOAD_SKIP_WLAN0: preserving {} CarPlay AP",
                 self.env.ap_iface
             );
+            out.kodo_inputs
+                .push(KodoInput::DevSyncConfigSnapshot(self.config_snapshot()));
             push_upload_failed(out, queued, "Use Companion on phone or after ACC OFF");
             return;
         }

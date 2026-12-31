@@ -20,7 +20,7 @@ mod wifi_scan;
 mod wifi_scan_linux;
 mod wifi_scan_parse;
 
-pub use api::{CompanionEvent, CompanionStatusSnapshot};
+pub use api::{CompanionEvent, CompanionStatusSnapshot, format_companion_sync_age};
 pub use api_update::ApplyStagedUpdateError;
 pub use mdns::{
     COMPANION_MDNS_HOSTNAME, COMPANION_MDNS_URL, MDNS_A_RESPONSE_LEN,
@@ -93,7 +93,7 @@ pub enum SetupServerError {
 pub struct SetupServerConfig {
     pub bind_addr: SocketAddr,
     /// Optional auto-shutdown timeout. `None` (default) keeps the parked server running until
-    /// cancelled by the dash, driving/Reverse interlock, sleep/ACC-OFF, or Upload Now.
+    /// cancelled by the dash, driving/Reverse interlock, or sleep/ACC-OFF.
     pub timeout: Option<Duration>,
     pub initial_config: DevSyncConfig,
     /// Optional `<state_dir>` for atomic `0600` persistence of `dev-sync.json` and 802.1X certs.
@@ -222,7 +222,7 @@ impl SetupServerHandle {
             cancel: Arc::clone(&cancel),
             saved: AtomicBool::new(false),
             client_connected: AtomicBool::new(false),
-            relayed_this_session: AtomicBool::new(false),
+            last_relayed_at: Mutex::new(None),
             tx: Mutex::new(Some(tx)),
             event_tx: Mutex::new(event_tx),
         });
@@ -357,7 +357,7 @@ struct ServerState {
     cancel: Arc<AtomicBool>,
     saved: AtomicBool,
     client_connected: AtomicBool,
-    relayed_this_session: AtomicBool,
+    last_relayed_at: Mutex<Option<Instant>>,
     tx: Mutex<Option<mpsc::Sender<DevSyncConfig>>>,
     event_tx: Mutex<mpsc::Sender<CompanionEvent>>,
 }

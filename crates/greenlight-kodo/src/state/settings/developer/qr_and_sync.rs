@@ -202,6 +202,7 @@ impl KodoEngine {
         self.dev.ssh_configured = snap.ssh_configured || snap.trusted_ssh_count > 0;
         self.dev.trusted_ssh_count = snap.trusted_ssh_count;
         self.dev.queued_drives = snap.queued_drives;
+        self.dev.manual_upload_transport = snap.manual_upload_transport;
         if !snap.ap_ssid.is_empty() {
             self.dev.qr.ap_ssid = snap.ap_ssid;
         }

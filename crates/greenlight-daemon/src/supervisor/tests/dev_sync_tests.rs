@@ -14,7 +14,8 @@ use crate::supervisor::dev_sync::{
 };
 use greenlight_kodo::state::{
     DevLiveSshState, DevQrPhase, DevUploadState, HardKey, KodoAction, KodoEngine, KodoInput,
-    Screen, SettingCategoryId, SettingRowId, SshAuthDecision as KodoSshAuthDecision,
+    ManualUploadTransport, Screen, SettingCategoryId, SettingRowId,
+    SshAuthDecision as KodoSshAuthDecision,
 };
 use greenlight_sync::{
     DevSyncConfig, DiagQueue, DiagQueueConfig, DiagQueueGate, Ed25519SigningKey, LogBundleError,
@@ -736,6 +737,10 @@ fn manual_upload_never_disrupts_wlan0_carplay_and_uses_dedicated_wlan1_when_pres
         .unwrap();
 
     let mut ctrl = h.build_controller();
+    assert_eq!(
+        ctrl.config_snapshot().manual_upload_transport,
+        ManualUploadTransport::CompanionRelayOnly
+    );
     let vctx = parked_running();
     // OnDemandOnly alone must NEVER arm post-drive PowerHold!
     let init_poll = ctrl.poll(vctx, Instant::now());
@@ -781,8 +786,20 @@ fn manual_upload_never_disrupts_wlan0_carplay_and_uses_dedicated_wlan1_when_pres
         .unwrap();
 
     let mut ctrl2 = h2.build_controller();
+    assert_eq!(
+        ctrl2.config_snapshot().manual_upload_transport,
+        ManualUploadTransport::DedicatedSecondaryWifi
+    );
     let _ = ctrl2.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
     assert!(ctrl2.is_qr_running());
+    let qr_url2 = ctrl2.setup_url().unwrap();
+    let qr_hp2 = qr_url2.strip_prefix("HTTP://").unwrap();
+    let qr_addr2: SocketAddr = qr_hp2.parse().unwrap();
+    let qr_st2 = extract_json_body(&http_raw(
+        qr_addr2,
+        &format!("GET /api/state HTTP/1.1\r\nHost: {qr_hp2}\r\nConnection: close\r\n\r\n"),
+    ));
+    assert_eq!(qr_st2["has_dedicated_sta_wifi"], true);
 
     let out2 = ctrl2.handle_action(DevSyncAction::TriggerDevUploadNow, vctx, Instant::now());
     assert!(out2.kodo_inputs.iter().any(|k| matches!(
@@ -823,9 +840,19 @@ fn companion_lte_relay_never_disrupts_wlan0_ap_and_records_sync_state() {
 
     let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
     assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApCompanion);
+    assert_eq!(
+        ctrl.config_snapshot().manual_upload_transport,
+        ManualUploadTransport::CompanionRelayOnly
+    );
     let url = ctrl.setup_url().expect("Companion running");
     let hp = url.strip_prefix("HTTP://").unwrap();
     let addr: SocketAddr = hp.parse().unwrap();
+
+    let st_single = extract_json_body(&http_raw(
+        addr,
+        &format!("GET /api/state HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"),
+    ));
+    assert_eq!(st_single["has_dedicated_sta_wifi"], false);
 
     // 1. Fetch relay metadata over CarPlay SoftAP (auto-assigns & persists device_id).
     let meta = extract_json_body(&http_raw(

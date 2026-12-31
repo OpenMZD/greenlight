@@ -929,7 +929,7 @@ button.row:disabled .wifi-icons {
         <button id="tog-auto" class="toggle on" type="button" role="switch" aria-checked="true" aria-label="Join Automatically When Parked"></button>
       </div>
     </div>
-    <div class="sec-ft">Turn off for phone hotspots so your car only uses it when you ask.</div>
+    <div class="sec-ft" id="conn-footer">Your car joins saved Home Wi-Fi automatically after you turn the car off. Turn off to pause a network without deleting it.</div>
 
     <div id="del-wrap" class="hidden" style="margin-top:26px;">
       <div class="group">
@@ -1130,7 +1130,10 @@ button.row:disabled .wifi-icons {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'row';
-        const sub = n.mode === 'on_demand_only' ? '<span class="row-val">On demand</span>' : '';
+        const hasDedicatedSta = !!(S && S.has_dedicated_sta_wifi);
+        const sub = n.mode === 'on_demand_only'
+          ? ('<span class="row-val">' + (hasDedicatedSta ? 'On demand' : 'Paused') + '</span>')
+          : '';
         btn.innerHTML =
           '<span class="row-label"></span>' +
           '<span class="row-right">' + sub + CHEV_SVG + '</span>';
@@ -1850,6 +1853,12 @@ button.row:disabled .wifi-icons {
     $('f-ca').value = '';
   }
 
+  function renderConnFooter() {
+    $('conn-footer').textContent = (S && S.has_dedicated_sta_wifi)
+      ? 'Turn on to sync automatically after you turn the car off. Turn off for hotspots used only on demand over secondary Wi-Fi.'
+      : 'Your car joins saved Home Wi-Fi automatically after you turn the car off. Turn off to pause a network without deleting it.';
+  }
+
   function openAddNetwork(ssid, security, isOpen) {
     editGen++;
     editingId = null;
@@ -1864,10 +1873,11 @@ button.row:disabled .wifi-icons {
     $('in-key-pw').value = '';
     resetPwField('in-key-pw', 'btn-key-pw-vis');
     $('in-dom').value = '';
-    edAutoJoin = !(ssid && /iphone|hotspot/i.test(ssid));
+    edAutoJoin = !(S && S.has_dedicated_sta_wifi && ssid && /iphone|hotspot/i.test(ssid));
     setSwitch($('tog-auto'), edAutoJoin);
     $('del-wrap').classList.add('hidden');
     setErr('net-err', isOpen ? 'Open networks are not supported. Choose a WPA2/WPA3 or Enterprise network.' : '');
+    renderConnFooter();
     updateSecFields();
     showView('net');
   }
@@ -1892,6 +1902,7 @@ button.row:disabled .wifi-icons {
     setSwitch($('tog-auto'), edAutoJoin);
     $('del-wrap').classList.remove('hidden');
     setErr('net-err', '');
+    renderConnFooter();
     updateSecFields();
     showView('net');
   }
@@ -2049,11 +2060,45 @@ button.row:disabled .wifi-icons {
     $('btn-srv-reset').disabled = busy;
   }
 
+  function parseUrlOrigin(raw) {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return '';
+    try { return new URL(trimmed).origin; } catch (_e) { return ''; }
+  }
+
+  function isDefaultUploadUrl(raw) {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return true;
+    const defRaw = (S && S.default_upload_url) || '';
+    if (!defRaw) return false;
+    try {
+      const a = new URL(trimmed);
+      const b = new URL(defRaw);
+      return a.origin === b.origin &&
+        a.pathname.replace(/\/+$/, '') === b.pathname.replace(/\/+$/, '');
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function updateServerTokenPlaceholder() {
+    const url = $('in-url').value.trim();
+    if (!url || isDefaultUploadUrl(url)) {
+      $('in-tok').placeholder = 'Not used for default';
+    } else if (S && S.has_bearer_token && parseUrlOrigin(url) === parseUrlOrigin(S.upload_url)) {
+      $('in-tok').placeholder = 'Saved (blank keeps)';
+    } else if (S && S.has_bearer_token) {
+      $('in-tok').placeholder = 'Optional (old token cleared)';
+    } else {
+      $('in-tok').placeholder = 'Optional';
+    }
+  }
+
   function openServerView() {
     if (!S) return;
     $('in-url').value = S.upload_url || '';
     $('in-tok').value = '';
-    $('in-tok').placeholder = S.has_bearer_token ? 'Saved (blank keeps)' : 'Optional';
+    updateServerTokenPlaceholder();
     resetPwField('in-tok', 'btn-tok-vis');
     setErr('srv-err', '');
     setServerBusy(false);
@@ -2061,6 +2106,7 @@ button.row:disabled .wifi-icons {
     showView('server');
   }
 
+  $('in-url').addEventListener('input', updateServerTokenPlaceholder);
   $('btn-server').addEventListener('click', openServerView);
   $('srv-back').addEventListener('click', () => showView('main'));
   $('btn-tok-vis').addEventListener('click', () => togglePwVisibility('in-tok', 'btn-tok-vis'));
@@ -2070,15 +2116,24 @@ button.row:disabled .wifi-icons {
     setErr('srv-err', '');
     setServerBusy(true);
     const prevUrl = (S && S.upload_url) || '';
+    const prevOrigin = parseUrlOrigin(prevUrl || (S && S.default_upload_url) || '');
+    let reloading = false;
     try {
       const url = $('in-url').value.trim();
       const tok = $('in-tok').value.trim();
-      const patch = { upload_url: url, upload_bearer_token: tok || null };
-      if (!url) {
+      const resetDefault = isDefaultUploadUrl(url);
+      const originChanged = !resetDefault && parseUrlOrigin(url) !== parseUrlOrigin(prevUrl);
+      const patch = {
+        upload_url: resetDefault ? '' : url,
+        upload_bearer_token: (!resetDefault && tok) ? tok : null
+      };
+      if (resetDefault || (originChanged && !tok)) {
         patch.clear_bearer_token = true;
       }
       S = await api('/api/settings', { method: 'POST', body: JSON.stringify(patch) });
-      if ((S.upload_url || '') !== prevUrl) {
+      const nextOrigin = parseUrlOrigin((S && S.upload_url) || (S && S.default_upload_url) || '');
+      if (nextOrigin !== prevOrigin) {
+        reloading = true;
         window.location.reload();
         return;
       }
@@ -2087,7 +2142,7 @@ button.row:disabled .wifi-icons {
     } catch (err) {
       setErr('srv-err', err.message);
     } finally {
-      setServerBusy(false);
+      if (!reloading) setServerBusy(false);
     }
   });
 
@@ -2095,13 +2150,16 @@ button.row:disabled .wifi-icons {
     if (srvBusy) return;
     setErr('srv-err', '');
     setServerBusy(true);
-    const prevUrl = (S && S.upload_url) || '';
+    const prevOrigin = parseUrlOrigin((S && S.upload_url) || (S && S.default_upload_url) || '');
+    let reloading = false;
     try {
       S = await api('/api/settings', {
         method: 'POST',
         body: JSON.stringify({ upload_url: '', clear_bearer_token: true })
       });
-      if ((S.upload_url || '') !== prevUrl) {
+      const nextOrigin = parseUrlOrigin((S && S.upload_url) || (S && S.default_upload_url) || '');
+      if (nextOrigin !== prevOrigin) {
+        reloading = true;
         window.location.reload();
         return;
       }
@@ -2110,7 +2168,7 @@ button.row:disabled .wifi-icons {
     } catch (err) {
       setErr('srv-err', err.message);
     } finally {
-      setServerBusy(false);
+      if (!reloading) setServerBusy(false);
     }
   });
 

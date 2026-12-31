@@ -2,10 +2,7 @@
 //! Bounded HTTP/1.x request parsing (`httparse`), `http::StatusCode` response framing, gzip HTML
 //! delivery, and cancelable streaming uploads/downloads for the parked Kodo Companion server.
 
-use crate::config::{
-    DEFAULT_TELEMETRY_UPLOAD_URL, DevSyncConfig, UploadUrlPolicy, validate_upload_url,
-    validate_upload_url_with_policy,
-};
+use crate::config::{DevSyncConfig, UploadUrlPolicy, validate_upload_url_with_policy};
 use crate::crypto::{zeroize_bytes, zeroize_string};
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -47,27 +44,24 @@ const DOWNLOAD_CHUNK_BYTES: usize = 16 * 1024;
 const DEFAULT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'";
 
 /// Build the strict Companion HTML Content-Security-Policy, pinning `connect-src` strictly to
-/// `'self'`, the default Greenlight telemetry origin, and (when configured) the single validated
-/// custom upload endpoint origin.
+/// `'self'` and the single active validated upload endpoint origin. Fails closed to `'self'`
+/// (with a loud diagnostic) if the configured upload URL fails validation.
 pub(super) fn build_companion_csp(cfg: &DevSyncConfig, policy: UploadUrlPolicy) -> String {
-    let default_origin = validate_upload_url(DEFAULT_TELEMETRY_UPLOAD_URL)
-        .map(|u| u.origin_string())
-        .unwrap_or_else(|_| "https://telemetry.greenlight.harding.dev".to_string());
-    let custom_origin = cfg
-        .upload_url
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|raw| validate_upload_url_with_policy(raw, policy).ok())
-        .map(|u| u.origin_string())
-        .filter(|o| o != &default_origin);
-
-    match custom_origin {
-        Some(extra) => format!(
-            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' {default_origin} {extra}; img-src 'self' data:"
-        ),
-        None => format!(
-            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' {default_origin}; img-src 'self' data:"
-        ),
+    let raw_url = cfg.effective_upload_url();
+    match validate_upload_url_with_policy(raw_url, policy) {
+        Ok(parsed) => {
+            let origin = parsed.origin_string();
+            format!(
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' {origin}; img-src 'self' data:"
+            )
+        }
+        Err(e) => {
+            eprintln!(
+                "COMPANION_CSP_FAIL_CLOSED: invalid effective upload_url {raw_url:?} ({e}); pinning connect-src to 'self'"
+            );
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:"
+                .to_string()
+        }
     }
 }
 
