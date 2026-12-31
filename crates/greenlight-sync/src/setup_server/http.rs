@@ -2,7 +2,8 @@
 //! Bounded HTTP/1.x request parsing (`httparse`), `http::StatusCode` response framing, gzip HTML
 //! delivery, and cancelable streaming uploads/downloads for the parked Kodo Companion server.
 
-use crate::crypto::zeroize_bytes;
+use crate::config::{DevSyncConfig, UploadUrlPolicy, validate_upload_url_with_policy};
+use crate::crypto::{zeroize_bytes, zeroize_string};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http::StatusCode;
@@ -41,7 +42,28 @@ const DOWNLOAD_WRITE_DEADLINE: Duration = Duration::from_secs(10);
 const DOWNLOAD_CHUNK_BYTES: usize = 16 * 1024;
 
 const DEFAULT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'";
-const COMPANION_HTML_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:";
+
+/// Build the strict Companion HTML Content-Security-Policy, pinning `connect-src` strictly to
+/// `'self'` and the single active validated upload endpoint origin. Fails closed to `'self'`
+/// (with a loud diagnostic) if the configured upload URL fails validation.
+pub(super) fn build_companion_csp(cfg: &DevSyncConfig, policy: UploadUrlPolicy) -> String {
+    let raw_url = cfg.effective_upload_url();
+    match validate_upload_url_with_policy(raw_url, policy) {
+        Ok(parsed) => {
+            let origin = parsed.origin_string();
+            format!(
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' {origin}; img-src 'self' data:"
+            )
+        }
+        Err(e) => {
+            eprintln!(
+                "COMPANION_CSP_FAIL_CLOSED: invalid effective upload_url {raw_url:?} ({e}); pinning connect-src to 'self'"
+            );
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:"
+                .to_string()
+        }
+    }
+}
 
 pub(super) enum ReadReqError {
     Cancelled,
@@ -351,7 +373,7 @@ pub(super) fn write_response(
     body: &str,
 ) -> io::Result<()> {
     let reason = status_reason(status);
-    let resp = format!(
+    let mut resp = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
@@ -361,13 +383,17 @@ pub(super) fn write_response(
          Connection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(resp.as_bytes())?;
-    stream.flush()
+    let res = stream
+        .write_all(resp.as_bytes())
+        .and_then(|()| stream.flush());
+    zeroize_string(&mut resp);
+    res
 }
 
 pub(super) fn write_companion_html_response(
     stream: &mut TcpStream,
     html: &str,
+    csp: &str,
     use_gzip: bool,
     cancel: &AtomicBool,
     saved: &AtomicBool,
@@ -391,7 +417,7 @@ pub(super) fn write_companion_html_response(
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n\
-         Content-Security-Policy: {COMPANION_HTML_CSP}\r\n\
+         Content-Security-Policy: {csp}\r\n\
          Connection: close\r\n\r\n",
         body_bytes.len()
     );

@@ -1335,7 +1335,7 @@ fn iw_scan_abort_exit_enoent_254_recovers_timeout_and_ebusy_races() {
 }
 
 #[test]
-fn companion_ui_explains_upload_diagnostics_and_gates_empty_saved_networks() {
+fn companion_ui_supports_phone_lte_diag_relay_without_saved_wifi() {
     let srv = SetupServerHandle::start(
         SetupServerConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -1345,33 +1345,62 @@ fn companion_ui_explains_upload_diagnostics_and_gates_empty_saved_networks() {
     )
     .unwrap();
     let addr = srv.bind_addr();
-    let (st, _, body) = raw_http_bytes(
+    let (st, head, body) = raw_http_bytes(
         addr,
         format!("GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
     );
     srv.shutdown();
     assert_eq!(st, 200);
+    assert!(head.contains("connect-src 'self' https://telemetry.greenlight.harding.dev"));
     let html = String::from_utf8(body).unwrap();
-    assert!(html.contains("Home Wi-Fi"));
-    assert!(html.contains("Nearby Networks"));
-    assert!(html.contains("Add Network Manually"));
-    assert!(html.contains("Scanning nearby 2.4 GHz networks..."));
-    assert!(html.contains("Send Diagnostics"));
-    assert!(html.contains("Save Flight Log (.tar.gz)"));
-    assert!(html.contains("briefly pauses CarPlay Wi-Fi to join a saved Home Wi-Fi network"));
-    assert!(
-        html.contains("Add a saved Home Wi-Fi network above to send diagnostics from your car.")
-    );
-    assert!(html.contains("$('btn-upload').disabled = !hasNets || uploadBusy;"));
-    assert!(html.contains("id=\"nearby-err\""));
-    assert!(html.contains("Included in .p12"));
-    assert!(html.contains("preventScroll: true"));
-    assert!(html.contains("ta.style.fontSize = '17px';"));
-    assert!(html.contains("Object.assign({}, opts, { headers: h })"));
-    assert!(html.contains("prefers-color-scheme: dark"));
-    assert!(!html.contains("role=\"tablist\""));
-    assert!(!html.contains("Vehicle Profile"));
-    assert!(!html.contains('\u{2014}'));
+    for required in [
+        "Home Wi-Fi",
+        "Nearby Networks",
+        "Add Network Manually",
+        "Scanning nearby 2.4 GHz networks...",
+        "Send Diagnostics",
+        "Save Flight Log (.tar.gz)",
+        "without interrupting CarPlay",
+        "Fetching from car...",
+        "Uploading...",
+        "'Sent'",
+        "/api/logs/relay-meta",
+        "/api/logs/latest",
+        "/api/logs/relay-complete",
+        "X-Greenlight-Device-Id",
+        "X-Greenlight-Version",
+        "xhr.withCredentials = false;",
+        "$('btn-upload').disabled = !S || uploadBusy || updateBusy || updateRebooting;",
+        "Not used for default",
+        "Optional (old token cleared)",
+        "Turn off to pause a network without deleting it.",
+        "let reloading = false;",
+        "id=\"nearby-err\"",
+        "Included in .p12",
+        "preventScroll: true",
+        "ta.style.fontSize = '17px';",
+        "Object.assign({}, opts, { headers: h })",
+        "prefers-color-scheme: dark",
+    ] {
+        assert!(
+            html.contains(required),
+            "Companion HTML missing {required:?}"
+        );
+    }
+    for forbidden in [
+        "/api/upload-now",
+        "X-Greenlight-Filename",
+        "briefly pauses CarPlay Wi-Fi",
+        "Turn off for phone hotspots so your car only uses it when you ask.",
+        "role=\"tablist\"",
+        "Vehicle Profile",
+        "\u{2014}",
+    ] {
+        assert!(
+            !html.contains(forbidden),
+            "Companion HTML contains forbidden {forbidden:?}"
+        );
+    }
 }
 
 #[test]

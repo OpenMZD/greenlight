@@ -234,6 +234,7 @@ fn wifi_and_updates_forget_saved_wifi_works_without_dev_mode_and_restores_focus(
             trusted_ssh_count: 2,
             queued_drives: 0,
             ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
+            manual_upload_transport: ManualUploadTransport::CompanionRelayOnly,
         }),
         t,
     );
@@ -462,7 +463,7 @@ fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
     assert_eq!(rows[1].id, SettingRowId::DevAuthorizeSsh);
     assert_eq!(rows[2].id, SettingRowId::DevUploadLogsNow);
 
-    // Hydrate configured Wi-Fi + 3 queued drives
+    // Hydrate configured Wi-Fi + 3 queued drives + dedicated secondary wlan1 adapter
     eng.handle_input(
         KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
             developer_mode: true,
@@ -474,6 +475,7 @@ fn dev_options_strictly_three_dev_rows_ssh_enable_first_badge_and_upload() {
             trusted_ssh_count: 0,
             queued_drives: 3,
             ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
+            manual_upload_transport: ManualUploadTransport::DedicatedSecondaryWifi,
         }),
         t + 0.05,
     );
@@ -854,6 +856,7 @@ fn wifi_qr_and_ssh_fail_closed_on_driving_reverse_sleep_and_departure() {
             trusted_ssh_count: 1,
             queued_drives: 0,
             ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight"),
+            manual_upload_transport: ManualUploadTransport::CompanionRelayOnly,
         }),
         t,
     );
@@ -1073,6 +1076,7 @@ fn wifi_footer_tap_safety_forget_confirm_dismissals_and_oversized_qr_clears_matr
         trusted_ssh_count: 0,
         queued_drives: 0,
         ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight"),
+        manual_upload_transport: ManualUploadTransport::CompanionRelayOnly,
     };
     eng.handle_input(KodoInput::DevSyncConfigSnapshot(configured), t);
     t = step_frames(&mut eng, 10, 1.0 / 60.0, t + 0.05);
@@ -1743,8 +1747,16 @@ fn dev_options_calm_copy_covers_idle_failed_unconfigured_and_parked_notices() {
         Some("Connect via SSH to approve")
     );
 
-    // Row 2 idle unconfigured, idle configured, and failed
+    // Row 2 idle (dual-radio wlan1) unconfigured, configured, and failed
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.14);
+    eng.handle_input(
+        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+            developer_mode: true,
+            manual_upload_transport: ManualUploadTransport::DedicatedSecondaryWifi,
+            ..DevSyncConfigUi::default()
+        }),
+        t + 0.15,
+    );
     assert_eq!(
         eng.dev_footer_whisper().as_deref(),
         Some("Requires Internet Wi-Fi")
@@ -1754,6 +1766,7 @@ fn dev_options_calm_copy_covers_idle_failed_unconfigured_and_parked_notices() {
             developer_mode: true,
             configured_ssid: StackStr::from_str_trunc("HomeNet"),
             saved_network_count: 1,
+            manual_upload_transport: ManualUploadTransport::DedicatedSecondaryWifi,
             ..DevSyncConfigUi::default()
         }),
         t + 0.16,
@@ -1791,4 +1804,64 @@ fn dev_options_calm_copy_covers_idle_failed_unconfigured_and_parked_notices() {
     eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.28);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.30);
     assert_eq!(notice_str(&eng), "Shift to Park for Home Wi-Fi SSH");
+}
+
+#[test]
+fn dev_upload_row_single_radio_opens_companion_qr_without_wifi_and_respects_park_interlock() {
+    let mut eng = wake_engine();
+    let t = unlock_and_open_dev_options(&mut eng, 2.0);
+    eng.handle_input(KodoInput::CommanderRotate(2), t + 0.05);
+    assert_eq!(
+        eng.active_settings_rows()[2].id,
+        SettingRowId::DevUploadLogsNow
+    );
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("Send live logs via phone Companion")
+    );
+
+    // With queued drives on single-radio wlan0, whisper honestly explains ACC-OFF sync vs live phone relay.
+    eng.handle_input(
+        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+            developer_mode: true,
+            queued_drives: 3,
+            manual_upload_transport: ManualUploadTransport::CompanionRelayOnly,
+            ..DevSyncConfigUi::default()
+        }),
+        t + 0.08,
+    );
+    assert_eq!(
+        eng.dev_footer_whisper().as_deref(),
+        Some("3 queued for ACC OFF · phone for live")
+    );
+
+    // Driving interlock still blocks tapping Row 2 even on single-radio Companion relay mode.
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 100,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        t + 0.10,
+    );
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
+    assert_eq!(notice_str(&eng), "Shift to Park to upload diagnostics");
+    assert!(eng.drain_actions().next().is_none());
+
+    // Parked with 0 saved Wi-Fi networks: tapping Upload Diagnostics opens Companion QR directly!
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        t + 0.14,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.16);
+    assert_eq!(eng.nav_stack().top(), NavRoute::SettingsDevWifiQr);
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::StartDevWifiSetup]
+    );
 }

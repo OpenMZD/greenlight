@@ -14,7 +14,8 @@ use crate::supervisor::dev_sync::{
 };
 use greenlight_kodo::state::{
     DevLiveSshState, DevQrPhase, DevUploadState, HardKey, KodoAction, KodoEngine, KodoInput,
-    Screen, SettingCategoryId, SettingRowId, SshAuthDecision as KodoSshAuthDecision,
+    ManualUploadTransport, Screen, SettingCategoryId, SettingRowId,
+    SshAuthDecision as KodoSshAuthDecision,
 };
 use greenlight_sync::{
     DevSyncConfig, DiagQueue, DiagQueueConfig, DiagQueueGate, Ed25519SigningKey, LogBundleError,
@@ -709,9 +710,7 @@ fn qr_companion_end_to_end_setup_save_and_interlock_teardown() {
 }
 
 #[test]
-fn manual_upload_uses_on_demand_hotspot_drains_queue_and_dual_radio_wlan1_keeps_ap() {
-    // Part A: Single-radio wlan0 with ONLY an OnDemandOnly hotspot + 1 queued bundle.
-    let h = TestHarness::new("manual-wlan0", vec!["wlan0".into()], false, false);
+fn manual_upload_never_disrupts_wlan0_carplay_and_uses_dedicated_wlan1_when_present() {
     let mut cfg = DevSyncConfig::default();
     cfg.upsert_network(slot_wpa(
         "slot-1",
@@ -719,6 +718,10 @@ fn manual_upload_uses_on_demand_hotspot_drains_queue_and_dual_radio_wlan1_keeps_
         WifiConnectMode::OnDemandOnly,
     ))
     .unwrap();
+
+    // Part A: Single-radio wlan0 with ONLY an OnDemandOnly hotspot + 1 queued bundle.
+    // Manual upload must NEVER tear down wlan0 CarPlay AP or close Companion!
+    let h = TestHarness::new("manual-wlan0", vec!["wlan0".into()], false, false);
     h.save_config(&cfg);
 
     let queue = DiagQueue::new(DiagQueueConfig {
@@ -734,6 +737,10 @@ fn manual_upload_uses_on_demand_hotspot_drains_queue_and_dual_radio_wlan1_keeps_
         .unwrap();
 
     let mut ctrl = h.build_controller();
+    assert_eq!(
+        ctrl.config_snapshot().manual_upload_transport,
+        ManualUploadTransport::CompanionRelayOnly
+    );
     let vctx = parked_running();
     // OnDemandOnly alone must NEVER arm post-drive PowerHold!
     let init_poll = ctrl.poll(vctx, Instant::now());
@@ -747,25 +754,22 @@ fn manual_upload_uses_on_demand_hotspot_drains_queue_and_dual_radio_wlan1_keeps_
     let out = ctrl.handle_action(DevSyncAction::TriggerDevUploadNow, vctx, Instant::now());
     assert!(out.kodo_inputs.iter().any(|k| matches!(
         k,
-        KodoInput::DevUploadStatusUpdate(u) if u.state == DevUploadState::Connecting
-    )));
-
-    let (evts, _, _) = poll_until(&mut ctrl, vctx, Duration::from_secs(3), |c, _| {
-        !c.is_upload_running()
-    });
-    assert!(evts.iter().any(|k| matches!(
-        k,
         KodoInput::DevUploadStatusUpdate(u)
-            if u.state == DevUploadState::Uploaded && u.queued_drives == 0
+            if u.state == DevUploadState::Failed
+                && u.detail.as_str().contains("Companion")
     )));
-    assert_eq!(h.uploads.lock().unwrap().len(), 2);
-    assert!(queue.list_queued().unwrap().is_empty());
-    let ops = h.wifi_ops.lock().unwrap();
-    assert!(ops.contains(&WifiOp::StopApServices("wlan0".into())));
-    assert!(ops.contains(&WifiOp::RestoreApMode("wlan0".into())));
+    assert!(!ctrl.is_upload_running());
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApIdle);
+    assert!(
+        h.wifi_ops.lock().unwrap().is_empty(),
+        "manual upload on single-radio wlan0 must never stop or touch CarPlay AP"
+    );
+    assert!(h.uploads.lock().unwrap().is_empty());
+    assert_eq!(queue.list_queued().unwrap().len(), 1);
     ctrl.shutdown_all();
 
-    // Part B: Dual-radio wlan1 leaves wlan0 CarPlay AP and Companion QR server untouched!
+    // Part B: Dual-radio wlan1 runs manual upload (using OnDemandOnly hotspot + draining queue)
+    // while leaving wlan0 CarPlay AP and Companion QR server completely untouched!
     let h2 = TestHarness::new(
         "manual-wlan1",
         vec!["wlan0".into(), "wlan1".into()],
@@ -773,18 +777,50 @@ fn manual_upload_uses_on_demand_hotspot_drains_queue_and_dual_radio_wlan1_keeps_
         false,
     );
     h2.save_config(&cfg);
+    let queue2 = DiagQueue::new(DiagQueueConfig {
+        queue_dir: h2.env.diag_queue_dir.clone(),
+        ..DiagQueueConfig::default()
+    });
+    queue2
+        .enqueue(gate, "queued-drive-001.tar.gz", b"\x1f\x8b\x08\x00mock-gz")
+        .unwrap();
+
     let mut ctrl2 = h2.build_controller();
+    assert_eq!(
+        ctrl2.config_snapshot().manual_upload_transport,
+        ManualUploadTransport::DedicatedSecondaryWifi
+    );
     let _ = ctrl2.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
     assert!(ctrl2.is_qr_running());
+    let qr_url2 = ctrl2.setup_url().unwrap();
+    let qr_hp2 = qr_url2.strip_prefix("HTTP://").unwrap();
+    let qr_addr2: SocketAddr = qr_hp2.parse().unwrap();
+    let qr_st2 = extract_json_body(&http_raw(
+        qr_addr2,
+        &format!("GET /api/state HTTP/1.1\r\nHost: {qr_hp2}\r\nConnection: close\r\n\r\n"),
+    ));
+    assert_eq!(qr_st2["has_dedicated_sta_wifi"], true);
 
-    let _ = ctrl2.handle_action(DevSyncAction::TriggerDevUploadNow, vctx, Instant::now());
-    let _ = poll_until(&mut ctrl2, vctx, Duration::from_secs(3), |c, _| {
+    let out2 = ctrl2.handle_action(DevSyncAction::TriggerDevUploadNow, vctx, Instant::now());
+    assert!(out2.kodo_inputs.iter().any(|k| matches!(
+        k,
+        KodoInput::DevUploadStatusUpdate(u) if u.state == DevUploadState::Connecting
+    )));
+    let (evts2, _, _) = poll_until(&mut ctrl2, vctx, Duration::from_secs(3), |c, _| {
         !c.is_upload_running()
     });
+    assert!(evts2.iter().any(|k| matches!(
+        k,
+        KodoInput::DevUploadStatusUpdate(u)
+            if u.state == DevUploadState::Uploaded && u.queued_drives == 0
+    )));
+    assert_eq!(h2.uploads.lock().unwrap().len(), 2);
+    assert!(queue2.list_queued().unwrap().is_empty());
     assert!(
         ctrl2.is_qr_running(),
         "wlan1 upload must not close wlan0 QR server"
     );
+    assert_eq!(ctrl2.wlan0_state(), Wlan0RadioTag::ApCompanion);
     let ops2 = h2.wifi_ops.lock().unwrap();
     assert!(ops2.contains(&WifiOp::SwitchToManaged("wlan1".into())));
     assert!(
@@ -793,6 +829,86 @@ fn manual_upload_uses_on_demand_hotspot_drains_queue_and_dual_radio_wlan1_keeps_
             .any(|op| matches!(op, WifiOp::StopApServices(_) | WifiOp::RestoreApMode(_)))
     );
     ctrl2.shutdown_all();
+}
+
+#[test]
+fn companion_lte_relay_never_disrupts_wlan0_ap_and_records_sync_state() {
+    // Single-radio wlan0 with ZERO saved Home Wi-Fi networks!
+    let h = TestHarness::new("companion-relay-wlan0", vec!["wlan0".into()], false, false);
+    let mut ctrl = h.build_controller();
+    let vctx = parked_running();
+
+    let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApCompanion);
+    assert_eq!(
+        ctrl.config_snapshot().manual_upload_transport,
+        ManualUploadTransport::CompanionRelayOnly
+    );
+    let url = ctrl.setup_url().expect("Companion running");
+    let hp = url.strip_prefix("HTTP://").unwrap();
+    let addr: SocketAddr = hp.parse().unwrap();
+
+    let st_single = extract_json_body(&http_raw(
+        addr,
+        &format!("GET /api/state HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"),
+    ));
+    assert_eq!(st_single["has_dedicated_sta_wifi"], false);
+
+    // 1. Fetch relay metadata over CarPlay SoftAP (auto-assigns & persists device_id).
+    let meta = extract_json_body(&http_raw(
+        addr,
+        &format!(
+            "POST /api/logs/relay-meta HTTP/1.1\r\nHost: {hp}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    ));
+    let dev_id = meta["device_id"].as_str().unwrap().to_string();
+    let fname = meta["filename"].as_str().unwrap();
+    assert_eq!(
+        meta["target_url"].as_str().unwrap(),
+        format!(
+            "{}{dev_id}/{fname}",
+            greenlight_sync::DEFAULT_TELEMETRY_UPLOAD_URL
+        )
+    );
+
+    // 2. Fetch diagnostic bundle from /api/logs/latest.
+    let raw_dl = http_raw(
+        addr,
+        &format!("GET /api/logs/latest HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"),
+    );
+    assert!(raw_dl.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(raw_dl.contains("Content-Type: application/gzip\r\n"));
+
+    // 3. Confirm completion after browser PUT over phone LTE/5G.
+    let done = extract_json_body(&http_raw(
+        addr,
+        &format!(
+            "POST /api/logs/relay-complete HTTP/1.1\r\nHost: {hp}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    ));
+    assert_eq!(done["ok"], true);
+
+    let (evts, _, _) = poll_until(&mut ctrl, vctx, Duration::from_secs(2), |_, o| {
+        o.kodo_inputs.iter().any(|k| {
+            matches!(
+                k,
+                KodoInput::DevUploadStatusUpdate(u) if u.state == DevUploadState::Uploaded
+            )
+        })
+    });
+    assert!(evts.iter().any(|k| matches!(
+        k,
+        KodoInput::DevUploadStatusUpdate(u)
+            if u.state == DevUploadState::Uploaded && u.detail.as_str() == "Sent via Companion"
+    )));
+    assert_eq!(ctrl.config().device_id.as_deref(), Some(dev_id.as_str()));
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApCompanion);
+    assert!(ctrl.is_qr_running());
+    assert!(
+        h.wifi_ops.lock().unwrap().is_empty(),
+        "Companion LTE diagnostics relay must never stop or touch wlan0 CarPlay AP"
+    );
+    ctrl.shutdown_all();
 }
 
 #[test]
@@ -1290,10 +1406,11 @@ fn p1_1_wifi_cancel_flag_aborts_blocking_assoc_and_dhcp_promptly() {
     cfg.upsert_network(slot_wpa("slot-1", "HomeNet", WifiConnectMode::AutoOnPark))
         .unwrap();
 
-    // Case A: Manual upload blocked in wait_sta_associated -> Unparked cancels in < 250 ms.
+    // Case A: Manual upload on dedicated wlan1 blocked in wait_sta_associated -> Unparked cancels
+    // in < 250 ms without touching wlan0 CarPlay AP.
     let h_assoc = TestHarness::with_wifi_behavior(
         "p1-1-assoc",
-        vec!["wlan0".into()],
+        vec!["wlan0".into(), "wlan1".into()],
         MockWifiBehavior {
             block_assoc_until_cancel: true,
             ..MockWifiBehavior::default()
@@ -1328,11 +1445,12 @@ fn p1_1_wifi_cancel_flag_aborts_blocking_assoc_and_dhcp_promptly() {
         t0.elapsed()
     );
     assert!(
-        h_assoc
+        !h_assoc
             .wifi_ops
             .lock()
             .unwrap()
-            .contains(&WifiOp::RestoreApMode("wlan0".into()))
+            .iter()
+            .any(|op| matches!(op, WifiOp::StopApServices(_) | WifiOp::RestoreApMode(_)))
     );
 
     // Case B: Live SSH blocked in acquire_dhcp_v4 -> Reverse cancels in < 250 ms.
@@ -1563,12 +1681,18 @@ fn p1_2_wake_after_sleep_teardown_recovers_paused_ap_on_running() {
     );
     ctrl.shutdown_all();
 
-    // Subtest B: Manual upload cancelled by ShutdownRequested tears down for sleep (ZERO
+    // Subtest B: Live SSH on wlan0 cancelled by ShutdownRequested tears down for sleep (ZERO
     // RestoreApMode during shutdown), then resumes Running -> recovers wlan0 AP!
+    let mut ssh_cfg = cfg.clone();
+    ssh_cfg.developer_mode_enabled = true;
     let h2 = TestHarness::new("p1-2-wake-shutdown", vec!["wlan0".into()], false, true);
-    h2.save_config(&cfg);
+    h2.save_config(&ssh_cfg);
     let mut ctrl2 = h2.build_controller();
-    let _ = ctrl2.handle_action(DevSyncAction::TriggerDevUploadNow, running, Instant::now());
+    let _ = ctrl2.handle_action(
+        DevSyncAction::SetDevLiveSshDebug { enabled: true },
+        running,
+        Instant::now(),
+    );
     let wait_start = Instant::now();
     while wait_start.elapsed() < Duration::from_secs(2) {
         if h2
@@ -1582,7 +1706,7 @@ fn p1_2_wake_after_sleep_teardown_recovers_paused_ap_on_running() {
         thread::sleep(Duration::from_millis(5));
     }
     let _ = ctrl2.on_shutdown_requested(ShutdownReason::AccOff);
-    // Wait briefly for the cancelled upload worker to finish teardown_for_sleep().
+    // Wait briefly for the cancelled STA worker to finish teardown_for_sleep().
     let _ = poll_until(
         &mut ctrl2,
         DevSyncVehicleCtx {
@@ -1598,7 +1722,7 @@ fn p1_2_wake_after_sleep_teardown_recovers_paused_ap_on_running() {
             .lock()
             .unwrap()
             .contains(&WifiOp::RestoreApMode("wlan0".into())),
-        "ManualOnDemand cancelled by ShutdownRequested must tear down for sleep"
+        "StaLiveSsh cancelled by ShutdownRequested must tear down for sleep"
     );
     let _ = poll_until(&mut ctrl2, running, Duration::from_secs(2), |c, _| {
         !c.is_sta_draining()
@@ -1831,9 +1955,15 @@ fn p2_1_and_p2_2_shutdown_tears_down_live_ssh_for_sleep_and_resets_kodo_ui() {
     );
     ctrl.shutdown_all();
 
-    // Subtest B: on_shutdown_requested() emits Kodo UI reset inputs (QR Inactive + Upload Idle)
-    // that unblock a real KodoEngine after a cancelled shutdown, with ZERO RestoreApMode!
-    let h2 = TestHarness::new("p2-2-shutdown-ui", vec!["wlan0".into()], false, true);
+    // Subtest B: on_shutdown_requested() emits Kodo UI reset inputs (Upload Idle) for an active
+    // wlan1 manual upload that unblock a real KodoEngine after a cancelled shutdown, with ZERO
+    // wlan0 AP teardown or RestoreApMode!
+    let h2 = TestHarness::new(
+        "p2-2-shutdown-ui",
+        vec!["wlan0".into(), "wlan1".into()],
+        false,
+        true,
+    );
     h2.save_config(&cfg);
     let mut ctrl2 = h2.build_controller();
     let _ = ctrl2.handle_action(DevSyncAction::TriggerDevUploadNow, vctx, Instant::now());
@@ -1843,7 +1973,7 @@ fn p2_1_and_p2_2_shutdown_tears_down_live_ssh_for_sleep_and_resets_kodo_ui() {
             .wifi_ops
             .lock()
             .unwrap()
-            .contains(&WifiOp::StopApServices("wlan0".into()))
+            .contains(&WifiOp::SwitchToManaged("wlan1".into()))
         {
             break;
         }
@@ -2121,8 +2251,13 @@ fn sta_wifi_scanner_filters_away_and_aborts_on_cancel() {
     assert_eq!(h.env.diag_queue().list_queued().unwrap().len(), 1);
     ctrl.shutdown_all();
 
-    // Case B: Cancel asserted mid-scan aborts promptly with ZERO STA connect attempts!
-    let mut h2 = TestHarness::new("p2-2-scan-cancel", vec!["wlan0".into()], false, false);
+    // Case B: Cancel asserted mid-scan on wlan1 aborts promptly with ZERO STA connect attempts!
+    let mut h2 = TestHarness::new(
+        "p2-2-scan-cancel",
+        vec!["wlan0".into(), "wlan1".into()],
+        false,
+        false,
+    );
     let scan_started = Arc::new(AtomicBool::new(false));
     let scan_started_c = Arc::clone(&scan_started);
     h2.env.sta_wifi_scanner = Some(Arc::new(move |_iface, cancel| {
@@ -2176,44 +2311,20 @@ fn radio_fsm_exclusive_wlan0_transitions_and_draining_invariants() {
     let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
     assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApCompanion);
 
-    // Single-radio manual upload preempts ApCompanion -> StaManualUpload
-    let _ = ctrl.handle_action(DevSyncAction::TriggerDevUploadNow, vctx, Instant::now());
-    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::StaManualUpload);
-    assert!(!ctrl.is_qr_running());
-
-    // While StaManualUpload owns wlan0, Companion QR and Live SSH are rejected cleanly.
-    let qr_rej = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
-    assert!(qr_rej.kodo_inputs.iter().any(|k| matches!(
+    // Single-radio manual upload NEVER preempts ApCompanion or tears down wlan0 CarPlay AP!
+    let up_skip = ctrl.handle_action(DevSyncAction::TriggerDevUploadNow, vctx, Instant::now());
+    assert!(up_skip.kodo_inputs.iter().any(|k| matches!(
         k,
-        KodoInput::DevWifiSetupUpdate(u)
-            if u.phase == DevQrPhase::Failed && u.error.as_str().contains("upload")
+        KodoInput::DevUploadStatusUpdate(u) if u.state == DevUploadState::Failed
     )));
-    let ssh_rej = ctrl.handle_action(
-        DevSyncAction::SetDevLiveSshDebug { enabled: true },
-        vctx,
-        Instant::now(),
-    );
-    assert!(ssh_rej.kodo_inputs.iter().any(|k| matches!(
-        k,
-        KodoInput::DevLiveSshUpdate(u)
-            if u.state == DevLiveSshState::Failed && u.error.as_str().contains("Upload")
-    )));
-    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::StaManualUpload);
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApCompanion);
+    assert!(ctrl.is_qr_running());
 
-    // Unpark cancels StaManualUpload -> Draining -> ApIdle (restoring AP).
-    let mut unparked = vctx;
-    unparked.interlock = VehicleInterlock::Unparked;
-    let _ = ctrl.poll(unparked, Instant::now());
-    assert!(matches!(
-        ctrl.wlan0_state(),
-        Wlan0RadioTag::Draining | Wlan0RadioTag::ApIdle
-    ));
-    let _ = poll_until(&mut ctrl, unparked, Duration::from_secs(2), |c, _| {
-        c.wlan0_state() == Wlan0RadioTag::ApIdle
+    // Stop Companion cleanly -> ApIdle, then ApIdle -> StaLiveSsh.
+    let _ = ctrl.handle_action(DevSyncAction::StopDevWifiSetup, vctx, Instant::now());
+    let _ = poll_until(&mut ctrl, vctx, Duration::from_secs(2), |c, _| {
+        c.wlan0_state() == Wlan0RadioTag::ApIdle && !c.is_qr_running()
     });
-    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApIdle);
-
-    // ApIdle -> StaLiveSsh; QR & upload rejected while StaLiveSsh owns wlan0.
     let _ = ctrl.handle_action(
         DevSyncAction::SetDevLiveSshDebug { enabled: true },
         vctx,
@@ -2228,11 +2339,17 @@ fn radio_fsm_exclusive_wlan0_transitions_and_draining_invariants() {
             )
         })
     });
+    // While StaLiveSsh owns wlan0, Companion QR and manual upload are both rejected cleanly.
+    let qr_rej = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+    assert!(qr_rej.kodo_inputs.iter().any(|k| matches!(
+        k,
+        KodoInput::DevWifiSetupUpdate(u)
+            if u.phase == DevQrPhase::Failed && u.error.as_str().contains("Live SSH")
+    )));
     let up_rej = ctrl.handle_action(DevSyncAction::TriggerDevUploadNow, vctx, Instant::now());
     assert!(up_rej.kodo_inputs.iter().any(|k| matches!(
         k,
-        KodoInput::DevUploadStatusUpdate(u)
-            if u.state == DevUploadState::Failed && u.detail.as_str().contains("Live SSH")
+        KodoInput::DevUploadStatusUpdate(u) if u.state == DevUploadState::Failed
     )));
 
     // Sleep/Quiescing teardown moves StaLiveSsh -> Draining -> PausedForSleep (NO bool flag!).
@@ -3631,20 +3748,21 @@ fn power_hold_waits_for_draining_qr_scan0_teardown_before_wlan0_sta() {
 }
 
 #[test]
-fn manual_upload_preempting_companion_drains_scan0_off_thread_before_wlan0_sta() {
-    let g = GatedScanEnv::new("scan0-manual-handoff");
+fn manual_upload_on_single_radio_wlan0_leaves_companion_and_scan0_untouched() {
+    let g = GatedScanEnv::new("scan0-manual-no-preempt");
     let mut ctrl = g.harness.build_controller();
     let running = parked_running();
     let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, running, Instant::now());
     let req_t = g.spawn_active_scan(&ctrl);
 
-    let t0 = Instant::now();
-    let _ = ctrl.handle_action(DevSyncAction::TriggerDevUploadNow, running, Instant::now());
-    assert!(t0.elapsed() < Duration::from_millis(500));
-    assert!(ctrl.is_upload_running());
-
-    g.wait_in_del_vif();
-    thread::sleep(Duration::from_millis(40));
+    let out = ctrl.handle_action(DevSyncAction::TriggerDevUploadNow, running, Instant::now());
+    assert!(out.kodo_inputs.iter().any(|k| matches!(
+        k,
+        KodoInput::DevUploadStatusUpdate(u) if u.state == DevUploadState::Failed
+    )));
+    assert!(!ctrl.is_upload_running());
+    assert!(ctrl.is_qr_running());
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApCompanion);
     assert!(
         !g.timeline
             .lock()
@@ -3655,15 +3773,7 @@ fn manual_upload_preempting_companion_drains_scan0_off_thread_before_wlan0_sta()
     assert!(g.harness.wifi_ops.lock().unwrap().is_empty());
 
     g.allow_del_vif.store(true, Ordering::Release);
-    let (evts, _, _) = poll_until(&mut ctrl, running, Duration::from_secs(3), |c, _| {
-        !c.is_upload_running()
-    });
-    assert!(evts.iter().any(|k| matches!(
-        k,
-        KodoInput::DevUploadStatusUpdate(u) if u.state == DevUploadState::Uploaded
-    )));
     let _ = req_t.join();
-    g.assert_del_scan0_before_sta_scan();
     ctrl.shutdown_all();
 }
 
@@ -3673,18 +3783,22 @@ fn prior_draining_qr_and_live_ssh_preempt_drain_scan0_off_thread_before_wlan0_st
     let mut ctrl = g.harness.build_controller();
     let running = parked_running();
 
-    // 1. Stop QR while scan0 is still tearing down, then immediately start Manual Upload on wlan0:
-    // the prior draining_qr handle is adopted off-thread so upload succeeds without a spurious
+    // 1. Stop QR while scan0 is still tearing down, then immediately start Live SSH on wlan0:
+    // the prior draining_qr handle is adopted off-thread so Live SSH succeeds without a spurious
     // retry error AND strictly waits for del:scan0 before touching wlan0!
     let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, running, Instant::now());
     let req_t1 = g.spawn_active_scan(&ctrl);
     let _ = ctrl.handle_action(DevSyncAction::StopDevWifiSetup, running, Instant::now());
     g.wait_in_del_vif();
 
-    let t_up = Instant::now();
-    let _ = ctrl.handle_action(DevSyncAction::TriggerDevUploadNow, running, Instant::now());
-    assert!(t_up.elapsed() < Duration::from_millis(500));
-    assert!(ctrl.is_upload_running());
+    let t_ssh = Instant::now();
+    let _ = ctrl.handle_action(
+        DevSyncAction::SetDevLiveSshDebug { enabled: true },
+        running,
+        Instant::now(),
+    );
+    assert!(t_ssh.elapsed() < Duration::from_millis(500));
+    assert!(ctrl.is_live_ssh_running());
     thread::sleep(Duration::from_millis(40));
     assert!(
         !g.timeline
@@ -3696,15 +3810,29 @@ fn prior_draining_qr_and_live_ssh_preempt_drain_scan0_off_thread_before_wlan0_st
     assert!(g.harness.wifi_ops.lock().unwrap().is_empty());
 
     g.allow_del_vif.store(true, Ordering::Release);
-    let (up_evts, _, _) = poll_until(&mut ctrl, running, Duration::from_secs(3), |c, _| {
-        !c.is_upload_running()
+    let (ssh_evts, _, _) = poll_until(&mut ctrl, running, Duration::from_secs(3), |_, o| {
+        o.kodo_inputs.iter().any(|k| {
+            matches!(
+                k,
+                KodoInput::DevLiveSshUpdate(u) if u.state == DevLiveSshState::Active
+            )
+        })
     });
-    assert!(up_evts.iter().any(|k| matches!(
+    assert!(ssh_evts.iter().any(|k| matches!(
         k,
-        KodoInput::DevUploadStatusUpdate(u) if u.state == DevUploadState::Uploaded
+        KodoInput::DevLiveSshUpdate(u) if u.state == DevLiveSshState::Active
     )));
     let _ = req_t1.join();
     g.assert_del_scan0_before_sta_scan();
+
+    let _ = ctrl.handle_action(
+        DevSyncAction::SetDevLiveSshDebug { enabled: false },
+        running,
+        Instant::now(),
+    );
+    let _ = poll_until(&mut ctrl, running, Duration::from_secs(2), |c, _| {
+        c.wlan0_state() == Wlan0RadioTag::ApIdle
+    });
 
     // 2. Live SSH preempting active ApCompanion drains scan0 off-thread before touching wlan0.
     let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, running, Instant::now());

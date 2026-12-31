@@ -16,7 +16,9 @@ mod upload_hold;
 mod upload_worker;
 
 use env::{DevSyncEnv, build_config_ui, load_config_logged, read_live_ap_ssid};
-use greenlight_kodo::state::{DevSyncConfigUi, KodoInput, SshAuthDecision as KodoSshAuthDecision};
+use greenlight_kodo::state::{
+    DevSyncConfigUi, KodoInput, ManualUploadTransport, SshAuthDecision as KodoSshAuthDecision,
+};
 use greenlight_sync::{DevSyncConfig, SetupServerHandle};
 use mzd_protocol::{HalCommand, PowerPhase, ShutdownReason};
 pub(in crate::supervisor) use qr_session::{ApplyStagedReplyTx, ApplyStagedUpdateRequest};
@@ -168,6 +170,18 @@ impl DevSyncController {
         }
     }
 
+    /// Verified Wi-Fi topology reported to Kodo for parked manual diagnostic uploads.
+    pub(super) fn manual_upload_transport(&self) -> ManualUploadTransport {
+        let ifaces = self.env.available_wlan_ifaces();
+        if greenlight_sync::select_sta_iface(&self.env.ap_iface, &ifaces, false)
+            != self.env.ap_iface
+        {
+            ManualUploadTransport::DedicatedSecondaryWifi
+        } else {
+            ManualUploadTransport::CompanionRelayOnly
+        }
+    }
+
     /// Build Kodo's initial or refreshed [`DevSyncConfigUi`] snapshot.
     pub(super) fn config_snapshot(&self) -> DevSyncConfigUi {
         let queued = self.queued_drives_count();
@@ -177,6 +191,7 @@ impl DevSyncController {
             queued,
             &ap_ssid,
             self.trusted_ssh_count_for_ui(),
+            self.manual_upload_transport(),
         )
     }
 
@@ -304,7 +319,7 @@ impl DevSyncController {
             self.enforce_unparked_or_sleep_interlock(vctx, &mut out);
         }
 
-        self.poll_qr_setup(vctx, &mut out);
+        self.poll_qr_setup(vctx, now, &mut out);
         self.poll_live_ssh(vctx, now, &mut out);
         self.poll_standing_ssh(vctx, now, &mut out);
         self.poll_upload(vctx, now, &mut out);
@@ -322,7 +337,6 @@ impl DevSyncController {
         match &self.wlan0 {
             Wlan0RadioState::ApCompanion(_) => self.stop_qr_setup(true, out),
             Wlan0RadioState::StaLiveSsh(_) => self.stop_live_ssh_async(restore_ap, out),
-            Wlan0RadioState::StaManualUpload(_) => self.cancel_active_upload(restore_ap, out),
             Wlan0RadioState::ApIdle
             | Wlan0RadioState::StaPowerHoldUpload(_)
             | Wlan0RadioState::Draining(_)
@@ -341,7 +355,7 @@ impl DevSyncController {
     pub(super) fn preempt_radios_for_sleep(&mut self, out: &mut DevSyncOutputs) {
         match &self.wlan0 {
             Wlan0RadioState::ApCompanion(_) => self.stop_qr_setup(true, out),
-            Wlan0RadioState::StaManualUpload(_) | Wlan0RadioState::StaPowerHoldUpload(_) => {
+            Wlan0RadioState::StaPowerHoldUpload(_) => {
                 self.cancel_active_upload(false, out);
             }
             Wlan0RadioState::StaLiveSsh(_) => self.stop_live_ssh_async(false, out),
@@ -416,10 +430,8 @@ impl DevSyncController {
 
     #[cfg(test)]
     pub(super) fn is_upload_running(&self) -> bool {
-        matches!(
-            self.wlan0,
-            Wlan0RadioState::StaManualUpload(_) | Wlan0RadioState::StaPowerHoldUpload(_)
-        ) || matches!(self.aux_wlan1, AuxWlan1Job::ManualUpload(_))
+        matches!(self.wlan0, Wlan0RadioState::StaPowerHoldUpload(_))
+            || matches!(self.aux_wlan1, AuxWlan1Job::ManualUpload(_))
     }
 
     #[cfg(test)]

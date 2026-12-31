@@ -1,24 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Background Wi-Fi STA diagnostics uploader for BOTH parked manual `Upload Diagnostics Now`
-//! (all saved slots including `OnDemandOnly` hotspots, dual-radio `wlan1` preferred) and
-//! ACC-OFF `PowerHold` post-drive upload (`AutoOnPark` slots strictly on `wlan0`, bounded
+//! (all saved slots including `OnDemandOnly` hotspots, strictly on dedicated secondary `wlan1`)
+//! and ACC-OFF `PowerHold` post-drive upload (`AutoOnPark` slots strictly on `wlan0`, bounded
 //! `<= 40 s`, zero eMMC writes when at home, bounded away-from-home `DiagQueue` fallback).
 
 use super::env::DevSyncEnv;
 use super::platform::BoxedWifiPlatform;
 use super::sta_helpers::{
-    count_queued, drain_diag_queue, drain_pre_sta_qr, enqueue_bundle_logged,
-    maybe_sync_unsynced_clock, select_sta_candidates, short_upload_error, short_wifi_error,
-    sleep_cancelable,
+    count_queued, drain_diag_queue, enqueue_bundle_logged, maybe_sync_unsynced_clock,
+    select_sta_candidates, short_upload_error, short_wifi_error, sleep_cancelable,
 };
 use greenlight_sync::{
     DevSyncConfig, DiagQueue, DiagQueueGate, LogBundleError, MAX_UPLOAD_TOTAL_TIMEOUT_SECS,
-    SavedWifiNetwork, SetupServerHandle, StaFirewallPolicy, WifiStaController,
-    build_ram_log_bundle_cancelable, cleanup_shutdown_tail_after_upload,
+    SavedWifiNetwork, StaFirewallPolicy, WifiStaController, build_ram_log_bundle_cancelable,
+    cleanup_shutdown_tail_after_upload,
 };
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -71,8 +70,6 @@ pub(super) struct UploadJobSpec {
     pub(super) live_usb: bool,
     /// True if `wlan0` entered this job already in `PausedForSleep` (preserved if STA never runs).
     pub(super) initial_ap_paused: bool,
-    /// Preempted/draining `wlan0` Companion handles joined off-thread before STA touches `iw`.
-    pub(super) pre_sta_qr_drain: Vec<SetupServerHandle>,
 }
 
 /// Non-blocking handle to an in-flight diagnostics upload thread.
@@ -85,14 +82,12 @@ pub(super) struct UploadWorkerHandle {
 }
 
 impl UploadWorkerHandle {
-    pub(super) fn spawn(mut spec: UploadJobSpec) -> Result<Self, (String, Vec<SetupServerHandle>)> {
+    pub(super) fn spawn(spec: UploadJobSpec) -> Result<Self, String> {
         let acc_off = spec.trigger == UploadTrigger::PostDrivePowerHold;
         let sta_iface = spec.sta_iface.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let restore_ap_on_cancel = Arc::new(AtomicBool::new(!acc_off));
         let ap_left_paused = Arc::new(AtomicBool::new(spec.initial_ap_paused));
-        let qr_slot = Arc::new(Mutex::new(std::mem::take(&mut spec.pre_sta_qr_drain)));
-        let qr_slot_bg = Arc::clone(&qr_slot);
         let (tx, rx) = mpsc::channel();
 
         let ctx = UploadRunCtx {
@@ -103,19 +98,12 @@ impl UploadWorkerHandle {
             ap_left_paused: Arc::clone(&ap_left_paused),
             tx,
         };
-        let thread = match thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("gl-dev-upload".to_string())
             .spawn(move || {
-                let qr = std::mem::take(&mut *qr_slot_bg.lock().unwrap_or_else(|e| e.into_inner()));
-                ctx.run(qr);
-            }) {
-            Ok(t) => t,
-            Err(e) => {
-                let leftover =
-                    std::mem::take(&mut *qr_slot.lock().unwrap_or_else(|e| e.into_inner()));
-                return Err((format!("spawn upload worker: {e}"), leftover));
-            }
-        };
+                ctx.run();
+            })
+            .map_err(|e| format!("spawn upload worker: {e}"))?;
 
         Ok(Self {
             cancel,
@@ -186,7 +174,7 @@ impl UploadRunCtx {
         self.ap_left_paused.load(Ordering::Acquire)
     }
 
-    fn run(self, pre_sta_qr_drain: Vec<SetupServerHandle>) {
+    fn run(self) {
         let budget = if self.acc_off() {
             self.spec.env.post_drive_budget
         } else {
@@ -199,7 +187,6 @@ impl UploadRunCtx {
             live_usb: self.spec.live_usb,
         };
 
-        drain_pre_sta_qr(pre_sta_qr_drain);
         if self.is_cancelled()
             || (self.acc_off() && !sleep_cancelable(self.spec.env.pre_pause_ap_delay, &self.cancel))
         {

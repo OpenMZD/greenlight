@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Manual parked `Upload Diagnostics Now` orchestration, Layer-1 `CmdPowerHold` /
+//! Manual parked `Upload Diagnostics Now` orchestration (strictly on dedicated secondary Wi-Fi
+//! `wlan1`, never tearing down active `wlan0` CarPlay SoftAP), Layer-1 `CmdPowerHold` /
 //! `PowerPhase::PowerHold` post-drive upload state machine (with Reverse `InhibitedByReverse`
 //! deferral), and async ACC-ON CarPlay AP recovery via [`Wlan0RadioState::RestoringAp`].
 
@@ -24,7 +25,6 @@ use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
 
 enum ActiveUploadSlot {
-    Wlan0Manual,
     Wlan0PowerHold,
     AuxWlan1Manual,
 }
@@ -32,7 +32,6 @@ enum ActiveUploadSlot {
 impl DevSyncController {
     fn active_upload(&self) -> Option<(ActiveUploadSlot, &UploadWorkerHandle)> {
         match (&self.wlan0, &self.aux_wlan1) {
-            (Wlan0RadioState::StaManualUpload(up), _) => Some((ActiveUploadSlot::Wlan0Manual, up)),
             (Wlan0RadioState::StaPowerHoldUpload(up), _) => {
                 Some((ActiveUploadSlot::Wlan0PowerHold, up))
             }
@@ -53,12 +52,25 @@ impl DevSyncController {
         }
         let ifaces = self.env.available_wlan_ifaces();
         let target_iface = select_sta_iface(&self.env.ap_iface, &ifaces, false);
-        let on_wlan0 = target_iface == self.env.ap_iface;
+        if target_iface == self.env.ap_iface {
+            // Never tear down active wlan0 CarPlay SoftAP for manual diagnostic uploads.
+            // Reserve Home Wi-Fi STA uploads on wlan0 strictly for unattended post-drive
+            // PowerHold (after ACC OFF); while awake, use Companion phone LTE relay or a
+            // dedicated secondary Wi-Fi interface (wlan1).
+            gl_log!(
+                "DEV_SYNC_MANUAL_UPLOAD_SKIP_WLAN0: preserving {} CarPlay AP",
+                self.env.ap_iface
+            );
+            out.kodo_inputs
+                .push(KodoInput::DevSyncConfigSnapshot(self.config_snapshot()));
+            push_upload_failed(out, queued, "Use Companion on phone or after ACC OFF");
+            return;
+        }
 
         match check_interactive_sta_lease(
             &self.wlan0,
             &self.aux_wlan1,
-            on_wlan0,
+            false,
             InteractiveStaKind::ManualUpload,
         ) {
             StaLeaseCheck::Ready => {}
@@ -75,11 +87,6 @@ impl DevSyncController {
         }
 
         self.ensure_persisted_device_id(vctx);
-        let pre_sta_qr_drain = if on_wlan0 {
-            self.take_qr_handles_for_wlan0_sta(true, out)
-        } else {
-            Vec::new()
-        };
 
         match UploadWorkerHandle::spawn(UploadJobSpec {
             trigger: UploadTrigger::ManualOnDemand,
@@ -88,14 +95,9 @@ impl DevSyncController {
             config: self.config.clone(),
             live_usb: vctx.is_live_usb(),
             initial_ap_paused: false,
-            pre_sta_qr_drain,
         }) {
             Ok(handle) => {
-                if on_wlan0 {
-                    self.wlan0 = Wlan0RadioState::StaManualUpload(handle);
-                } else {
-                    self.aux_wlan1 = AuxWlan1Job::ManualUpload(handle);
-                }
+                self.aux_wlan1 = AuxWlan1Job::ManualUpload(handle);
                 out.kodo_inputs
                     .push(KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
                         state: DevUploadState::Connecting,
@@ -104,8 +106,7 @@ impl DevSyncController {
                         detail: StackStr::new(),
                     }));
             }
-            Err((e, leftover_qr)) => {
-                self.draining_qr.extend(leftover_qr);
+            Err(e) => {
                 gl_warn!("DEV_SYNC_UPLOAD_SPAWN_ERR: {e}");
                 push_upload_failed(out, queued, "Unable to start upload");
             }
@@ -113,31 +114,13 @@ impl DevSyncController {
     }
 
     pub(super) fn cancel_active_upload(&mut self, restore_ap: bool, out: &mut DevSyncOutputs) {
-        if matches!(
-            self.wlan0,
-            Wlan0RadioState::StaManualUpload(_) | Wlan0RadioState::StaPowerHoldUpload(_)
-        ) {
-            let (up, was_manual) = match std::mem::replace(&mut self.wlan0, Wlan0RadioState::ApIdle)
-            {
-                Wlan0RadioState::StaManualUpload(up) => (up, true),
-                Wlan0RadioState::StaPowerHoldUpload(up) => (up, false),
-                other => {
-                    self.wlan0 = other;
-                    return;
-                }
-            };
+        if matches!(self.wlan0, Wlan0RadioState::StaPowerHoldUpload(_))
+            && let Wlan0RadioState::StaPowerHoldUpload(up) =
+                std::mem::replace(&mut self.wlan0, Wlan0RadioState::ApIdle)
+        {
             up.cancel(restore_ap);
             let (handle, ap_paused) = up.into_draining_parts();
             self.wlan0 = Wlan0RadioState::from_draining_worker(handle, Some(ap_paused), false);
-            if was_manual {
-                out.kodo_inputs
-                    .push(KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
-                        state: DevUploadState::Idle,
-                        queued_drives: self.queued_drives_count(),
-                        last_upload_age: StackStr::new(),
-                        detail: StackStr::new(),
-                    }));
-            }
             return;
         }
         if matches!(self.aux_wlan1, AuxWlan1Job::ManualUpload(_))
@@ -178,10 +161,7 @@ impl DevSyncController {
             return;
         };
 
-        let is_manual = matches!(
-            slot,
-            ActiveUploadSlot::Wlan0Manual | ActiveUploadSlot::AuxWlan1Manual
-        );
+        let is_manual = matches!(slot, ActiveUploadSlot::AuxWlan1Manual);
         let mut terminal: Option<UploadFinishReport> = None;
         for ev in events {
             match ev {
@@ -215,15 +195,6 @@ impl DevSyncController {
         }
 
         let (up, was_wlan0, was_hold) = match slot {
-            ActiveUploadSlot::Wlan0Manual => {
-                match std::mem::replace(&mut self.wlan0, Wlan0RadioState::ApIdle) {
-                    Wlan0RadioState::StaManualUpload(up) => (up, true, false),
-                    other => {
-                        self.wlan0 = other;
-                        return;
-                    }
-                }
-            }
             ActiveUploadSlot::Wlan0PowerHold => {
                 match std::mem::replace(&mut self.wlan0, Wlan0RadioState::ApIdle) {
                     Wlan0RadioState::StaPowerHoldUpload(up) => (up, true, true),
@@ -491,15 +462,13 @@ impl DevSyncController {
             config: self.config.clone(),
             live_usb: vctx.is_live_usb(),
             initial_ap_paused,
-            pre_sta_qr_drain: Vec::new(),
         }) {
             Ok(handle) => {
                 gl_log!("DEV_SYNC_POWER_HOLD_UPLOAD_START");
                 self.wlan0 = Wlan0RadioState::StaPowerHoldUpload(handle);
                 self.hold_state = PostDriveHoldState::Active;
             }
-            Err((e, leftover_qr)) => {
-                self.draining_qr.extend(leftover_qr);
+            Err(e) => {
                 gl_warn!("DEV_SYNC_POWER_HOLD_SPAWN_ERR: {e}");
                 self.release_power_hold(vctx, out);
             }

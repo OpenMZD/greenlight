@@ -19,8 +19,9 @@ use greenlight_sync::{
     MockWifiPlatform, PrivacyScrubConfig, SavedWifiNetwork, SetupServerConfig, SetupServerHandle,
     StaFirewallPolicy, UploadMethod, UploadUrlPolicy, WifiAuth, WifiCertKind, WifiConnectMode,
     WifiStaController, base64_encode, build_ram_log_bundle, build_s3_object_url,
-    default_setup_bind_addr, format_s3_bundle_filename, hash_mac_address, parse_iw_scan_ssids,
-    scrub_public_log_bytes, store_wifi_cert, validate_uuid_v4, wifi_certs_dir,
+    default_setup_bind_addr, format_companion_sync_age, format_s3_bundle_filename,
+    hash_mac_address, is_default_telemetry_url, parse_iw_scan_ssids, scrub_public_log_bytes,
+    store_wifi_cert, validate_upload_url, validate_uuid_v4, wifi_certs_dir,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -729,15 +730,23 @@ fn companion_server_handles_delete_settings_upload_now_log_download_and_no_scan_
         CompanionEvent::ConfigUpdated(_)
     ));
 
-    let (st_up, _, _) = raw_http_bytes(
+    // Legacy POST /api/upload-now is removed (Companion now relays via phone LTE/5G).
+    let (st_old_up, _, _) = raw_http_bytes(
         addr,
         format!("POST /api/upload-now HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}")
             .as_bytes(),
     );
-    assert_eq!(st_up, 200);
+    assert_eq!(st_old_up, 404);
+
+    let (st_done, _, _) = raw_http_bytes(
+        addr,
+        format!("POST /api/logs/relay-complete HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}")
+            .as_bytes(),
+    );
+    assert_eq!(st_done, 200);
     assert_eq!(
         srv.recv_event_timeout(Duration::from_secs(2)).unwrap(),
-        CompanionEvent::UploadNowRequested
+        CompanionEvent::DiagnosticsRelayed
     );
 
     let (st_log, head_log, body_log) = raw_http_bytes(
@@ -751,6 +760,537 @@ fn companion_server_handles_delete_settings_upload_now_log_download_and_no_scan_
     assert!(log_entries.contains_key("meta.json"));
     assert!(!String::from_utf8_lossy(&log_entries["logs/mzdd.log"]).contains("HideMe"));
 
+    srv.shutdown();
+}
+
+fn read_one_http_request(s: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut expected_total: Option<usize> = None;
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&raw[..pos]);
+                    let cl = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + cl);
+                }
+                if expected_total.is_some_and(|tot| raw.len() >= tot) {
+                    break;
+                }
+            }
+        }
+    }
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let body = raw[split + 4..].to_vec();
+    (head, body)
+}
+
+fn spawn_cors_preflight_and_put_sink() -> (SocketAddr, thread::JoinHandle<(String, String, Vec<u8>)>)
+{
+    let sink = TcpListener::bind("127.0.0.1:0").unwrap();
+    let sink_addr = sink.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        // 1. CORS OPTIONS preflight (mirrors telemetry.greenlight.harding.dev edge 204).
+        let (mut opt_stream, _) = sink.accept().unwrap();
+        let (opt_head, _) = read_one_http_request(&mut opt_stream);
+        let _ = opt_stream.write_all(
+            b"HTTP/1.1 204 No Content\r\n\
+              Access-Control-Allow-Origin: *\r\n\
+              Access-Control-Allow-Methods: PUT, POST, OPTIONS\r\n\
+              Access-Control-Allow-Headers: Content-Type, Authorization, X-Greenlight-Device-Id, X-Greenlight-Version\r\n\
+              Connection: close\r\n\r\n",
+        );
+        let _ = opt_stream.flush();
+        drop(opt_stream);
+
+        // 2. Actual PUT bundle upload.
+        let (mut put_stream, _) = sink.accept().unwrap();
+        let (put_head, put_body) = read_one_http_request(&mut put_stream);
+        let _ = put_stream.write_all(
+            b"HTTP/1.1 201 Created\r\n\
+              Access-Control-Allow-Origin: *\r\n\
+              Content-Type: application/json\r\n\
+              Content-Length: 11\r\n\
+              Connection: close\r\n\r\n{\"ok\":true}",
+        );
+        let _ = put_stream.flush();
+        (opt_head, put_head, put_body)
+    });
+    (sink_addr, handle)
+}
+
+#[test]
+fn companion_lte_diag_relay_default_endpoint_persists_device_id_and_csp() {
+    let td = TempDir::new("companion-lte-relay-default");
+    let state_dir = td.path().join("state");
+    let tmp_logs = td.path().join("tmp-logs");
+    fs::create_dir_all(&tmp_logs).unwrap();
+    fs::write(
+        tmp_logs.join("mzdd.log"),
+        "carplay_ok=1 psk=\"TopSecret\"\n",
+    )
+    .unwrap();
+
+    // Default telemetry endpoint with ZERO saved Home Wi-Fi networks.
+    let srv = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            timeout: None,
+            state_dir: Some(state_dir.clone()),
+            log_sources: Some(LogBundleSources {
+                tmp_dir: tmp_logs,
+                guest_logs_dir: td.path().join("none-g"),
+                shutdown_tail_dir: td.path().join("none-s"),
+                run_live_commands: false,
+                ..LogBundleSources::default()
+            }),
+            status: CompanionStatusSnapshot {
+                os_version: "2.4.0".to_string(),
+                ..CompanionStatusSnapshot::default()
+            },
+            ..SetupServerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let addr = srv.bind_addr();
+
+    // Companion HTML CSP pins connect-src strictly to 'self' and telemetry.greenlight.harding.dev.
+    let (st_html, head_html, _) = raw_http_bytes(
+        addr,
+        format!("GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(st_html, 200);
+    assert!(
+        head_html.contains(
+            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' https://telemetry.greenlight.harding.dev; img-src 'self' data:\r\n"
+        ),
+        "unexpected CSP header: {head_html}"
+    );
+    assert_eq!(
+        srv.recv_event_timeout(Duration::from_secs(2)).unwrap(),
+        CompanionEvent::ClientConnected
+    );
+
+    // First relay-meta assigns & persists UUIDv4 device_id without requiring saved Wi-Fi.
+    let (st_m1, _, body_m1) = raw_http_bytes(
+        addr,
+        format!("POST /api/logs/relay-meta HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}")
+            .as_bytes(),
+    );
+    assert_eq!(st_m1, 200);
+    let m1: serde_json::Value = serde_json::from_slice(&body_m1).unwrap();
+    let dev_id = m1["device_id"].as_str().unwrap().to_string();
+    validate_uuid_v4(&dev_id).unwrap();
+    let fname1 = m1["filename"].as_str().unwrap();
+    assert!(fname1.ends_with("-2.4.0.tar.gz"), "got {fname1}");
+    assert_eq!(m1["os_version"].as_str(), Some("2.4.0"));
+    assert_eq!(
+        m1["target_url"].as_str().unwrap(),
+        format!("{DEFAULT_TELEMETRY_UPLOAD_URL}{dev_id}/{fname1}")
+    );
+    assert!(m1.get("bearer_token").is_none());
+    let persisted = DevSyncConfig::load_from_dir(&state_dir).unwrap().unwrap();
+    assert_eq!(persisted.device_id.as_deref(), Some(dev_id.as_str()));
+    assert!(matches!(
+        srv.recv_event_timeout(Duration::from_secs(2)).unwrap(),
+        CompanionEvent::ConfigUpdated(c) if c.device_id.as_deref() == Some(dev_id.as_str())
+    ));
+
+    // Second relay-meta reuses persisted device_id with zero redundant ConfigUpdated events.
+    let (st_m2, _, body_m2) = raw_http_bytes(
+        addr,
+        format!("POST /api/logs/relay-meta HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}")
+            .as_bytes(),
+    );
+    assert_eq!(st_m2, 200);
+    let m2: serde_json::Value = serde_json::from_slice(&body_m2).unwrap();
+    assert_eq!(m2["device_id"].as_str(), Some(dev_id.as_str()));
+    assert!(srv.try_recv_event().is_err());
+    srv.shutdown();
+}
+
+#[test]
+fn companion_lte_diag_relay_end_to_end_put_with_custom_server_and_token() {
+    let td = TempDir::new("companion-lte-relay-e2e");
+    let tmp_logs = td.path().join("tmp-logs");
+    fs::create_dir_all(&tmp_logs).unwrap();
+    fs::write(
+        tmp_logs.join("mzdd.log"),
+        "carplay_ok=1 psk=\"TopSecret\"\n",
+    )
+    .unwrap();
+
+    let (sink_addr, sink_thread) = spawn_cors_preflight_and_put_sink();
+    let mut custom_cfg = DevSyncConfig::default();
+    custom_cfg.upload_url = Some(format!("http://{sink_addr}/v1/upload/"));
+    custom_cfg.upload_bearer_token = Some("relay-tok-97".to_string());
+    let srv2 = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            timeout: None,
+            initial_config: custom_cfg,
+            state_dir: None,
+            log_sources: Some(LogBundleSources {
+                tmp_dir: tmp_logs,
+                guest_logs_dir: td.path().join("none-g2"),
+                shutdown_tail_dir: td.path().join("none-s2"),
+                run_live_commands: false,
+                ..LogBundleSources::default()
+            }),
+            status: CompanionStatusSnapshot {
+                os_version: "2.4.1".to_string(),
+                ..CompanionStatusSnapshot::default()
+            },
+            upload_url_policy: UploadUrlPolicy::AllowLoopbackForTests,
+            ..SetupServerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let addr2 = srv2.bind_addr();
+
+    // Custom server CSP pins connect-src strictly to 'self' + custom origin (NOT default telemetry!).
+    let (st_h2, head_h2, _) = raw_http_bytes(
+        addr2,
+        format!("GET / HTTP/1.1\r\nHost: {addr2}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(st_h2, 200);
+    assert!(
+        head_h2.contains(&format!("connect-src 'self' http://{sink_addr};")),
+        "custom origin missing from CSP: {head_h2}"
+    );
+    assert!(
+        !head_h2.contains("telemetry.greenlight.harding.dev"),
+        "default telemetry origin must not remain in CSP when Custom Server is active: {head_h2}"
+    );
+
+    let (st_rm, _, body_rm) = raw_http_bytes(
+        addr2,
+        format!("POST /api/logs/relay-meta HTTP/1.1\r\nHost: {addr2}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}")
+            .as_bytes(),
+    );
+    assert_eq!(st_rm, 200);
+    let rm: serde_json::Value = serde_json::from_slice(&body_rm).unwrap();
+    let rm_dev = rm["device_id"].as_str().unwrap();
+    let rm_ver = rm["os_version"].as_str().unwrap();
+    let rm_tok = rm["bearer_token"].as_str().unwrap();
+    let rm_target = rm["target_url"].as_str().unwrap();
+    let rm_fname = rm["filename"].as_str().unwrap();
+    validate_uuid_v4(rm_dev).unwrap();
+    assert_eq!(rm_ver, "2.4.1");
+    assert_eq!(rm_tok, "relay-tok-97");
+    let expected_path = format!("/v1/upload/{rm_dev}/{rm_fname}");
+    assert_eq!(rm_target, format!("http://{sink_addr}{expected_path}"));
+
+    // Fetch bundle from car, run CORS OPTIONS preflight, then PUT directly to the telemetry sink.
+    let (st_b, _, gz_bytes) = raw_http_bytes(
+        addr2,
+        format!("GET /api/logs/latest HTTP/1.1\r\nHost: {addr2}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(st_b, 200);
+    let (st_opt, head_opt, _) = raw_http_bytes(
+        sink_addr,
+        format!(
+            "OPTIONS {expected_path} HTTP/1.1\r\n\
+             Host: {sink_addr}\r\n\
+             Origin: http://greenlight.local\r\n\
+             Access-Control-Request-Method: PUT\r\n\
+             Access-Control-Request-Headers: content-type, authorization, x-greenlight-device-id, x-greenlight-version\r\n\
+             Connection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(st_opt, 204);
+    assert!(head_opt.contains("Access-Control-Allow-Origin: *"));
+    let mut put_req = format!(
+        "PUT {expected_path} HTTP/1.1\r\n\
+         Host: {sink_addr}\r\n\
+         Origin: http://greenlight.local\r\n\
+         Content-Type: application/gzip\r\n\
+         X-Greenlight-Device-Id: {rm_dev}\r\n\
+         X-Greenlight-Version: {rm_ver}\r\n\
+         Authorization: Bearer {rm_tok}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        gz_bytes.len()
+    )
+    .into_bytes();
+    put_req.extend_from_slice(&gz_bytes);
+    let (st_put, _, _) = raw_http_bytes(sink_addr, &put_req);
+    assert_eq!(st_put, 201);
+
+    let (opt_head, sink_head, sink_body) = sink_thread.join().unwrap();
+    assert!(opt_head.starts_with(&format!("OPTIONS {expected_path} HTTP/1.1")));
+    assert!(sink_head.starts_with(&format!("PUT {expected_path} HTTP/1.1")));
+    assert!(sink_head.contains(&format!("X-Greenlight-Device-Id: {rm_dev}")));
+    assert!(sink_head.contains("X-Greenlight-Version: 2.4.1"));
+    assert!(sink_head.contains("Authorization: Bearer relay-tok-97"));
+    assert!(!sink_head.contains("X-Greenlight-Filename"));
+    let uploaded_entries = extract_tar_gz(&sink_body);
+    let uploaded_summary: serde_json::Value =
+        serde_json::from_slice(&uploaded_entries["summary.json"]).unwrap();
+    assert_eq!(uploaded_summary["device_id"].as_str(), Some(rm_dev));
+    assert!(!String::from_utf8_lossy(&uploaded_entries["logs/mzdd.log"]).contains("TopSecret"));
+
+    // Confirm completion updates last_sync_label in /api/state to "Just now".
+    let (st_c, _, _) = raw_http_bytes(
+        addr2,
+        format!("POST /api/logs/relay-complete HTTP/1.1\r\nHost: {addr2}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}")
+            .as_bytes(),
+    );
+    assert_eq!(st_c, 200);
+    let (st_s2, _, body_s2) = raw_http_bytes(
+        addr2,
+        format!("GET /api/state HTTP/1.1\r\nHost: {addr2}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(st_s2, 200);
+    let s2_json: serde_json::Value = serde_json::from_slice(&body_s2).unwrap();
+    assert_eq!(s2_json["last_sync_label"].as_str(), Some("Just now"));
+    assert_eq!(s2_json["device_id"].as_str(), Some(rm_dev));
+
+    srv2.shutdown();
+}
+
+fn post_json(addr: SocketAddr, path: &str, body: &str) -> (u16, serde_json::Value) {
+    let (st, _, raw) = raw_http_bytes(
+        addr,
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    );
+    (st, serde_json::from_slice(&raw).unwrap())
+}
+
+#[test]
+fn companion_p1_bearer_token_clears_on_origin_switch_and_never_leaks_on_default_url() {
+    assert!(is_default_telemetry_url(""));
+    assert!(is_default_telemetry_url(DEFAULT_TELEMETRY_UPLOAD_URL));
+    assert!(is_default_telemetry_url(
+        "https://TELEMETRY.GREENLIGHT.HARDING.DEV:443/v1/upload"
+    ));
+    assert!(!is_default_telemetry_url(
+        "https://private.example/v1/upload/"
+    ));
+    assert_eq!(
+        validate_upload_url("http://10.0.0.50:80/upload")
+            .unwrap()
+            .origin_string(),
+        "http://10.0.0.50"
+    );
+
+    let td = TempDir::new("companion-p1-tok-hygiene");
+    let state_dir = td.path().join("state");
+    let srv = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            state_dir: Some(state_dir),
+            ..SetupServerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let addr = srv.bind_addr();
+
+    // 1. Set Custom Server A + Bearer token -> CSP pins strictly to A, relay-meta returns token.
+    let (st1, s1) = post_json(
+        addr,
+        "/api/settings",
+        r#"{"upload_url":"https://private.example/v1/upload/","upload_bearer_token":"priv-tok-1"}"#,
+    );
+    assert_eq!(st1, 200);
+    assert_eq!(s1["has_bearer_token"], true);
+    let (_, head_a, _) = raw_http_bytes(
+        addr,
+        format!("GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+    );
+    assert!(head_a.contains("connect-src 'self' https://private.example;"));
+    assert!(!head_a.contains("telemetry.greenlight.harding.dev"));
+    let (_, rm1) = post_json(addr, "/api/logs/relay-meta", "{}");
+    assert_eq!(rm1["bearer_token"].as_str(), Some("priv-tok-1"));
+
+    // 2. Updating path on SAME origin with blank token preserves token.
+    let (st2, s2) = post_json(
+        addr,
+        "/api/settings",
+        r#"{"upload_url":"https://private.example/v2/upload/"}"#,
+    );
+    assert_eq!(st2, 200);
+    assert_eq!(s2["has_bearer_token"], true);
+    let (_, rm2) = post_json(addr, "/api/logs/relay-meta", "{}");
+    assert_eq!(rm2["bearer_token"].as_str(), Some("priv-tok-1"));
+
+    // 3. Switching to a DIFFERENT origin without supplying a new token MUST clear the old token!
+    let (st3, s3) = post_json(
+        addr,
+        "/api/settings",
+        r#"{"upload_url":"https://other.example/v1/upload/"}"#,
+    );
+    assert_eq!(st3, 200);
+    assert_eq!(s3["has_bearer_token"], false);
+    let (_, rm3) = post_json(addr, "/api/logs/relay-meta", "{}");
+    assert!(rm3.get("bearer_token").is_none());
+
+    // 4. Set token on other.example, then reset to uppercase/no-slash default URL WITHOUT
+    //    clear_bearer_token -> normalizes to default and clears token unconditionally!
+    let (st4, s4) = post_json(
+        addr,
+        "/api/settings",
+        r#"{"upload_url":"https://other.example/v1/upload/","upload_bearer_token":"other-tok-2"}"#,
+    );
+    assert_eq!(st4, 200);
+    assert_eq!(s4["has_bearer_token"], true);
+    let (st5, s5) = post_json(
+        addr,
+        "/api/settings",
+        r#"{"upload_url":"https://TELEMETRY.GREENLIGHT.HARDING.DEV/v1/upload"}"#,
+    );
+    assert_eq!(st5, 200);
+    assert_eq!(s5["is_custom_upload_url"], false);
+    assert_eq!(s5["has_bearer_token"], false);
+    let (_, rm5) = post_json(addr, "/api/logs/relay-meta", "{}");
+    assert!(rm5.get("bearer_token").is_none());
+    srv.shutdown();
+
+    // 5. Defense-in-depth: even a pre-seeded config with upload_url=None + stray token NEVER emits
+    //    bearer_token in /api/logs/relay-meta or advertises has_bearer_token in /api/state!
+    let mut stray_cfg = DevSyncConfig::default();
+    stray_cfg.upload_bearer_token = Some("stale-leak-tok".to_string());
+    let srv_stray = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            initial_config: stray_cfg,
+            ..SetupServerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let addr_s = srv_stray.bind_addr();
+    let (_, _, st_body) = raw_http_bytes(
+        addr_s,
+        format!("GET /api/state HTTP/1.1\r\nHost: {addr_s}\r\n\r\n").as_bytes(),
+    );
+    let st_json: serde_json::Value = serde_json::from_slice(&st_body).unwrap();
+    assert_eq!(st_json["has_bearer_token"], false);
+    let (_, rm_s) = post_json(addr_s, "/api/logs/relay-meta", "{}");
+    assert!(rm_s.get("bearer_token").is_none());
+    srv_stray.shutdown();
+}
+
+#[test]
+fn companion_p2_csp_fails_closed_adopts_disk_device_id_and_ages_sync_label() {
+    assert_eq!(
+        format_companion_sync_age(Duration::from_secs(0)),
+        "Just now"
+    );
+    assert_eq!(
+        format_companion_sync_age(Duration::from_secs(59)),
+        "Just now"
+    );
+    assert_eq!(
+        format_companion_sync_age(Duration::from_secs(300)),
+        "5m ago"
+    );
+    assert_eq!(
+        format_companion_sync_age(Duration::from_secs(7200)),
+        "2h ago"
+    );
+
+    // 1. Invalid custom upload_url under Strict policy must fail closed to connect-src 'self'.
+    let mut bad_cfg = DevSyncConfig::default();
+    bad_cfg.upload_url = Some("http://127.0.0.1:9999/v1/upload/".to_string());
+    let srv_bad = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            initial_config: bad_cfg,
+            upload_url_policy: UploadUrlPolicy::Strict,
+            ..SetupServerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let addr_bad = srv_bad.bind_addr();
+    let (st_bad, head_bad, _) = raw_http_bytes(
+        addr_bad,
+        format!("GET / HTTP/1.1\r\nHost: {addr_bad}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(st_bad, 200);
+    assert!(
+        head_bad.contains("connect-src 'self'; img-src 'self' data:\r\n"),
+        "invalid upload_url must fail closed to connect-src 'self', got: {head_bad}"
+    );
+    assert!(!head_bad.contains("telemetry.greenlight.harding.dev"));
+    srv_bad.shutdown();
+
+    // 2. Dual-radio device_id disk adoption: if daemon wrote UUID-A to dev-sync.json after
+    //    SetupServer started with device_id=None, relay-meta & logs/latest adopt UUID-A verbatim!
+    let td = TempDir::new("companion-p3-devid-adopt");
+    let state_dir = td.path().join("state");
+    let tmp_logs = td.path().join("tmp-logs");
+    fs::create_dir_all(&tmp_logs).unwrap();
+    fs::write(tmp_logs.join("mzdd.log"), "ok=1\n").unwrap();
+
+    let srv = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            state_dir: Some(state_dir.clone()),
+            log_sources: Some(LogBundleSources {
+                tmp_dir: tmp_logs,
+                guest_logs_dir: td.path().join("none-g"),
+                shutdown_tail_dir: td.path().join("none-s"),
+                run_live_commands: false,
+                ..LogBundleSources::default()
+            }),
+            ..SetupServerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let addr = srv.bind_addr();
+
+    let mut disk_cfg = DevSyncConfig::default();
+    let disk_uuid = disk_cfg.ensure_device_id().unwrap().to_string();
+    disk_cfg.save_to_dir(&state_dir).unwrap();
+
+    let (st_rm, rm) = post_json(addr, "/api/logs/relay-meta", "{}");
+    assert_eq!(st_rm, 200);
+    assert_eq!(rm["device_id"].as_str(), Some(disk_uuid.as_str()));
+    assert_eq!(
+        srv.recv_event_timeout(Duration::from_secs(2)).unwrap(),
+        CompanionEvent::ClientConnected
+    );
+    assert!(
+        srv.try_recv_event().is_err(),
+        "adopting existing disk device_id must not emit a redundant ConfigUpdated"
+    );
+    let reloaded = DevSyncConfig::load_from_dir(&state_dir).unwrap().unwrap();
+    assert_eq!(reloaded.device_id.as_deref(), Some(disk_uuid.as_str()));
+
+    let (st_dl, _, gz) = raw_http_bytes(
+        addr,
+        format!("GET /api/logs/latest HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(st_dl, 200);
+    let entries = extract_tar_gz(&gz);
+    let summary: serde_json::Value = serde_json::from_slice(&entries["summary.json"]).unwrap();
+    assert_eq!(summary["device_id"].as_str(), Some(disk_uuid.as_str()));
     srv.shutdown();
 }
 

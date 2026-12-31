@@ -7,8 +7,8 @@ use crate::qr::QrEcLevel;
 use crate::renderer::vbo_ring::INIT_PRIMARY_RIBBON_VBO_VERTS;
 use crate::state::{
     ConfirmKind, DevLiveSshState, DevLiveSshUi, DevQrPhase, DevSyncConfigUi, DevUploadState,
-    DevUploadStatusUi, DevWifiSetupUi, HardKey, KodoInput, NavRoute, PairedDeviceUi, Screen,
-    SettingCategoryId, SettingRowId, StackStr,
+    DevUploadStatusUi, DevWifiSetupUi, HardKey, KodoInput, ManualUploadTransport, NavRoute,
+    PairedDeviceUi, Screen, SettingCategoryId, SettingRowId, StackStr,
 };
 
 fn open_wifi_and_updates_in_harness(h: &mut Gc2000TestHarness, dev_mode: bool) {
@@ -24,6 +24,7 @@ fn open_wifi_and_updates_in_harness(h: &mut Gc2000TestHarness, dev_mode: bool) {
             trusted_ssh_count: 2,
             queued_drives: 2,
             ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
+            manual_upload_transport: ManualUploadTransport::CompanionRelayOnly,
         }),
         h.now,
     );
@@ -59,6 +60,7 @@ fn open_dev_options_in_harness(h: &mut Gc2000TestHarness) {
             trusted_ssh_count: 2,
             queued_drives: 2,
             ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
+            manual_upload_transport: ManualUploadTransport::CompanionRelayOnly,
         }),
         h.now,
     );
@@ -471,6 +473,7 @@ fn all_wifi_and_developer_footer_whispers_fit_700px_msdf_budget_without_truncati
             trusted_ssh_count: 99,
             queued_drives: 99,
             ap_ssid: StackStr::from_str_trunc("Mazda-Greenlight-8F3A"),
+            manual_upload_transport: ManualUploadTransport::DedicatedSecondaryWifi,
         }),
         t,
     );
@@ -595,6 +598,59 @@ fn all_wifi_and_developer_footer_whispers_fit_700px_msdf_budget_without_truncati
     eng.handle_input(KodoInput::CommanderRotate(-2), t);
     let w = eng.dev_footer_whisper().expect("SSH Off unconfigured");
     assert_fits("SSH Off unconfigured", w.as_str());
+}
+
+#[test]
+fn single_radio_upload_whispers_fit_700px_msdf_budget() {
+    use crate::msdf::{FontWeight, MsdfAtlas, TextBatcher};
+    use crate::renderer::settings::dev_qr::DEV_FOOTER_MAX_W;
+    use crate::state::KodoEngine;
+    use crate::tokens::FONT_MICRO;
+
+    let text = TextBatcher::new(MsdfAtlas::builtin(), 256);
+    let mut eng = KodoEngine::new();
+    let t = 2.0;
+    eng.handle_input(
+        KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+            developer_mode: true,
+            manual_upload_transport: ManualUploadTransport::CompanionRelayOnly,
+            ..DevSyncConfigUi::default()
+        }),
+        t,
+    );
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+        t,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t);
+    let dev_idx = eng
+        .active_settings_rows()
+        .iter()
+        .position(|r| r.id == SettingRowId::SystemDeveloperOptions)
+        .expect("SystemDeveloperOptions");
+    eng.handle_input(KodoInput::CommanderRotate(dev_idx as i8), t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    eng.handle_input(KodoInput::CommanderRotate(2), t);
+
+    for queued in [0u8, 1, 99] {
+        eng.handle_input(
+            KodoInput::DevSyncConfigSnapshot(DevSyncConfigUi {
+                developer_mode: true,
+                queued_drives: queued,
+                manual_upload_transport: ManualUploadTransport::CompanionRelayOnly,
+                ..DevSyncConfigUi::default()
+            }),
+            t,
+        );
+        let w = eng.dev_footer_whisper().expect("single-radio whisper");
+        let px = text.measure_width(w.as_str(), FontWeight::Regular, FONT_MICRO);
+        assert!(
+            px <= DEV_FOOTER_MAX_W,
+            "single-radio upload whisper q={queued} {:?} measured {px:.1}px > {DEV_FOOTER_MAX_W:.1}px",
+            w.as_str()
+        );
+    }
 }
 
 #[test]

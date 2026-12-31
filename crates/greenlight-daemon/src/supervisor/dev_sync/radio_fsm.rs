@@ -5,6 +5,8 @@
 //! Making radio ownership an explicit sum type guarantees at compile time that:
 //! - Companion QR (`ApCompanion`) can never coexist with a `wlan0` STA worker, `PausedForSleep`,
 //!   `Draining`, or `RestoringAp`.
+//! - Manual diagnostic uploads can never acquire a `wlan0` STA lease or tear down active CarPlay AP
+//!   (reserved strictly for ACC-OFF `PowerHold` on `wlan0` or dedicated secondary `wlan1`).
 //! - `RestoringAp` can never overlap an active or draining `wlan0` STA worker.
 //! - `PausedForSleep` carries no separate boolean flag to drift out of sync with `wlan0` state.
 //! - Optional secondary `wlan1` (`AuxWlan1Job`) work can never pause or restore `wlan0` CarPlay AP.
@@ -49,7 +51,6 @@ pub(super) struct Wlan0DrainingWorker {
 pub(in crate::supervisor) enum Wlan0RadioTag {
     ApIdle,
     ApCompanion,
-    StaManualUpload,
     StaLiveSsh,
     StaPowerHoldUpload,
     Draining,
@@ -63,8 +64,6 @@ pub(super) enum Wlan0RadioState {
     ApIdle,
     /// CarPlay SoftAP is running and serving the parked Quiet Kodo Companion QR HTTP server.
     ApCompanion(QrSetupTrack),
-    /// `wlan0` is leased for a parked manual `Upload Diagnostics Now` STA session.
-    StaManualUpload(UploadWorkerHandle),
     /// `wlan0` is leased for a parked `AutoOnPark` Live SSH Debug STA session.
     StaLiveSsh(Box<LiveSshTrack>),
     /// `wlan0` is leased for an ACC-OFF `PowerPhase::PowerHold` post-drive upload.
@@ -128,10 +127,6 @@ impl Wlan0RadioState {
         match std::mem::replace(self, Self::ApIdle) {
             Self::ApIdle | Self::PausedForSleep => {}
             Self::ApCompanion(qr) => qr.handle.shutdown(),
-            Self::StaManualUpload(up) => {
-                up.cancel(true);
-                up.join_blocking();
-            }
             Self::StaPowerHoldUpload(up) => {
                 up.cancel(false);
                 up.join_blocking();
@@ -159,7 +154,6 @@ impl Wlan0RadioState {
         match self {
             Self::ApIdle => Wlan0RadioTag::ApIdle,
             Self::ApCompanion(_) => Wlan0RadioTag::ApCompanion,
-            Self::StaManualUpload(_) => Wlan0RadioTag::StaManualUpload,
             Self::StaLiveSsh(_) => Wlan0RadioTag::StaLiveSsh,
             Self::StaPowerHoldUpload(_) => Wlan0RadioTag::StaPowerHoldUpload,
             Self::Draining(_) => Wlan0RadioTag::Draining,
@@ -290,15 +284,11 @@ pub(super) fn check_interactive_sta_lease(
         Wlan0RadioState::PausedForSleep
         | Wlan0RadioState::RestoringAp(_)
         | Wlan0RadioState::Draining(_) => StaLeaseCheck::Blocked("Wi-Fi restoring, try again"),
-        Wlan0RadioState::StaManualUpload(_) | Wlan0RadioState::StaPowerHoldUpload(_)
-            if same_upload =>
-        {
-            StaLeaseCheck::AlreadyActive
-        }
+        Wlan0RadioState::StaPowerHoldUpload(_) if same_upload => StaLeaseCheck::AlreadyActive,
         Wlan0RadioState::StaLiveSsh(_) if !same_upload => StaLeaseCheck::AlreadyActive,
-        Wlan0RadioState::StaManualUpload(_)
-        | Wlan0RadioState::StaPowerHoldUpload(_)
-        | Wlan0RadioState::StaLiveSsh(_) => StaLeaseCheck::Blocked(other_busy),
+        Wlan0RadioState::StaPowerHoldUpload(_) | Wlan0RadioState::StaLiveSsh(_) => {
+            StaLeaseCheck::Blocked(other_busy)
+        }
     }
 }
 

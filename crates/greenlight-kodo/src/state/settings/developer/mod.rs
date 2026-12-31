@@ -11,8 +11,9 @@ use super::super::data::{SettingCategoryId, SettingRowId, StackStr};
 use super::super::nav::NavRoute;
 use super::super::{
     DEV_SSH_AUTH_WINDOW_DEFAULT_SECS, DEV_VERSION_TAP_WINDOW_SECS, DEV_VERSION_UNLOCK_TAPS,
-    DevLiveSshState, DevSettingsState, DevUploadState, KodoAction, KodoEngine, RowText, Screen,
-    SettingKind, SettingRow, SettingsRowAction, SettingsZone,
+    DevLiveSshState, DevSettingsState, DevUploadState, KodoAction, KodoEngine,
+    ManualUploadTransport, RowText, Screen, SettingKind, SettingRow, SettingsRowAction,
+    SettingsZone,
 };
 
 impl KodoEngine {
@@ -254,10 +255,17 @@ impl KodoEngine {
         self.begin_settings_sub_transition(-1, false, exit_title);
     }
 
-    /// Trigger parked-only `KodoAction::TriggerDevUploadNow` with fail-closed validation.
+    /// Trigger parked-only diagnostics upload: on single-radio `wlan0` hardware, opens Companion
+    /// QR directly so the owner sends live logs via phone LTE/5G without tearing down CarPlay;
+    /// on dual-radio (`wlan1`) hardware, emits `KodoAction::TriggerDevUploadNow` with fail-closed
+    /// Wi-Fi validation.
     pub(crate) fn trigger_dev_upload_now(&mut self) {
         if self.is_dev_parked_interlock_blocked() {
             self.set_status_notice_for("Shift to Park to upload diagnostics", 3.0);
+            return;
+        }
+        if self.dev.manual_upload_transport == ManualUploadTransport::CompanionRelayOnly {
+            self.open_dev_wifi_qr();
             return;
         }
         if !self.dev.is_wifi_configured() {
@@ -364,7 +372,17 @@ impl KodoEngine {
                 }
             }
             DevUploadState::Idle => {
-                if self.dev.queued_drives > 0 {
+                if self.dev.manual_upload_transport == ManualUploadTransport::CompanionRelayOnly {
+                    if self.dev.queued_drives > 0 {
+                        let _ = write!(
+                            out,
+                            "{} queued for ACC OFF · phone for live",
+                            self.dev.queued_drives
+                        );
+                    } else {
+                        out.set_trunc("Send live logs via phone Companion");
+                    }
+                } else if self.dev.queued_drives > 0 && self.dev.is_wifi_configured() {
                     let _ = write!(out, "{} queued · tap to upload", self.dev.queued_drives);
                 } else if self.dev.is_wifi_configured() {
                     out.set_trunc("Send queued drive logs while parked");

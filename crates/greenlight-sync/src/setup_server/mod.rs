@@ -7,7 +7,7 @@
 //! tokens or session cookies so iPhone bookmarks and Safari reloads always work cleanly, enforces
 //! strict same-origin `Host` / `Origin` / `Sec-Fetch-Site` checks plus `Content-Type: application/json`
 //! on all mutating routes, and stays open while parked until cancelled on the dash, unparked,
-//! Reverse, sleep/ACC-OFF, or Upload Now.
+//! Reverse, or sleep/ACC-OFF.
 
 mod api;
 mod api_networks;
@@ -20,7 +20,7 @@ mod wifi_scan;
 mod wifi_scan_linux;
 mod wifi_scan_parse;
 
-pub use api::{CompanionEvent, CompanionStatusSnapshot};
+pub use api::{CompanionEvent, CompanionStatusSnapshot, format_companion_sync_age};
 pub use api_update::ApplyStagedUpdateError;
 pub use mdns::{
     COMPANION_MDNS_HOSTNAME, COMPANION_MDNS_URL, MDNS_A_RESPONSE_LEN,
@@ -40,7 +40,7 @@ pub use wifi_scan::{
     unescape_iw_ssid,
 };
 
-use crate::config::{CARPLAY_AP_IP, DevSyncConfig};
+use crate::config::{CARPLAY_AP_IP, DevSyncConfig, UploadUrlPolicy};
 use crate::logs::LogBundleSources;
 use crate::ota::StagedBundleReceipt;
 use http::{graceful_close_client, write_response};
@@ -93,7 +93,7 @@ pub enum SetupServerError {
 pub struct SetupServerConfig {
     pub bind_addr: SocketAddr,
     /// Optional auto-shutdown timeout. `None` (default) keeps the parked server running until
-    /// cancelled by the dash, driving/Reverse interlock, sleep/ACC-OFF, or Upload Now.
+    /// cancelled by the dash, driving/Reverse interlock, or sleep/ACC-OFF.
     pub timeout: Option<Duration>,
     pub initial_config: DevSyncConfig,
     /// Optional `<state_dir>` for atomic `0600` persistence of `dev-sync.json` and 802.1X certs.
@@ -114,6 +114,8 @@ pub struct SetupServerConfig {
     pub on_apply_staged_update: Option<ApplyStagedUpdateFn>,
     /// Optional override for minimum free-space headroom on `mzd_persist_dir` (defaults to 64 MiB).
     pub min_update_free_bytes: Option<u64>,
+    /// Upload URL validation policy used for diagnostics relay metadata & Companion CSP.
+    pub upload_url_policy: UploadUrlPolicy,
 }
 
 impl Default for SetupServerConfig {
@@ -131,6 +133,7 @@ impl Default for SetupServerConfig {
             update_install_gate: None,
             on_apply_staged_update: None,
             min_update_free_bytes: None,
+            upload_url_policy: UploadUrlPolicy::Strict,
         }
     }
 }
@@ -212,12 +215,14 @@ impl SetupServerHandle {
             update_install_gate: config.update_install_gate,
             on_apply_staged_update: config.on_apply_staged_update,
             min_update_free_bytes: config.min_update_free_bytes,
+            upload_url_policy: config.upload_url_policy,
             scan_lock: Mutex::new(()),
             update_lock: Mutex::new(()),
             timeout: config.timeout,
             cancel: Arc::clone(&cancel),
             saved: AtomicBool::new(false),
             client_connected: AtomicBool::new(false),
+            last_relayed_at: Mutex::new(None),
             tx: Mutex::new(Some(tx)),
             event_tx: Mutex::new(event_tx),
         });
@@ -345,12 +350,14 @@ struct ServerState {
     update_install_gate: Option<UpdateInstallGateFn>,
     on_apply_staged_update: Option<ApplyStagedUpdateFn>,
     min_update_free_bytes: Option<u64>,
+    upload_url_policy: UploadUrlPolicy,
     scan_lock: Mutex<()>,
     update_lock: Mutex<()>,
     timeout: Option<Duration>,
     cancel: Arc<AtomicBool>,
     saved: AtomicBool,
     client_connected: AtomicBool,
+    last_relayed_at: Mutex<Option<Instant>>,
     tx: Mutex<Option<mpsc::Sender<DevSyncConfig>>>,
     event_tx: Mutex<mpsc::Sender<CompanionEvent>>,
 }

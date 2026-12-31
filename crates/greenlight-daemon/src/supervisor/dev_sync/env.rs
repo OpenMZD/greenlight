@@ -7,7 +7,7 @@ use super::net_ifaces::{default_eth0_dhcp_enabled, list_active_ipv4_addrs};
 use super::platform::UnsupportedWifiPlatform;
 use greenlight_kodo::state::{
     DEV_DEFAULT_AP_SSID, DevQrPhase, DevSyncConfigUi, DevUploadState, DevUploadStatusUi,
-    DevWifiSetupUi, KodoInput, StackStr,
+    DevWifiSetupUi, KodoInput, ManualUploadTransport, StackStr,
 };
 #[cfg(target_os = "linux")]
 use greenlight_sync::LinuxWifiPlatform;
@@ -384,6 +384,7 @@ pub(super) fn build_config_ui(
     queued_drives: u8,
     ap_ssid: &str,
     trusted_ssh_count: u16,
+    manual_upload_transport: ManualUploadTransport,
 ) -> DevSyncConfigUi {
     let nets = cfg.effective_networks();
     let primary_ssid = nets
@@ -402,6 +403,7 @@ pub(super) fn build_config_ui(
         trusted_ssh_count,
         queued_drives,
         ap_ssid: StackStr::from_str_trunc(ap_ssid),
+        manual_upload_transport,
     }
 }
 

@@ -34,11 +34,12 @@ pub use config::{
     UploadPrivacyMode, UploadScheme, UploadUrlPolicy, WifiAuth, WifiCertKind, WifiConnectMode,
     append_authorized_key_file, append_authorized_key_in_dir, authorized_keys_path, config_path,
     count_authorized_keys_file, count_authorized_keys_in_dir, count_authorized_keys_str,
-    generate_uuid_v4, has_legacy_ssh_keys_in_dir, is_rfc1918_ipv4, is_ssrf_forbidden_ipv4,
-    migrate_legacy_ssh_keys_in_dir, remove_all_wifi_certs, remove_slot_certs, store_wifi_cert,
-    validate_bearer_token, validate_slot_id, validate_ssh_authorized_key_line, validate_ssid_utf8,
-    validate_upload_url, validate_upload_url_with_policy, validate_uuid_v4,
-    validate_wifi_cert_bytes, validate_wpa_psk, wifi_certs_dir,
+    generate_uuid_v4, has_legacy_ssh_keys_in_dir, is_default_telemetry_url, is_rfc1918_ipv4,
+    is_ssrf_forbidden_ipv4, migrate_legacy_ssh_keys_in_dir, remove_all_wifi_certs,
+    remove_slot_certs, store_wifi_cert, validate_bearer_token, validate_slot_id,
+    validate_ssh_authorized_key_line, validate_ssid_utf8, validate_upload_url,
+    validate_upload_url_with_policy, validate_uuid_v4, validate_wifi_cert_bytes, validate_wpa_psk,
+    wifi_certs_dir,
 };
 pub use crypto::{
     CryptoError, Ed25519PublicKey, Ed25519Signature, Ed25519SigningKey, ParsedSshCertificate,
@@ -89,10 +90,11 @@ pub use setup_server::{
     UpdateInstallGateFn, WifiScanBackend, WifiScanMode, WifiScanOutcome, WifiScanSecurity,
     WifiScannerFn, build_iw_scan_abort_args, build_iw_scan_args, build_mdns_a_response,
     build_mdns_legacy_unicast_a_response, choose_mdns_reply_target, classify_iw_scan_abort_exit,
-    default_setup_bind_addr, format_companion_setup_url, parse_iw_scan_networks,
-    parse_iw_scan_networks_excluding, parse_iw_scan_ssids, parse_mdns_query, scan_nearby_networks,
-    scan_nearby_networks_with_backend, scan_nearby_networks_with_backend_timeout,
-    scan_nearby_ssids, scan_nearby_ssids_cancelable, unescape_iw_ssid,
+    default_setup_bind_addr, format_companion_setup_url, format_companion_sync_age,
+    parse_iw_scan_networks, parse_iw_scan_networks_excluding, parse_iw_scan_ssids,
+    parse_mdns_query, scan_nearby_networks, scan_nearby_networks_with_backend,
+    scan_nearby_networks_with_backend_timeout, scan_nearby_ssids, scan_nearby_ssids_cancelable,
+    unescape_iw_ssid,
 };
 pub use sntp::{
     DEFAULT_SNTP_SERVERS, DEFAULT_SNTP_TOTAL_TIMEOUT, MAX_VALID_UTC_SECS, MIN_VALID_UTC_SECS,

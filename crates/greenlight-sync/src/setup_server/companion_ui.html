@@ -773,6 +773,9 @@ button.row:disabled .wifi-icons {
           <span id="upload-val" class="row-val"></span>
         </span>
       </button>
+      <div id="upload-bar-track" class="update-bar-track hidden">
+        <div id="upload-bar-fill" class="update-bar-fill"></div>
+      </div>
       <a id="btn-dl" class="row" href="/api/logs/latest" download>
         <span class="row-label action">Save Flight Log (.tar.gz)</span>
         <span class="row-right">
@@ -781,7 +784,7 @@ button.row:disabled .wifi-icons {
       </a>
     </div>
     <div id="diag-err" class="form-err hidden"></div>
-    <div class="sec-ft" id="diag-footer">Add a saved Home Wi-Fi network above to send diagnostics from your car. You can still save the flight log to your phone.</div>
+    <div class="sec-ft" id="diag-footer">Sends flight logs through your phone's internet connection without interrupting CarPlay. Home Wi-Fi is only used automatically after you turn the car off.</div>
 
     <div class="sec-hd"><span class="sec-hd-left">System Update</span></div>
     <div class="group">
@@ -926,7 +929,7 @@ button.row:disabled .wifi-icons {
         <button id="tog-auto" class="toggle on" type="button" role="switch" aria-checked="true" aria-label="Join Automatically When Parked"></button>
       </div>
     </div>
-    <div class="sec-ft">Turn off for phone hotspots so your car only uses it when you ask.</div>
+    <div class="sec-ft" id="conn-footer">Your car joins saved Home Wi-Fi automatically after you turn the car off. Turn off to pause a network without deleting it.</div>
 
     <div id="del-wrap" class="hidden" style="margin-top:26px;">
       <div class="group">
@@ -990,6 +993,9 @@ button.row:disabled .wifi-icons {
   const $ = id => document.getElementById(id);
   const DISCONNECTED_MSG = 'Disconnected from car. Re-open Wi-Fi Setup on the dash.';
   const SCAN_TIMEOUT_MS = 25000;
+  const DIAG_FETCH_TIMEOUT_MS = 30000;
+  const DIAG_UPLOAD_TIMEOUT_MS = 60000;
+  const DIAG_DEFAULT_FOOTER = "Sends flight logs through your phone's internet connection without interrupting CarPlay. Home Wi-Fi is only used automatically after you turn the car off.";
   const MAX_CERT_BYTES = 65536;
   const MAX_UPDATE_ZIP_BYTES = 64 * 1024 * 1024;
   const UPDATE_UPLOAD_TIMEOUT_MS = 240000;
@@ -1124,7 +1130,10 @@ button.row:disabled .wifi-icons {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'row';
-        const sub = n.mode === 'on_demand_only' ? '<span class="row-val">On demand</span>' : '';
+        const hasDedicatedSta = !!(S && S.has_dedicated_sta_wifi);
+        const sub = n.mode === 'on_demand_only'
+          ? ('<span class="row-val">' + (hasDedicatedSta ? 'On demand' : 'Paused') + '</span>')
+          : '';
         btn.innerHTML =
           '<span class="row-label"></span>' +
           '<span class="row-right">' + sub + CHEV_SVG + '</span>';
@@ -1326,7 +1335,7 @@ button.row:disabled .wifi-icons {
   function renderUpdateSection() {
     if (updateRebooting) return;
     const canInstall = !!(S && S.can_install_update);
-    $('btn-update').disabled = !canInstall || updateBusy;
+    $('btn-update').disabled = !canInstall || updateBusy || uploadBusy;
     if (!updateBusy) {
       $('update-lbl').textContent = 'Install System Update (.zip)';
       $('update-spin').classList.add('hidden');
@@ -1382,6 +1391,7 @@ button.row:disabled .wifi-icons {
     abortActiveScan();
     renderNearby();
     updateBusy = true;
+    renderDiagnostics();
     setErr('update-err', '');
     $('btn-update').disabled = true;
     $('update-spin').classList.remove('hidden');
@@ -1411,6 +1421,7 @@ button.row:disabled .wifi-icons {
       updateBusy = false;
       setErr('update-err', msg);
       renderUpdateSection();
+      renderDiagnostics();
     };
 
     xhr.onload = () => {
@@ -1419,6 +1430,7 @@ button.row:disabled .wifi-icons {
       if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
         updateBusy = false;
         updateRebooting = true;
+        renderDiagnostics();
         $('btn-update').disabled = true;
         $('update-spin').classList.add('hidden');
         $('update-bar-fill').style.width = '100%';
@@ -1437,12 +1449,19 @@ button.row:disabled .wifi-icons {
     xhr.send(file);
   }
 
+  function formatBytes(n) {
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    return Math.max(1, Math.round(n / 1024)) + ' KB';
+  }
+
   function renderDiagnostics() {
-    const hasNets = !!(S && Array.isArray(S.networks) && S.networks.length > 0);
-    $('btn-upload').disabled = !hasNets || uploadBusy;
-    $('diag-footer').textContent = hasNets
-      ? 'Your car briefly pauses CarPlay Wi-Fi to join a saved Home Wi-Fi network (including On Demand hotspots) and upload logs. CarPlay resumes when finished.'
-      : 'Add a saved Home Wi-Fi network above to send diagnostics from your car. You can still save the flight log to your phone.';
+    $('btn-upload').disabled = !S || uploadBusy || updateBusy || updateRebooting;
+    if (!uploadBusy) {
+      $('upload-lbl').textContent = 'Send Diagnostics';
+      $('upload-spin').classList.add('hidden');
+      $('upload-bar-track').classList.add('hidden');
+      $('upload-bar-fill').style.width = '0%';
+    }
   }
 
   function renderMainMeta() {
@@ -1475,28 +1494,167 @@ button.row:disabled .wifi-icons {
     renderMainMeta();
   }
 
+  async function fetchDiagnosticsBundle() {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timedOut = false;
+    const timer = ctrl
+      ? setTimeout(() => {
+          timedOut = true;
+          try { ctrl.abort(); } catch (_e) {}
+        }, DIAG_FETCH_TIMEOUT_MS)
+      : null;
+    let r;
+    try {
+      r = await fetch('/api/logs/latest', ctrl ? { signal: ctrl.signal } : {});
+    } catch (_e) {
+      if (timer) clearTimeout(timer);
+      throw new Error(timedOut
+        ? 'Timed out fetching diagnostics from car. Please try again.'
+        : DISCONNECTED_MSG);
+    }
+    if (!r.ok) {
+      let msg = 'Failed fetching diagnostics from car (HTTP ' + r.status + ').';
+      try {
+        const data = await r.json();
+        if (data && data.error) msg = data.error;
+      } catch (_e) {}
+      if (timer) clearTimeout(timer);
+      throw new Error(msg);
+    }
+    let blob;
+    try {
+      blob = await r.blob();
+    } catch (_e) {
+      if (timer) clearTimeout(timer);
+      throw new Error(timedOut
+        ? 'Timed out fetching diagnostics from car. Please try again.'
+        : DISCONNECTED_MSG);
+    }
+    if (timer) clearTimeout(timer);
+    if (!blob || blob.size === 0) {
+      throw new Error('Diagnostic bundle from car was empty.');
+    }
+    return blob;
+  }
+
+  function putDiagnosticsBlob(meta, blob) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('PUT', meta.target_url, true);
+      xhr.timeout = DIAG_UPLOAD_TIMEOUT_MS;
+      xhr.withCredentials = false;
+      xhr.setRequestHeader('Content-Type', 'application/gzip');
+      xhr.setRequestHeader('X-Greenlight-Device-Id', meta.device_id);
+      xhr.setRequestHeader('X-Greenlight-Version', meta.os_version);
+      if (meta.bearer_token) {
+        xhr.setRequestHeader('Authorization', 'Bearer ' + meta.bearer_token);
+      }
+
+      xhr.upload.onprogress = e => {
+        if (!e.lengthComputable || e.total <= 0) return;
+        const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+        $('upload-bar-fill').style.width = pct + '%';
+        $('upload-lbl').textContent = 'Uploading... ' + pct + '%';
+      };
+      xhr.upload.onload = () => {
+        $('upload-bar-fill').style.width = '100%';
+        $('upload-lbl').textContent = 'Uploading... 100%';
+      };
+
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve();
+          return;
+        }
+        let serverErr = '';
+        try {
+          const data = JSON.parse(xhr.responseText || '{}');
+          if (data && typeof data.error === 'string') serverErr = data.error;
+        } catch (_e) {}
+        if (xhr.status === 401 || xhr.status === 403) {
+          reject(new Error(serverErr
+            ? ('Upload unauthorized: ' + serverErr)
+            : 'Upload rejected (unauthorized). Check your Custom Server token.'));
+        } else if (xhr.status === 413) {
+          reject(new Error('Diagnostic bundle exceeded server size limit.'));
+        } else if (xhr.status === 429) {
+          reject(new Error('Upload rate limit reached. Try again later.'));
+        } else {
+          reject(new Error(serverErr
+            ? ('Upload failed: ' + serverErr)
+            : ('Upload failed (HTTP ' + xhr.status + ').')));
+        }
+      };
+      xhr.onerror = () => {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          reject(new Error('No internet connection on phone. Check cellular signal and try again.'));
+        } else if (S && S.is_custom_upload_url) {
+          reject(new Error('Could not reach custom upload server. Check internet connection, URL, and CORS settings.'));
+        } else {
+          reject(new Error('Could not reach telemetry server. Check phone cellular/internet connection and try again.'));
+        }
+      };
+      xhr.ontimeout = () => {
+        reject(new Error('Upload timed out. Check phone cellular/internet connection and try again.'));
+      };
+      xhr.onabort = () => {
+        reject(new Error('Diagnostics upload was cancelled.'));
+      };
+
+      xhr.send(blob);
+    });
+  }
+
   $('btn-upload').addEventListener('click', async () => {
-    const hasNets = !!(S && Array.isArray(S.networks) && S.networks.length > 0);
-    if (!hasNets || uploadBusy) return;
+    if (!S || uploadBusy || updateBusy || updateRebooting) return;
+    abortActiveScan();
+    renderNearby();
     setErr('diag-err', '');
     uploadBusy = true;
-    $('btn-upload').disabled = true;
+    renderDiagnostics();
+    renderUpdateSection();
     $('upload-spin').classList.remove('hidden');
+    $('upload-lbl').textContent = 'Fetching from car...';
     $('upload-val').className = 'row-val';
-    $('upload-val').textContent = 'Starting...';
+    $('upload-val').textContent = '';
+    $('upload-bar-track').classList.add('hidden');
+    $('upload-bar-fill').style.width = '0%';
+    $('diag-footer').textContent = DIAG_DEFAULT_FOOTER;
+
     try {
-      await api('/api/upload-now', { method: 'POST', body: '{}' });
-      $('upload-spin').classList.add('hidden');
-      $('upload-val').className = 'row-val ok';
-      $('upload-val').textContent = 'Started';
-      $('diag-footer').textContent = 'Upload started on car. CarPlay and this page will reconnect after uploading.';
-    } catch (err) {
-      $('upload-spin').classList.add('hidden');
-      $('upload-val').textContent = '';
-      setErr('diag-err', err.message);
-    } finally {
+      const meta = await api('/api/logs/relay-meta', { method: 'POST', body: '{}' });
+      if (!meta || !meta.target_url || !meta.device_id || !meta.os_version) {
+        throw new Error('Car returned incomplete upload metadata.');
+      }
+      if (S && S.device_id !== meta.device_id) {
+        S.device_id = meta.device_id;
+        renderMainMeta();
+      }
+      const blob = await fetchDiagnosticsBundle();
+      $('upload-lbl').textContent = 'Uploading...';
+      $('upload-bar-track').classList.remove('hidden');
+      $('upload-bar-fill').style.width = '0%';
+      await putDiagnosticsBlob(meta, blob);
+
       uploadBusy = false;
-      $('btn-upload').disabled = !(S && Array.isArray(S.networks) && S.networks.length > 0);
+      $('upload-val').className = 'row-val ok';
+      $('upload-val').textContent = 'Sent';
+      $('diag-footer').textContent =
+        'Diagnostics sent (' + formatBytes(blob.size) + ') via your phone without interrupting CarPlay.';
+      if (S) {
+        S.last_sync_label = 'Just now';
+        renderMainMeta();
+      }
+      renderDiagnostics();
+      renderUpdateSection();
+      api('/api/logs/relay-complete', { method: 'POST', body: '{}' }).catch(() => {});
+    } catch (err) {
+      uploadBusy = false;
+      $('upload-val').className = 'row-val';
+      $('upload-val').textContent = '';
+      setErr('diag-err', (err && err.message) ? err.message : 'Diagnostics upload failed.');
+      renderDiagnostics();
+      renderUpdateSection();
     }
   });
 
@@ -1695,6 +1853,12 @@ button.row:disabled .wifi-icons {
     $('f-ca').value = '';
   }
 
+  function renderConnFooter() {
+    $('conn-footer').textContent = (S && S.has_dedicated_sta_wifi)
+      ? 'Turn on to sync automatically after you turn the car off. Turn off for hotspots used only on demand over secondary Wi-Fi.'
+      : 'Your car joins saved Home Wi-Fi automatically after you turn the car off. Turn off to pause a network without deleting it.';
+  }
+
   function openAddNetwork(ssid, security, isOpen) {
     editGen++;
     editingId = null;
@@ -1709,10 +1873,11 @@ button.row:disabled .wifi-icons {
     $('in-key-pw').value = '';
     resetPwField('in-key-pw', 'btn-key-pw-vis');
     $('in-dom').value = '';
-    edAutoJoin = !(ssid && /iphone|hotspot/i.test(ssid));
+    edAutoJoin = !(S && S.has_dedicated_sta_wifi && ssid && /iphone|hotspot/i.test(ssid));
     setSwitch($('tog-auto'), edAutoJoin);
     $('del-wrap').classList.add('hidden');
     setErr('net-err', isOpen ? 'Open networks are not supported. Choose a WPA2/WPA3 or Enterprise network.' : '');
+    renderConnFooter();
     updateSecFields();
     showView('net');
   }
@@ -1737,6 +1902,7 @@ button.row:disabled .wifi-icons {
     setSwitch($('tog-auto'), edAutoJoin);
     $('del-wrap').classList.remove('hidden');
     setErr('net-err', '');
+    renderConnFooter();
     updateSecFields();
     showView('net');
   }
@@ -1894,11 +2060,45 @@ button.row:disabled .wifi-icons {
     $('btn-srv-reset').disabled = busy;
   }
 
+  function parseUrlOrigin(raw) {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return '';
+    try { return new URL(trimmed).origin; } catch (_e) { return ''; }
+  }
+
+  function isDefaultUploadUrl(raw) {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return true;
+    const defRaw = (S && S.default_upload_url) || '';
+    if (!defRaw) return false;
+    try {
+      const a = new URL(trimmed);
+      const b = new URL(defRaw);
+      return a.origin === b.origin &&
+        a.pathname.replace(/\/+$/, '') === b.pathname.replace(/\/+$/, '');
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function updateServerTokenPlaceholder() {
+    const url = $('in-url').value.trim();
+    if (!url || isDefaultUploadUrl(url)) {
+      $('in-tok').placeholder = 'Not used for default';
+    } else if (S && S.has_bearer_token && parseUrlOrigin(url) === parseUrlOrigin(S.upload_url)) {
+      $('in-tok').placeholder = 'Saved (blank keeps)';
+    } else if (S && S.has_bearer_token) {
+      $('in-tok').placeholder = 'Optional (old token cleared)';
+    } else {
+      $('in-tok').placeholder = 'Optional';
+    }
+  }
+
   function openServerView() {
     if (!S) return;
     $('in-url').value = S.upload_url || '';
     $('in-tok').value = '';
-    $('in-tok').placeholder = S.has_bearer_token ? 'Saved (blank keeps)' : 'Optional';
+    updateServerTokenPlaceholder();
     resetPwField('in-tok', 'btn-tok-vis');
     setErr('srv-err', '');
     setServerBusy(false);
@@ -1906,6 +2106,7 @@ button.row:disabled .wifi-icons {
     showView('server');
   }
 
+  $('in-url').addEventListener('input', updateServerTokenPlaceholder);
   $('btn-server').addEventListener('click', openServerView);
   $('srv-back').addEventListener('click', () => showView('main'));
   $('btn-tok-vis').addEventListener('click', () => togglePwVisibility('in-tok', 'btn-tok-vis'));
@@ -1914,20 +2115,34 @@ button.row:disabled .wifi-icons {
     if (srvBusy) return;
     setErr('srv-err', '');
     setServerBusy(true);
+    const prevUrl = (S && S.upload_url) || '';
+    const prevOrigin = parseUrlOrigin(prevUrl || (S && S.default_upload_url) || '');
+    let reloading = false;
     try {
       const url = $('in-url').value.trim();
       const tok = $('in-tok').value.trim();
-      const patch = { upload_url: url, upload_bearer_token: tok || null };
-      if (!url) {
+      const resetDefault = isDefaultUploadUrl(url);
+      const originChanged = !resetDefault && parseUrlOrigin(url) !== parseUrlOrigin(prevUrl);
+      const patch = {
+        upload_url: resetDefault ? '' : url,
+        upload_bearer_token: (!resetDefault && tok) ? tok : null
+      };
+      if (resetDefault || (originChanged && !tok)) {
         patch.clear_bearer_token = true;
       }
       S = await api('/api/settings', { method: 'POST', body: JSON.stringify(patch) });
+      const nextOrigin = parseUrlOrigin((S && S.upload_url) || (S && S.default_upload_url) || '');
+      if (nextOrigin !== prevOrigin) {
+        reloading = true;
+        window.location.reload();
+        return;
+      }
       renderMainMeta();
       showView('main');
     } catch (err) {
       setErr('srv-err', err.message);
     } finally {
-      setServerBusy(false);
+      if (!reloading) setServerBusy(false);
     }
   });
 
@@ -1935,17 +2150,25 @@ button.row:disabled .wifi-icons {
     if (srvBusy) return;
     setErr('srv-err', '');
     setServerBusy(true);
+    const prevOrigin = parseUrlOrigin((S && S.upload_url) || (S && S.default_upload_url) || '');
+    let reloading = false;
     try {
       S = await api('/api/settings', {
         method: 'POST',
         body: JSON.stringify({ upload_url: '', clear_bearer_token: true })
       });
+      const nextOrigin = parseUrlOrigin((S && S.upload_url) || (S && S.default_upload_url) || '');
+      if (nextOrigin !== prevOrigin) {
+        reloading = true;
+        window.location.reload();
+        return;
+      }
       renderMainMeta();
       showView('main');
     } catch (err) {
       setErr('srv-err', err.message);
     } finally {
-      setServerBusy(false);
+      if (!reloading) setServerBusy(false);
     }
   });
 
