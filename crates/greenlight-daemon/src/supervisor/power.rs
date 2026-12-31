@@ -264,6 +264,21 @@ pub(super) struct PowerWakeInput<'a> {
     pub(super) day_brightness_pct: u8,
 }
 
+/// Resolve authoritative Layer-1 external audio sink readiness from `state.shm`
+/// (`MzdFlags::HAS_AUDIO_OUTPUT_READY`) combined with local display-power readiness so pre-`0.4.9`
+/// daemons keep Stealth Pre-Wake / Quiescing parity while `0.4.9+` daemons stay `false` on
+/// bare-bench CMUs or while TAU is still booting.
+pub(super) fn resolve_audio_output_ready(snap: &StateSnapshot, power_awake: bool) -> bool {
+    if !power_awake {
+        return false;
+    }
+    if snap.seq != 0 && snap.is_valid_header() && snap.has_flag(MzdFlags::HAS_AUDIO_OUTPUT_READY) {
+        snap.is_audio_output_ready()
+    } else {
+        true
+    }
+}
+
 /// Apply an ignition/display `WakeSleep` edge across `KodoEngine`, `GuestSubsystems` (Door-Open
 /// Stealth Pre-Wake -> direct CarPlay / Boot Veil focus sync), and one-shot reveal diagnostics
 /// (`acc_on_reveal` + `GREENLIGHT_BOOT_REVEAL`).
@@ -280,7 +295,7 @@ pub(super) fn apply_power_wake_sleep(
         input.clock.elapsed_s,
     );
     if input.awake {
-        subsys.set_audio_output_ready(true);
+        subsys.set_audio_output_ready(resolve_audio_output_ready(input.snap, true));
     }
     if input.awake && !was_awake {
         subsys.on_wake_from_sleep(input.clock.now_ms, engine, input.clock.elapsed_s);

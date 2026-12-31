@@ -2227,9 +2227,40 @@ fn continuity_time_observation_ndjson_wire_roundtrip_and_teardown() {
 }
 
 #[test]
-fn continuity_session_state_bt_mac_ndjson_roundtrip_and_backward_compat() {
-    // 1. Wireless session with optional receiver-provided bt_mac round-trips cleanly.
-    let raw_with_mac = r#"{"v":1,"ts_ms":2100,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true,"bt_mac":"AA:BB:CC:DD:EE:FF"}}"#;
+fn set_media_muted_wire_contract_round_trip_and_required_field() {
+    let cmd_true =
+        ContinuityEnvelope::command(7010, ContinuityCommand::SetMediaMuted { muted: true });
+    let wire_true = cmd_true.to_ndjson_line().unwrap();
+    assert_eq!(
+        wire_true.trim(),
+        r#"{"v":1,"ts_ms":7010,"cmd":{"type":"set_media_muted","muted":true}}"#
+    );
+    assert_eq!(
+        ContinuityEnvelope::from_ndjson_line(&wire_true).unwrap(),
+        cmd_true
+    );
+
+    let cmd_false =
+        ContinuityEnvelope::command(7011, ContinuityCommand::SetMediaMuted { muted: false });
+    let wire_false = cmd_false.to_ndjson_line().unwrap();
+    assert_eq!(
+        wire_false.trim(),
+        r#"{"v":1,"ts_ms":7011,"cmd":{"type":"set_media_muted","muted":false}}"#
+    );
+    assert_eq!(
+        ContinuityEnvelope::from_ndjson_line(&wire_false).unwrap(),
+        cmd_false
+    );
+
+    // Fail-closed: omitting required `muted` field must be rejected.
+    let missing_muted = r#"{"v":1,"ts_ms":7012,"cmd":{"type":"set_media_muted"}}"#;
+    assert!(ContinuityEnvelope::from_ndjson_line(missing_muted).is_err());
+}
+
+#[test]
+fn continuity_session_state_lockstep_session_id_and_bt_mac_roundtrip() {
+    // 1. Wireless session with optional receiver-provided bt_mac and required session_id.
+    let raw_with_mac = r#"{"v":1,"ts_ms":2100,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true,"bt_mac":"AA:BB:CC:DD:EE:FF","session_id":7}}"#;
     let parsed_with_mac = ContinuityEnvelope::from_ndjson_line(raw_with_mac).unwrap();
     let expected_with_mac = ContinuityEnvelope::event(
         2100,
@@ -2238,6 +2269,7 @@ fn continuity_session_state_bt_mac_ndjson_roundtrip_and_backward_compat() {
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: Some("AA:BB:CC:DD:EE:FF".into()),
+            session_id: 7,
         },
     );
     assert_eq!(parsed_with_mac, expected_with_mac);
@@ -2246,20 +2278,25 @@ fn continuity_session_state_bt_mac_ndjson_roundtrip_and_backward_compat() {
         raw_with_mac
     );
 
-    // 2. Older receivers omitting `bt_mac` parse cleanly with `bt_mac: None` and skip serializing it.
-    let raw_legacy = r#"{"v":1,"ts_ms":2101,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true}}"#;
-    let parsed_legacy = ContinuityEnvelope::from_ndjson_line(raw_legacy).unwrap();
-    let expected_legacy = ContinuityEnvelope::event(
+    // 2. Idle replay (`session_id: 0`, `bt_mac` omitted) round-trips cleanly.
+    let raw_idle = r#"{"v":1,"ts_ms":2101,"event":{"type":"session_state","connected":false,"wireless":true,"session_id":0}}"#;
+    let parsed_idle = ContinuityEnvelope::from_ndjson_line(raw_idle).unwrap();
+    let expected_idle = ContinuityEnvelope::event(
         2101,
         ContinuityEvent::SessionState {
-            connected: true,
-            device_name: Some("Driver iPhone".into()),
+            connected: false,
+            device_name: None,
             wireless: true,
             bt_mac: None,
+            session_id: 0,
         },
     );
-    assert_eq!(parsed_legacy, expected_legacy);
-    let ser_legacy = parsed_legacy.to_ndjson_line().unwrap();
-    assert_eq!(ser_legacy.trim(), raw_legacy);
-    assert!(!ser_legacy.contains("bt_mac"));
+    assert_eq!(parsed_idle, expected_idle);
+    let ser_idle = parsed_idle.to_ndjson_line().unwrap();
+    assert_eq!(ser_idle.trim(), raw_idle);
+    assert!(!ser_idle.contains("bt_mac"));
+
+    // 3. Latest-only lockstep ABI: missing required `session_id` fails closed (zero serde(default)).
+    let raw_missing_id = r#"{"v":1,"ts_ms":2102,"event":{"type":"session_state","connected":true,"device_name":"Driver iPhone","wireless":true}}"#;
+    assert!(ContinuityEnvelope::from_ndjson_line(raw_missing_id).is_err());
 }

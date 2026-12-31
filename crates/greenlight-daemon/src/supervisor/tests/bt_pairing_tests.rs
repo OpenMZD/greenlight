@@ -43,6 +43,7 @@ struct BtHarness {
     subsys: GuestSubsystems,
     pairing: BtPairingSync,
     t0: Instant,
+    next_session_id: u64,
 }
 
 impl BtHarness {
@@ -52,6 +53,7 @@ impl BtHarness {
             subsys: GuestSubsystems::new(ButtonRouterConfig::default(), None),
             pairing: BtPairingSync::default(),
             t0: Instant::now(),
+            next_session_id: 1,
         }
     }
 
@@ -145,12 +147,15 @@ impl BtHarness {
     }
 
     fn connect_session(&mut self, name: &str, now_ms: u64) {
+        let session_id = self.next_session_id;
+        self.next_session_id += 1;
         self.subsys.on_continuity_event(
             ContinuityEvent::SessionState {
                 connected: true,
                 device_name: Some(name.into()),
                 wireless: true,
                 bt_mac: None,
+                session_id,
             },
             now_ms,
             &mut self.engine,
@@ -826,7 +831,7 @@ fn ssp_request_b_during_reverse_does_not_reject_brand_new_pending_ssp_addr() {
 }
 
 #[test]
-fn forget_device_plan_preserves_active_wireless_and_wired_usb_carplay() {
+fn forget_device_plan_preserves_active_wireless_carplay() {
     let phone_a = make_bt_device("02:00:00:00:00:AA", "Alex's iPhone", false, false);
     let phone_b = make_bt_device("02:00:00:00:00:BB", "Bob's iPhone", true, false);
     let both = [phone_a.clone(), phone_b.clone()];
@@ -934,45 +939,8 @@ fn forget_device_plan_preserves_active_wireless_and_wired_usb_carplay() {
     assert_eq!(plan_dup_b.scope, ForgetCarPlayScope::Unrelated);
     assert!(!plan_dup_b.teardown_local_video);
 
-    // 4. Wired USB CarPlay active: forgetting even the SOLE paired BT phone MUST stay Unrelated
-    //    and send ForgetDevice (NEVER ClearPairings) with zero video teardown; any stale
-    //    last_active_mac pointing at the forgotten phone is also cleared so it cannot linger.
-    let plan_usb = plan_forget_paired_device(ForgetDeviceMatchInput {
-        addr: &phone_a.address,
-        name: &phone_a.name,
-        dev_bt_connected: true,
-        forgetting_last: true,
-        active_session: ActiveCarPlaySessionSnapshot {
-            session_live: true,
-            video_live: true,
-            transport: &ActiveCarPlayTransport::WiredUsb,
-            last_active_mac: Some(&phone_a.address),
-            device_name: Some("Alex's iPhone"),
-        },
-        active_connect_mac: None,
-        explicit_target: PendingTargetState::None,
-        pairing_handoff: PendingTargetState::None,
-        devices: std::slice::from_ref(&phone_a),
-    });
-    assert_eq!(plan_usb.scope, ForgetCarPlayScope::Unrelated);
-    assert_eq!(
-        plan_usb.continuity,
-        ForgetContinuityPlan::ForgetDevice(ForgetCarPlayScope::Unrelated)
-    );
-    assert!(plan_usb.clear_last_active_carplay_mac);
-    assert!(!plan_usb.teardown_local_video);
-
-    // 5. resolve_live_session_bt_mac returns None for WiredUsb, prefers authoritative wireless
-    //    bt_mac over duplicate display names, and breaks duplicate-name ties via tracked_mac.
-    assert_eq!(
-        resolve_live_session_bt_mac(
-            &ActiveCarPlayTransport::WiredUsb,
-            &both,
-            Some("02:00:00:00:00:BB"),
-            Some("Bob's iPhone"),
-        ),
-        None
-    );
+    // 4. resolve_live_session_bt_mac prefers authoritative wireless bt_mac over duplicate display
+    //    names and breaks duplicate-name ties via tracked_mac.
     assert_eq!(
         resolve_live_session_bt_mac(&wireless_a, &dup_both, None, Some("iPhone")).as_deref(),
         Some("02:00:00:00:00:AA")
@@ -1185,7 +1153,7 @@ fn bt_device_bonded_and_cache_hydration_preserve_sticky_primary_across_bluez_ord
 }
 
 #[test]
-fn bt_disk_cache_sync_disambiguates_duplicate_macs_folds_apostrophes_and_isolates_wired_usb() {
+fn bt_disk_cache_sync_disambiguates_duplicate_macs_and_folds_apostrophes() {
     // 1. Duplicate-named paired phones ("iPhone" x2): MAC hint promotes slot 1 (E4:53:...) to [0].
     let dup_devs = vec![
         make_bt_device("58:E2:00:00:00:01", "iPhone", false, false),
@@ -1230,6 +1198,7 @@ fn bt_disk_cache_sync_disambiguates_duplicate_macs_folds_apostrophes_and_isolate
             device_name: Some("iPhone SE".to_string()),
             wireless: true,
             bt_mac: Some("58:E2:00:00:00:01".to_string()),
+            session_id: 1,
         },
         1500,
         &mut h.engine,
@@ -1259,10 +1228,9 @@ fn bt_disk_cache_sync_disambiguates_duplicate_macs_folds_apostrophes_and_isolate
     );
     assert_eq!(cached_after_bond[0].address, "E4:53:00:00:00:17");
 
-    // 4. Wired USB CarPlay live edge MUST NOT promote or overwrite cached_paired_devices[0], even
-    //    when sharing a paired phone's exact name, while Wireless CarPlay DOES promote by MAC!
+    // 4. Wireless CarPlay live edge promotes duplicate-named slot 1 by MAC to slot 0 cleanly!
     let dir = std::env::temp_dir().join(format!(
-        "greenlight-bt-cache-wired-test-{}",
+        "greenlight-bt-cache-wireless-test-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1280,24 +1248,7 @@ fn bt_disk_cache_sync_disambiguates_duplicate_macs_folds_apostrophes_and_isolate
     let mut eng = KodoEngine::new_live();
     eng.set_preferred_primary_device(Some("58:E2:00:00:00:01"), Some("iPhone"));
 
-    // Wired USB with duplicate name MUST return false and leave slot 0 untouched!
-    assert!(!maybe_promote_cached_carplay_device(
-        &ActiveCarPlayTransport::WiredUsb,
-        None,
-        Some("iPhone"),
-        &eng,
-        &mut storage,
-    ));
-    assert_eq!(
-        storage.settings().cached_paired_devices[0].address,
-        "58:E2:00:00:00:01"
-    );
-
-    // Wireless CarPlay on duplicate-named slot 1 promotes E4:53:... to slot 0 cleanly!
     assert!(maybe_promote_cached_carplay_device(
-        &ActiveCarPlayTransport::Wireless {
-            bt_mac: Some("E4:53:00:00:00:17".to_string()),
-        },
         Some("E4:53:00:00:00:17"),
         Some("iPhone"),
         &eng,
@@ -1758,6 +1709,7 @@ fn persistent_bt_hw_fault_surfaces_loudly_shields_live_carplay_and_preserves_ext
             device_name: None,
             wireless: true,
             bt_mac: None,
+            session_id: h.next_session_id - 1,
         },
         1_500,
         &mut h.engine,
@@ -1902,11 +1854,11 @@ fn carplay_video_state_promotes_cached_primary_when_bt_mac_enriches_mid_session(
     });
     assert_eq!(edge3.active_mac_update, ActiveMacUpdate::Unchanged);
 
-    // Tick 4: Hot-switch to Wired USB clears tracked active wireless MAC without clobbering cache.
+    // Tick 4: Dropping transport to None clears tracked active wireless MAC without clobbering cache.
     let edge4 = state.sync_session_edge(SessionEdgeSyncInputs {
         carplay_live: true,
         dmabuf_live: true,
-        transport: &ActiveCarPlayTransport::WiredUsb,
+        transport: &ActiveCarPlayTransport::None,
         bt_devices: &bt_devices,
         active_connect_mac: None,
         last_carplay_device: Some("iPhone"),
@@ -1960,7 +1912,7 @@ fn carplay_video_state_handles_live_wireless_none_switches_and_active_connect_ma
     let _ = state.sync_session_edge(SessionEdgeSyncInputs {
         carplay_live: true,
         dmabuf_live: true,
-        transport: &ActiveCarPlayTransport::WiredUsb,
+        transport: &ActiveCarPlayTransport::None,
         bt_devices: &bt_devices,
         active_connect_mac: None,
         last_carplay_device: Some("iPhone"),
@@ -1968,7 +1920,7 @@ fn carplay_video_state_handles_live_wireless_none_switches_and_active_connect_ma
         storage: &mut storage,
     });
 
-    // 1. Live switch WiredUsb -> Wireless { bt_mac: None } resolves target phone via
+    // 1. Live transition None -> Wireless { bt_mac: None } resolves target phone via
     //    active_connect_mac, promotes cached slot 0, and clears active_connect_mac via bt sync.
     let mut last_active_mac: Option<String> = None;
     let mut active_connect_mac: Option<String> = Some("58:E2:00:00:00:01".to_string());

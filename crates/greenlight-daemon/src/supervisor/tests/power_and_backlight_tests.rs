@@ -699,6 +699,7 @@ fn setup_prewake_carplay_session(
             device_name: Some("Alexander’s iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         5_800,
         &mut eng,
@@ -1173,6 +1174,7 @@ fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         10_110,
         &mut rev_engine,
@@ -1184,6 +1186,7 @@ fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
             device_name: None,
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         10_150,
         &mut rev_engine,
@@ -1244,6 +1247,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -1271,6 +1275,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         2_010,
         &mut engine,
@@ -1282,6 +1287,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
             device_name: None,
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         2_050,
         &mut engine,
@@ -1444,6 +1450,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: Some(mac.into()),
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -1457,6 +1464,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
             device_name: None,
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_050,
         &mut engine,
@@ -1519,6 +1527,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: Some(mac.into()),
+            session_id: 2,
         },
         4_000,
         &mut engine,
@@ -1532,6 +1541,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
             device_name: None,
             wireless: true,
             bt_mac: None,
+            session_id: 2,
         },
         4_050,
         &mut engine,
@@ -1579,6 +1589,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: Some(mac.into()),
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -1614,6 +1625,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
             device_name: None,
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         2_050,
         &mut engine,
@@ -1642,6 +1654,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: Some(mac.into()),
+            session_id: 2,
         },
         3_100,
         &mut engine,
@@ -1653,6 +1666,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
             device_name: None,
             wireless: true,
             bt_mac: None,
+            session_id: 2,
         },
         3_500,
         &mut engine,
@@ -1727,4 +1741,125 @@ fn typed_power_display_state_tracks_prewake_awake_crank_quiescing_and_screen_off
     assert!(!sync.on_screen_off_observed(false, &snap));
     assert_eq!(sync.mode(), DisplayPowerMode::Quiescing);
     assert!(!sync.is_screen_blanked());
+}
+
+#[test]
+fn resolve_audio_output_ready_honors_layer1_shm_flag_and_power_gate() {
+    use crate::supervisor::power::resolve_audio_output_ready;
+
+    // 1. Authoritative Layer-1 bit 23 set with bit 24 cleared (bare bench / TAU booting): false even when Awake!
+    let unready = StateSnapshot {
+        seq: 1,
+        flags: MzdFlags::ACC_ON
+            | MzdFlags::HAS_DISPLAY_POWER_MODE
+            | MzdFlags::HAS_AUDIO_OUTPUT_READY,
+        display_power_mode: DisplayPowerMode::Awake as u8,
+        ..Default::default()
+    };
+    assert!(!resolve_audio_output_ready(&unready, true));
+    assert!(!resolve_audio_output_ready(&unready, false));
+
+    // 2. Authoritative Layer-1 bit 23 + bit 24 set (TAU online): true when awake, false if power quiescing.
+    let ready = StateSnapshot {
+        seq: 2,
+        flags: MzdFlags::ACC_ON
+            | MzdFlags::HAS_DISPLAY_POWER_MODE
+            | MzdFlags::HAS_AUDIO_OUTPUT_READY
+            | MzdFlags::AUDIO_OUTPUT_READY,
+        display_power_mode: DisplayPowerMode::Awake as u8,
+        ..Default::default()
+    };
+    assert!(resolve_audio_output_ready(&ready, true));
+    assert!(!resolve_audio_output_ready(&ready, false));
+
+    // 3. apply_power_wake_sleep keeps audio_output_ready=false while HAS_AUDIO_OUTPUT_READY bit 24 is 0.
+    let mut engine = KodoEngine::new_live();
+    engine.handle_input(KodoInput::WakeSleep { awake: false }, 0.0);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.set_audio_output_ready(false);
+    subsys.on_continuity_connected();
+    subsys.outbox_continuity.clear();
+    let wf = BootWaterfall::new(FlightEmitter::new("audio-ready-flag-test"));
+    let mut acc_emitted = false;
+    apply_power_wake_sleep(
+        wake_input(false, 1_000, 1.0, &unready, 80),
+        &mut acc_emitted,
+        &wf,
+        &mut engine,
+        &mut subsys,
+    );
+    assert!(!subsys.is_audio_output_ready());
+    assert!(subsys.outbox_continuity.is_empty());
+
+    // 4. Legacy pre-0.4.9 snapshot (bit 23 unset) falls back to power_awake.
+    let legacy = StateSnapshot {
+        seq: 3,
+        flags: MzdFlags::ACC_ON,
+        ..Default::default()
+    };
+    assert!(resolve_audio_output_ready(&legacy, true));
+    assert!(!resolve_audio_output_ready(&legacy, false));
+}
+
+#[test]
+fn continuity_poll_drains_trailing_events_before_eof_teardown_resets_session_id() {
+    use crate::subsystems::unix_ipc::ContinuityPollResult;
+    use crate::supervisor::FrameClock;
+    use crate::supervisor::shm_sync::dispatch_continuity_poll;
+
+    let mut engine = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    let clock = FrameClock {
+        now: Instant::now(),
+        now_ms: 2_000,
+        elapsed_s: 2.0,
+    };
+
+    // Establish live session_id = 4.
+    let mut batch = vec![ContinuityEvent::SessionState {
+        connected: true,
+        device_name: Some("Driver iPhone".into()),
+        wireless: true,
+        bt_mac: None,
+        session_id: 4,
+    }];
+    let mut tore_down_video = false;
+    dispatch_continuity_poll(
+        ContinuityPollResult {
+            connected: true,
+            unix_disconnected: false,
+        },
+        &mut batch,
+        clock,
+        &mut subsys,
+        &mut engine,
+        |_| tore_down_video = true,
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(subsys.latest_session_id(), 4);
+    assert!(!tore_down_video);
+
+    // Same tick delivers trailing SessionState(false, id=4) + EOF: event drains FIRST, then EOF
+    // resets latest_session_id to 0 so a restarted cprxd's session_id=1 is accepted cleanly!
+    let mut eof_batch = vec![ContinuityEvent::SessionState {
+        connected: false,
+        device_name: None,
+        wireless: true,
+        bt_mac: None,
+        session_id: 4,
+    }];
+    dispatch_continuity_poll(
+        ContinuityPollResult {
+            connected: false,
+            unix_disconnected: true,
+        },
+        &mut eof_batch,
+        clock,
+        &mut subsys,
+        &mut engine,
+        |_| tore_down_video = true,
+    );
+    assert!(tore_down_video);
+    assert!(!subsys.modes.carplay_connected());
+    assert_eq!(subsys.latest_session_id(), 0);
 }

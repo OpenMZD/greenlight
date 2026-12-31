@@ -5,6 +5,7 @@
 
 use super::FrameClock;
 use super::ctx::SupervisorCtx;
+use super::power::resolve_audio_output_ready;
 use crate::maps::MapRuntime;
 use crate::mzd_adapter::{
     mzd_lifecycle_to_kodo_ui, mzd_usb_bundle_to_kodo_ui, mzd_volume_ui_to_kodo_input,
@@ -145,9 +146,11 @@ impl SupervisorCtx {
             HalEvent::Audio {
                 bose_amp,
                 max_volume,
+                muted,
+                audio_output_ready,
                 eq,
                 ..
-            } => self.handle_hal_audio(bose_amp, max_volume, eq, clock),
+            } => self.handle_hal_audio(bose_amp, max_volume, muted, audio_output_ready, eq, clock),
             HalEvent::VehicleSetting { key_id, key, value } => {
                 self.handle_hal_vehicle_setting(key_id, &key, &value, clock.elapsed_s);
             }
@@ -277,8 +280,10 @@ impl SupervisorCtx {
             // Variants consumed via `< 50 ns` `state.shm` seqlock or intentionally unused by Guest UI.
             HalEvent::Reverse { .. }
             | HalEvent::Camera { .. }
+            | HalEvent::CameraMode(_)
             | HalEvent::DoorUnlockWake
             | HalEvent::WatchdogHeartbeat { .. }
+            | HalEvent::TunerState { .. }
             | HalEvent::FlightRecorder { .. }
             | HalEvent::VehicleCapabilities(_)
             | HalEvent::KeylessAndDriver(_)
@@ -320,6 +325,7 @@ impl SupervisorCtx {
             self.display_cache.last_max_vol = ui.max_level;
         }
         self.display_cache.last_latched_mzd_stream = Some(ui.latched_stream);
+        self.subsys.set_media_muted(ui.music_muted);
         self.engine
             .handle_input(mzd_volume_ui_to_kodo_input(ui), elapsed_s);
         if matches!(ui.display_stream, MzdAudioStream::Nav) {
@@ -397,12 +403,17 @@ impl SupervisorCtx {
         &mut self,
         bose_amp: bool,
         max_volume: u8,
+        muted: bool,
+        audio_output_ready: bool,
         eq: BTreeMap<AudioEqParam, i8>,
         clock: FrameClock,
     ) {
         if max_volume > 0 {
             self.display_cache.last_max_vol = max_volume;
         }
+        self.subsys.set_media_muted(muted);
+        self.subsys
+            .set_audio_output_ready(self.power_sync.is_power_awake() && audio_output_ready);
         self.subsys.on_bose_amp_changed(bose_amp, clock.now_ms);
         if self.vehicle_echo_guard.apply_hal_audio(
             &mut self.vehicle_state,
@@ -518,7 +529,10 @@ impl SupervisorCtx {
         clock: FrameClock,
     ) {
         self.subsys
-            .set_audio_output_ready(self.power_sync.is_power_awake());
+            .set_audio_output_ready(resolve_audio_output_ready(
+                snap,
+                self.power_sync.is_power_awake(),
+            ));
         if let Some(awake) = wake_opt {
             self.apply_wake_sleep_now(awake, snap, clock);
         }

@@ -26,6 +26,7 @@ fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wi
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -77,26 +78,18 @@ fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wi
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 2,
         },
         3_920,
         &mut engine,
         3.92,
     );
+    let mut bounce_modes = mode_snapshot(Entity::Controller, Entity::Controller, false);
+    bounce_modes.main_audio_owner = Entity::Controller;
+    bounce_modes.main_audio_permanent_owner = Entity::Controller;
     subsys.on_continuity_event(
         ContinuityEvent::ModesChanged {
-            snapshot: ModeStateSnapshot {
-                carplay_connected: true,
-                screen_owner: Entity::Controller,
-                screen_permanent_owner: Entity::Controller,
-                screen_borrowed: false,
-                main_audio_owner: Entity::Controller,
-                main_audio_permanent_owner: Entity::Controller,
-                main_audio_borrowed: false,
-                turn_by_turn: None,
-                phone_call: None,
-                speech: None,
-                reverse_active: false,
-            },
+            snapshot: bounce_modes,
         },
         3_930,
         &mut engine,
@@ -164,6 +157,7 @@ fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wi
             device_name: Some("New iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         6_000,
         &mut engine,
@@ -191,6 +185,7 @@ fn usb_os_modal_over_carplay_routes_commander_to_kodo_and_preserves_carplay_audi
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -334,6 +329,7 @@ fn walkup3_hold_home_on_greenlight_home_enters_and_stays_in_carplay_and_hold_ret
             device_name: Some("Alex's iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -473,6 +469,7 @@ fn wave8_stateful_long_press_home_and_short_press_home_rules() {
             device_name: Some("Alex's iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng,
@@ -585,6 +582,7 @@ fn wave17a_modes_changed_syncs_main_audio_unlocking_carplay_swc_tracks_and_music
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng,
@@ -792,7 +790,7 @@ fn wave17a_native_fm_and_usb_swc_track_next_prev_routing() {
 }
 
 #[test]
-fn forget_unrelated_carplay_device_preserves_active_wireless_and_wired_sessions() {
+fn forget_unrelated_carplay_device_preserves_active_wireless_and_rejects_wired() {
     let mut eng = KodoEngine::new_live();
     eng.step(0.5, 0.5);
     eng.step(0.5, 1.0);
@@ -806,6 +804,7 @@ fn forget_unrelated_carplay_device_preserves_active_wireless_and_wired_sessions(
             device_name: Some("Alex's iPhone".into()),
             wireless: true,
             bt_mac: Some("02:00:00:00:00:AA".into()),
+            session_id: 1,
         },
         1_000,
         &mut eng,
@@ -862,8 +861,8 @@ fn forget_unrelated_carplay_device_preserves_active_wireless_and_wired_sessions(
         } if m.eq_ignore_ascii_case("02:00:00:00:00:AA")
     )));
 
-    // 3. Active wired USB CarPlay -> mirrors WiredUsb into Kodo so even a same-name BT row is
-    //    NOT marked Connected, and forgetting that BT device leaves wired USB session intact!
+    // 3. Unsupported wired SessionState(connected=true, wireless=false) fails loud and is ignored
+    //    without attaching CarPlay or advancing latest_session_id.
     subsys.outbox_continuity.clear();
     eng.set_paired_devices_with_macs(
         &[PairedDeviceUi::new("Work USB iPhone", true, false)],
@@ -876,34 +875,16 @@ fn forget_unrelated_carplay_device_preserves_active_wireless_and_wired_sessions(
             device_name: Some("Work USB iPhone".into()),
             wireless: false,
             bt_mac: None,
+            session_id: 2,
         },
         2_600,
         &mut eng,
         2.6,
     );
-    assert!(subsys.is_active_session_wired_usb());
-    assert!(subsys.modes.carplay_connected());
-    assert!(!eng.is_device_carplay_connected(0));
-    subsys.outbox_continuity.clear();
-
-    subsys.on_forget_carplay_device(
-        Some("02:00:00:00:00:BB".into()),
-        None,
-        ForgetCarPlayScope::Unrelated,
-        2_800,
-        &mut eng,
-        2.8,
-    );
-    assert!(subsys.is_active_session_wired_usb());
-    assert!(subsys.modes.carplay_connected());
-    assert!(eng.frame().carplay.live);
-    assert_eq!(
-        subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
-        vec![ContinuityCommand::ForgetDevice {
-            bt_mac: Some("02:00:00:00:00:BB".into()),
-            controller_id: None,
-        }]
-    );
+    assert!(!subsys.modes.carplay_connected());
+    assert!(!eng.frame().carplay.live);
+    assert_eq!(subsys.latest_session_id(), 1);
+    assert!(subsys.outbox_continuity.is_empty());
 }
 
 #[test]
@@ -994,6 +975,7 @@ fn music_nav_and_plain_enter_carplay_preserve_request_ui_deeplink_in_one_press()
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng,
@@ -1109,6 +1091,7 @@ fn focus_carplay_explicit_deeplink_not_suppressed_by_same_ms_dedup_or_pending_fo
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng,

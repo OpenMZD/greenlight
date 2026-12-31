@@ -75,13 +75,16 @@ pub(super) struct AudioNavController {
     /// (so `cprxd` software Nav gain MUST remain at unity `0.0 dB` to prevent clipping).
     bose_amp_present: bool,
     /// Current ACC / speaker audio-output readiness synced to `cprxd` (`SetAudioOutputReady`),
-    /// `false` during Door-Open Stealth Pre-Wake / ACC-OFF and `true` once ACC/speakers wake.
+    /// `false` during Door-Open Stealth Pre-Wake / ACC-OFF / no-TAU bench and `true` once speakers wake.
     audio_output_ready: bool,
+    /// Current head-unit entertainment mute state synced to `cprxd` (`SetMediaMuted`).
+    media_muted: bool,
     last_nav_vol_step: Option<(u8, u8)>,
     last_sent_nav_gain_db: Option<f32>,
     nav_hold: NavSplitHoldState,
     last_sent_nav_split: Option<(bool, bool)>,
     last_sent_audio_output_ready: Option<bool>,
+    last_sent_media_muted: Option<bool>,
 }
 
 impl Default for AudioNavController {
@@ -96,16 +99,22 @@ impl AudioNavController {
             focus: CarPlayAudioFocus::default(),
             bose_amp_present: false,
             audio_output_ready: true,
+            media_muted: false,
             last_nav_vol_step: None,
             last_sent_nav_gain_db: None,
             nav_hold: NavSplitHoldState::Inactive,
             last_sent_nav_split: None,
             last_sent_audio_output_ready: None,
+            last_sent_media_muted: None,
         }
     }
 
     pub(super) const fn is_audio_output_ready(&self) -> bool {
         self.audio_output_ready
+    }
+
+    pub(super) const fn is_media_muted(&self) -> bool {
+        self.media_muted
     }
 
     pub(super) const fn is_call_active(&self) -> bool {
@@ -135,6 +144,31 @@ impl AudioNavController {
     ) -> Option<ContinuityCommand> {
         self.audio_output_ready = ready;
         self.emit_audio_output_ready_if_changed(ready, continuity_connected)
+    }
+
+    fn emit_media_muted_if_changed(
+        &mut self,
+        muted: bool,
+        continuity_connected: bool,
+    ) -> Option<ContinuityCommand> {
+        if !continuity_connected {
+            return None;
+        }
+        if self.last_sent_media_muted != Some(muted) {
+            self.last_sent_media_muted = Some(muted);
+            gl_log!("CARPLAY_MEDIA_MUTED_TX: muted={muted}");
+            return Some(ContinuityCommand::SetMediaMuted { muted });
+        }
+        None
+    }
+
+    pub(super) fn set_media_muted(
+        &mut self,
+        muted: bool,
+        continuity_connected: bool,
+    ) -> Option<ContinuityCommand> {
+        self.media_muted = muted;
+        self.emit_media_muted_if_changed(muted, continuity_connected)
     }
 
     fn emit_nav_gain_if_changed(
@@ -267,14 +301,15 @@ impl AudioNavController {
         self.emit_audio_output_ready_if_changed(self.audio_output_ready, true)
     }
 
-    /// Reset Nav gain and Bose Nav split dedup caches and emit the initial `SetNavGain` /
-    /// `SetNavSplit` commands sent after `SetNightMode` on `/run/cprxd/control.sock` connect.
+    /// Reset Nav gain, Bose Nav split, and entertainment mute dedup caches and emit the initial
+    /// commands sent after `SetNightMode` on `/run/cprxd/control.sock` connect.
     pub(super) fn sync_nav_and_split_on_connect(
         &mut self,
         mut push_continuity: impl FnMut(ContinuityCommand),
     ) {
         self.last_sent_nav_gain_db = None;
         self.last_sent_nav_split = None;
+        self.last_sent_media_muted = None;
         if self.bose_amp_present {
             if let Some(cmd) = self.emit_nav_gain_if_changed(0.0, true) {
                 push_continuity(cmd);
@@ -290,12 +325,16 @@ impl AudioNavController {
                 push_continuity(cmd);
             }
         }
+        if let Some(cmd) = self.emit_media_muted_if_changed(self.media_muted, true) {
+            push_continuity(cmd);
+        }
     }
 
     pub(super) fn on_continuity_disconnected(&mut self) {
         self.last_sent_nav_gain_db = None;
         self.last_sent_nav_split = None;
         self.last_sent_audio_output_ready = None;
+        self.last_sent_media_muted = None;
     }
 
     /// Reconcile the mutually exclusive `Voice` / `Call` HAL audio focus with `want` (derived from

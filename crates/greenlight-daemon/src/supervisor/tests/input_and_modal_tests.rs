@@ -70,6 +70,7 @@ impl InputHarness {
                 device_name: Some("Test iPhone".into()),
                 wireless: true,
                 bt_mac: None,
+                session_id: 1,
             },
             1_000,
             &mut engine,

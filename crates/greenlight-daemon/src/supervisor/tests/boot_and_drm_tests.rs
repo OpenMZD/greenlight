@@ -1158,6 +1158,7 @@ fn post_drm_reclaim_refreshes_snapshot_so_reverse_toggle_during_claim_is_never_r
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         100,
         &mut eng,

@@ -616,6 +616,7 @@ fn route_guidance_cancel_and_session_disconnect_clear() {
             device_name: Some("Alexander’s iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         900,
         &mut eng,
@@ -639,6 +640,7 @@ fn route_guidance_cancel_and_session_disconnect_clear() {
             device_name: None,
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng,
@@ -666,6 +668,7 @@ fn route_guidance_cancel_and_session_disconnect_clear() {
             device_name: None,
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_050,
         &mut eng,
@@ -747,6 +750,63 @@ fn set_audio_output_ready_pre_acc_edge_dedup_and_reconnect_resync() {
 }
 
 #[test]
+fn set_media_muted_syncs_on_connect_dedups_and_resyncs_on_reconnect() {
+    let mut eng = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+    // 1. Pre-connect head-unit mute records local state without queueing before connect.
+    subsys.set_media_muted(true);
+    assert!(subsys.is_media_muted());
+    assert!(subsys.outbox_continuity.is_empty());
+
+    // 2. control.sock connect immediately pushes SetMediaMuted { muted: true }.
+    subsys.on_continuity_connected();
+    let mute_cmds: Vec<bool> = subsys
+        .outbox_continuity
+        .drain(..)
+        .filter_map(|c| match c {
+            ContinuityCommand::SetMediaMuted { muted } => Some(muted),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(mute_cmds, vec![true]);
+
+    // 3. Duplicate mute and follow-up Hello do not spam; unmute emits once.
+    subsys.on_continuity_event(
+        ContinuityEvent::Hello {
+            rx_version: "cprxd-0.4.9".into(),
+            capabilities: vec![],
+        },
+        100,
+        &mut eng,
+        0.1,
+    );
+    subsys.set_media_muted(true);
+    assert!(subsys.outbox_continuity.is_empty());
+
+    subsys.set_media_muted(false);
+    subsys.set_media_muted(false);
+    assert_eq!(
+        subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
+        vec![ContinuityCommand::SetMediaMuted { muted: false }]
+    );
+
+    // 4. cprxd disconnect + reconnect resyncs exact current mute state (`false`).
+    subsys.on_continuity_disconnected(200, &mut eng, 0.2);
+    subsys.outbox_continuity.clear();
+    subsys.on_continuity_connected();
+    let reconn_mute: Vec<bool> = subsys
+        .outbox_continuity
+        .drain(..)
+        .filter_map(|c| match c {
+            ContinuityCommand::SetMediaMuted { muted } => Some(muted),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reconn_mute, vec![false]);
+}
+
+#[test]
 fn continuity_time_observation_and_disconnect_queue_phone_time_updates() {
     use greenlight_carplay::TimeObservationSource;
 
@@ -788,6 +848,7 @@ fn continuity_time_observation_and_disconnect_queue_phone_time_updates() {
             device_name: None,
             wireless: true,
             bt_mac: None,
+            session_id: 0,
         },
         2_000,
         &mut eng,
@@ -1027,6 +1088,7 @@ fn connect_carplay_session(subsys: &mut GuestSubsystems, eng: &mut KodoEngine) {
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         100,
         eng,
@@ -1399,6 +1461,7 @@ fn voip_callkit_phone_call_mode_without_iap2_call_state_acquires_and_releases_ca
             device_name: None,
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         5_200,
         &mut eng,
@@ -1431,6 +1494,7 @@ fn distinct_device_takeover_resets_focus_and_accessory_modes_never_assert_carpla
             device_name: Some("Phone A".into()),
             wireless: true,
             bt_mac: Some("AA:BB:CC:DD:EE:01".into()),
+            session_id: 1,
         },
         100,
         &mut eng,
@@ -1469,6 +1533,7 @@ fn distinct_device_takeover_resets_focus_and_accessory_modes_never_assert_carpla
             device_name: Some("Phone B".into()),
             wireless: true,
             bt_mac: Some("AA:BB:CC:DD:EE:02".into()),
+            session_id: 2,
         },
         1_000,
         &mut eng,

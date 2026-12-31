@@ -161,6 +161,14 @@ impl GuestSubsystems {
         self.audio_nav.is_audio_output_ready()
     }
 
+    pub const fn is_media_muted(&self) -> bool {
+        self.audio_nav.is_media_muted()
+    }
+
+    pub const fn latest_session_id(&self) -> u64 {
+        self.active_session.latest_session_id()
+    }
+
     pub fn is_carplay_tbt_active(&self) -> bool {
         self.modes.turn_by_turn_owner() == Some(Entity::Controller)
     }
@@ -253,10 +261,6 @@ impl GuestSubsystems {
         self.active_session.transport().wireless_bt_mac()
     }
 
-    pub const fn is_active_session_wired_usb(&self) -> bool {
-        self.active_session.transport().is_wired_usb()
-    }
-
     pub fn explicit_target_relation(
         &self,
         bt_mac: &str,
@@ -292,6 +296,15 @@ impl GuestSubsystems {
         if let Some(cmd) = self
             .audio_nav
             .set_audio_output_ready(ready, self.link.is_connected())
+        {
+            self.push_continuity(cmd);
+        }
+    }
+
+    pub fn set_media_muted(&mut self, muted: bool) {
+        if let Some(cmd) = self
+            .audio_nav
+            .set_media_muted(muted, self.link.is_connected())
         {
             self.push_continuity(cmd);
         }
