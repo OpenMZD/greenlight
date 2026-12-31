@@ -62,10 +62,33 @@ pub(super) struct ColdBootVideoConfig {
     pub(super) boot_t: Instant,
 }
 
+/// Zero-allocation display mode summary paired with active camera capture logs.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::supervisor) struct DisplayModeLog {
+    backend: Option<mzd_display::DisplayBackendKind>,
+    width: u32,
+    height: u32,
+}
+
+impl std::fmt::Display for DisplayModeLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.backend {
+            Some(mzd_display::DisplayBackendKind::DrmKms) => {
+                write!(f, "{}x{}@60Hz", self.width, self.height)
+            }
+            Some(mzd_display::DisplayBackendKind::SimShm) => {
+                write!(f, "sim:{}x{}@60Hz", self.width, self.height)
+            }
+            None => f.write_str("none"),
+        }
+    }
+}
+
 /// Mutable external references needed while draining video/camera DMABUFs and syncing CarPlay/camera state.
 pub(super) struct VideoDrainRefs<'a> {
     pub(super) last_night: bool,
     pub(super) power_awake: bool,
+    pub(super) camera_capture_mode: &'static str,
     pub(super) bt_devices: &'a [mzd_protocol::BluetoothDevice],
     pub(super) active_connect_mac: Option<&'a str>,
     pub(super) engine: &'a mut KodoEngine,
@@ -161,6 +184,25 @@ impl VideoPresentationPipeline {
 
     pub(super) fn guest_ready_caps(&self) -> u32 {
         guest_ready_caps_for_display(self.host.is_some())
+    }
+
+    pub(super) fn display_backend(&self) -> Option<mzd_display::DisplayBackendKind> {
+        self.host.as_ref().map(|host| host.display_backend())
+    }
+
+    pub(super) fn display_mode_log(&self) -> DisplayModeLog {
+        match self.host.as_ref() {
+            Some(host) => DisplayModeLog {
+                backend: Some(host.display_backend()),
+                width: host.display_width(),
+                height: host.display_height(),
+            },
+            None => DisplayModeLog {
+                backend: None,
+                width: 0,
+                height: 0,
+            },
+        }
     }
 
     pub(super) fn is_carplay_live(&self) -> bool {

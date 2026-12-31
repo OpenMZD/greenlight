@@ -230,6 +230,14 @@ fn assert_system_row_interlock_badges(
         }),
         t + 0.07,
     );
+    eng.set_camera_mode(Some(CameraModeUi {
+        current: "Standard 30i",
+        next: Some(CameraMode::Auto),
+    }));
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::CameraMode),
+        Some("Park Required")
+    );
     assert!(
         eng.find_setting_row(SettingRowId::SystemBootOptions)
             .is_some()
@@ -315,6 +323,21 @@ fn assert_system_row_interlock_badges(
         eng.setting_row_disabled_badge(SettingRowId::SystemUsbKey),
         None
     );
+    // An MT car has no Park detent. A stationary, unreported gear can select
+    // the next mode. A read-only session must retain only the active mode.
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::CameraMode),
+        None
+    );
+    assert!(eng.find_setting_row(SettingRowId::CameraMode).is_some());
+    eng.set_camera_mode(Some(CameraModeUi {
+        current: "Standard 30i",
+        next: None,
+    }));
+    assert!(eng.find_setting_row(SettingRowId::CameraMode).is_none());
+    assert!(eng.find_setting_row(SettingRowId::CameraActive).is_some());
+    eng.set_camera_mode(None);
+    assert!(eng.find_setting_row(SettingRowId::CameraActive).is_none());
 }
 
 #[test]

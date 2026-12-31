@@ -3,6 +3,7 @@
 
 mod boot_and_drm_tests;
 mod bt_pairing_tests;
+mod camera_tests;
 mod dev_sync_tests;
 mod fm_tests;
 mod input_and_modal_tests;

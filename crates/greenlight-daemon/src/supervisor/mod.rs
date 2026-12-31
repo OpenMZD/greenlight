@@ -16,6 +16,7 @@ mod boot_waterfall;
 mod bt_actions;
 mod bt_fault;
 mod bt_pairing;
+mod camera;
 mod ctx;
 mod dev_sync;
 mod display_backend;
@@ -177,12 +178,14 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) -> Result<(), String> {
         ctx.poll_dev_sync(clock);
         ctx.poll_continuity_and_icons(clock, &mut scratch.cont_batch);
 
+        let camera_capture_mode = ctx.active_capture_mode_label();
         let (mut cp_vid, cam_vid, cp_edge) = ctx.video.drain_and_bind_video(
             clock,
             &snap,
             &mut VideoDrainRefs {
                 last_night: ctx.display_cache.last_night,
                 power_awake: ctx.power_sync.is_power_awake(),
+                camera_capture_mode,
                 bt_devices: &ctx.bt.devices,
                 active_connect_mac: ctx.bt.active_connect_mac.as_deref(),
                 engine: &mut ctx.engine,

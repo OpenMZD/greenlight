@@ -28,10 +28,10 @@ use greenlight_kodo::state::{
 };
 use mzd_protocol::{
     AckStatus, AudioEqParam, AudioStream as MzdAudioStream, GUEST_CAP_BOOT_UI,
-    GUEST_CAP_BT_PAIRING_EVENTS, GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, HalAck,
-    HalCommand, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, MAINT_ACTION_RESET_OIL_CHANGE,
-    MaintenanceAction, NightModePolicy, RadioBand, VehicleSettingKey as MzdVehicleSettingKey,
-    VehicleSettingValue,
+    GUEST_CAP_BT_PAIRING_EVENTS, GUEST_CAP_CAMERA_MODE, GUEST_CAP_EXTENDED_TELEMETRY,
+    GUEST_CAP_REVERSE_RENDER, HalAck, HalCommand, INPUT_FLAG_STEALTH_DARK,
+    INPUT_FLAG_WAKE_CONSUMED, MAINT_ACTION_RESET_OIL_CHANGE, MaintenanceAction, NightModePolicy,
+    RadioBand, VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -480,6 +480,7 @@ fn wave29_extended_telemetry_caps_and_signed_hud_brightness_step_echoes() {
             | GUEST_CAP_EXTENDED_TELEMETRY
             | GUEST_CAP_BT_PAIRING_EVENTS
             | mzd_protocol::GUEST_CAP_TUNER_STATE
+            | GUEST_CAP_CAMERA_MODE
     );
     assert_eq!(guest_ready_caps_for_display(false), 0);
 
@@ -748,6 +749,13 @@ fn pending_hal_ack_tracker_bounds_lookup_and_clear() {
         11,
         hal_command_label(&HalCommand::SetHudBrightness { percent: 80 }),
     );
+    tracker.track(
+        12,
+        hal_command_label(&HalCommand::SetCameraMode {
+            mode: mzd_protocol::CameraMode::Auto,
+        }),
+    );
+    assert_eq!(tracker.take(12), Some("SetCameraMode"));
     assert_eq!(tracker.take(10), Some("SetEq"));
     assert_eq!(tracker.take(10), None);
     assert_eq!(tracker.take(11), Some("SetHudBrightness"));

@@ -182,6 +182,18 @@ impl KodoGlesHost {
         self.display.backend() == DisplayBackendKind::DrmKms
     }
 
+    pub fn display_backend(&self) -> DisplayBackendKind {
+        self.display.backend()
+    }
+
+    pub fn display_width(&self) -> u32 {
+        self.display.width()
+    }
+
+    pub fn display_height(&self) -> u32 {
+        self.display.height()
+    }
+
     pub fn drm_fd(&self) -> Option<RawFd> {
         self.display.drm_fd()
     }

@@ -451,6 +451,8 @@ pub enum SettingRowId {
     DisplayAudioBreath,
     DisplayTimeFormat,
     DisplayTimezone,
+    CameraMode,
+    CameraActive,
     // Phones (core v1.0)
     CarPlayCommanderHome,
     CarPlayPairNew,

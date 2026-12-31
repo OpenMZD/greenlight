@@ -5,14 +5,14 @@ use mzd_protocol::VehicleSettingKey;
 use super::super::data::{
     AUDIO_EQ_UI_ORDER, AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP,
     CARPLAY_ROW_CLEAR_PAIRINGS, CARPLAY_ROW_COMMANDER_HOME, CARPLAY_ROW_PAIR_NEW, CAT_AUDIO,
-    CAT_CARPLAY, CAT_SYSTEM, KodoVehicleState, SETTINGS_CATS, SYSTEM_BCM_UI_ORDER,
+    CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM, KodoVehicleState, SETTINGS_CATS, SYSTEM_BCM_UI_ORDER,
     SYSTEM_ROW_BOOT_OPTIONS, SettingCategoryId, SettingRowId, StackStr, VehicleSettingsGroup,
     audio_eq_param_slot, settings_cat_x, vehicle_setting_key_slot,
 };
 use super::super::nav::NavRoute;
 use super::super::{
-    KodoEngine, MAX_PAIRED_DEVICES_UI, RowText, Screen, SettingCategory, SettingKind, SettingRow,
-    SettingsRowAction, SettingsZone, UsbKeyKind,
+    CameraModeUi, KodoEngine, MAX_PAIRED_DEVICES_UI, RowText, Screen, SettingCategory, SettingKind,
+    SettingRow, SettingsRowAction, SettingsZone, UsbKeyKind,
 };
 
 fn format_group_count_hint(count: usize) -> RowText {
@@ -23,6 +23,53 @@ fn format_group_count_hint(count: usize) -> RowText {
 }
 
 impl KodoEngine {
+    /// Rebuild the Display tail on camera discovery, reconnect or fallback.
+    /// Keep focus on the same logical row if mode support changes mid-session.
+    pub fn set_camera_mode(&mut self, mode: Option<CameraModeUi>) {
+        let Some(idx) = self.category_index(SettingCategoryId::Display) else {
+            return;
+        };
+        let on_display = !self.is_settings_subpage() && self.set_cat_idx == idx;
+        let rows = &mut self.settings[idx].rows;
+        let old_len = rows.len();
+        let focused = rows.get(self.set_row_idx).map(|row| row.id);
+        rows.truncate(SETTINGS_CATS[CAT_DISPLAY].rows.len());
+        if let Some(mode) = mode {
+            if let Some(next) = mode.next {
+                rows.push(SettingRow {
+                    id: SettingRowId::CameraMode,
+                    label: RowText::Static("Camera Mode (Next Boot)"),
+                    kind: SettingKind::Cycle {
+                        options: &CameraModeUi::LABELS,
+                        idx: CameraModeUi::index(next),
+                    },
+                });
+            }
+            rows.push(SettingRow {
+                id: SettingRowId::CameraActive,
+                label: RowText::Static("Active Camera Mode"),
+                kind: SettingKind::Info {
+                    val: RowText::Static(mode.current),
+                },
+            });
+        }
+        if on_display && old_len != rows.len() {
+            if let Some(new_idx) = rows.iter().position(|row| Some(row.id) == focused) {
+                self.set_row_idx = new_idx;
+            } else {
+                self.set_row_idx = self.set_row_idx.min(rows.len().saturating_sub(1));
+                if self.set_zone == SettingsZone::Adjust {
+                    self.set_zone = SettingsZone::Pane;
+                }
+            }
+            if self.screen == Screen::Settings {
+                self.drag = None;
+            }
+            self.sync_settings_scroll(true);
+        }
+        self.sync_frame_immediate();
+    }
+
     /// Dynamically synchronize Kodo Settings with live-verified OEM vehicle hardware capabilities
     /// (`#31` Track 3, Kodo Rule 05):
     /// - Rebuilds `Audio` with verified `VBS_AM` EQ controls at top (preserving `Nav Ducking` & `Startup Vol Cap`).

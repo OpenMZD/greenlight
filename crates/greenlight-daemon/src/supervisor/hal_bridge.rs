@@ -98,6 +98,15 @@ impl HalBridge {
         self.mzd.is_guest_ready_sent()
     }
 
+    pub(super) fn camera_ready(&self) -> bool {
+        self.is_connected()
+            && self.is_guest_ready_sent()
+            && self
+                .mzd
+                .hello()
+                .is_some_and(|hello| hello.has_backup_camera)
+    }
+
     pub(super) fn hal_raw_fd(&self) -> Option<RawFd> {
         self.mzd.hal_raw_fd()
     }
