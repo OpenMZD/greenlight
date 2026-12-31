@@ -242,9 +242,7 @@ impl HalBridge {
                 ack.detail
             );
             if ack.status == AckStatus::Ok {
-                let detail = ack.detail.trim();
-                let ver = (!detail.is_empty()).then(|| detail.to_string());
-                req.resolve(Ok(ver));
+                req.resolve(Ok(()));
             } else {
                 let detail = ack.detail.trim();
                 let (notice, msg) = match ack.status {

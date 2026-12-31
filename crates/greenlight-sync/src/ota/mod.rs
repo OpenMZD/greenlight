@@ -21,7 +21,9 @@ pub use staged_update::{
     stage_zip_update_to_p4_cancelable, stage_zip_update_to_p4_with_min_free,
     stage_zip_update_to_p4_with_min_free_cancelable,
 };
-pub(crate) use staged_update::{check_staged_update_free_space, cleanup_stale_staged_dirs};
+pub(crate) use staged_update::{
+    check_staged_update_free_space, cleanup_stale_staged_dirs, remove_staged_update_dir,
+};
 pub use staging::{StagedAsset, StagedRelease, atomic_write_sync, stage_verified_release_in_ram};
 pub use transport::{
     CurlOtaConfig, CurlOtaTransport, DEFAULT_CURL_BIN, DEFAULT_CURL_CONNECT_TIMEOUT_SECS,

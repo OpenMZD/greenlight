@@ -142,6 +142,14 @@ pub(crate) fn cleanup_stale_staged_dirs(persist_root: &Path) -> Result<(), OtaEr
     Ok(())
 }
 
+/// Validate `persist_root` is a real non-symlink directory and safely remove any non-symlink
+/// `<persist_root>/staged-update` directory (refusing symlinks fail-closed).
+pub(crate) fn remove_staged_update_dir(persist_root: &Path) -> Result<(), OtaError> {
+    check_real_dir_nofollow(persist_root, false)?;
+    remove_dir_if_real_nofollow(&persist_root.join(STAGED_UPDATE_DIRNAME))?;
+    Ok(())
+}
+
 /// Verify that `dir` (a real non-symlink directory) has at least `required_bytes` available.
 pub(crate) fn check_staged_update_free_space(
     dir: &Path,
@@ -349,7 +357,7 @@ fn plan_zip_extraction(archive: &ZipArchive<File>) -> Result<Vec<(usize, String)
                 "duplicate ZIP entry {rel:?}"
             )));
         }
-        if rel == "cmu-boot.toml" {
+        if rel == "cmu-boot.toml" || rel == "boot/cmu-boot.toml" {
             has_manifest = true;
         }
         planned.push((idx, rel));
@@ -362,7 +370,7 @@ fn plan_zip_extraction(archive: &ZipArchive<File>) -> Result<Vec<(usize, String)
     }
     if !has_manifest {
         return Err(OtaError::IncompleteBootBundle(
-            "missing cmu-boot.toml at archive root".to_string(),
+            "missing cmu-boot.toml (or boot/cmu-boot.toml) in archive".to_string(),
         ));
     }
     Ok(planned)
@@ -389,7 +397,8 @@ fn detect_single_wrapper_dir(entries: &[(usize, String, bool)]) -> Option<String
             Some(_) => {}
         }
     }
-    if any_nested_file {
+    // Never strip a top-level `boot/` directory so flat `boot/cmu-boot.toml` archives stay intact.
+    if any_nested_file && common_top != Some("boot") {
         common_top.map(str::to_string)
     } else {
         None
@@ -446,12 +455,14 @@ fn extract_planned_files(
             }
             out_file
                 .write_all(&buf[..n])
-                .map_err(|e| OtaError::Io(format!("write `{rel_path}`: {e}")))?;
+                .map_err(|e| map_extract_write_err(tmp_dir, rel_path, "write", total_written, e))?;
         }
+        check_not_cancelled(cancel)?;
         out_file
             .flush()
-            .map_err(|e| OtaError::Io(format!("flush `{rel_path}`: {e}")))?;
-        fsync_file(&out_file).map_err(|e| OtaError::Io(format!("fsync `{rel_path}`: {e}")))?;
+            .map_err(|e| map_extract_write_err(tmp_dir, rel_path, "flush", total_written, e))?;
+        fsync_file(&out_file)
+            .map_err(|e| map_extract_write_err(tmp_dir, rel_path, "fsync", total_written, e))?;
     }
 
     for dir in touched_dirs {
@@ -459,6 +470,23 @@ fn extract_planned_files(
         fsync_dir(&dir).map_err(|e| OtaError::Io(format!("fsync {}: {e}", dir.display())))?;
     }
     Ok(total_written)
+}
+
+fn map_extract_write_err(
+    tmp_dir: &Path,
+    rel_path: &str,
+    op: &str,
+    required_bytes: u64,
+    err: io::Error,
+) -> OtaError {
+    if err.raw_os_error() == Some(libc::ENOSPC) {
+        OtaError::InsufficientSpace {
+            available_bytes: available_fs_bytes(tmp_dir).unwrap_or(0),
+            required_bytes,
+        }
+    } else {
+        OtaError::Io(format!("{op} `{rel_path}`: {err}"))
+    }
 }
 
 fn ensure_parent_dirs_nofollow(

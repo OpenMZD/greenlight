@@ -167,6 +167,39 @@ fn stage_zip_extracts_flat_and_wrapper_reclaims_stale_dirs_and_swaps_atomically(
     );
     assert!(!r2.staged_dir.join("boot/install-tips.txt").exists());
     assert!(!persist.join("staged-update.prev").exists());
+
+    // 3. Nested `boot/cmu-boot.toml` accepted (both flat `boot/` and single-wrapper `rel/boot/`).
+    let boot_flat = write_zip(
+        td.path(),
+        "boot-flat.zip",
+        &[
+            (
+                "boot/cmu-boot.toml",
+                b"schema = 1\nversion = \"2.0.2\"\n",
+                None,
+            ),
+            ("boot/zImage", b"KERNEL-BOOT-FLAT", None),
+        ],
+    );
+    let r3 = stage_zip_update_to_p4_with_min_free(&boot_flat, &persist, 0).unwrap();
+    assert_eq!(
+        fs::read(r3.staged_dir.join("boot/zImage")).unwrap(),
+        b"KERNEL-BOOT-FLAT"
+    );
+
+    let boot_wrap = write_zip(
+        td.path(),
+        "boot-wrap.zip",
+        &[
+            ("greenlight-2.0.3/boot/cmu-boot.toml", b"schema = 1\n", None),
+            ("greenlight-2.0.3/boot/zImage", b"KERNEL-BOOT-WRAP", None),
+        ],
+    );
+    let r4 = stage_zip_update_to_p4_with_min_free(&boot_wrap, &persist, 0).unwrap();
+    assert_eq!(
+        fs::read(r4.staged_dir.join("boot/zImage")).unwrap(),
+        b"KERNEL-BOOT-WRAP"
+    );
 }
 
 #[test]
@@ -307,14 +340,16 @@ fn companion_http_update_reclaims_stale_temps_enforces_sync_trigger_and_clears_b
         "error_code=E_HASH\nerror_detail=SHA-256 mismatch\n",
     )
     .unwrap();
-    // Stale upload temp file + stale staged-update.{tmp,prev} dirs must be reclaimed upfront.
+    // Stale upload temp file + stale staged-update.{tmp,prev} + leftover staged-update/ must all
+    // be reclaimed upfront before statvfs checks.
     File::create(persist.join(".upload-update.zip.tmp.999.1")).unwrap();
     fs::create_dir_all(persist.join("staged-update.tmp")).unwrap();
     fs::create_dir_all(persist.join("staged-update.prev")).unwrap();
+    fs::create_dir_all(persist.join(STAGED_UPDATE_DIRNAME)).unwrap();
+    fs::write(persist.join("staged-update/stale.bin"), b"old-failed").unwrap();
 
     let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) =
-        mpsc::channel::<Result<Option<String>, ApplyStagedUpdateError>>();
+    let (release_tx, release_rx) = mpsc::channel::<Result<(), ApplyStagedUpdateError>>();
     let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
 
     let cfg = SetupServerConfig {
@@ -393,21 +428,22 @@ fn companion_http_update_reclaims_stale_temps_enforces_sync_trigger_and_clears_b
     let (st_busy, _) = http_send(addr, &raw_req);
     assert_eq!(st_busy, 409);
 
-    release_tx.send(Ok(Some("2.0.1".to_string()))).unwrap();
+    release_tx.send(Ok(())).unwrap();
     let (st_ok, body_ok) = t1.join().unwrap();
     assert_eq!(st_ok, 200);
     assert!(body_ok.contains("\"ok\":true"));
     assert!(body_ok.contains("\"rebooting\":true"));
-    assert!(body_ok.contains("\"version\":\"2.0.1\""));
+    assert!(!body_ok.contains("\"version\""));
     assert!(!persist.join(".upload-update.zip.tmp.999.1").exists());
     assert!(!persist.join("staged-update.tmp").exists());
     assert!(!persist.join("staged-update.prev").exists());
+    assert!(!persist.join("staged-update/stale.bin").exists());
     assert_eq!(
         fs::read(persist.join("staged-update/zImage")).unwrap(),
         b"KERNEL-HTTP"
     );
 
-    // 4. Trigger rejection surfaces HTTP 409 (never premature 200 OK).
+    // 4. Trigger rejection surfaces HTTP 409 AND cleans up staged-update/ so failed bundles never strand ~55 MiB.
     release_tx
         .send(Err(ApplyStagedUpdateError::Unavailable(
             "bundle hash mismatch".to_string(),
@@ -416,6 +452,40 @@ fn companion_http_update_reclaims_stale_temps_enforces_sync_trigger_and_clears_b
     let (st_rej, body_rej) = http_send(addr, &raw_req);
     assert_eq!(st_rej, 409);
     assert!(body_rej.contains("bundle hash mismatch"));
+    assert!(
+        !persist.join(STAGED_UPDATE_DIRNAME).exists(),
+        "rejected upload must clean up staged-update/ on p4"
+    );
 
     srv.shutdown();
+
+    // 5. Leftover staged-update/ is reclaimed upfront even when statvfs subsequently rejects (507).
+    fs::create_dir_all(persist.join(STAGED_UPDATE_DIRNAME)).unwrap();
+    fs::write(persist.join("staged-update/leftover.bin"), b"stale").unwrap();
+    let tight_cfg = SetupServerConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        mzd_persist_dir: Some(persist.clone()),
+        min_update_free_bytes: Some(u64::MAX / 2),
+        status: CompanionStatusSnapshot {
+            can_install_update: true,
+            ..CompanionStatusSnapshot::default()
+        },
+        on_apply_staged_update: Some(Arc::new(|_| Ok(()))),
+        ..SetupServerConfig::default()
+    };
+    let tight_srv = SetupServerHandle::start(tight_cfg, None).unwrap();
+    let tight_addr = tight_srv.bind_addr();
+    let mut tight_req = format!(
+        "POST /api/update HTTP/1.1\r\nHost: {tight_addr}\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        zip_bytes.len()
+    )
+    .into_bytes();
+    tight_req.extend_from_slice(&zip_bytes);
+    let (st_507, _) = http_send(tight_addr, &tight_req);
+    assert_eq!(st_507, 507);
+    assert!(
+        !persist.join(STAGED_UPDATE_DIRNAME).exists(),
+        "upfront reclaim must delete leftover staged-update/ before statvfs check"
+    );
+    tight_srv.shutdown();
 }

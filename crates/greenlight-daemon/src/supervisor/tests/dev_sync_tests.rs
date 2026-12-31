@@ -3910,18 +3910,18 @@ fn hal_bridge_apply_staged_resolves_only_on_deferred_ack_and_fails_on_disconnect
     );
     assert!(rx1.try_recv().is_err());
 
-    // Matching Ok ACK resolves with optional version detail.
+    // Matching Ok ACK with real Layer-1 mzdd prose resolves cleanly as Ok(()).
     bridge.handle_lifecycle_ack(
         cmd_id,
         &HalAck {
             status: AckStatus::Ok,
-            persisted: false,
-            detail: "2.0.1".to_string(),
+            persisted: true,
+            detail: "staged update verified and armed; rebooting".to_string(),
         },
         false,
         &mut engine,
     );
-    assert_eq!(rx1.try_recv().unwrap(), Ok(Some("2.0.1".to_string())));
+    assert_eq!(rx1.try_recv().unwrap(), Ok(()));
 
     // 3. Matching BlockedByInterlock ACK fails closed with Unavailable.
     let (tx2, rx2) = mpsc::sync_channel(1);
@@ -4034,7 +4034,8 @@ fn companion_update_policy_gates_live_usb_and_routes_synchronous_apply_trigger()
     .into_bytes();
     raw_post.extend_from_slice(&zip_bytes);
 
-    // 1. Synchronous trigger blocks HTTP until supervisor resolves with Ok -> 200 OK.
+    // 1. Synchronous trigger blocks HTTP until supervisor resolves with Ok -> 200 OK, even when
+    //    a concurrent Reboot shutdown cancels the QR server immediately afterward (no lost Ack(Ok)).
     let post1 = raw_post.clone();
     let t1 = thread::spawn(move || {
         let mut s = std::net::TcpStream::connect(addr).unwrap();
@@ -4059,17 +4060,34 @@ fn companion_update_policy_gates_live_usb_and_routes_synchronous_apply_trigger()
         !t1.is_finished(),
         "HTTP must wait for supervisor resolution"
     );
-    req.resolve(Ok(Some("2.0.1".to_string())));
+    req.resolve(Ok(()));
+    let _ = ctrl.on_shutdown_requested(ShutdownReason::User);
     let resp1 = t1.join().unwrap();
     assert!(resp1.starts_with("HTTP/1.1 200 OK"));
     assert!(resp1.contains("\"rebooting\":true"));
-    assert!(resp1.contains("\"version\":\"2.0.1\""));
+    assert!(!resp1.contains("\"version\""));
+    ctrl.shutdown_all();
 
-    // 2. Shifting to Reverse while awaiting Layer-1 cancels Companion HTTP immediately.
+    // 2. Shifting to Reverse while awaiting Layer-1 cancels Companion HTTP immediately with 409.
+    let mut ctrl2 = h.build_controller();
+    let _ = ctrl2.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+    let addr2: SocketAddr = ctrl2
+        .setup_url()
+        .unwrap()
+        .strip_prefix("HTTP://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut raw_post2 = format!(
+        "POST /api/update HTTP/1.1\r\nHost: {addr2}\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        zip_bytes.len()
+    )
+    .into_bytes();
+    raw_post2.extend_from_slice(&zip_bytes);
     let t2 = thread::spawn(move || {
-        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        let mut s = std::net::TcpStream::connect(addr2).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        s.write_all(&raw_post).unwrap();
+        s.write_all(&raw_post2).unwrap();
         let mut out = Vec::new();
         let _ = s.read_to_end(&mut out);
         String::from_utf8_lossy(&out).into_owned()
@@ -4077,7 +4095,7 @@ fn companion_update_policy_gates_live_usb_and_routes_synchronous_apply_trigger()
     let mut pending2 = None;
     let dl2 = Instant::now() + Duration::from_secs(3);
     while pending2.is_none() && Instant::now() < dl2 {
-        let out = ctrl.poll(vctx, Instant::now());
+        let out = ctrl2.poll(vctx, Instant::now());
         if out.apply_staged_update.is_some() {
             pending2 = out.apply_staged_update;
         } else {
@@ -4087,8 +4105,9 @@ fn companion_update_policy_gates_live_usb_and_routes_synchronous_apply_trigger()
     let _held_req = pending2.expect("second ApplyStagedUpdateRequest");
     let mut rev_ctx = vctx;
     rev_ctx.interlock = VehicleInterlock::Reverse;
-    let _ = ctrl.poll(rev_ctx, Instant::now());
+    let _ = ctrl2.poll(rev_ctx, Instant::now());
     let resp2 = t2.join().unwrap();
     assert!(resp2.starts_with("HTTP/1.1 409 Conflict"));
-    ctrl.shutdown_all();
+    assert!(resp2.contains("System update cancelled before Layer-1 confirmed"));
+    ctrl2.shutdown_all();
 }

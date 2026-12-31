@@ -8,7 +8,7 @@ use super::http::{HttpRequestHead, ReadReqError, stream_body_to_writer, write_re
 use crate::ota::{
     MAX_STAGED_UPDATE_ZIP_BYTES, MIN_STAGED_UPDATE_FREE_BYTES, OtaError,
     check_staged_update_free_space, cleanup_stale_staged_dirs, clear_last_boot_error,
-    stage_zip_update_to_p4_with_min_free_cancelable,
+    remove_staged_update_dir, stage_zip_update_to_p4_with_min_free_cancelable,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -186,44 +186,33 @@ pub(super) fn handle_api_post_update(
     drop(tmp_guard);
 
     if let Err(reason) = state.check_can_install_update() {
+        let _ = remove_staged_update_dir(&persist_root);
         send_json_error(stream, 409, &reason);
         return;
     }
     let Some(ref trigger) = state.on_apply_staged_update else {
+        let _ = remove_staged_update_dir(&persist_root);
         send_json_error(stream, 409, "System update trigger is unavailable");
         return;
     };
     // Synchronous Layer-1 verification & commit trigger: only report `200 OK { rebooting: true }`
-    // after the supervisor receives an honest `HalFrame::Ack(Ok)` from `mzdd`.
-    let version = match trigger(&receipt) {
-        Ok(v) => v,
-        Err(ApplyStagedUpdateError::Unavailable(msg)) => {
-            send_json_error(stream, 409, &msg);
-            return;
+    // after the supervisor receives an honest `HalFrame::Ack(Ok)` from `mzdd`. On any rejection
+    // or failure, remove `<persist_root>/staged-update` so failed bundles never strand ~55 MiB.
+    if let Err(err) = trigger(&receipt) {
+        let _ = remove_staged_update_dir(&persist_root);
+        match err {
+            ApplyStagedUpdateError::Unavailable(msg) => send_json_error(stream, 409, &msg),
+            ApplyStagedUpdateError::Internal(msg) => send_json_error(stream, 500, &msg),
         }
-        Err(ApplyStagedUpdateError::Internal(msg)) => {
-            send_json_error(stream, 500, &msg);
-            return;
-        }
-    };
+        return;
+    }
 
-    send_update_ok_json(stream, version.as_deref());
+    send_update_ok_json(stream);
 }
 
-fn send_update_ok_json(stream: &mut TcpStream, version: Option<&str>) {
-    let body = match version {
-        Some(v) if !v.is_empty() => serde_json::json!({
-            "ok": true,
-            "version": v,
-            "rebooting": true,
-        }),
-        _ => serde_json::json!({
-            "ok": true,
-            "rebooting": true,
-        }),
-    }
-    .to_string();
-    let _ = write_response(stream, 200, "application/json; charset=utf-8", &body);
+fn send_update_ok_json(stream: &mut TcpStream) {
+    let body = "{\"ok\":true,\"rebooting\":true}\n";
+    let _ = write_response(stream, 200, "application/json; charset=utf-8", body);
 }
 
 fn has_zip_upload_content_type(headers: &BTreeMap<String, String>) -> bool {
@@ -237,6 +226,7 @@ fn has_zip_upload_content_type(headers: &BTreeMap<String, String>) -> bool {
 
 fn reclaim_stale_update_temps(persist_root: &Path) -> Result<(), String> {
     cleanup_stale_staged_dirs(persist_root).map_err(|e| e.to_string())?;
+    remove_staged_update_dir(persist_root).map_err(|e| e.to_string())?;
     let rd = fs::read_dir(persist_root).map_err(|e| {
         format!(
             "read persistent update directory {}: {e}",

@@ -69,10 +69,9 @@ pub type WifiScannerFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 pub type UpdateInstallGateFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// Synchronous supervisor trigger invoked after staging a `.zip` bundle into `p4`.
-/// Returns `Ok(optional_version)` strictly after Layer-1 `mzdd` verifies and accepts the update.
-pub type ApplyStagedUpdateFn = Arc<
-    dyn Fn(&StagedBundleReceipt) -> Result<Option<String>, ApplyStagedUpdateError> + Send + Sync,
->;
+/// Returns `Ok(())` strictly after Layer-1 `mzdd` verifies and accepts the update.
+pub type ApplyStagedUpdateFn =
+    Arc<dyn Fn(&StagedBundleReceipt) -> Result<(), ApplyStagedUpdateError> + Send + Sync>;
 
 /// Default bind socket address (`192.168.100.1:80`).
 pub fn default_setup_bind_addr() -> SocketAddr {

@@ -1423,11 +1423,8 @@ button.row:disabled .wifi-icons {
         $('update-spin').classList.add('hidden');
         $('update-bar-fill').style.width = '100%';
         $('update-lbl').textContent = 'Restarting car to install...';
-        const ver = typeof data.version === 'string' && data.version
-          ? (/^[0-9]/.test(data.version) ? ('v' + data.version) : data.version)
-          : 'Verified';
         $('update-val').className = 'row-val ok';
-        $('update-val').textContent = ver;
+        $('update-val').textContent = 'Verified';
         $('update-footer').textContent = 'Update verified on car. Keep ignition steady while your car restarts to install.';
         return;
       }

@@ -21,12 +21,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const APPLY_STAGED_REPLY_POLL: Duration = Duration::from_millis(25);
-/// Strictly exceeds Layer-1 `mzdd`'s 20 s `STAGED_VERIFY_TIMEOUT_MS` verification budget.
-const APPLY_STAGED_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
+/// Strictly exceeds Layer-1 `mzdd`'s worst-case `mzb1 read` (5 s) + `verify-bundle` (20 s) +
+/// `syncfs` / `mzb1 set-next-action` / `flush_hw_prefs_blocking` commit budget.
+const APPLY_STAGED_REPLY_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// Synchronous oneshot reply channel returning Layer-1 verification outcome to Companion HTTP.
 pub(in crate::supervisor) type ApplyStagedReplyTx =
-    mpsc::SyncSender<Result<Option<String>, ApplyStagedUpdateError>>;
+    mpsc::SyncSender<Result<(), ApplyStagedUpdateError>>;
 
 /// Pending staged-update apply handoff from Companion HTTP to `SupervisorCtx` / `HalBridge`.
 /// Fails closed on [`Drop`] if unresolved so Companion HTTP never stalls until timeout.
@@ -47,10 +48,7 @@ impl ApplyStagedUpdateRequest {
         Self { reply_tx }
     }
 
-    pub(in crate::supervisor) fn resolve(
-        mut self,
-        result: Result<Option<String>, ApplyStagedUpdateError>,
-    ) {
+    pub(in crate::supervisor) fn resolve(mut self, result: Result<(), ApplyStagedUpdateError>) {
         if let Some(tx) = self.reply_tx.take() {
             let _ = tx.try_send(result);
         }
@@ -457,7 +455,7 @@ fn build_synchronous_apply_trigger(
     Arc::new(move |_receipt: &StagedBundleReceipt| {
         if qr_cancel.load(Ordering::Acquire) {
             return Err(ApplyStagedUpdateError::Unavailable(
-                "Vehicle is no longer parked; system update cancelled.".to_string(),
+                "System update cancelled before Layer-1 confirmed.".to_string(),
             ));
         }
         if !hal_live.load(Ordering::Acquire) {
@@ -477,15 +475,32 @@ fn build_synchronous_apply_trigger(
             })?;
         let deadline = Instant::now() + APPLY_STAGED_REPLY_TIMEOUT;
         loop {
+            // Drain any already-delivered Layer-1 verdict BEFORE checking `qr_cancel` so a
+            // concurrent reboot/shutdown cancel edge never discards an honest `HalFrame::Ack(Ok)`.
+            match reply_rx.try_recv() {
+                Ok(res) => return res,
+                Err(TryRecvError::Disconnected) => {
+                    return Err(ApplyStagedUpdateError::Unavailable(
+                        "Companion session closed before Layer-1 confirmed.".to_string(),
+                    ));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
             if qr_cancel.load(Ordering::Acquire) {
+                if let Ok(res) = reply_rx.try_recv() {
+                    return res;
+                }
                 return Err(ApplyStagedUpdateError::Unavailable(
-                    "Vehicle is no longer parked; system update cancelled.".to_string(),
+                    "System update cancelled before Layer-1 confirmed.".to_string(),
                 ));
             }
             match reply_rx.recv_timeout(APPLY_STAGED_REPLY_POLL) {
                 Ok(res) => return res,
                 Err(RecvTimeoutError::Timeout) => {
                     if Instant::now() >= deadline {
+                        if let Ok(res) = reply_rx.try_recv() {
+                            return res;
+                        }
                         return Err(ApplyStagedUpdateError::Internal(
                             "Timed out waiting for Layer-1 verification of staged update."
                                 .to_string(),
@@ -494,7 +509,7 @@ fn build_synchronous_apply_trigger(
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(ApplyStagedUpdateError::Unavailable(
-                        "Companion session closed before update could start.".to_string(),
+                        "Companion session closed before Layer-1 confirmed.".to_string(),
                     ));
                 }
             }
