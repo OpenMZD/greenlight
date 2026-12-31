@@ -2,6 +2,8 @@
 //! Integration tests for dual-radio per-interface AP/STA controller, Linux firewall & EROFS
 //! udhcpc rule builders, OpenSSH Ed25519 keygen & `SshDebugManager`, and parked iPhone QR setup server.
 
+mod common;
+
 use greenlight_sync::{
     CARPLAY_AP_IP, DevSyncConfig, Ed25519SigningKey, HomeWifiProfile, MockWifiPlatform,
     SetupServerConfig, SetupServerHandle, SshDebugConfig, SshDebugManager, SshError,
@@ -12,7 +14,7 @@ use greenlight_sync::{
     render_erofs_udhcpc_script, render_sshd_config, select_sta_iface,
 };
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -54,21 +56,10 @@ fn sample_ed25519_key(seed_byte: u8, comment: &str) -> String {
 }
 
 fn raw_http_exchange(addr: SocketAddr, request: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    stream.write_all(request.as_bytes()).unwrap();
-    stream.flush().unwrap();
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp).unwrap();
-    let status = resp
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok())
-        .unwrap_or(0);
-    (status, resp)
+    let (status, head, body) =
+        common::raw_http_exchange_bytes(addr, request.as_bytes(), Duration::from_secs(3), true);
+    let body_str = String::from_utf8(body).unwrap();
+    (status, format!("{head}\r\n\r\n{body_str}"))
 }
 
 #[test]
@@ -863,8 +854,12 @@ fn setup_server_handles_safari_preconnect_fast_cancel_and_strict_http_framing() 
     );
     assert_eq!(st_dup_host, 400);
 
-    let (st_bad_reqline, _) = raw_http_exchange(addr, "GET / HTTP/2.0\r\nHost: localhost\r\n\r\n");
+    let (st_bad_reqline, _) = raw_http_exchange(addr, "GET / BADPROTO\r\nHost: localhost\r\n\r\n");
     assert_eq!(st_bad_reqline, 400);
+
+    let (st_bad_hdr, _) =
+        raw_http_exchange(addr, "GET / HTTP/1.1\r\nMalformedHeaderNoColon\r\n\r\n");
+    assert_eq!(st_bad_hdr, 400);
 
     // 3. Real POST /save completes immediately even while the preconnect socket stays open!
     let ok_json = serde_json::json!({ "developer_mode_enabled": true }).to_string();

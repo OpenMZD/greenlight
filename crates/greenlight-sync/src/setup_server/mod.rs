@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Parked-only Quiet Kodo Obsidian Mobile Companion micro-HTTP server (`std::net::TcpListener`).
+//! Parked-only Quiet Kodo Obsidian Mobile Companion micro-HTTP server (`tiny_http`).
 //!
 //! Binds strictly to `192.168.100.1:80` by default (configurable `SocketAddr` for tests/sim) on
 //! the isolated WPA2-PSK CarPlay SoftAP, serves `GET /` directly (`200 OK`) with zero rotating
@@ -42,23 +42,22 @@ pub use wifi_scan::{
 use crate::config::{CARPLAY_AP_IP, DevSyncConfig};
 use crate::logs::LogBundleSources;
 use crate::ota::StagedBundleReceipt;
-use http::{graceful_close_client, write_response};
-use routes::handle_client;
+use http::respond_text;
+use routes::handle_request;
 use std::fmt;
-use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use tiny_http::Server;
 
 /// Default bind port on the isolated CarPlay AP (`192.168.100.1:80`).
 pub const DEFAULT_SETUP_SERVER_PORT: u16 = 80;
 
 const PER_REQUEST_DEADLINE: Duration = Duration::from_secs(5);
-const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_CONCURRENT_CLIENTS: usize = 8;
 
@@ -161,6 +160,7 @@ impl fmt::Debug for SetupServerConfig {
 pub struct SetupServerHandle {
     bind_addr: SocketAddr,
     cancel: Arc<AtomicBool>,
+    server: Weak<Server>,
     rx: Receiver<DevSyncConfig>,
     event_rx: Receiver<CompanionEvent>,
     thread: Option<JoinHandle<()>>,
@@ -169,7 +169,7 @@ pub struct SetupServerHandle {
 
 impl Drop for SetupServerHandle {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
+        self.cancel();
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
@@ -200,9 +200,10 @@ impl SetupServerHandle {
         let bound_addr = listener
             .local_addr()
             .map_err(|e| SetupServerError::BindFailed(format!("local_addr: {e}")))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| SetupServerError::BindFailed(format!("set_nonblocking: {e}")))?;
+        let server = Arc::new(Server::from_listener(listener, None).map_err(|e| {
+            SetupServerError::BindFailed(format!("tiny_http {}: {e}", config.bind_addr))
+        })?);
+        let server_weak = Arc::downgrade(&server);
 
         let cancel = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let (tx, rx) = mpsc::channel();
@@ -224,7 +225,8 @@ impl SetupServerHandle {
             update_lock: Mutex::new(()),
             timeout: config.timeout,
             cancel: Arc::clone(&cancel),
-            saved: AtomicBool::new(false),
+            saved: Arc::new(AtomicBool::new(false)),
+            server_unblock: Weak::clone(&server_weak),
             client_connected: AtomicBool::new(false),
             tx: Mutex::new(Some(tx)),
             event_tx: Mutex::new(event_tx),
@@ -232,7 +234,7 @@ impl SetupServerHandle {
 
         let thread = thread::Builder::new()
             .name("gl-setup-http".to_string())
-            .spawn(move || run_server_loop(listener, state))
+            .spawn(move || run_server_loop(server, state))
             .map_err(|e| SetupServerError::BindFailed(format!("spawn server thread: {e}")))?;
 
         // Start RFC 6762 `greenlight.local` mDNS responder strictly when bound to production
@@ -259,6 +261,7 @@ impl SetupServerHandle {
         Ok(Self {
             bind_addr: bound_addr,
             cancel,
+            server: server_weak,
             rx,
             event_rx,
             thread: Some(thread),
@@ -307,6 +310,9 @@ impl SetupServerHandle {
 
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
+        if let Some(srv) = self.server.upgrade() {
+            srv.unblock();
+        }
     }
 
     pub fn is_finished(&self) -> bool {
@@ -315,7 +321,7 @@ impl SetupServerHandle {
     }
 
     pub fn shutdown(mut self) {
-        self.cancel.store(true, Ordering::Release);
+        self.cancel();
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
@@ -357,7 +363,8 @@ struct ServerState {
     update_lock: Mutex<()>,
     timeout: Option<Duration>,
     cancel: Arc<AtomicBool>,
-    saved: AtomicBool,
+    saved: Arc<AtomicBool>,
+    server_unblock: Weak<Server>,
     client_connected: AtomicBool,
     tx: Mutex<Option<mpsc::Sender<DevSyncConfig>>>,
     event_tx: Mutex<mpsc::Sender<CompanionEvent>>,
@@ -372,6 +379,12 @@ impl ServerState {
     fn mark_client_connected(&self) {
         if !self.client_connected.swap(true, Ordering::AcqRel) {
             self.emit_event(CompanionEvent::ClientConnected);
+        }
+    }
+
+    pub(super) fn unblock_server(&self) {
+        if let Some(srv) = self.server_unblock.upgrade() {
+            srv.unblock();
         }
     }
 
@@ -435,7 +448,7 @@ fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
     }
 }
 
-fn run_server_loop(listener: TcpListener, state: Arc<ServerState>) {
+fn run_server_loop(server: Arc<Server>, state: Arc<ServerState>) {
     let start = Instant::now();
     let active = Arc::new(AtomicUsize::new(0));
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
@@ -448,18 +461,12 @@ fn run_server_loop(listener: TcpListener, state: Arc<ServerState>) {
         {
             break;
         }
-        match listener.accept() {
-            Ok((mut stream, _peer)) => {
+        match server.recv_timeout(ACCEPT_POLL_INTERVAL) {
+            Ok(Some(req)) => {
                 let prev = active.fetch_add(1, Ordering::AcqRel);
                 if prev >= MAX_CONCURRENT_CLIENTS {
                     active.fetch_sub(1, Ordering::AcqRel);
-                    let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
-                    let _ = write_response(
-                        &mut stream,
-                        503,
-                        "text/plain; charset=utf-8",
-                        "Service Busy\n",
-                    );
+                    respond_text(req, 503, "text/plain; charset=utf-8", "Service Busy\n");
                     continue;
                 }
                 let state_c = Arc::clone(&state);
@@ -469,10 +476,7 @@ fn run_server_loop(listener: TcpListener, state: Arc<ServerState>) {
                     .name("gl-setup-conn".to_string())
                     .spawn(move || {
                         let _guard = ActiveWorkerGuard(active_c);
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
-                        handle_client(&mut stream, &state_c, req_deadline);
-                        graceful_close_client(&mut stream, &state_c.cancel);
+                        handle_request(req, &state_c, req_deadline);
                     }) {
                     Ok(h) => workers.push(h),
                     Err(_) => {
@@ -480,16 +484,13 @@ fn run_server_loop(listener: TcpListener, state: Arc<ServerState>) {
                     }
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(ACCEPT_POLL_INTERVAL);
-            }
-            Err(_) => {
-                thread::sleep(ACCEPT_POLL_INTERVAL);
-            }
+            Ok(None) => {}
+            Err(_) => break,
         }
     }
 
     state.cancel.store(true, Ordering::Release);
+    drop(server);
     for h in workers {
         let _ = h.join();
     }

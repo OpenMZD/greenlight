@@ -5,6 +5,8 @@
 //! All live UDP socket tests bind strictly to ephemeral `127.0.0.1:0` sockets and never touch
 //! host UDP port 5353.
 
+mod common;
+
 use greenlight_sync::{
     CARPLAY_AP_IP, COMPANION_MDNS_HOSTNAME, COMPANION_MDNS_URL, DEFAULT_SETUP_SERVER_PORT,
     MDNS_A_RESPONSE_LEN, MDNS_LEGACY_UNICAST_RESPONSE_LEN, MDNS_LEGACY_UNICAST_TTL_SECS,
@@ -13,8 +15,7 @@ use greenlight_sync::{
     build_mdns_legacy_unicast_a_response, choose_mdns_reply_target, format_companion_setup_url,
     parse_mdns_query,
 };
-use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -48,17 +49,7 @@ fn build_dns_query(tx_id: u16, labels: &[&[u8]], qtype: u16, qclass: u16) -> Vec
 }
 
 fn raw_http(addr: SocketAddr, req: &[u8]) -> u16 {
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    s.write_all(req).unwrap();
-    let mut buf = Vec::new();
-    let _ = s.read_to_end(&mut buf);
-    let head = String::from_utf8_lossy(&buf);
-    head.lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok())
-        .unwrap_or(0)
+    common::raw_http_exchange_bytes(addr, req, Duration::from_secs(2), false).0
 }
 
 #[test]

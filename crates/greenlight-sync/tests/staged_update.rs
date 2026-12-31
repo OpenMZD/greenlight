@@ -389,11 +389,11 @@ fn companion_http_update_reclaims_stale_temps_enforces_sync_trigger_and_clears_b
     assert!(body.contains("\"last_boot_error\":null"));
     assert!(!persist.join(LAST_BOOT_ERROR_FILENAME).exists());
 
-    // 2. Wrong Content-Type -> 415; cross-origin -> 403.
+    // 2. Wrong Content-Type -> 415 (never sends 100 Continue); cross-origin -> 403.
     let (st, _) = http_send(
         addr,
         format!(
-            "POST /api/update HTTP/1.1\r\nHost: {addr}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+            "POST /api/update HTTP/1.1\r\nHost: {addr}\r\nContent-Type: text/plain\r\nExpect: 100-continue\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
         )
         .as_bytes(),
     );
@@ -488,4 +488,59 @@ fn companion_http_update_reclaims_stale_temps_enforces_sync_trigger_and_clears_b
         "upfront reclaim must delete leftover staged-update/ before statvfs check"
     );
     tight_srv.shutdown();
+}
+
+#[test]
+fn companion_http_update_handles_expect_100_continue_only_after_validation() {
+    let td = TempDir::new("http-expect-100");
+    let persist = td.path().join("persist");
+    fs::create_dir_all(&persist).unwrap();
+    let zip_bytes = build_zip_bytes(&[
+        ("cmu-boot.toml", b"schema = 1\nversion = \"2.0.1\"\n", None),
+        ("zImage", b"KERNEL-HTTP", None),
+    ]);
+
+    let exp_cfg = SetupServerConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        mzd_persist_dir: Some(persist),
+        min_update_free_bytes: Some(0),
+        status: CompanionStatusSnapshot {
+            can_install_update: true,
+            ..CompanionStatusSnapshot::default()
+        },
+        on_apply_staged_update: Some(Arc::new(|_| Ok(()))),
+        ..SetupServerConfig::default()
+    };
+    let exp_srv = SetupServerHandle::start(exp_cfg, None).unwrap();
+    let exp_addr = exp_srv.bind_addr();
+
+    // Accepted Expect: 100-continue upload emits HTTP/1.1 100 Continue before reading body.
+    let mut s = TcpStream::connect(exp_addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(
+        format!(
+            "POST /api/update HTTP/1.1\r\nHost: {exp_addr}\r\nContent-Type: application/zip\r\nExpect: 100-continue\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            zip_bytes.len()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    s.flush().unwrap();
+    let mut interim = [0u8; 256];
+    let n = s.read(&mut interim).unwrap();
+    let interim_str = String::from_utf8_lossy(&interim[..n]);
+    assert!(
+        interim_str.starts_with("HTTP/1.1 100"),
+        "expected 100 Continue interim response, got {interim_str:?}"
+    );
+    s.write_all(&zip_bytes).unwrap();
+    s.flush().unwrap();
+    let mut final_buf = Vec::new();
+    let _ = s.read_to_end(&mut final_buf);
+    let final_str = String::from_utf8_lossy(&final_buf);
+    assert!(
+        final_str.starts_with("HTTP/1.1 200 OK") && final_str.contains("\"rebooting\":true"),
+        "expected 200 OK after 100 Continue body stream, got {final_str:?}"
+    );
+    exp_srv.shutdown();
 }

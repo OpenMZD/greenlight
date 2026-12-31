@@ -2,14 +2,15 @@
 //! Targeted security, atomicity, privacy, and HTTP/multipart framing regression tests for the
 //! Zero-USB Kodo Companion sync engine.
 
+mod common;
+
 use greenlight_sync::{
     DevSyncConfig, PrivacyScrubConfig, SavedWifiNetwork, SetupServerConfig, SetupServerHandle,
     WifiAuth, WifiCertKind, WifiConnectMode, base64_encode, scrub_public_log_bytes,
     store_wifi_cert, wifi_certs_dir,
 };
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -50,28 +51,7 @@ fn sample_p12(fill: u8) -> Vec<u8> {
 }
 
 fn raw_http(addr: SocketAddr, req: &[u8]) -> (u16, String, Vec<u8>) {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    stream.write_all(req).unwrap();
-    stream.flush().unwrap();
-    let mut raw = Vec::new();
-    match stream.read_to_end(&mut raw) {
-        Ok(_) => {}
-        Err(e) if !raw.is_empty() && e.kind() == std::io::ErrorKind::ConnectionReset => {}
-        Err(e) => panic!("unexpected HTTP read error: {e}"),
-    }
-    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = String::from_utf8_lossy(&raw[..sep]).to_string();
-    let body = raw[sep + 4..].to_vec();
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    (status, head, body)
+    common::raw_http_exchange_bytes(addr, req, Duration::from_secs(3), false)
 }
 
 fn post_json(addr: SocketAddr, path: &str, body: &str) -> (u16, Vec<u8>) {

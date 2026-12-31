@@ -3,7 +3,7 @@
 //! (`/api/state`, `/api/wifi/scan`, `/api/settings`, `/api/upload-now`, `/api/logs/latest`).
 
 use super::ServerState;
-use super::http::{HttpRequest, json_quote, write_binary_download_response, write_response};
+use super::http::{json_quote, respond_binary_download, respond_text};
 use super::wifi_scan::{
     ScannedWifiNetwork, WifiScanMode, WifiScanOutcome, WifiScanSecurity, scan_nearby_networks,
     scan_nearby_networks_with_backend,
@@ -16,8 +16,9 @@ use crate::crypto::zeroize_string;
 use crate::logs::{LogBundleError, LogBundleSources, build_ram_log_bundle_cancelable};
 use crate::ota::read_last_boot_error;
 use serde::{Deserialize, Serialize};
-use std::net::TcpStream;
 use std::path::Path;
+use std::sync::Arc;
+use tiny_http::Request;
 
 /// Live status metadata surfaced on the Companion page `About` section.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,14 +174,14 @@ pub(super) fn refresh_non_companion_fields_from_disk(
     }
 }
 
-pub(super) fn handle_api_get_state(stream: &mut TcpStream, state: &ServerState) {
+pub(super) fn handle_api_get_state(req: Request, state: &ServerState) {
     let mut cfg = state
         .config
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     refresh_non_companion_fields_from_disk(state.state_dir.as_deref(), &mut cfg);
-    send_state_json(stream, &cfg, state);
+    send_state_json(req, &cfg, state);
 }
 
 #[derive(Serialize)]
@@ -204,7 +205,7 @@ impl From<ScannedWifiNetwork> for ScannedNetworkView {
     }
 }
 
-pub(super) fn handle_api_wifi_scan(stream: &mut TcpStream, state: &ServerState) {
+pub(super) fn handle_api_wifi_scan(req: Request, state: &ServerState) {
     let supported = state.can_scan_wifi();
     if !supported {
         let body = serde_json::json!({
@@ -214,7 +215,7 @@ pub(super) fn handle_api_wifi_scan(stream: &mut TcpStream, state: &ServerState) 
             "networks": Vec::<ScannedNetworkView>::new(),
         })
         .to_string();
-        let _ = write_response(stream, 200, "application/json; charset=utf-8", &body);
+        respond_text(req, 200, "application/json; charset=utf-8", &body);
         return;
     }
 
@@ -273,7 +274,10 @@ pub(super) fn handle_api_wifi_scan(stream: &mut TcpStream, state: &ServerState) 
             "error": "Scan already in progress",
         })
         .to_string(),
-        WifiScanOutcome::Cancelled => return,
+        WifiScanOutcome::Cancelled => {
+            send_json_error(req, 503, "Wi-Fi scan cancelled");
+            return;
+        }
         WifiScanOutcome::Failed(msg) => serde_json::json!({
             "supported": true,
             "busy": false,
@@ -283,18 +287,14 @@ pub(super) fn handle_api_wifi_scan(stream: &mut TcpStream, state: &ServerState) 
         })
         .to_string(),
     };
-    let _ = write_response(stream, 200, "application/json; charset=utf-8", &body);
+    respond_text(req, 200, "application/json; charset=utf-8", &body);
 }
 
-pub(super) fn handle_api_post_settings(
-    stream: &mut TcpStream,
-    req: &HttpRequest,
-    state: &ServerState,
-) {
-    let input: SettingsInput = match serde_json::from_slice(&req.body) {
+pub(super) fn handle_api_post_settings(req: Request, body: &[u8], state: &ServerState) {
+    let input: SettingsInput = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(_) => {
-            send_json_error(stream, 400, "Invalid settings JSON payload");
+            send_json_error(req, 400, "Invalid settings JSON payload");
             return;
         }
     };
@@ -332,39 +332,39 @@ pub(super) fn handle_api_post_settings(
     if input.reset_device_id
         && let Err(e) = next_cfg.reset_device_id()
     {
-        send_json_error(stream, 500, &e.to_string());
+        send_json_error(req, 500, &e.to_string());
         return;
     }
 
     refresh_non_companion_fields_from_disk(state.state_dir.as_deref(), &mut next_cfg);
     if let Err(e) = next_cfg.validate() {
-        send_json_error(stream, 400, &e.to_string());
+        send_json_error(req, 400, &e.to_string());
         return;
     }
     if let Some(ref dir) = state.state_dir
         && let Err(e) = next_cfg.save_to_dir(dir)
     {
-        send_json_error(stream, 500, &format!("failed saving config: {e}"));
+        send_json_error(req, 500, &format!("failed saving config: {e}"));
         return;
     }
 
     *guard = next_cfg.clone();
     drop(guard);
     state.emit_event(CompanionEvent::ConfigUpdated(next_cfg.clone()));
-    send_state_json(stream, &next_cfg, state);
+    send_state_json(req, &next_cfg, state);
 }
 
-pub(super) fn handle_api_upload_now(stream: &mut TcpStream, state: &ServerState) {
+pub(super) fn handle_api_upload_now(req: Request, state: &ServerState) {
     state.emit_event(CompanionEvent::UploadNowRequested);
-    let _ = write_response(
-        stream,
+    respond_text(
+        req,
         200,
         "application/json; charset=utf-8",
         "{\"ok\":true,\"status\":\"requested\"}\n",
     );
 }
 
-pub(super) fn handle_api_logs_latest(stream: &mut TcpStream, state: &ServerState) {
+pub(super) fn handle_api_logs_latest(req: Request, state: &ServerState) {
     let sources = if let Some(ref custom) = state.log_sources {
         custom.clone()
     } else {
@@ -379,23 +379,25 @@ pub(super) fn handle_api_logs_latest(stream: &mut TcpStream, state: &ServerState
     };
     match build_ram_log_bundle_cancelable(&sources, &state.cancel) {
         Ok(bundle) => {
-            let _ = write_binary_download_response(
-                stream,
+            respond_binary_download(
+                req,
                 "application/gzip",
                 &bundle.filename,
-                &bundle.gz_bytes,
-                &state.cancel,
-                &state.saved,
+                bundle.gz_bytes,
+                Arc::clone(&state.cancel),
+                Arc::clone(&state.saved),
             );
         }
-        Err(LogBundleError::Cancelled) => {}
+        Err(LogBundleError::Cancelled) => {
+            send_json_error(req, 503, "Log download cancelled");
+        }
         Err(e) => {
-            send_json_error(stream, 500, &format!("failed building log bundle: {e}"));
+            send_json_error(req, 500, &format!("failed building log bundle: {e}"));
         }
     }
 }
 
-pub(super) fn send_state_json(stream: &mut TcpStream, cfg: &DevSyncConfig, state: &ServerState) {
+pub(super) fn send_state_json(req: Request, cfg: &DevSyncConfig, state: &ServerState) {
     let status = &state.status;
     let networks = cfg
         .effective_networks()
@@ -438,9 +440,9 @@ pub(super) fn send_state_json(stream: &mut TcpStream, cfg: &DevSyncConfig, state
         vip_link_label: &status.vip_link_label,
     };
     if let Ok(json) = serde_json::to_string(&payload) {
-        let _ = write_response(stream, 200, "application/json; charset=utf-8", &json);
+        respond_text(req, 200, "application/json; charset=utf-8", &json);
     } else {
-        send_json_error(stream, 500, "Failed serializing state");
+        send_json_error(req, 500, "Failed serializing state");
     }
 }
 
@@ -508,9 +510,9 @@ fn network_to_view(net: SavedWifiNetwork) -> NetworkView {
     }
 }
 
-pub(super) fn send_json_error(stream: &mut TcpStream, status: u16, msg: &str) {
+pub(super) fn send_json_error(req: Request, status: u16, msg: &str) {
     let body = format!("{{\"error\":{}}}\n", json_quote(msg));
-    let _ = write_response(stream, status, "application/json; charset=utf-8", &body);
+    respond_text(req, status, "application/json; charset=utf-8", &body);
 }
 
 pub(super) fn clean_opt(raw: Option<&str>) -> Option<String> {

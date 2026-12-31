@@ -9,6 +9,8 @@
 //!   same-origin Host/Origin/Sec-Fetch-Site + `application/json` enforcement, `can_scan_wifi`,
 //!   live RAM log download, and `iw` scan unescaping)
 
+mod common;
+
 use flate2::read::GzDecoder;
 use greenlight_sync::{
     CARPLAY_AP_IP, CompanionEvent, CompanionStatusSnapshot, DEFAULT_SETUP_SERVER_PORT,
@@ -23,7 +25,7 @@ use greenlight_sync::{
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -74,24 +76,7 @@ fn sample_der_p12() -> Vec<u8> {
 }
 
 fn raw_http_bytes(addr: SocketAddr, req: &[u8]) -> (u16, String, Vec<u8>) {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    stream.write_all(req).unwrap();
-    stream.flush().unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
-    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = String::from_utf8_lossy(&raw[..sep]).to_string();
-    let body = raw[sep + 4..].to_vec();
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    (status, head, body)
+    common::raw_http_exchange_bytes(addr, req, Duration::from_secs(3), false)
 }
 
 fn extract_tar_gz(gz: &[u8]) -> BTreeMap<String, Vec<u8>> {

@@ -3,6 +3,8 @@
 //! `iw scan` RSSI/security/AP-exclusion parsing, unconditional RAII `scan0` teardown, and
 //! concurrent `/api/wifi/scan` serialization.
 
+mod common;
+
 use flate2::read::GzDecoder;
 use greenlight_sync::{
     CONCURRENT_24GHZ_SCAN_FREQS_MHZ, CONCURRENT_CHANNEL_SCAN_TIMEOUT, CONCURRENT_SCAN_PASSES,
@@ -13,8 +15,8 @@ use greenlight_sync::{
     parse_iw_scan_ssids, scan_nearby_networks_with_backend,
     scan_nearby_networks_with_backend_timeout,
 };
-use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -220,20 +222,7 @@ BSS aa:bb:cc:dd:ee:0b(on scan0)
 ";
 
 fn raw_http_bytes(addr: SocketAddr, req: &[u8]) -> (u16, String, Vec<u8>) {
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    s.write_all(req).unwrap();
-    let mut buf = Vec::new();
-    let _ = s.read_to_end(&mut buf);
-    let sep = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = String::from_utf8_lossy(&buf[..sep]).into_owned();
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok())
-        .unwrap_or(0);
-    (status, head, buf[sep + 4..].to_vec())
+    common::raw_http_exchange_bytes(addr, req, Duration::from_secs(3), false)
 }
 
 #[test]

@@ -6,8 +6,10 @@ license.workspace = true
 description = "Greenlight OS Kodo Obsidian v1.3 60 FPS GLES2 UI compositor, physics engine, and MSDF text batcher"
 
 [dependencies]
+crc32fast.workspace = true
 mzd-protocol.workspace = true
 greenlight-maps.workspace = true
+qrcode.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -6,6 +6,7 @@ license.workspace = true
 description = "Greenlight OS CarPlay Continuity & iAP2 bridge: Modes resource arbitration, smart Commander routing, NDJSON IPC, OEM return icons, pop-up HUD TBT mapper, mid-call timer, and iAP2 NMEA/Location pass-through"
 
 [dependencies]
+crc32fast.workspace = true
 mzd-protocol.workspace = true
 greenlight-maps.workspace = true
 serde.workspace = true

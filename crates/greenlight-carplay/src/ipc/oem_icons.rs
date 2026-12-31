@@ -167,20 +167,9 @@ impl fmt::Display for OemIconError {
 
 impl std::error::Error for OemIconError {}
 
-/// Standard IEEE 802.3 CRC-32 used by PNG chunks (`IHDR`, `IDAT`, `IEND`).
+/// Standard IEEE 802.3 CRC-32 used by PNG chunks (`IHDR`, `IDAT`, `IEND`), backed by `crc32fast`.
 pub fn png_crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
+    crc32fast::hash(bytes)
 }
 
 fn is_valid_png_color_depth(color_type: u8, bit_depth: u8) -> bool {

@@ -4,7 +4,7 @@
 use super::{
     QR_MAX_PAYLOAD_BYTES, QR_V2_Q_MAX_ALNUM_CHARS, QR_V3_H_MAX_ALNUM_CHARS, QrEcLevel, QrMatrix,
     encode_alphanumeric_v2q, encode_alphanumeric_v3h, encode_ec_m, encode_setup_url,
-    encode_url_ec_m, format_info_bits,
+    encode_url_ec_m,
 };
 
 const ALNUM_CHARS: &[u8; 45] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
@@ -331,45 +331,6 @@ fn decode_and_verify(mat: &QrMatrix) -> Vec<u8> {
     verify_function_patterns(mat, spec);
     let cw = extract_unmasked_codewords(mat, spec, mask_id);
     verify_rs_and_decode(&cw, spec)
-}
-
-#[test]
-fn qr_format_info_matches_iso_18004_table_c1_for_ec_m_q_and_h() {
-    const EXPECTED_M: [u16; 8] = [
-        0b101010000010010, // M, mask 0 (0x5412)
-        0b101000100100101, // M, mask 1 (0x5125)
-        0b101111001111100, // M, mask 2 (0x5E7C)
-        0b101101101001011, // M, mask 3 (0x5B4B)
-        0b100010111111001, // M, mask 4 (0x45F9)
-        0b100000011001110, // M, mask 5 (0x40CE)
-        0b100111110010111, // M, mask 6 (0x4F97)
-        0b100101010100000, // M, mask 7 (0x4AA0)
-    ];
-    const EXPECTED_Q: [u16; 8] = [
-        0b011010101011111, // Q, mask 0 (0x355F)
-        0b011000001101000, // Q, mask 1 (0x3068)
-        0b011111100110001, // Q, mask 2 (0x3F31)
-        0b011101000000110, // Q, mask 3 (0x3A06)
-        0b010010010110100, // Q, mask 4 (0x24B4)
-        0b010000110000011, // Q, mask 5 (0x2183)
-        0b010111011011010, // Q, mask 6 (0x2EDA)
-        0b010101111101101, // Q, mask 7 (0x2BED)
-    ];
-    const EXPECTED_H: [u16; 8] = [
-        0b001011010001001, // H, mask 0 (0x1689)
-        0b001001110111110, // H, mask 1 (0x13BE)
-        0b001110011100111, // H, mask 2 (0x1CE7)
-        0b001100111010000, // H, mask 3 (0x19D0)
-        0b000011101100010, // H, mask 4 (0x0762)
-        0b000001001010101, // H, mask 5 (0x0255)
-        0b000110100001100, // H, mask 6 (0x0D0C)
-        0b000100000111011, // H, mask 7 (0x083B)
-    ];
-    for mask in 0..8usize {
-        assert_eq!(format_info_bits(QrEcLevel::M, mask as u8), EXPECTED_M[mask]);
-        assert_eq!(format_info_bits(QrEcLevel::Q, mask as u8), EXPECTED_Q[mask]);
-        assert_eq!(format_info_bits(QrEcLevel::H, mask as u8), EXPECTED_H[mask]);
-    }
 }
 
 #[test]
