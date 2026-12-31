@@ -30,13 +30,11 @@ pub use mdns::{
     build_mdns_legacy_unicast_a_response, choose_mdns_reply_target, parse_mdns_query,
 };
 pub use wifi_scan::{
-    CONCURRENT_24GHZ_SCAN_FREQS_MHZ, CONCURRENT_CHANNEL_SCAN_TIMEOUT, CONCURRENT_SCAN_PASSES,
-    CONCURRENT_SCAN_TIMEOUT, DEDICATED_SCAN_TIMEOUT, DEFAULT_CONCURRENT_SCAN_VIF, IW_EXIT_EBUSY,
-    IW_EXIT_ENOENT, SCAN_ABORT_TIMEOUT, ScannedWifiNetwork, WifiScanBackend, WifiScanMode,
-    WifiScanOutcome, WifiScanSecurity, build_iw_scan_abort_args, build_iw_scan_args,
-    classify_iw_scan_abort_exit, parse_iw_scan_networks, parse_iw_scan_networks_excluding,
-    parse_iw_scan_ssids, scan_nearby_networks, scan_nearby_networks_with_backend,
-    scan_nearby_networks_with_backend_timeout, scan_nearby_ssids, scan_nearby_ssids_cancelable,
+    DEDICATED_SCAN_TIMEOUT, IW_EXIT_EBUSY, IW_EXIT_ENOENT, SCAN_ABORT_TIMEOUT, ScannedWifiNetwork,
+    WifiScanBackend, WifiScanMode, WifiScanOutcome, WifiScanSecurity, build_iw_scan_abort_args,
+    build_iw_scan_args, classify_iw_scan_abort_exit, parse_iw_scan_networks,
+    parse_iw_scan_networks_excluding, parse_iw_scan_ssids, scan_nearby_networks,
+    scan_nearby_networks_with_backend, scan_nearby_ssids, scan_nearby_ssids_cancelable,
     unescape_iw_ssid,
 };
 
@@ -106,7 +104,7 @@ pub struct SetupServerConfig {
     pub status: CompanionStatusSnapshot,
     /// Optional custom nearby Wi-Fi SSID scanner for `GET /api/wifi/scan`.
     pub wifi_scanner: Option<WifiScannerFn>,
-    /// Optional injectable backend for [`WifiScanMode`] (defaults to Linux `iw`/`ip`).
+    /// Optional injectable backend for [`WifiScanMode`] (defaults to Linux `iw`).
     pub wifi_scan_backend: Option<Arc<dyn WifiScanBackend>>,
     /// Optional live gate evaluated on `/api/state` and `/api/update` (e.g. HAL connectivity).
     pub update_install_gate: Option<UpdateInstallGateFn>,
@@ -405,7 +403,7 @@ impl ServerState {
     }
 
     /// True only when a live nearby Wi-Fi scan can actually run (custom scanner, injected
-    /// backend + scan mode, dedicated non-AP Linux interface, or Linux WL1285Q Multi-Role `scan0`).
+    /// backend + dedicated STA scan mode, or dedicated non-AP Linux STA interface such as `wlan1`).
     pub(super) fn can_scan_wifi(&self) -> bool {
         if self.wifi_scanner.is_some() {
             return true;

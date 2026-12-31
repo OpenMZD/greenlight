@@ -2017,9 +2017,11 @@ fn continuity_poll_drains_trailing_events_before_eof_teardown_resets_session_id(
 }
 
 #[test]
-fn supervisor_wifi_sta_evict_gate_blocks_active_carplay_reverse_power_hold_and_sta_sync() {
+fn supervisor_wifi_sta_evict_gate_blocks_active_carplay_reverse_pairing_power_hold_and_sta_sync() {
     use crate::mzd_adapter::hal_command_label;
-    use crate::supervisor::kodo_actions::{WifiStaEvictGate, can_evict_wifi_sta};
+    use crate::supervisor::kodo_actions::{
+        WifiStaEvictGate, can_evict_wifi_sta, is_evict_pairing_active,
+    };
     use mzd_protocol::{HalCommand, PowerPhase};
 
     assert_eq!(
@@ -2030,6 +2032,7 @@ fn supervisor_wifi_sta_evict_gate_blocks_active_carplay_reverse_power_hold_and_s
     let ok = WifiStaEvictGate {
         reverse_engaged: false,
         carplay_active: false,
+        pairing_active: false,
         sta_sync_or_power_hold_active: false,
         power_phase: PowerPhase::Running,
     };
@@ -2040,6 +2043,10 @@ fn supervisor_wifi_sta_evict_gate_blocks_active_carplay_reverse_power_hold_and_s
     }));
     assert!(!can_evict_wifi_sta(WifiStaEvictGate {
         carplay_active: true,
+        ..ok
+    }));
+    assert!(!can_evict_wifi_sta(WifiStaEvictGate {
+        pairing_active: true,
         ..ok
     }));
     assert!(!can_evict_wifi_sta(WifiStaEvictGate {
@@ -2056,4 +2063,71 @@ fn supervisor_wifi_sta_evict_gate_blocks_active_carplay_reverse_power_hold_and_s
             ..ok
         }));
     }
+
+    // (a) Same-frame SessionState(false) -> StartBtPairing race: abnormal teardown queues
+    //     EvictWifiSta earlier in the frame, then StartBtPairing activates pairing before
+    //     flush_post_step_outboxes -> supervisor gate suppresses the queued EvictWifiSta.
+    let mut engine = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.on_continuity_connected();
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            peer_ip: Some("192.168.100.103".into()),
+            bt_mac: Some("02:00:00:00:00:AA".into()),
+            session_id: 1,
+        },
+        1_000,
+        &mut engine,
+        1.0,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: true,
+            peer_ip: None,
+            bt_mac: None,
+            session_id: 1,
+        },
+        20_000,
+        &mut engine,
+        20.0,
+    );
+    assert!(subsys.outbox_hal.iter().any(|c| matches!(
+        c,
+        HalCommand::EvictWifiSta {
+            ipv4: [192, 168, 100, 103]
+        }
+    )));
+    subsys.on_set_pairing_mode(true);
+    engine.set_pairing_state(true, 120.0, false, "Mazda Greenlight");
+    let gate_after_start_pairing = WifiStaEvictGate {
+        pairing_active: is_evict_pairing_active(
+            subsys.is_bt_pairing_active(),
+            engine.frame().pairing.session.is_active(),
+            false,
+        ),
+        ..ok
+    };
+    assert!(!can_evict_wifi_sta(gate_after_start_pairing));
+
+    // (b) Inbound unsolicited BtSspRequest (`pending_ssp_addr.is_some()`): even with pairing
+    //     window closed, supervisor gate blocks EvictWifiSta while SSP confirmation is active.
+    subsys.on_set_pairing_mode(false);
+    engine.set_pairing_state(false, 0.0, false, "Mazda Greenlight");
+    assert!(!subsys.is_bt_pairing_active());
+    assert!(!engine.frame().pairing.session.is_active());
+    let pending_ssp_addr = Some("02:00:00:00:00:CC".to_string());
+    let gate_unsolicited_ssp = WifiStaEvictGate {
+        pairing_active: is_evict_pairing_active(
+            subsys.is_bt_pairing_active(),
+            engine.frame().pairing.session.is_active(),
+            pending_ssp_addr.is_some(),
+        ),
+        ..ok
+    };
+    assert!(!can_evict_wifi_sta(gate_unsolicited_ssp));
 }

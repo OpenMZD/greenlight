@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Linux `iw` / `ip` CLI builders and bounded subprocess backend for nearby Wi-Fi scanning.
+//! Linux `iw` CLI builders and bounded subprocess backend for nearby Wi-Fi scanning.
 
 #[cfg(target_os = "linux")]
 use super::wifi_scan::{SCAN_ABORT_TIMEOUT, WifiScanBackend, is_scan_timeout_err};
@@ -62,49 +62,13 @@ pub fn build_iw_scan_abort_args(iface: &str) -> Vec<String> {
     ]
 }
 
-/// Production Linux [`WifiScanBackend`] invoking `iw` and `ip` with bounded timeouts and zero
+/// Production Linux [`WifiScanBackend`] invoking `iw` with bounded timeouts and zero
 /// leaked child processes.
 #[cfg(target_os = "linux")]
 pub struct LinuxWifiScanBackend;
 
 #[cfg(target_os = "linux")]
 impl WifiScanBackend for LinuxWifiScanBackend {
-    fn del_vif(&self, scan_vif: &str) -> Result<(), String> {
-        run_short_cmd_bounded("iw", &["dev", scan_vif, "del"], Duration::from_secs(2))
-    }
-
-    fn add_managed_vif(&self, ap_iface: &str, scan_vif: &str) -> Result<(), String> {
-        run_short_cmd_bounded(
-            "iw",
-            &[
-                "dev",
-                ap_iface,
-                "interface",
-                "add",
-                scan_vif,
-                "type",
-                "managed",
-            ],
-            Duration::from_secs(3),
-        )
-    }
-
-    fn link_up(&self, scan_vif: &str) -> Result<(), String> {
-        run_short_cmd_bounded(
-            "ip",
-            &["link", "set", "dev", scan_vif, "up"],
-            Duration::from_secs(3),
-        )
-    }
-
-    fn link_down(&self, scan_vif: &str) -> Result<(), String> {
-        run_short_cmd_bounded(
-            "ip",
-            &["link", "set", "dev", scan_vif, "down"],
-            Duration::from_secs(2),
-        )
-    }
-
     fn abort_scan(&self, iface: &str) -> Result<(), String> {
         abort_scan_linux(iface)
     }
@@ -158,16 +122,6 @@ fn abort_scan_linux(iface: &str) -> Result<(), String> {
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let st = run_short_cmd_status_bounded("iw", &arg_refs, SCAN_ABORT_TIMEOUT)?;
     classify_iw_scan_abort_exit(st.code())
-}
-
-#[cfg(target_os = "linux")]
-fn run_short_cmd_bounded(bin: &str, args: &[&str], timeout: Duration) -> Result<(), String> {
-    let st = run_short_cmd_status_bounded(bin, args, timeout)?;
-    if st.success() {
-        Ok(())
-    } else {
-        Err(format!("{bin} failed ({st})"))
-    }
 }
 
 #[cfg(target_os = "linux")]

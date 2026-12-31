@@ -13,8 +13,8 @@ use greenlight_kodo::state::{
 };
 use greenlight_sync::{
     ApplyStagedUpdateError, ApplyStagedUpdateFn, CompanionEvent, CompanionStatusSnapshot,
-    DEFAULT_CONCURRENT_SCAN_VIF, SetupServerConfig, SetupServerHandle, StagedBundleReceipt,
-    UpdateInstallGateFn, WifiScanMode, format_companion_sync_age, select_sta_iface,
+    SetupServerConfig, SetupServerHandle, StagedBundleReceipt, UpdateInstallGateFn, WifiScanMode,
+    format_companion_sync_age, select_sta_iface,
 };
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -120,18 +120,9 @@ impl DevSyncController {
                 Some(scan_iface.clone()),
                 Some(WifiScanMode::DedicatedStaIface(scan_iface)),
             )
-        } else if ifaces.iter().any(|i| i == &self.env.ap_iface) {
-            // Built-in WL1285Q Multi-Role (always-on in mzd-kit >= 0.4.6): concurrent transient
-            // `scan0` managed VIF while CarPlay SoftAP stays up on `ap_iface`.
-            (
-                None,
-                Some(WifiScanMode::ConcurrentMultiRoleVif {
-                    ap_iface: self.env.ap_iface.clone(),
-                    scan_vif: DEFAULT_CONCURRENT_SCAN_VIF.to_string(),
-                }),
-            )
         } else {
-            // No wireless interface present (e.g. simulator or headless host without wlan0).
+            // Single-radio WL1285Q (`wl128x-fw-5-sr.bin` SR-only) or no wireless interface:
+            // keep CarPlay SoftAP untouched and use Companion's manual SSID entry.
             (None, None)
         };
         let (queued_count, queued_bytes) = self.queued_stats();
@@ -232,8 +223,7 @@ impl DevSyncController {
 
     /// Cancel any active `ApCompanion` server non-blockingly and collect it together with any
     /// already-draining Companion handles so a preempting `wlan0` STA worker thread joins them
-    /// (completing any in-flight `scan0` VIF teardown) strictly before touching `iw` or
-    /// `mzd-wifi-ap`, without blocking the 60 Hz supervisor loop.
+    /// cleanly strictly before touching `iw` or `mzd-wifi-ap`, without blocking the 60 Hz loop.
     pub(super) fn take_qr_handles_for_wlan0_sta(
         &mut self,
         notify_kodo: bool,

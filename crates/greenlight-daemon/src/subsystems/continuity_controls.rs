@@ -54,9 +54,11 @@ impl GuestSubsystems {
         let carplay_was_active = req.force_local_teardown
             || self.modes.carplay_connected()
             || self.active_session.is_active();
+        let pairing_active =
+            self.is_bt_pairing_active() || engine.frame().pairing.session.is_active();
         if let Some(ipv4) = self.sta_evict.on_explicit_connect(
             carplay_was_active,
-            engine.hw_reverse_engaged() || self.is_bt_pairing_active(),
+            engine.hw_reverse_engaged() || pairing_active,
             now_ms,
         ) {
             gl_log!(

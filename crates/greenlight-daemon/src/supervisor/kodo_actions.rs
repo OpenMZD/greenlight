@@ -30,16 +30,29 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 pub(super) struct WifiStaEvictGate {
     pub(super) reverse_engaged: bool,
     pub(super) carplay_active: bool,
+    pub(super) pairing_active: bool,
     pub(super) sta_sync_or_power_hold_active: bool,
     pub(super) power_phase: PowerPhase,
 }
 
+/// True when any Layer-2 Bluetooth pairing or unsolicited SSP prompt is active.
+#[inline]
+pub(super) const fn is_evict_pairing_active(
+    subsys_pairing: bool,
+    kodo_pairing: bool,
+    has_pending_ssp: bool,
+) -> bool {
+    subsys_pairing || kodo_pairing || has_pending_ssp
+}
+
 /// Fail-closed supervisor gate ensuring `CmdEvictWifiSta` is never dispatched while CarPlay is
-/// live, during FMVSS 111 Reverse, or during PowerHold / Home Wi-Fi STA sync / shutdown.
+/// live, during FMVSS 111 Reverse, during Bluetooth pairing / SSP, or during PowerHold / Home
+/// Wi-Fi STA sync / shutdown.
 #[inline]
 pub(super) const fn can_evict_wifi_sta(gate: WifiStaEvictGate) -> bool {
     !gate.reverse_engaged
         && !gate.carplay_active
+        && !gate.pairing_active
         && !gate.sta_sync_or_power_hold_active
         && !matches!(
             gate.power_phase,
@@ -434,6 +447,11 @@ impl SupervisorCtx {
         can_evict_wifi_sta(WifiStaEvictGate {
             reverse_engaged: self.is_reverse_engaged(),
             carplay_active: self.subsys.modes.carplay_connected() || self.video.is_carplay_live(),
+            pairing_active: is_evict_pairing_active(
+                self.subsys.is_bt_pairing_active(),
+                self.engine.frame().pairing.session.is_active(),
+                self.bt.pending_ssp_addr.is_some(),
+            ),
             sta_sync_or_power_hold_active: self.dev_sync.is_sta_sync_or_power_hold_active(),
             power_phase: self.motion.last_power_phase,
         })
@@ -492,10 +510,15 @@ impl SupervisorCtx {
             }
             if matches!(cmd, HalCommand::EvictWifiSta { .. }) && !self.can_evict_wifi_sta() {
                 gl_log!(
-                    "WIFI_STA_EVICT_SUPPRESSED: rev={} cp_conn={} cp_vid={} sta_sync={} phase={:?}",
+                    "WIFI_STA_EVICT_SUPPRESSED: rev={} cp_conn={} cp_vid={} pairing={} sta_sync={} phase={:?}",
                     rev_hw,
                     self.subsys.modes.carplay_connected(),
                     self.video.is_carplay_live(),
+                    is_evict_pairing_active(
+                        self.subsys.is_bt_pairing_active(),
+                        self.engine.frame().pairing.session.is_active(),
+                        self.bt.pending_ssp_addr.is_some(),
+                    ),
                     self.dev_sync.is_sta_sync_or_power_hold_active(),
                     self.motion.last_power_phase,
                 );

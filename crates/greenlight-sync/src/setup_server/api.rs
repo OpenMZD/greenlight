@@ -34,7 +34,7 @@ pub struct CompanionStatusSnapshot {
     pub os_version: String,
     pub vip_link_label: String,
     pub wifi_scan_iface: Option<String>,
-    /// Explicit scan strategy (dedicated non-AP `wlan1` or WL1285Q Multi-Role `scan0`).
+    /// Explicit scan strategy (dedicated non-AP STA interface such as USB `wlan1`).
     pub wifi_scan_mode: Option<WifiScanMode>,
     /// Whether a dedicated secondary Wi-Fi STA interface (e.g. USB `wlan1`) is attached.
     pub has_dedicated_sta_wifi: bool,

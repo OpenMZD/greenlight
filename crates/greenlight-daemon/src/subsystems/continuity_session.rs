@@ -528,7 +528,11 @@ impl GuestSubsystems {
             self.push_hal(cmd);
         }
         self.push_phone_time(PhoneTimeUpdate::Disconnected);
-        if was_active && self.reconnect_policy == CarPlayReconnectPolicy::Auto {
+        if was_active
+            && self.reconnect_policy == CarPlayReconnectPolicy::Auto
+            && !self.is_bt_pairing_active()
+            && !engine.frame().pairing.session.is_active()
+        {
             let target_ip = parse_ap_client_ipv4(state.peer_ip.as_deref()).or(prev_peer_ipv4);
             if let Some(ipv4) =
                 self.sta_evict

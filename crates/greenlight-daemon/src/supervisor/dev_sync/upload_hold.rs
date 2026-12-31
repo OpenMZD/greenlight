@@ -411,8 +411,8 @@ impl DevSyncController {
                     self.launch_power_hold_upload(vctx, out);
                 } else {
                     // Non-blocking drain: yield back to the 60 Hz loop so FMVSS-111 Reverse /
-                    // ACC-ON wake never stalls while Companion `scan0`, Live SSH, or a prior
-                    // upload finishes teardown.
+                    // ACC-ON wake never stalls while Companion, Live SSH, or a prior upload
+                    // finishes teardown.
                     self.hold_state = PostDriveHoldState::WaitingDrain { started_at: now };
                     gl_log!("DEV_SYNC_POWER_HOLD_WAIT_DRAIN");
                 }

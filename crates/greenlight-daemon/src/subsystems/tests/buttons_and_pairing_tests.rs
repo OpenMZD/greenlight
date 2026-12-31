@@ -1432,4 +1432,41 @@ fn wifi_sta_evict_suppressed_on_clean_disconnect_shutdown_switch_and_reverse() {
         85.0,
     );
     assert!(drain_evict_wifi_sta(&mut subsys).is_empty());
+
+    // 5. Kodo pairing UI active (`engine.frame().pairing.session.is_active()`) blocks both
+    //    abnormal teardown eviction and explicit Connect retry eviction even before `SetPairingMode`.
+    subsys.on_reverse_changed(false, 90_000, &mut eng, 90.0);
+    subsys.on_continuity_event(
+        session_state_ev(
+            true,
+            Some("Passenger iPhone"),
+            Some("192.168.100.108"),
+            Some("02:00:00:00:00:BB"),
+            5,
+        ),
+        95_000,
+        &mut eng,
+        95.0,
+    );
+    eng.set_pairing_state(true, 120.0, false, "Mazda Greenlight");
+    assert!(eng.frame().pairing.session.is_active());
+    subsys.on_continuity_event(
+        session_state_ev(false, None, None, None, 5),
+        110_000,
+        &mut eng,
+        110.0,
+    );
+    assert!(drain_evict_wifi_sta(&mut subsys).is_empty());
+    subsys.on_connect_carplay_session(
+        ConnectCarPlayRequest {
+            target_bt_mac: Some("02:00:00:00:00:BB".into()),
+            target_device_name: Some("Passenger iPhone".into()),
+            active_bt_mac_to_preempt: None,
+            force_local_teardown: false,
+        },
+        125_000,
+        &mut eng,
+        125.0,
+    );
+    assert!(drain_evict_wifi_sta(&mut subsys).is_empty());
 }
