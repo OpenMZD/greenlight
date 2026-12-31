@@ -134,7 +134,7 @@ impl SupervisorCtx {
             .fail_pending_apply_staged("System shutdown requested while verifying update.");
         let dev_out = self.dev_sync.on_shutdown_requested(reason);
         self.apply_dev_sync_outputs(dev_out, clock);
-        self.subsys.set_audio_output_ready(false);
+        self.subsys.set_power_awake(false);
         self.engine
             .handle_input(KodoInput::WakeSleep { awake: false }, clock.elapsed_s);
         if let Some(cmd) = self.backlight_scale.on_shutdown_reset() {

@@ -33,12 +33,13 @@ pub fn is_valid_bt_mac(mac: &str) -> bool {
         })
 }
 
-/// Power and speaker-output readiness for cancelled-quiesce CarPlay reconnection.
+/// ACC display-power readiness for cancelled-quiesce CarPlay reconnection (decoupled from
+/// external TAU speaker presence so bare no-TAU bench reconnects still recover cleanly).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryPowerReadiness {
-    /// Display power or ACC speaker audio output is not yet awake; resets the AP settle timer.
+    /// Display power is sleeping or quiescing; resets the AP settle timer.
     Sleeping,
-    /// Display power and ACC speaker audio output are both awake; advances the AP settle timer.
+    /// ACC display power is awake; advances the AP settle timer.
     Awake,
 }
 
@@ -92,8 +93,8 @@ pub enum CarPlayReconnectPolicy {
         /// back to untargeted `ConnectSession { bt_mac: None }` so `cprxd` is never stranded in
         /// `UserDisconnected`.
         target_bt_mac: Option<String>,
-        /// Monotonic timestamp (`ms`) when display power and audio output became awake after
-        /// shutdown quiesce, enforcing the `1_000 ms` `hostapd` AP settle delay.
+        /// Monotonic timestamp (`ms`) when ACC display power became awake after shutdown quiesce,
+        /// enforcing the `1_000 ms` `hostapd` AP settle delay.
         awake_since_ms: Option<u64>,
     },
     /// Bluetooth pairing window is open (`SetPairingMode { active: true }`); suppresses automatic
@@ -278,21 +279,17 @@ impl CarPlayReconnectPolicy {
 
     /// Reconcile policy on `ContinuityEvent::SessionState { connected: true }`.
     ///
-    /// Requires `audio_output_ready` (`false` unconditionally across `ShutdownRequested` quiesce,
+    /// Requires `power_awake` (`false` unconditionally across `ShutdownRequested` quiesce,
     /// including under FMVSS 111 Reverse where `engine.frame().awake == true`, and `true` whenever
-    /// ACC power is awake, including manual Screen Off) before disarming
+    /// ACC power is awake, including manual Screen Off and bare no-TAU benches) before disarming
     /// `PendingCancelledQuiesceRecovery`.
     #[inline]
-    pub fn on_session_connected(
-        &mut self,
-        audio_output_ready: bool,
-        wireless_bt_mac: Option<&str>,
-    ) {
+    pub fn on_session_connected(&mut self, power_awake: bool, wireless_bt_mac: Option<&str>) {
         match self {
             Self::UserDisconnected => {
                 *self = Self::Auto;
             }
-            Self::PendingCancelledQuiesceRecovery { .. } if audio_output_ready => {
+            Self::PendingCancelledQuiesceRecovery { .. } if power_awake => {
                 *self = Self::Auto;
             }
             Self::PendingCancelledQuiesceRecovery { target_bt_mac, .. } => {

@@ -413,7 +413,7 @@ impl GuestSubsystems {
         );
         self.sync_engine_session_identity(engine);
         self.reconnect_policy
-            .on_session_connected(self.is_audio_output_ready(), valid_wireless_mac.as_deref());
+            .on_session_connected(self.is_power_awake(), valid_wireless_mac.as_deref());
         self.video_watchdog.clear_suppression();
         let eval = self.explicit_target.evaluate_and_record_incoming(
             state.device_name.as_deref(),

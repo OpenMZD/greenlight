@@ -680,7 +680,8 @@ fn set_audio_output_ready_pre_acc_edge_dedup_and_reconnect_resync() {
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
 
     // 1. Stealth Pre-Wake before control.sock connects: stores ready=false without queueing.
-    subsys.set_audio_output_ready(false);
+    subsys.set_power_awake(false);
+    assert!(!subsys.is_power_awake());
     assert!(!subsys.is_audio_output_ready());
     assert!(subsys.outbox_continuity.is_empty());
 
@@ -696,23 +697,23 @@ fn set_audio_output_ready_pre_acc_edge_dedup_and_reconnect_resync() {
         .collect();
     assert_eq!(ready_cmds, vec![false]);
 
-    // 3. Follow-up Hello and duplicate set_audio_output_ready(false) must NOT spam.
+    // 3. Follow-up Hello and duplicate set_power_awake(false) must NOT spam.
     subsys.outbox_continuity.clear();
     subsys.on_continuity_event(
         ContinuityEvent::Hello {
-            rx_version: "cprxd-0.4.1".into(),
+            rx_version: "cprxd-0.4.8".into(),
             capabilities: vec![],
         },
         100,
         &mut eng,
         0.1,
     );
-    subsys.set_audio_output_ready(false);
+    subsys.set_power_awake(false);
     assert!(subsys.outbox_continuity.is_empty());
 
     // 4. ACC-ON -> emits SetAudioOutputReady { ready: true } once (deduplicated).
-    subsys.set_audio_output_ready(true);
-    subsys.set_audio_output_ready(true);
+    subsys.set_power_awake(true);
+    subsys.set_power_awake(true);
     let ready_cmds: Vec<bool> = subsys
         .outbox_continuity
         .iter()
@@ -728,7 +729,7 @@ fn set_audio_output_ready_pre_acc_edge_dedup_and_reconnect_resync() {
     subsys.outbox_continuity.clear();
     subsys.on_continuity_event(
         ContinuityEvent::Hello {
-            rx_version: "cprxd-0.4.1".into(),
+            rx_version: "cprxd-0.4.8".into(),
             capabilities: vec![],
         },
         600,
@@ -744,6 +745,79 @@ fn set_audio_output_ready_pre_acc_edge_dedup_and_reconnect_resync() {
         })
         .collect();
     assert_eq!(ready_cmds, vec![true]);
+}
+
+#[test]
+fn layer1_hal_audio_output_ready_orthogonal_gating_no_tau_bench_and_prewake() {
+    let mut eng = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    let take_ready_cmds = |s: &mut GuestSubsystems| -> Vec<bool> {
+        let out: Vec<bool> = s
+            .outbox_continuity
+            .iter()
+            .filter_map(|c| match c {
+                ContinuityCommand::SetAudioOutputReady { ready } => Some(*ready),
+                _ => None,
+            })
+            .collect();
+        s.outbox_continuity.clear();
+        out
+    };
+
+    // 1. Bare no-TAU bench: ACC awake (power_awake=true) but Layer-1 TAU absent (false).
+    subsys.set_power_awake(true);
+    subsys.set_hal_audio_output_ready(false);
+    assert!(subsys.is_power_awake());
+    assert!(!subsys.is_hal_audio_output_ready());
+    assert!(!subsys.is_audio_output_ready());
+
+    // Connecting control.sock immediately transmits SetAudioOutputReady { ready: false }.
+    subsys.on_continuity_connected();
+    assert_eq!(take_ready_cmds(&mut subsys), vec![false]);
+
+    // Repeated power wakes (HalEvent::Power / SCREEN_OFF unblank) NEVER flip ready=true on bench.
+    subsys.set_power_awake(false);
+    subsys.set_power_awake(true);
+    assert!(!subsys.is_audio_output_ready());
+    assert!(take_ready_cmds(&mut subsys).is_empty());
+
+    // 2. TAU confirms online mid-session -> emits SetAudioOutputReady { ready: true } once.
+    subsys.set_hal_audio_output_ready(true);
+    subsys.set_hal_audio_output_ready(true);
+    assert!(subsys.is_audio_output_ready());
+    assert_eq!(take_ready_cmds(&mut subsys), vec![true]);
+
+    // 3. TAU disconnects mid-session -> emits SetAudioOutputReady { ready: false } once.
+    subsys.set_hal_audio_output_ready(false);
+    assert!(!subsys.is_audio_output_ready());
+    assert_eq!(take_ready_cmds(&mut subsys), vec![false]);
+
+    // 4. cprxd restart resyncs exact false state on reconnect.
+    subsys.on_continuity_disconnected(200, &mut eng, 0.2);
+    subsys.outbox_continuity.clear();
+    subsys.on_continuity_connected();
+    assert_eq!(take_ready_cmds(&mut subsys), vec![false]);
+
+    // 5. Door-Open Stealth Pre-Wake -> ACC ON before TAU confirms -> holds false until TAU ready.
+    subsys.set_power_awake(false);
+    subsys.set_hal_audio_output_ready(false);
+    assert!(take_ready_cmds(&mut subsys).is_empty());
+    subsys.set_power_awake(true);
+    assert!(!subsys.is_audio_output_ready());
+    assert!(take_ready_cmds(&mut subsys).is_empty());
+    subsys.set_hal_audio_output_ready(true);
+    assert!(subsys.is_audio_output_ready());
+    assert_eq!(take_ready_cmds(&mut subsys), vec![true]);
+
+    // 6. Legacy pre-0.4.9 EvtAudio (decodes audio_output_ready=true) while asleep stays false.
+    subsys.set_power_awake(false);
+    assert_eq!(take_ready_cmds(&mut subsys), vec![false]);
+    subsys.set_hal_audio_output_ready(true);
+    assert!(!subsys.is_audio_output_ready());
+    assert!(take_ready_cmds(&mut subsys).is_empty());
+    subsys.set_power_awake(true);
+    assert!(subsys.is_audio_output_ready());
+    assert_eq!(take_ready_cmds(&mut subsys), vec![true]);
 }
 
 #[test]

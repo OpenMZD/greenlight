@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Fast (`< 5 s`) Fork A / B / C loopback integration suite for `greenlightd` against `mzd-kit` v1
-//! (`mzd-protocol 0.4.8` + `mzd-vm`) and `cprxd` `IPC_V1`:
+//! (`mzd-protocol 0.4.9` + `mzd-vm`) and `cprxd` `IPC_V1`:
 //!
 //! 1. `fork_abc_in_process_loopback`: always runs (macOS, Linux, isolated CI/Docker) against an
 //!    in-process mock `mzdd` (`/run/mzd/*`) + mock `cprxd` (`/run/cprxd/{control,hid}.sock`).

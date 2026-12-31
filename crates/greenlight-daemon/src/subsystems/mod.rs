@@ -157,6 +157,14 @@ impl GuestSubsystems {
         self.outbox_phone_time.drain(..)
     }
 
+    pub const fn is_power_awake(&self) -> bool {
+        self.audio_nav.is_power_awake()
+    }
+
+    pub const fn is_hal_audio_output_ready(&self) -> bool {
+        self.audio_nav.is_hal_audio_output_ready()
+    }
+
     pub const fn is_audio_output_ready(&self) -> bool {
         self.audio_nav.is_audio_output_ready()
     }
@@ -191,7 +199,7 @@ impl GuestSubsystems {
         engine: &KodoEngine,
         live_bt_devices: Option<&[BluetoothDevice]>,
     ) -> bool {
-        let power = if power_awake && self.is_audio_output_ready() {
+        let power = if power_awake && self.is_power_awake() {
             RecoveryPowerReadiness::Awake
         } else {
             RecoveryPowerReadiness::Sleeping
@@ -288,10 +296,19 @@ impl GuestSubsystems {
         }
     }
 
-    pub fn set_audio_output_ready(&mut self, ready: bool) {
+    pub fn set_power_awake(&mut self, awake: bool) {
         if let Some(cmd) = self
             .audio_nav
-            .set_audio_output_ready(ready, self.link.is_connected())
+            .set_power_awake(awake, self.link.is_connected())
+        {
+            self.push_continuity(cmd);
+        }
+    }
+
+    pub fn set_hal_audio_output_ready(&mut self, ready: bool) {
+        if let Some(cmd) = self
+            .audio_nav
+            .set_hal_audio_output_ready(ready, self.link.is_connected())
         {
             self.push_continuity(cmd);
         }

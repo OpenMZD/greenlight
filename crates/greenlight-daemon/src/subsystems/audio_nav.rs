@@ -74,9 +74,14 @@ pub(super) struct AudioNavController {
     /// True on Bose-amplified Mazdas where the hardware Bose amp already owns `nav_vol`
     /// (so `cprxd` software Nav gain MUST remain at unity `0.0 dB` to prevent clipping).
     bose_amp_present: bool,
-    /// Current ACC / speaker audio-output readiness synced to `cprxd` (`SetAudioOutputReady`),
-    /// `false` during Door-Open Stealth Pre-Wake / ACC-OFF and `true` once ACC/speakers wake.
-    audio_output_ready: bool,
+    /// True when ACC display power is awake (`DisplayPowerMode::Awake`), `false` during
+    /// Door-Open Stealth Pre-Wake (`StealthDark`) or `ShutdownRequested` / `Quiescing`
+    /// (including while FMVSS 111 Reverse holds `engine.frame().awake == true`).
+    power_awake: bool,
+    /// True when Layer-1 external vehicle audio hardware (TAU / speakers) is confirmed online
+    /// (`HalEvent::Audio { audio_output_ready }` / `MzdFlags::AUDIO_OUTPUT_READY`). Defaults to
+    /// `true` against pre-0.4.9 `mzdd` daemons that omit `MzdFlags::HAS_AUDIO_OUTPUT_READY`.
+    hal_audio_output_ready: bool,
     last_nav_vol_step: Option<(u8, u8)>,
     last_sent_nav_gain_db: Option<f32>,
     nav_hold: NavSplitHoldState,
@@ -95,7 +100,8 @@ impl AudioNavController {
         Self {
             focus: CarPlayAudioFocus::default(),
             bose_amp_present: false,
-            audio_output_ready: true,
+            power_awake: true,
+            hal_audio_output_ready: true,
             last_nav_vol_step: None,
             last_sent_nav_gain_db: None,
             nav_hold: NavSplitHoldState::Inactive,
@@ -104,8 +110,16 @@ impl AudioNavController {
         }
     }
 
+    pub(super) const fn is_power_awake(&self) -> bool {
+        self.power_awake
+    }
+
+    pub(super) const fn is_hal_audio_output_ready(&self) -> bool {
+        self.hal_audio_output_ready
+    }
+
     pub(super) const fn is_audio_output_ready(&self) -> bool {
-        self.audio_output_ready
+        self.power_awake && self.hal_audio_output_ready
     }
 
     pub(super) const fn is_call_active(&self) -> bool {
@@ -128,13 +142,22 @@ impl AudioNavController {
         None
     }
 
-    pub(super) fn set_audio_output_ready(
+    pub(super) fn set_power_awake(
+        &mut self,
+        awake: bool,
+        continuity_connected: bool,
+    ) -> Option<ContinuityCommand> {
+        self.power_awake = awake;
+        self.emit_audio_output_ready_if_changed(self.is_audio_output_ready(), continuity_connected)
+    }
+
+    pub(super) fn set_hal_audio_output_ready(
         &mut self,
         ready: bool,
         continuity_connected: bool,
     ) -> Option<ContinuityCommand> {
-        self.audio_output_ready = ready;
-        self.emit_audio_output_ready_if_changed(ready, continuity_connected)
+        self.hal_audio_output_ready = ready;
+        self.emit_audio_output_ready_if_changed(self.is_audio_output_ready(), continuity_connected)
     }
 
     fn emit_nav_gain_if_changed(
@@ -264,7 +287,7 @@ impl AudioNavController {
     /// first on `/run/cprxd/control.sock` connect.
     pub(super) fn take_audio_output_ready_on_connect(&mut self) -> Option<ContinuityCommand> {
         self.last_sent_audio_output_ready = None;
-        self.emit_audio_output_ready_if_changed(self.audio_output_ready, true)
+        self.emit_audio_output_ready_if_changed(self.is_audio_output_ready(), true)
     }
 
     /// Reset Nav gain and Bose Nav split dedup caches and emit the initial `SetNavGain` /

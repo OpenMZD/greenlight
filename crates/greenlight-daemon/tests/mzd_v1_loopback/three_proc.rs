@@ -207,6 +207,40 @@ impl ThreeProcRig {
         );
     }
 
+    fn wait_obs_main_audio_owner(
+        &self,
+        screen_owner: Entity,
+        audio_owner: Entity,
+        min_idx: usize,
+        timeout: Duration,
+    ) -> usize {
+        let dl = Instant::now() + timeout;
+        while Instant::now() < dl {
+            if let Ok(guard) = self.obs_events.lock() {
+                for (i, ev) in guard.iter().enumerate().skip(min_idx) {
+                    if let ContinuityEvent::ModesChanged { snapshot } = ev
+                        && snapshot.carplay_connected
+                        && snapshot.screen_owner == screen_owner
+                        && snapshot.main_audio_owner == audio_owner
+                    {
+                        return i + 1;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let dump = self
+            .obs_events
+            .lock()
+            .map(|g| format!("{:?}", &g[min_idx.min(g.len())..]))
+            .unwrap_or_default();
+        let gl_tail = fs::read_to_string(&self.gl_log_path).unwrap_or_default();
+        let cprx_tail = fs::read_to_string(&self.cprxd_log_path).unwrap_or_default();
+        panic!(
+            "timed out waiting for ModesChanged(screen={screen_owner:?}, main_audio={audio_owner:?}), got: {dump}\n--- greenlightd.log ---\n{gl_tail}\n--- cprxd.log ---\n{cprx_tail}"
+        );
+    }
+
     fn night_barrier(&mut self, enabled: bool) {
         let mark = self.obs_events.lock().map(|g| g.len()).unwrap_or(0);
         send_cmd_expect_ack(
@@ -841,6 +875,142 @@ fn phase2d_vehicle_warnings_and_tpms(rig: &mut ThreeProcRig) {
     );
 }
 
+fn wait_log_matches_at_least(path: &Path, needle: &str, min_count: usize, timeout: Duration) {
+    let dl = Instant::now() + timeout;
+    loop {
+        let txt = fs::read_to_string(path).unwrap_or_default();
+        if txt.matches(needle).count() >= min_count {
+            return;
+        }
+        assert!(
+            Instant::now() < dl,
+            "timed out waiting for >= {min_count} occurrences of {needle:?} in {}:\n{txt}",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn phase2e_audio_output_ready_toggle(rig: &mut ThreeProcRig) {
+    // Live CarPlay is active with TAU ready (MainAudio=Controller). Injecting Layer-1
+    // SimInject::AudioOutputReady { ready: false -> true -> false -> true } into mzd-vm 0.4.9
+    // must propagate through state.shm + EvtAudio -> greenlightd -> cprxd --sim v0.4.8,
+    // reclaiming MainAudio to Accessory while keeping CarPlay Screen live on Controller.
+    let gl_before = fs::read_to_string(&rig.gl_log_path).unwrap_or_default();
+    let cprx_before = fs::read_to_string(&rig.cprxd_log_path).unwrap_or_default();
+    let mut gl_false = gl_before
+        .matches("CARPLAY_AUDIO_OUTPUT_READY_TX: ready=false")
+        .count();
+    let mut gl_true = gl_before
+        .matches("CARPLAY_AUDIO_OUTPUT_READY_TX: ready=true")
+        .count();
+    let mut cprx_false = cprx_before
+        .matches("AUDIO_OUTPUT_READY: sim=true ready=false")
+        .count();
+    let mut cprx_true = cprx_before
+        .matches("AUDIO_OUTPUT_READY: sim=true ready=true")
+        .count();
+
+    let obs_mark = rig.obs_events.lock().map(|g| g.len()).unwrap_or(0);
+    send_cmd_expect_ack(
+        &mut rig.injector,
+        HalCommand::SimInject(SimInject::AudioOutputReady { ready: false }),
+        AckStatus::Ok,
+        &mut rig.events,
+    );
+    let snap_off = rig.injector.read_state();
+    assert!(snap_off.has_flag(MzdFlags::HAS_AUDIO_OUTPUT_READY));
+    assert!(!snap_off.is_audio_output_ready());
+
+    gl_false += 1;
+    cprx_false += 1;
+    wait_log_matches_at_least(
+        &rig.gl_log_path,
+        "CARPLAY_AUDIO_OUTPUT_READY_TX: ready=false",
+        gl_false,
+        Duration::from_secs(4),
+    );
+    wait_log_matches_at_least(
+        &rig.cprxd_log_path,
+        "AUDIO_OUTPUT_READY: sim=true ready=false",
+        cprx_false,
+        Duration::from_secs(4),
+    );
+    let _ = rig.wait_obs_main_audio_owner(
+        Entity::Controller,
+        Entity::Accessory,
+        obs_mark,
+        Duration::from_secs(4),
+    );
+
+    send_cmd_expect_ack(
+        &mut rig.injector,
+        HalCommand::SimInject(SimInject::AudioOutputReady { ready: true }),
+        AckStatus::Ok,
+        &mut rig.events,
+    );
+    assert!(rig.injector.read_state().is_audio_output_ready());
+    gl_true += 1;
+    cprx_true += 1;
+    wait_log_matches_at_least(
+        &rig.gl_log_path,
+        "CARPLAY_AUDIO_OUTPUT_READY_TX: ready=true",
+        gl_true,
+        Duration::from_secs(4),
+    );
+    wait_log_matches_at_least(
+        &rig.cprxd_log_path,
+        "AUDIO_OUTPUT_READY: sim=true ready=true",
+        cprx_true,
+        Duration::from_secs(4),
+    );
+
+    // Second false -> true cycle proves repeated mid-session toggling stays edge-accurate.
+    send_cmd_expect_ack(
+        &mut rig.injector,
+        HalCommand::SimInject(SimInject::AudioOutputReady { ready: false }),
+        AckStatus::Ok,
+        &mut rig.events,
+    );
+    assert!(!rig.injector.read_state().is_audio_output_ready());
+    gl_false += 1;
+    cprx_false += 1;
+    wait_log_matches_at_least(
+        &rig.gl_log_path,
+        "CARPLAY_AUDIO_OUTPUT_READY_TX: ready=false",
+        gl_false,
+        Duration::from_secs(4),
+    );
+    wait_log_matches_at_least(
+        &rig.cprxd_log_path,
+        "AUDIO_OUTPUT_READY: sim=true ready=false",
+        cprx_false,
+        Duration::from_secs(4),
+    );
+
+    send_cmd_expect_ack(
+        &mut rig.injector,
+        HalCommand::SimInject(SimInject::AudioOutputReady { ready: true }),
+        AckStatus::Ok,
+        &mut rig.events,
+    );
+    assert!(rig.injector.read_state().is_audio_output_ready());
+    gl_true += 1;
+    cprx_true += 1;
+    wait_log_matches_at_least(
+        &rig.gl_log_path,
+        "CARPLAY_AUDIO_OUTPUT_READY_TX: ready=true",
+        gl_true,
+        Duration::from_secs(4),
+    );
+    wait_log_matches_at_least(
+        &rig.cprxd_log_path,
+        "AUDIO_OUTPUT_READY: sim=true ready=true",
+        cprx_true,
+        Duration::from_secs(4),
+    );
+}
+
 fn phase3_favorites_hot_toggle(rig: &mut ThreeProcRig) {
     let obs_mark_away = rig.obs_events.lock().map(|g| g.len()).unwrap_or(0);
     inject_button_tap(
@@ -1031,6 +1201,7 @@ pub fn run() {
     phase2b_clock_sync(&mut rig);
     phase2c_gnss_to_carplay_location(&mut rig);
     phase2d_vehicle_warnings_and_tpms(&mut rig);
+    phase2e_audio_output_ready_toggle(&mut rig);
     phase3_favorites_hot_toggle(&mut rig);
     phase4_reverse_and_acc_shutdown(&mut rig);
     rig.shutdown_processes();

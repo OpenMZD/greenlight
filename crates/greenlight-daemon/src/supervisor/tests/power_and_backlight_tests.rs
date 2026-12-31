@@ -12,8 +12,8 @@ use crate::supervisor::boot_waterfall::{
 };
 use crate::supervisor::power::{
     BacklightScaleSync, ColdBootBacklightConfig, DisplayPowerSync, PowerWakeInput,
-    ShutdownDisconnectOutcome, apply_power_wake_sleep, handle_hal_hello_guest_ready,
-    send_shutdown_carplay_disconnect,
+    ShutdownDisconnectOutcome, apply_power_wake_sleep, hal_audio_output_ready_from_snapshot,
+    handle_hal_hello_guest_ready, send_shutdown_carplay_disconnect,
 };
 use crate::supervisor::vehicle_echo::{
     PendingHalAckTracker, send_hal_cmd_tracked, signal_guest_ready_tracked,
@@ -950,7 +950,7 @@ fn display_power_sync_screen_off_wake_recovers_audio_output_ready() {
     let mut engine = KodoEngine::new_live();
     engine.handle_input(KodoInput::WakeSleep { awake: false }, 0.0);
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
-    subsys.set_audio_output_ready(sync.is_power_awake());
+    subsys.set_power_awake(sync.is_power_awake());
     subsys.on_continuity_connected();
     subsys.outbox_continuity.clear();
 
@@ -983,14 +983,14 @@ fn display_power_sync_screen_off_wake_recovers_audio_output_ready() {
     };
     let mut sync2 = DisplayPowerSync::from_initial_snapshot(&snap2);
     let mut subsys2 = GuestSubsystems::new(ButtonRouterConfig::default(), None);
-    subsys2.set_audio_output_ready(sync2.is_power_awake());
+    subsys2.set_power_awake(sync2.is_power_awake());
     subsys2.on_continuity_connected();
     subsys2.outbox_continuity.clear();
     snap2.seq = 2;
     snap2.flags = MzdFlags::ACC_ON;
     assert!(sync2.on_screen_off_observed(false, &snap2));
     assert!(sync2.is_power_awake());
-    subsys2.set_audio_output_ready(sync2.is_power_awake());
+    subsys2.set_power_awake(sync2.is_power_awake());
     assert!(subsys2.is_audio_output_ready());
     assert!(
         subsys2
@@ -1052,7 +1052,7 @@ fn display_power_sync_rides_through_crank_sag_acc_off_debounce_and_sleeps_on_qui
     assert!(!sync.initial_should_sleep());
 
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
-    subsys.set_audio_output_ready(sync.is_power_awake());
+    subsys.set_power_awake(sync.is_power_awake());
     subsys.on_continuity_connected();
     subsys.outbox_continuity.clear();
 
@@ -1067,7 +1067,7 @@ fn display_power_sync_rides_through_crank_sag_acc_off_debounce_and_sleeps_on_qui
         "transient starter-crank AccOffDebounce (DisplayPowerMode::Awake) must ride through"
     );
     assert!(sync.is_power_awake());
-    subsys.set_audio_output_ready(sync.is_power_awake());
+    subsys.set_power_awake(sync.is_power_awake());
     assert!(subsys.is_audio_output_ready());
     assert!(subsys.outbox_continuity.is_empty());
 
@@ -1159,9 +1159,10 @@ fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
     rev_subsys.outbox_continuity.clear();
 
     rev_sync.on_shutdown_requested();
-    rev_subsys.set_audio_output_ready(false);
+    rev_subsys.set_power_awake(false);
     rev_engine.handle_input(KodoInput::WakeSleep { awake: false }, 10.1);
     assert!(rev_engine.frame().awake);
+    assert!(!rev_subsys.is_power_awake());
     assert!(!rev_subsys.is_audio_output_ready());
     rev_subsys.on_shutdown_carplay_disconnect_sent(true);
     rev_subsys.outbox_continuity.clear();
@@ -1194,7 +1195,7 @@ fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
     // ACC wakes while Reverse is still engaged: settles for 1_000 ms AND defers until Reverse ends.
     let (rev_wake_opt, _) = rev_sync.on_power_event(DisplayPowerMode::Awake, snap);
     assert_eq!(rev_wake_opt, Some(true));
-    rev_subsys.set_audio_output_ready(rev_sync.is_power_awake());
+    rev_subsys.set_power_awake(rev_sync.is_power_awake());
     assert!(!rev_subsys.tick_cancelled_quiesce_recovery(
         10_200,
         rev_sync.is_power_awake(),
@@ -1260,7 +1261,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
     let mut power_sync = DisplayPowerSync::from_initial_snapshot(&snap);
 
     power_sync.on_shutdown_requested();
-    subsys.set_audio_output_ready(false);
+    subsys.set_power_awake(false);
     engine.handle_input(KodoInput::WakeSleep { awake: false }, 2.0);
     subsys.on_shutdown_carplay_disconnect_sent(true);
     subsys.outbox_continuity.clear();
@@ -1371,7 +1372,7 @@ fn verify_user_disconnect_and_prewake_quiesce(
     subsys.on_disconnect_carplay_session(None, false, false, 5_100, engine, 5.1);
     subsys.outbox_continuity.clear();
     power_sync.on_shutdown_requested();
-    subsys.set_audio_output_ready(false);
+    subsys.set_power_awake(false);
     engine.handle_input(KodoInput::WakeSleep { awake: false }, 5.5);
     subsys.on_shutdown_carplay_disconnect_sent(true);
     subsys.outbox_continuity.clear();
@@ -1449,7 +1450,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
         &mut engine,
         1.0,
     );
-    subsys.set_audio_output_ready(false);
+    subsys.set_power_awake(false);
     subsys.on_shutdown_carplay_disconnect_sent(true);
     subsys.on_continuity_event(
         ContinuityEvent::SessionState {
@@ -1465,7 +1466,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
     subsys.outbox_continuity.clear();
 
     // Active call and Kodo pairing both defer recovery without disarming.
-    subsys.set_audio_output_ready(true);
+    subsys.set_power_awake(true);
     subsys.on_continuity_event(
         ContinuityEvent::CallState {
             call: CarPlayCallState {
@@ -1524,7 +1525,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
         &mut engine,
         4.0,
     );
-    subsys.set_audio_output_ready(false);
+    subsys.set_power_awake(false);
     subsys.on_shutdown_carplay_disconnect_sent(true);
     subsys.on_continuity_event(
         ContinuityEvent::SessionState {
@@ -1538,7 +1539,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
         4.05,
     );
     subsys.outbox_continuity.clear();
-    subsys.set_audio_output_ready(true);
+    subsys.set_power_awake(true);
     assert!(!subsys.tick_cancelled_quiesce_recovery(5_000, true, &engine, Some(&[])));
     assert!(!subsys.tick_cancelled_quiesce_recovery(6_100, true, &engine, Some(&[])));
     assert!(
@@ -1549,10 +1550,10 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
     );
 
     // 3. LowVoltage / idle shutdown without wireless bt_mac falls back to ConnectSession(None).
-    subsys.set_audio_output_ready(false);
+    subsys.set_power_awake(false);
     subsys.on_shutdown_carplay_disconnect_sent(true);
     subsys.outbox_continuity.clear();
-    subsys.set_audio_output_ready(true);
+    subsys.set_power_awake(true);
     assert!(!subsys.tick_cancelled_quiesce_recovery(7_000, true, &engine, None));
     assert!(subsys.tick_cancelled_quiesce_recovery(8_000, true, &engine, None));
     assert!(
@@ -1585,13 +1586,13 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
         1.0,
     );
     assert!(subsys.modes.carplay_connected());
-    subsys.set_audio_output_ready(false);
+    subsys.set_power_awake(false);
     subsys.on_shutdown_carplay_disconnect_sent(true);
     subsys.outbox_continuity.clear();
 
     // ACC wakes while local `carplay_connected` is still `true` (pre-teardown): must stay armed
     // across awake ticks both before and after AP_SETTLE_MS without prematurely disarming.
-    subsys.set_audio_output_ready(true);
+    subsys.set_power_awake(true);
     assert!(!subsys.tick_cancelled_quiesce_recovery(1_020, true, &engine, Some(&paired)));
     assert!(!subsys.tick_cancelled_quiesce_recovery(
         1_020 + CANCELLED_QUIESCE_AP_SETTLE_MS,
@@ -1625,15 +1626,16 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
         ContinuityCommand::ConnectSession { bt_mac: Some(m) } if m == mac
     )));
 
-    // 2. Manual Screen Off after ACC wake (`audio_output_ready == true`, `engine.frame().awake == false`):
+    // 2. Manual Screen Off after ACC wake (`power_awake == true`, `engine.frame().awake == false`):
     //    a fresh `SessionState(true)` MUST disarm PendingCancelledQuiesceRecovery -> Auto so a
     //    later natural disconnect during Screen Off never fires a stale ConnectSession.
     subsys.outbox_continuity.clear();
-    subsys.set_audio_output_ready(false);
+    subsys.set_power_awake(false);
     subsys.on_shutdown_carplay_disconnect_sent(true);
-    subsys.set_audio_output_ready(true);
+    subsys.set_power_awake(true);
     engine.handle_input(KodoInput::WakeSleep { awake: false }, 3.0);
     assert!(!engine.frame().awake);
+    assert!(subsys.is_power_awake());
     assert!(subsys.is_audio_output_ready());
 
     subsys.on_continuity_event(
@@ -1727,4 +1729,168 @@ fn typed_power_display_state_tracks_prewake_awake_crank_quiescing_and_screen_off
     assert!(!sync.on_screen_off_observed(false, &snap));
     assert_eq!(sync.mode(), DisplayPowerMode::Quiescing);
     assert!(!sync.is_screen_blanked());
+}
+
+#[test]
+fn bare_no_tau_bench_cancelled_quiesce_recovers_carplay_while_keeping_audio_unready() {
+    // 1. Snapshot extractor respects HAS_AUDIO_OUTPUT_READY and preserves pre-0.4.9 fallback.
+    let seq0 = StateSnapshot::default();
+    assert_eq!(hal_audio_output_ready_from_snapshot(&seq0), None);
+    let legacy_prewake = StateSnapshot {
+        seq: 1,
+        flags: MzdFlags::STEALTH_DARK,
+        ..Default::default()
+    };
+    assert_eq!(hal_audio_output_ready_from_snapshot(&legacy_prewake), None);
+    let bench_no_tau = StateSnapshot {
+        seq: 1,
+        flags: MzdFlags::ACC_ON
+            | MzdFlags::HAS_DISPLAY_POWER_MODE
+            | MzdFlags::HAS_AUDIO_OUTPUT_READY,
+        power_phase: PowerPhase::Running as u8,
+        display_power_mode: DisplayPowerMode::Awake as u8,
+        ..Default::default()
+    };
+    assert_eq!(
+        hal_audio_output_ready_from_snapshot(&bench_no_tau),
+        Some(false)
+    );
+    let car_tau_ready = StateSnapshot {
+        flags: bench_no_tau.flags | MzdFlags::AUDIO_OUTPUT_READY,
+        ..bench_no_tau
+    };
+    assert_eq!(
+        hal_audio_output_ready_from_snapshot(&car_tau_ready),
+        Some(true)
+    );
+
+    // 2. Bare no-TAU bench startup: power_awake=true, hal_audio_output_ready=false.
+    let mut engine = KodoEngine::new_live();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    let mut power_sync = DisplayPowerSync::from_initial_snapshot(&bench_no_tau);
+    subsys.set_power_awake(power_sync.is_power_awake());
+    subsys.set_hal_audio_output_ready(
+        hal_audio_output_ready_from_snapshot(&bench_no_tau).unwrap_or(true),
+    );
+    assert!(subsys.is_power_awake());
+    assert!(!subsys.is_audio_output_ready());
+
+    // Connecting control.sock emits SetAudioOutputReady { ready: false } immediately.
+    subsys.on_continuity_connected();
+    assert!(
+        subsys
+            .outbox_continuity
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::SetAudioOutputReady { ready: false }))
+    );
+    subsys.outbox_continuity.clear();
+
+    // 3. Cancelled quiesce on bare no-TAU bench: ShutdownRequested -> Awake MUST still recover
+    //    CarPlay after AP_SETTLE_MS while NEVER emitting SetAudioOutputReady { ready: true }.
+    let mac = "AA:BB:CC:DD:EE:FF";
+    let paired = [make_bt_device(mac, "Bench iPhone", false, false)];
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Bench iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac.into()),
+        },
+        1_000,
+        &mut engine,
+        1.0,
+    );
+    power_sync.on_shutdown_requested();
+    subsys.set_power_awake(false);
+    engine.handle_input(KodoInput::WakeSleep { awake: false }, 2.0);
+    subsys.on_shutdown_carplay_disconnect_sent(true);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: true,
+            bt_mac: None,
+        },
+        2_050,
+        &mut engine,
+        2.05,
+    );
+    subsys.outbox_continuity.clear();
+
+    let wf = BootWaterfall::new(FlightEmitter::new("bench-no-tau-quiesce"));
+    let mut acc_emitted = true;
+    let (wake_opt, _) = power_sync.on_power_event(DisplayPowerMode::Awake, &bench_no_tau);
+    assert_eq!(wake_opt, Some(true));
+    apply_power_wake_sleep(
+        wake_input(false, 3_000, 3.0, &bench_no_tau, 80),
+        &mut acc_emitted,
+        &wf,
+        &mut engine,
+        &mut subsys,
+    );
+    assert!(subsys.is_power_awake());
+    assert!(!subsys.is_audio_output_ready());
+    assert!(
+        !subsys
+            .outbox_continuity
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::SetAudioOutputReady { ready: true })),
+        "bare no-TAU bench wake must never emit SetAudioOutputReady(true)"
+    );
+    assert!(!subsys.tick_cancelled_quiesce_recovery(
+        3_000,
+        power_sync.is_power_awake(),
+        &engine,
+        Some(&paired),
+    ));
+    assert!(subsys.tick_cancelled_quiesce_recovery(
+        3_000 + CANCELLED_QUIESCE_AP_SETTLE_MS,
+        power_sync.is_power_awake(),
+        &engine,
+        Some(&paired),
+    ));
+    assert!(subsys.outbox_continuity.iter().any(|c| matches!(
+        c,
+        ContinuityCommand::ConnectSession { bt_mac: Some(m) } if m == mac
+    )));
+
+    // 4. Fresh post-wake SessionState(true) on bare no-TAU bench (power_awake=true,
+    //    is_audio_output_ready=false) MUST disarm PendingCancelledQuiesceRecovery -> Auto.
+    subsys.outbox_continuity.clear();
+    power_sync.on_shutdown_requested();
+    subsys.set_power_awake(false);
+    subsys.on_shutdown_carplay_disconnect_sent(true);
+    let _ = power_sync.on_power_event(DisplayPowerMode::Awake, &bench_no_tau);
+    subsys.set_power_awake(true);
+    assert!(!subsys.is_audio_output_ready());
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Bench iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac.into()),
+        },
+        5_000,
+        &mut engine,
+        5.0,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: true,
+            bt_mac: None,
+        },
+        5_100,
+        &mut engine,
+        5.1,
+    );
+    subsys.outbox_continuity.clear();
+    assert!(!subsys.tick_cancelled_quiesce_recovery(
+        7_000,
+        power_sync.is_power_awake(),
+        &engine,
+        Some(&paired),
+    ));
+    assert!(subsys.outbox_continuity.is_empty());
 }

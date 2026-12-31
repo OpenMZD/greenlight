@@ -89,7 +89,7 @@ fn reconnect_policy_preserves_user_disconnect_across_pairing_and_guards_reverse_
         }
     );
 
-    // In-flight SessionState(true) while FMVSS 111 Reverse holds awake && !audio_output_ready
+    // In-flight SessionState(true) while FMVSS 111 Reverse holds awake && !power_awake
     // MUST NOT disarm PendingCancelledQuiesceRecovery.
     pol.on_session_connected(false, None);
     assert!(matches!(

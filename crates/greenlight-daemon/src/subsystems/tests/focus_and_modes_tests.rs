@@ -2028,7 +2028,7 @@ fn same_session_identity_refresh_preserves_cancelled_quiesce_and_user_disconnect
     eng.step(0.5, 0.5);
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
     subsys.on_continuity_connected();
-    subsys.set_audio_output_ready(true);
+    subsys.set_power_awake(true);
 
     subsys.on_continuity_event(
         ContinuityEvent::SessionState {
@@ -2043,7 +2043,7 @@ fn same_session_identity_refresh_preserves_cancelled_quiesce_and_user_disconnect
     );
     assert!(subsys.modes.carplay_connected());
 
-    subsys.set_audio_output_ready(false);
+    subsys.set_power_awake(false);
     subsys.on_shutdown_carplay_disconnect_sent(true);
     assert_eq!(
         *subsys.reconnect_policy(),
@@ -2055,7 +2055,7 @@ fn same_session_identity_refresh_preserves_cancelled_quiesce_and_user_disconnect
 
     // ACC quickly wakes before cprxd delivers SessionState(false), then dying session's in-flight
     // bt_mac refresh arrives.
-    subsys.set_audio_output_ready(true);
+    subsys.set_power_awake(true);
     subsys.on_continuity_event(
         ContinuityEvent::SessionState {
             connected: true,

@@ -15,7 +15,10 @@ use super::dev_sync::DevSyncController;
 use super::env_flag_enabled;
 use super::hal_bridge::HalBridge;
 use super::input_dispatch::InputPipeline;
-use super::power::{BacklightScaleSync, ColdBootBacklightConfig, DisplayPowerSync};
+use super::power::{
+    BacklightScaleSync, ColdBootBacklightConfig, DisplayPowerSync,
+    hal_audio_output_ready_from_snapshot,
+};
 use super::settings_maint::{
     MaintSyncState, hydrate_kodo_and_subsys_from_settings, push_display_prefs_to_mzdd,
 };
@@ -322,7 +325,10 @@ fn init_engine_from_snapshot(
     if power_sync.is_screen_blanked() {
         engine.snap_screen_off_curtain(true);
     }
-    subsys.set_audio_output_ready(power_sync.is_power_awake());
+    subsys.set_power_awake(power_sync.is_power_awake());
+    subsys.set_hal_audio_output_ready(
+        hal_audio_output_ready_from_snapshot(init_snap).unwrap_or(true),
+    );
     if init_snap.scrim_alpha != 0 {
         engine.handle_input(
             KodoInput::SetNightScrim(f32::from(init_snap.scrim_alpha) / 255.0),

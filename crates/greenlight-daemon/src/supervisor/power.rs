@@ -280,7 +280,7 @@ pub(super) fn apply_power_wake_sleep(
         input.clock.elapsed_s,
     );
     if input.awake {
-        subsys.set_audio_output_ready(true);
+        subsys.set_power_awake(true);
     }
     if input.awake && !was_awake {
         subsys.on_wake_from_sleep(input.clock.now_ms, engine, input.clock.elapsed_s);
@@ -298,6 +298,18 @@ pub(super) fn apply_power_wake_sleep(
             );
         }
     }
+}
+
+/// Extract authoritative Layer-1 external TAU/speaker readiness from `state.shm`.
+///
+/// Returns `Some(snap.is_audio_output_ready())` strictly when `snap.seq != 0` and Layer 1 sets
+/// `MzdFlags::HAS_AUDIO_OUTPUT_READY` (`mzdd >= 0.4.9`). Older pre-0.4.9 daemons omit bit 23 and
+/// return `None` so Layer 2 keeps `hal_audio_output_ready = true` and effective readiness reduces
+/// identically to `power_awake` across Stealth Pre-Wake -> ACC ON.
+#[inline]
+pub(super) fn hal_audio_output_ready_from_snapshot(snap: &StateSnapshot) -> Option<bool> {
+    (snap.seq != 0 && snap.has_flag(MzdFlags::HAS_AUDIO_OUTPUT_READY))
+        .then(|| snap.is_audio_output_ready())
 }
 
 /// Edge-tracked Display `SCREEN_OFF` and Layer-1 [`DisplayPowerMode`] wake synchronizer.

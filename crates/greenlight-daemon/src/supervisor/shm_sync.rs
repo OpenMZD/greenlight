@@ -4,7 +4,7 @@
 
 use super::FrameClock;
 use super::ctx::SupervisorCtx;
-use super::power::{PowerWakeInput, apply_power_wake_sleep};
+use super::power::{PowerWakeInput, apply_power_wake_sleep, hal_audio_output_ready_from_snapshot};
 use super::settings_maint::maybe_sync_maint_cluster_plan;
 use crate::clock_sync::PhoneTimeUpdate;
 use greenlight_carplay::ContinuityEvent;
@@ -233,6 +233,9 @@ impl SupervisorCtx {
                 .set_live_usb_try(self.display_cache.last_live_usb_try);
         }
         if snap.seq != 0 {
+            if let Some(hal_audio_ready) = hal_audio_output_ready_from_snapshot(snap) {
+                self.subsys.set_hal_audio_output_ready(hal_audio_ready);
+            }
             if let Ok(phase) = PowerPhase::try_from(snap.power_phase) {
                 self.motion.last_power_phase = phase;
             }
@@ -265,7 +268,7 @@ impl SupervisorCtx {
             return;
         }
         self.subsys
-            .set_audio_output_ready(self.power_sync.is_power_awake());
+            .set_power_awake(self.power_sync.is_power_awake());
         if !self.engine.frame().awake {
             self.apply_wake_sleep_now(true, snap, clock);
         }
