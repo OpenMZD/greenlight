@@ -95,27 +95,14 @@ fn raw_http_bytes(addr: SocketAddr, req: &[u8]) -> (u16, String, Vec<u8>) {
 }
 
 fn extract_tar_gz(gz: &[u8]) -> BTreeMap<String, Vec<u8>> {
-    let mut dec = GzDecoder::new(gz);
-    let mut tar = Vec::new();
-    dec.read_to_end(&mut tar).unwrap();
+    let mut archive = tar::Archive::new(GzDecoder::new(gz));
     let mut out = BTreeMap::new();
-    let mut off = 0usize;
-    while off + 512 <= tar.len() {
-        let hdr = &tar[off..off + 512];
-        if hdr.iter().all(|&b| b == 0) {
-            break;
-        }
-        let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
-        let name = String::from_utf8(hdr[..name_end].to_vec()).unwrap();
-        let sz_end = hdr[124..136]
-            .iter()
-            .position(|&b| b == 0 || b == b' ')
-            .unwrap_or(12);
-        let sz_str = std::str::from_utf8(&hdr[124..124 + sz_end]).unwrap();
-        let sz = usize::from_str_radix(sz_str, 8).unwrap();
-        let data_start = off + 512;
-        out.insert(name, tar[data_start..data_start + sz].to_vec());
-        off = data_start + sz.div_ceil(512) * 512;
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let path = entry.path().unwrap().to_string_lossy().into_owned();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        out.insert(path, bytes);
     }
     out
 }

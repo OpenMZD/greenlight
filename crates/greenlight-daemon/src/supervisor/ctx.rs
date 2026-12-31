@@ -6,8 +6,8 @@ use super::FrameClock;
 use super::boot_waterfall::{BootWaterfall, flush_guest_storage_barrier};
 use super::bt_pairing::BtPairingSync;
 use super::dev_sync::{
-    DevSyncAction, DevSyncController, DevSyncOutputs, DevSyncVehicleCtx, StorageTarget,
-    VehicleInterlock,
+    ApplyStagedUpdateRequest, DevSyncAction, DevSyncController, DevSyncOutputs, DevSyncVehicleCtx,
+    StorageTarget, VehicleInterlock,
 };
 use super::hal_bridge::HalBridge;
 use super::input_dispatch::InputPipeline;
@@ -24,6 +24,7 @@ use crate::subsystems::unix_ipc::ContinuityIpcBridge;
 use greenlight_carplay::OemIconSet;
 use greenlight_kodo::state::{KodoEngine, KodoVehicleState};
 use greenlight_recorder::FlightEmitter;
+use greenlight_sync::ApplyStagedUpdateError;
 use mzd_protocol::{
     AudioStream as MzdAudioStream, BluetoothDevice, IgnitionState, PowerPhase, VehicleGear,
 };
@@ -194,6 +195,47 @@ impl SupervisorCtx {
         }
         for cmd in out.hal_cmds {
             let _ = self.hal.send_hal(cmd);
+        }
+        if let Some(req) = out.apply_staged_update {
+            self.handle_apply_staged_update_request(req);
+        }
+    }
+
+    fn handle_apply_staged_update_request(&mut self, req: ApplyStagedUpdateRequest) {
+        let vctx = self.dev_sync_vehicle_ctx();
+        if vctx.is_live_usb() {
+            req.resolve(Err(ApplyStagedUpdateError::Unavailable(
+                "System updates cannot be installed in Live-USB Try mode.".to_string(),
+            )));
+            return;
+        }
+        if !vctx.is_parked_awake() {
+            req.resolve(Err(ApplyStagedUpdateError::Unavailable(
+                "Shift to Park to install a system update.".to_string(),
+            )));
+            return;
+        }
+        if !vctx.hal_connected {
+            req.resolve(Err(ApplyStagedUpdateError::Unavailable(
+                "Mazda HAL is offline; cannot trigger system update.".to_string(),
+            )));
+            return;
+        }
+        if let Err(e) = flush_guest_storage_barrier(&mut self.async_storage, &mut self.storage) {
+            gl_warn!("DEV_SYNC_APPLY_STAGED_STORAGE_FLUSH_ERR: {e}");
+            req.resolve(Err(ApplyStagedUpdateError::Internal(format!(
+                "Failed flushing car settings before update: {e}"
+            ))));
+            return;
+        }
+        match self.hal.request_apply_staged_update(None, req) {
+            Ok(id) => gl_log!("DEV_SYNC_APPLY_STAGED_DISPATCHED: id={id}"),
+            Err(notice) => {
+                gl_warn!("DEV_SYNC_APPLY_STAGED_UNAVAILABLE: {notice}");
+                if !self.is_reverse_engaged() {
+                    self.engine.set_status_notice_for(notice, 4.0);
+                }
+            }
         }
     }
 

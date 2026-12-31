@@ -614,6 +614,107 @@ button.row:disabled .wifi-icons {
   line-height: 1.38;
   color: var(--red);
 }
+
+.boot-err-card {
+  margin: 4px 0 18px;
+  padding: 14px 16px;
+  background: var(--red-bg);
+  border: 1px solid rgba(220, 38, 38, 0.34);
+  border-radius: 14px;
+}
+
+.boot-err-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.boot-err-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--red);
+}
+
+.boot-err-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--red);
+  opacity: 0.85;
+}
+
+.boot-err-detail {
+  margin: 6px 0 0;
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.boot-err-raw-wrap {
+  margin-top: 8px;
+}
+
+.boot-err-raw-wrap summary {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.boot-err-raw {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--cell);
+  border: 1px solid var(--card-border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.38;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 160px;
+  overflow: auto;
+}
+
+.boot-err-actions {
+  margin-top: 10px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.boot-err-btn {
+  border: 1px solid rgba(220, 38, 38, 0.35);
+  background: var(--cell);
+  color: var(--red);
+  border-radius: 9px;
+  padding: 7px 14px;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.boot-err-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.update-bar-track {
+  height: 4px;
+  margin: 0 16px 12px;
+  border-radius: 999px;
+  background: var(--sep);
+  overflow: hidden;
+}
+
+.update-bar-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  transition: width 140ms ease;
+}
 </style>
 </head>
 <body>
@@ -625,6 +726,22 @@ button.row:disabled .wifi-icons {
       <h1 class="brand-title">Greenlight</h1>
     </header>
     <div id="main-err" class="form-err hidden"></div>
+
+    <div id="boot-err-card" class="boot-err-card hidden" role="alert">
+      <div class="boot-err-hd">
+        <span class="boot-err-title">Previous Update Failed</span>
+        <span id="boot-err-code" class="boot-err-code"></span>
+      </div>
+      <p id="boot-err-detail" class="boot-err-detail"></p>
+      <details id="boot-err-raw-wrap" class="boot-err-raw-wrap hidden">
+        <summary>Technical details</summary>
+        <pre id="boot-err-raw" class="boot-err-raw"></pre>
+      </details>
+      <div id="boot-err-msg" class="form-err hidden"></div>
+      <div class="boot-err-actions">
+        <button id="btn-clear-boot-err" class="boot-err-btn" type="button">Dismiss</button>
+      </div>
+    </div>
 
     <div class="sec-hd first">
       <span class="sec-hd-left">Home Wi-Fi</span>
@@ -665,6 +782,23 @@ button.row:disabled .wifi-icons {
     </div>
     <div id="diag-err" class="form-err hidden"></div>
     <div class="sec-ft" id="diag-footer">Add a saved Home Wi-Fi network above to send diagnostics from your car. You can still save the flight log to your phone.</div>
+
+    <div class="sec-hd"><span class="sec-hd-left">System Update</span></div>
+    <div class="group">
+      <button id="btn-update" class="row" type="button" disabled>
+        <span id="update-lbl" class="row-label action">Install System Update (.zip)</span>
+        <span class="row-right">
+          <span id="update-spin" class="spin hidden" aria-hidden="true"></span>
+          <span id="update-val" class="row-val"></span>
+        </span>
+      </button>
+      <div id="update-bar-track" class="update-bar-track hidden">
+        <div id="update-bar-fill" class="update-bar-fill"></div>
+      </div>
+      <input id="f-update" class="file-hidden" type="file" accept=".zip,application/zip,application/octet-stream">
+    </div>
+    <div id="update-err" class="form-err hidden"></div>
+    <div class="sec-ft" id="update-footer">Select a Greenlight release .zip from your phone. Your car verifies and installs it while parked.</div>
 
     <div class="sec-hd"><span class="sec-hd-left">Settings</span></div>
     <div class="group">
@@ -857,6 +991,8 @@ button.row:disabled .wifi-icons {
   const DISCONNECTED_MSG = 'Disconnected from car. Re-open Wi-Fi Setup on the dash.';
   const SCAN_TIMEOUT_MS = 25000;
   const MAX_CERT_BYTES = 65536;
+  const MAX_UPDATE_ZIP_BYTES = 64 * 1024 * 1024;
+  const UPDATE_UPLOAD_TIMEOUT_MS = 240000;
 
   const CHEV_SVG = '<svg class="chev" viewBox="0 0 8 14" fill="none" aria-hidden="true"><path d="M1.5 1.5L6.5 7L1.5 12.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const LOCK_SVG = '<svg class="ic-lock" viewBox="0 0 12 14" fill="none" aria-hidden="true"><path d="M3 6V4.5a3 3 0 0 1 6 0V6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><rect x="1.5" y="6" width="9" height="6.8" rx="1.8" fill="currentColor"/></svg>';
@@ -885,6 +1021,9 @@ button.row:disabled .wifi-icons {
   let scanCtrl = null;
   let scanTimer = null;
   let uploadBusy = false;
+  let bootErrBusy = false;
+  let updateBusy = false;
+  let updateRebooting = false;
   let settingsBusy = false;
   let srvBusy = false;
   let devIdTimer = null;
@@ -1147,6 +1286,157 @@ button.row:disabled .wifi-icons {
 
   $('btn-refresh').addEventListener('click', () => { runScan(); });
 
+  function parseLastBootError(raw) {
+    let code = '';
+    let detail = '';
+    for (const line of raw.split('\n')) {
+      if (line.startsWith('error_code=')) {
+        code = line.slice('error_code='.length).trim();
+      } else if (line.startsWith('error_detail=')) {
+        detail = line.slice('error_detail='.length).trim();
+      }
+    }
+    if (!detail) {
+      detail = raw.split('\n')[0].trim();
+    }
+    return { code, detail, raw };
+  }
+
+  function renderBootError() {
+    const raw = (S && typeof S.last_boot_error === 'string') ? S.last_boot_error.trim() : '';
+    const card = $('boot-err-card');
+    if (!raw) {
+      card.classList.add('hidden');
+      $('boot-err-code').textContent = '';
+      $('boot-err-detail').textContent = '';
+      $('boot-err-raw').textContent = '';
+      $('boot-err-raw-wrap').classList.add('hidden');
+      return;
+    }
+    const parsed = parseLastBootError(raw);
+    $('boot-err-code').textContent = parsed.code;
+    $('boot-err-detail').textContent = parsed.detail;
+    const hasExtra = raw !== parsed.detail;
+    $('boot-err-raw').textContent = hasExtra ? raw : '';
+    $('boot-err-raw-wrap').classList.toggle('hidden', !hasExtra);
+    $('btn-clear-boot-err').disabled = bootErrBusy;
+    card.classList.remove('hidden');
+  }
+
+  function renderUpdateSection() {
+    if (updateRebooting) return;
+    const canInstall = !!(S && S.can_install_update);
+    $('btn-update').disabled = !canInstall || updateBusy;
+    if (!updateBusy) {
+      $('update-lbl').textContent = 'Install System Update (.zip)';
+      $('update-spin').classList.add('hidden');
+      $('update-bar-track').classList.add('hidden');
+      $('update-bar-fill').style.width = '0%';
+      $('update-val').className = 'row-val';
+      $('update-val').textContent = '';
+    }
+    $('update-footer').textContent = canInstall
+      ? 'Select a Greenlight release .zip from your phone. Your car verifies and installs it while parked.'
+      : ((S && S.install_update_reason) || 'System update installation is unavailable on this boot.');
+  }
+
+  $('btn-clear-boot-err').addEventListener('click', async () => {
+    if (bootErrBusy) return;
+    bootErrBusy = true;
+    setErr('boot-err-msg', '');
+    $('btn-clear-boot-err').disabled = true;
+    try {
+      S = await api('/api/clear-boot-error', { method: 'POST', body: '{}' });
+      renderBootError();
+    } catch (err) {
+      setErr('boot-err-msg', err.message);
+    } finally {
+      bootErrBusy = false;
+      $('btn-clear-boot-err').disabled = false;
+    }
+  });
+
+  $('btn-update').addEventListener('click', () => {
+    if (!S || !S.can_install_update || updateBusy || updateRebooting) return;
+    setErr('update-err', '');
+    $('f-update').click();
+  });
+
+  $('f-update').addEventListener('change', () => {
+    const inp = $('f-update');
+    const file = inp.files && inp.files[0];
+    inp.value = '';
+    if (!file || updateBusy || updateRebooting) return;
+    if (file.size === 0) {
+      setErr('update-err', 'Selected update file is empty.');
+      return;
+    }
+    if (file.size > MAX_UPDATE_ZIP_BYTES) {
+      setErr('update-err', 'Update file exceeds the 64 MB limit.');
+      return;
+    }
+    startUpdateUpload(file);
+  });
+
+  function startUpdateUpload(file) {
+    abortActiveScan();
+    renderNearby();
+    updateBusy = true;
+    setErr('update-err', '');
+    $('btn-update').disabled = true;
+    $('update-spin').classList.remove('hidden');
+    $('update-val').className = 'row-val';
+    $('update-val').textContent = '';
+    $('update-lbl').textContent = 'Uploading... 0%';
+    $('update-bar-track').classList.remove('hidden');
+    $('update-bar-fill').style.width = '0%';
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/update', true);
+    xhr.timeout = UPDATE_UPLOAD_TIMEOUT_MS;
+    xhr.setRequestHeader('Content-Type', 'application/zip');
+
+    xhr.upload.onprogress = e => {
+      if (!e.lengthComputable || e.total <= 0) return;
+      const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+      $('update-bar-fill').style.width = pct + '%';
+      $('update-lbl').textContent = pct >= 100 ? 'Verifying on car...' : ('Uploading... ' + pct + '%');
+    };
+    xhr.upload.onload = () => {
+      $('update-bar-fill').style.width = '100%';
+      $('update-lbl').textContent = 'Verifying on car...';
+    };
+
+    const failUpdate = msg => {
+      updateBusy = false;
+      setErr('update-err', msg);
+      renderUpdateSection();
+    };
+
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText || '{}'); } catch (_e) {}
+      if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+        updateBusy = false;
+        updateRebooting = true;
+        $('btn-update').disabled = true;
+        $('update-spin').classList.add('hidden');
+        $('update-bar-fill').style.width = '100%';
+        $('update-lbl').textContent = 'Restarting car to install...';
+        $('update-val').className = 'row-val ok';
+        $('update-val').textContent = 'Verified';
+        $('update-footer').textContent = 'Update verified on car. Keep ignition steady while your car restarts to install.';
+        return;
+      }
+      failUpdate(data.error || ('Update failed (HTTP ' + xhr.status + ').'));
+    };
+    xhr.onerror = () => failUpdate(DISCONNECTED_MSG);
+    xhr.onabort = () => failUpdate('Update upload was cancelled.');
+    xhr.ontimeout = () => failUpdate('Update upload timed out. Re-open Wi-Fi Setup and try again.');
+
+    xhr.send(file);
+  }
+
   function renderDiagnostics() {
     const hasNets = !!(S && Array.isArray(S.networks) && S.networks.length > 0);
     $('btn-upload').disabled = !hasNets || uploadBusy;
@@ -1177,9 +1467,11 @@ button.row:disabled .wifi-icons {
   }
 
   function renderAll() {
+    renderBootError();
     renderWifiGroup();
     renderNearby();
     renderDiagnostics();
+    renderUpdateSection();
     renderMainMeta();
   }
 

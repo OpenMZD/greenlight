@@ -10,11 +10,60 @@ use super::radio_fsm::{PostDriveHoldState, QrSetupTrack, Wlan0RadioState};
 use super::{DevSyncController, DevSyncOutputs, DevSyncVehicleCtx};
 use greenlight_kodo::state::{DevQrPhase, DevWifiSetupUi, KodoInput, StackStr};
 use greenlight_sync::{
-    CompanionEvent, CompanionStatusSnapshot, DEFAULT_CONCURRENT_SCAN_VIF, SetupServerConfig,
-    SetupServerHandle, WifiScanMode, select_sta_iface,
+    ApplyStagedUpdateError, ApplyStagedUpdateFn, CompanionEvent, CompanionStatusSnapshot,
+    DEFAULT_CONCURRENT_SCAN_VIF, SetupServerConfig, SetupServerHandle, StagedBundleReceipt,
+    UpdateInstallGateFn, WifiScanMode, select_sta_iface,
 };
-use std::sync::mpsc::TryRecvError;
-use std::time::Instant;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const APPLY_STAGED_REPLY_POLL: Duration = Duration::from_millis(25);
+/// Strictly exceeds Layer-1 `mzdd`'s worst-case `mzb1 read` (5 s) + `verify-bundle` (20 s) +
+/// `syncfs` / `mzb1 set-next-action` / `flush_hw_prefs_blocking` commit budget.
+const APPLY_STAGED_REPLY_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// Synchronous oneshot reply channel returning Layer-1 verification outcome to Companion HTTP.
+pub(in crate::supervisor) type ApplyStagedReplyTx =
+    mpsc::SyncSender<Result<(), ApplyStagedUpdateError>>;
+
+/// Pending staged-update apply handoff from Companion HTTP to `SupervisorCtx` / `HalBridge`.
+/// Fails closed on [`Drop`] if unresolved so Companion HTTP never stalls until timeout.
+pub(in crate::supervisor) struct ApplyStagedUpdateRequest {
+    reply_tx: Option<ApplyStagedReplyTx>,
+}
+
+impl fmt::Debug for ApplyStagedUpdateRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApplyStagedUpdateRequest")
+            .field("has_reply_tx", &self.reply_tx.is_some())
+            .finish()
+    }
+}
+
+impl ApplyStagedUpdateRequest {
+    pub(in crate::supervisor) fn new(reply_tx: Option<ApplyStagedReplyTx>) -> Self {
+        Self { reply_tx }
+    }
+
+    pub(in crate::supervisor) fn resolve(mut self, result: Result<(), ApplyStagedUpdateError>) {
+        if let Some(tx) = self.reply_tx.take() {
+            let _ = tx.try_send(result);
+        }
+    }
+}
+
+impl Drop for ApplyStagedUpdateRequest {
+    fn drop(&mut self) {
+        if let Some(tx) = self.reply_tx.take() {
+            let _ = tx.try_send(Err(ApplyStagedUpdateError::Unavailable(
+                "System update request was cancelled before Layer-1 confirmed.".to_string(),
+            )));
+        }
+    }
+}
 
 impl DevSyncController {
     pub(super) fn start_qr_setup(
@@ -88,11 +137,37 @@ impl DevSyncController {
         } else {
             "Never".to_string()
         };
+        let hal_live = Arc::new(AtomicBool::new(vctx.hal_connected));
+        let qr_cancel = Arc::new(AtomicBool::new(false));
+        let (apply_tx, apply_rx) = mpsc::channel::<ApplyStagedReplyTx>();
+        let (can_install_update, install_update_reason) = self.update_install_policy(vctx);
+        let update_install_gate: Option<UpdateInstallGateFn> = if can_install_update {
+            let hal_flag = Arc::clone(&hal_live);
+            Some(Arc::new(move || {
+                if hal_flag.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err("Mazda HAL is offline; cannot install system update.".to_string())
+                }
+            }))
+        } else {
+            None
+        };
+        let on_apply_staged_update: Option<ApplyStagedUpdateFn> = if can_install_update {
+            Some(build_synchronous_apply_trigger(
+                Arc::clone(&hal_live),
+                Arc::clone(&qr_cancel),
+                apply_tx,
+            ))
+        } else {
+            None
+        };
         let srv_cfg = SetupServerConfig {
             bind_addr: self.env.setup_bind_addr,
             timeout: None,
             initial_config: self.config.clone(),
             state_dir: (!vctx.is_live_usb()).then(|| self.state_dir.clone()),
+            mzd_persist_dir: Some(self.env.mzd_persist_dir.clone()),
             log_sources: self.env.log_sources_override.clone(),
             status: CompanionStatusSnapshot {
                 queued_logs_count: queued_count,
@@ -107,12 +182,17 @@ impl DevSyncController {
                 wifi_scan_iface,
                 wifi_scan_mode,
                 ap_ssid: Some(ap_ssid.clone()),
+                can_install_update,
+                install_update_reason,
             },
             wifi_scanner: self.env.wifi_scanner.clone(),
             wifi_scan_backend: self.env.wifi_scan_backend.clone(),
+            update_install_gate,
+            on_apply_staged_update,
+            min_update_free_bytes: None,
         };
 
-        match SetupServerHandle::start(srv_cfg, None) {
+        match SetupServerHandle::start(srv_cfg, Some(qr_cancel)) {
             Ok(handle) => {
                 let url = handle.setup_url();
                 let mdns_active = handle.mdns_active();
@@ -135,6 +215,8 @@ impl DevSyncController {
                     handle,
                     host_port,
                     ap_ssid,
+                    hal_live,
+                    apply_staged_rx: apply_rx,
                 });
             }
             Err(e) => {
@@ -196,15 +278,26 @@ impl DevSyncController {
         }
     }
 
+    pub(super) fn notify_qr_hal_disconnected(&self) {
+        if let Wlan0RadioState::ApCompanion(ref qr) = self.wlan0 {
+            qr.hal_live.store(false, Ordering::Release);
+        }
+    }
+
     pub(super) fn poll_qr_setup(&mut self, vctx: DevSyncVehicleCtx, out: &mut DevSyncOutputs) {
         let mut events = Vec::new();
+        let mut apply_replies = Vec::new();
         let mut legacy_saved = None;
         let mut finished = false;
         let mut meta = None;
 
         if let Wlan0RadioState::ApCompanion(ref qr) = self.wlan0 {
+            qr.hal_live.store(vctx.hal_connected, Ordering::Release);
             while let Ok(ev) = qr.handle.try_recv_event() {
                 events.push(ev);
+            }
+            while let Ok(reply_tx) = qr.apply_staged_rx.try_recv() {
+                apply_replies.push(reply_tx);
             }
             match qr.handle.try_recv_config() {
                 Ok(cfg) => legacy_saved = Some(cfg),
@@ -278,6 +371,10 @@ impl DevSyncController {
             self.stop_qr_setup(true, out);
         }
 
+        for reply_tx in apply_replies {
+            self.enqueue_apply_staged_request(reply_tx, vctx, out);
+        }
+
         if upload_requested && vctx.is_parked_awake() {
             // Reap any immediately-finished QR server before handing off to `start_manual_upload`,
             // which drains `ApCompanion` off-thread on `wlan0` while leaving it up on `wlan1`.
@@ -285,4 +382,137 @@ impl DevSyncController {
             self.start_manual_upload(vctx, out);
         }
     }
+
+    fn update_install_policy(&self, vctx: DevSyncVehicleCtx) -> (bool, Option<String>) {
+        if vctx.is_live_usb() {
+            return (
+                false,
+                Some("System updates cannot be installed in Live-USB Try mode.".to_string()),
+            );
+        }
+        if !vctx.hal_connected {
+            return (
+                false,
+                Some("Mazda HAL is offline; cannot install system update.".to_string()),
+            );
+        }
+        if !self.env.staged_update_supported {
+            return (
+                false,
+                Some("System update installation requires a newer Layer-1 runtime.".to_string()),
+            );
+        }
+        (true, None)
+    }
+
+    fn enqueue_apply_staged_request(
+        &self,
+        reply_tx: ApplyStagedReplyTx,
+        vctx: DevSyncVehicleCtx,
+        out: &mut DevSyncOutputs,
+    ) {
+        let req = ApplyStagedUpdateRequest::new(Some(reply_tx));
+        if vctx.is_live_usb() {
+            req.resolve(Err(ApplyStagedUpdateError::Unavailable(
+                "System updates cannot be installed in Live-USB Try mode.".to_string(),
+            )));
+            return;
+        }
+        if !vctx.is_parked_awake() {
+            req.resolve(Err(ApplyStagedUpdateError::Unavailable(
+                "Shift to Park to install a system update.".to_string(),
+            )));
+            return;
+        }
+        if !vctx.hal_connected {
+            req.resolve(Err(ApplyStagedUpdateError::Unavailable(
+                "Mazda HAL is offline; cannot trigger system update.".to_string(),
+            )));
+            return;
+        }
+        if !self.env.staged_update_supported {
+            req.resolve(Err(ApplyStagedUpdateError::Unavailable(
+                "Layer-1 mzd-protocol does not yet expose UsbUpdateMode::ApplyStaged.".to_string(),
+            )));
+            return;
+        }
+        if out.apply_staged_update.is_some() {
+            req.resolve(Err(ApplyStagedUpdateError::Unavailable(
+                "Another system update request is already pending.".to_string(),
+            )));
+            return;
+        }
+        out.apply_staged_update = Some(req);
+    }
+}
+
+fn build_synchronous_apply_trigger(
+    hal_live: Arc<AtomicBool>,
+    qr_cancel: Arc<AtomicBool>,
+    apply_tx: mpsc::Sender<ApplyStagedReplyTx>,
+) -> ApplyStagedUpdateFn {
+    let req_tx = Arc::new(Mutex::new(apply_tx));
+    Arc::new(move |_receipt: &StagedBundleReceipt| {
+        if qr_cancel.load(Ordering::Acquire) {
+            return Err(ApplyStagedUpdateError::Unavailable(
+                "System update cancelled before Layer-1 confirmed.".to_string(),
+            ));
+        }
+        if !hal_live.load(Ordering::Acquire) {
+            return Err(ApplyStagedUpdateError::Unavailable(
+                "Mazda HAL is offline; cannot trigger system update.".to_string(),
+            ));
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        req_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(reply_tx)
+            .map_err(|_| {
+                ApplyStagedUpdateError::Unavailable(
+                    "Companion session closed before update could start.".to_string(),
+                )
+            })?;
+        let deadline = Instant::now() + APPLY_STAGED_REPLY_TIMEOUT;
+        loop {
+            // Drain any already-delivered Layer-1 verdict BEFORE checking `qr_cancel` so a
+            // concurrent reboot/shutdown cancel edge never discards an honest `HalFrame::Ack(Ok)`.
+            match reply_rx.try_recv() {
+                Ok(res) => return res,
+                Err(TryRecvError::Disconnected) => {
+                    return Err(ApplyStagedUpdateError::Unavailable(
+                        "Companion session closed before Layer-1 confirmed.".to_string(),
+                    ));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+            if qr_cancel.load(Ordering::Acquire) {
+                if let Ok(res) = reply_rx.try_recv() {
+                    return res;
+                }
+                return Err(ApplyStagedUpdateError::Unavailable(
+                    "System update cancelled before Layer-1 confirmed.".to_string(),
+                ));
+            }
+            match reply_rx.recv_timeout(APPLY_STAGED_REPLY_POLL) {
+                Ok(res) => return res,
+                Err(RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= deadline {
+                        if let Ok(res) = reply_rx.try_recv() {
+                            return res;
+                        }
+                        return Err(ApplyStagedUpdateError::Internal(
+                            "Timed out waiting for Layer-1 verification of staged update."
+                                .to_string(),
+                        ));
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(ApplyStagedUpdateError::Unavailable(
+                        "Companion session closed before Layer-1 confirmed.".to_string(),
+                    ));
+                }
+            }
+        }
+    })
 }

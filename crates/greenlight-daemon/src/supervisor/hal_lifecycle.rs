@@ -130,6 +130,8 @@ impl SupervisorCtx {
             "MZD_SHUTDOWN_REQUESTED: reason={reason:?} deadline_ms={deadline_ms} -> disconnecting CarPlay & flushing $MZD_GUEST_DIR"
         );
         self.power_sync.on_shutdown_requested();
+        self.hal
+            .fail_pending_apply_staged("System shutdown requested while verifying update.");
         let dev_out = self.dev_sync.on_shutdown_requested(reason);
         self.apply_dev_sync_outputs(dev_out, clock);
         self.subsys.set_audio_output_ready(false);

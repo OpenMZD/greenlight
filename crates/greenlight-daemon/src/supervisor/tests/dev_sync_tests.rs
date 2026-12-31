@@ -351,10 +351,15 @@ impl TestHarness {
             ..LogBundleSources::default()
         };
 
+        let mzd_persist_dir = root.path().join("mzd-persist");
+        fs::create_dir_all(&mzd_persist_dir).unwrap();
+
         let env = DevSyncEnv {
             setup_bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             ap_iface: "wlan0".to_string(),
             hostapd_conf_path: hostapd_conf,
+            mzd_persist_dir,
+            staged_update_supported: false,
             dev_diag_ram_marker: sys_dir.join("dev-diag-ram"),
             diag_queue_dir,
             ssh_runtime_dir,
@@ -3825,5 +3830,284 @@ fn legacy_dev_sync_json_ssh_keys_migrate_once_into_authorized_keys() {
     assert_eq!(ctrl2.config_snapshot().trusted_ssh_count, 0);
     assert!(!ctrl2.is_standing_ssh_running());
     assert!(!auth_file.exists());
+    ctrl2.shutdown_all();
+}
+
+#[test]
+fn hal_bridge_apply_staged_resolves_only_on_deferred_ack_and_fails_on_disconnect() {
+    use crate::mzd_adapter::MzdGuestClient;
+    use crate::supervisor::dev_sync::ApplyStagedUpdateRequest;
+    use crate::supervisor::hal_bridge::HalBridge;
+    use greenlight_sync::ApplyStagedUpdateError;
+    use mzd_protocol::{AckStatus, HAL_SOCK_FILE, HalAck, HalServer, UsbUpdateMode};
+    use std::sync::mpsc;
+
+    let td = TempDirGuard::new("hal-staged-ack");
+    let hal_srv = HalServer::bind(&td.path().join(HAL_SOCK_FILE)).unwrap();
+    let mut client = MzdGuestClient::new(td.path());
+    assert!(client.connect_with_wait(Duration::from_secs(1)));
+    let dl = Instant::now() + Duration::from_secs(2);
+    let _srv_conn = loop {
+        if let Ok(Some(c)) = hal_srv.accept_nonblocking() {
+            break c;
+        }
+        assert!(Instant::now() < dl, "timed out accepting HalServer conn");
+        thread::sleep(Duration::from_millis(2));
+    };
+    let mut bridge = HalBridge::from_client_for_test(client);
+    let mut engine = KodoEngine::new();
+
+    // 1. `mode = None` fails closed immediately without queuing any ACK.
+    let (tx0, rx0) = mpsc::sync_channel(1);
+    assert!(
+        bridge
+            .request_apply_staged_update(None, ApplyStagedUpdateRequest::new(Some(tx0)))
+            .is_err()
+    );
+    assert!(matches!(
+        rx0.try_recv(),
+        Ok(Err(ApplyStagedUpdateError::Unavailable(_)))
+    ));
+
+    // 2. Live dispatch defers resolution strictly until matching HalFrame::Ack(Ok).
+    let (tx1, rx1) = mpsc::sync_channel(1);
+    let cmd_id = bridge
+        .request_apply_staged_update(
+            Some(UsbUpdateMode::Install),
+            ApplyStagedUpdateRequest::new(Some(tx1)),
+        )
+        .unwrap();
+    assert!(
+        rx1.try_recv().is_err(),
+        "must not resolve before HalFrame::Ack arrives"
+    );
+
+    // Second concurrent request while verifying is rejected immediately.
+    let (tx_dup, rx_dup) = mpsc::sync_channel(1);
+    assert!(
+        bridge
+            .request_apply_staged_update(
+                Some(UsbUpdateMode::Install),
+                ApplyStagedUpdateRequest::new(Some(tx_dup)),
+            )
+            .is_err()
+    );
+    assert!(matches!(
+        rx_dup.try_recv(),
+        Ok(Err(ApplyStagedUpdateError::Unavailable(_)))
+    ));
+
+    // Unrelated ACK ID must not resolve pending apply_staged.
+    bridge.handle_lifecycle_ack(
+        cmd_id.wrapping_add(1),
+        &HalAck {
+            status: AckStatus::Ok,
+            persisted: false,
+            detail: "unrelated".to_string(),
+        },
+        false,
+        &mut engine,
+    );
+    assert!(rx1.try_recv().is_err());
+
+    // Matching Ok ACK with real Layer-1 mzdd prose resolves cleanly as Ok(()).
+    bridge.handle_lifecycle_ack(
+        cmd_id,
+        &HalAck {
+            status: AckStatus::Ok,
+            persisted: true,
+            detail: "staged update verified and armed; rebooting".to_string(),
+        },
+        false,
+        &mut engine,
+    );
+    assert_eq!(rx1.try_recv().unwrap(), Ok(()));
+
+    // 3. Matching BlockedByInterlock ACK fails closed with Unavailable.
+    let (tx2, rx2) = mpsc::sync_channel(1);
+    let cmd_id2 = bridge
+        .request_apply_staged_update(
+            Some(UsbUpdateMode::Install),
+            ApplyStagedUpdateRequest::new(Some(tx2)),
+        )
+        .unwrap();
+    bridge.handle_lifecycle_ack(
+        cmd_id2,
+        &HalAck {
+            status: AckStatus::BlockedByInterlock,
+            persisted: false,
+            detail: "vehicle moving".to_string(),
+        },
+        false,
+        &mut engine,
+    );
+    assert_eq!(
+        rx2.try_recv().unwrap(),
+        Err(ApplyStagedUpdateError::Unavailable(
+            "vehicle moving".to_string()
+        ))
+    );
+
+    // 4. HAL disconnect (`fail_pending_apply_staged`) fails closed immediately.
+    let (tx3, rx3) = mpsc::sync_channel(1);
+    let _cmd_id3 = bridge
+        .request_apply_staged_update(
+            Some(UsbUpdateMode::Install),
+            ApplyStagedUpdateRequest::new(Some(tx3)),
+        )
+        .unwrap();
+    bridge.fail_pending_apply_staged("Mazda HAL disconnected");
+    assert_eq!(
+        rx3.try_recv().unwrap(),
+        Err(ApplyStagedUpdateError::Unavailable(
+            "Mazda HAL disconnected".to_string()
+        ))
+    );
+}
+
+#[test]
+fn companion_update_policy_gates_live_usb_and_routes_synchronous_apply_trigger() {
+    let mut h = TestHarness::new("comp-upd-sync", vec!["wlan0".into()], false, false);
+    h.env.staged_update_supported = true;
+    fs::write(
+        h.env
+            .mzd_persist_dir
+            .join(greenlight_sync::LAST_BOOT_ERROR_FILENAME),
+        "error_code=E_VERIFY\nerror_detail=bad bundle\n",
+    )
+    .unwrap();
+
+    // Live-USB Try disables update install even when staged_update_supported is true.
+    let mut live_vctx = parked_running();
+    live_vctx.storage = StorageTarget::LiveUsbTry;
+    let mut ctrl_live = h.build_controller();
+    let _ = ctrl_live.handle_action(DevSyncAction::StartDevWifiSetup, live_vctx, Instant::now());
+    let live_addr: SocketAddr = ctrl_live
+        .setup_url()
+        .unwrap()
+        .strip_prefix("HTTP://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let resp_live = http_raw(
+        live_addr,
+        &format!("GET /api/state HTTP/1.1\r\nHost: {live_addr}\r\nConnection: close\r\n\r\n"),
+    );
+    assert!(resp_live.starts_with("HTTP/1.1 200 OK"));
+    assert!(resp_live.contains("\"can_install_update\":false"));
+    assert!(resp_live.contains("E_VERIFY"));
+    ctrl_live.shutdown_all();
+
+    // Installed + parked + HAL online accepts upload and cancels immediately on Reverse.
+    let mut ctrl = h.build_controller();
+    let vctx = parked_running();
+    let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+    let addr: SocketAddr = ctrl
+        .setup_url()
+        .unwrap()
+        .strip_prefix("HTTP://")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let resp_inst = http_raw(
+        addr,
+        &format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    );
+    assert!(resp_inst.starts_with("HTTP/1.1 200 OK"));
+    assert!(resp_inst.contains("\"can_install_update\":true"));
+
+    // Build a valid minimal update .zip using the standard `zip` crate.
+    let mut cur = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cur);
+        zw.start_file("cmu-boot.toml", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"schema = 1\nversion = \"2.0.1\"\n").unwrap();
+        zw.finish().unwrap();
+    }
+    let zip_bytes = cur.into_inner();
+    let mut raw_post = format!(
+        "POST /api/update HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        zip_bytes.len()
+    )
+    .into_bytes();
+    raw_post.extend_from_slice(&zip_bytes);
+
+    // 1. Synchronous trigger blocks HTTP until supervisor resolves with Ok -> 200 OK, even when
+    //    a concurrent Reboot shutdown cancels the QR server immediately afterward (no lost Ack(Ok)).
+    let post1 = raw_post.clone();
+    let t1 = thread::spawn(move || {
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(&post1).unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    });
+    let mut pending = None;
+    let dl = Instant::now() + Duration::from_secs(3);
+    while pending.is_none() && Instant::now() < dl {
+        let out = ctrl.poll(vctx, Instant::now());
+        if out.apply_staged_update.is_some() {
+            pending = out.apply_staged_update;
+        } else {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let req = pending.expect("supervisor must receive ApplyStagedUpdateRequest");
+    assert!(
+        !t1.is_finished(),
+        "HTTP must wait for supervisor resolution"
+    );
+    req.resolve(Ok(()));
+    let _ = ctrl.on_shutdown_requested(ShutdownReason::User);
+    let resp1 = t1.join().unwrap();
+    assert!(resp1.starts_with("HTTP/1.1 200 OK"));
+    assert!(resp1.contains("\"rebooting\":true"));
+    assert!(!resp1.contains("\"version\""));
+    ctrl.shutdown_all();
+
+    // 2. Shifting to Reverse while awaiting Layer-1 cancels Companion HTTP immediately with 409.
+    let mut ctrl2 = h.build_controller();
+    let _ = ctrl2.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+    let addr2: SocketAddr = ctrl2
+        .setup_url()
+        .unwrap()
+        .strip_prefix("HTTP://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut raw_post2 = format!(
+        "POST /api/update HTTP/1.1\r\nHost: {addr2}\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        zip_bytes.len()
+    )
+    .into_bytes();
+    raw_post2.extend_from_slice(&zip_bytes);
+    let t2 = thread::spawn(move || {
+        let mut s = std::net::TcpStream::connect(addr2).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(&raw_post2).unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    });
+    let mut pending2 = None;
+    let dl2 = Instant::now() + Duration::from_secs(3);
+    while pending2.is_none() && Instant::now() < dl2 {
+        let out = ctrl2.poll(vctx, Instant::now());
+        if out.apply_staged_update.is_some() {
+            pending2 = out.apply_staged_update;
+        } else {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let _held_req = pending2.expect("second ApplyStagedUpdateRequest");
+    let mut rev_ctx = vctx;
+    rev_ctx.interlock = VehicleInterlock::Reverse;
+    let _ = ctrl2.poll(rev_ctx, Instant::now());
+    let resp2 = t2.join().unwrap();
+    assert!(resp2.starts_with("HTTP/1.1 409 Conflict"));
+    assert!(resp2.contains("System update cancelled before Layer-1 confirmed"));
     ctrl2.shutdown_all();
 }

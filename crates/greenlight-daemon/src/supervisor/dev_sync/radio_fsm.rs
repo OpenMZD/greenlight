@@ -9,12 +9,14 @@
 //! - `PausedForSleep` carries no separate boolean flag to drift out of sync with `wlan0` state.
 //! - Optional secondary `wlan1` (`AuxWlan1Job`) work can never pause or restore `wlan0` CarPlay AP.
 
+use super::ApplyStagedReplyTx;
 use super::ssh_worker::LiveSshHandle;
 use super::sta_helpers::ApRestoreHandle;
 use super::upload_worker::UploadWorkerHandle;
 use greenlight_sync::SetupServerHandle;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -23,6 +25,8 @@ pub(super) struct QrSetupTrack {
     pub(super) handle: SetupServerHandle,
     pub(super) host_port: String,
     pub(super) ap_ssid: String,
+    pub(super) hal_live: Arc<AtomicBool>,
+    pub(super) apply_staged_rx: mpsc::Receiver<ApplyStagedReplyTx>,
 }
 
 /// Active parked Home Wi-Fi STA lease owned by either [`Wlan0RadioState::StaLiveSsh`]
