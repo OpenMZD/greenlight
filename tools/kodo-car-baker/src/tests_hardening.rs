@@ -10,14 +10,13 @@ use crate::glcar_write::{
     BakedMesh, GLCAR_HEADER_BYTES, MAT_BODY, MAT_FEATURE_LINE, MAT_GLASS, MAX_GLCAR_FILE_BYTES,
     RawVertex, crc32_ieee, pack_glcar,
 };
-use crate::json::{JsonValue, parse_json};
 use crate::manifest::{VehicleManifest, parse_manifest};
 use crate::math::{dot3, face_normal_or_zero, normalize3};
 use crate::mazda3_details::build_default_mazda3;
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
 
-fn pack_raw_glb(root: &JsonValue, bin: &[u8]) -> Vec<u8> {
-    let mut json_bytes = root.to_json_string().into_bytes();
+fn pack_raw_glb(root: &Value, bin: &[u8]) -> Vec<u8> {
+    let mut json_bytes = serde_json::to_vec(root).expect("encode json");
     while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(b' ');
     }
@@ -232,140 +231,68 @@ fn baker_enforces_512kib_cap_and_strict_inspect_parity() {
 
 #[test]
 fn glb_reader_rejects_sparse_external_buffer_bad_index_type_oom_and_inf_matrix() {
-    let make_base = || -> BTreeMap<String, JsonValue> {
-        let mut root = BTreeMap::new();
-        root.insert(
-            "asset".to_owned(),
-            JsonValue::Object(BTreeMap::from([(
-                "version".to_owned(),
-                JsonValue::String("2.0".to_owned()),
-            )])),
-        );
-        root.insert(
-            "nodes".to_owned(),
-            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
-                "mesh".to_owned(),
-                JsonValue::Number(0.0),
-            )]))]),
-        );
-        root.insert(
-            "meshes".to_owned(),
-            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
-                "primitives".to_owned(),
-                JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
-                    (
-                        "attributes".to_owned(),
-                        JsonValue::Object(BTreeMap::from([(
-                            "POSITION".to_owned(),
-                            JsonValue::Number(0.0),
-                        )])),
-                    ),
-                    ("indices".to_owned(), JsonValue::Number(1.0)),
-                ]))]),
-            )]))]),
-        );
-        root.insert(
-            "bufferViews".to_owned(),
-            JsonValue::Array(vec![
-                JsonValue::Object(BTreeMap::from([
-                    ("buffer".to_owned(), JsonValue::Number(0.0)),
-                    ("byteOffset".to_owned(), JsonValue::Number(0.0)),
-                    ("byteLength".to_owned(), JsonValue::Number(36.0)),
-                ])),
-                JsonValue::Object(BTreeMap::from([
-                    ("buffer".to_owned(), JsonValue::Number(0.0)),
-                    ("byteOffset".to_owned(), JsonValue::Number(36.0)),
-                    ("byteLength".to_owned(), JsonValue::Number(6.0)),
-                ])),
-            ]),
-        );
-        root.insert(
-            "accessors".to_owned(),
-            JsonValue::Array(vec![
-                JsonValue::Object(BTreeMap::from([
-                    ("bufferView".to_owned(), JsonValue::Number(0.0)),
-                    ("componentType".to_owned(), JsonValue::Number(5126.0)),
-                    ("count".to_owned(), JsonValue::Number(3.0)),
-                    ("type".to_owned(), JsonValue::String("VEC3".to_owned())),
-                ])),
-                JsonValue::Object(BTreeMap::from([
-                    ("bufferView".to_owned(), JsonValue::Number(1.0)),
-                    ("componentType".to_owned(), JsonValue::Number(5123.0)),
-                    ("count".to_owned(), JsonValue::Number(3.0)),
-                    ("type".to_owned(), JsonValue::String("SCALAR".to_owned())),
-                ])),
-            ]),
-        );
-        root
+    let make_base = || -> Value {
+        json!({
+            "asset": { "version": "2.0" },
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0 },
+                    "indices": 1
+                }]
+            }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": 36, "byteLength": 6 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+            ]
+        })
     };
     let bin = vec![0u8; 44];
 
     // 1. Sparse accessor rejected.
     let mut r_sparse = make_base();
-    if let Some(JsonValue::Array(accs)) = r_sparse.get_mut("accessors")
-        && let JsonValue::Object(a0) = &mut accs[0]
-    {
-        a0.insert("sparse".to_owned(), JsonValue::Object(BTreeMap::new()));
-    }
-    assert!(load_glb_bytes(&pack_raw_glb(&JsonValue::Object(r_sparse), &bin)).is_err());
+    r_sparse["accessors"][0]["sparse"] = json!({});
+    assert!(load_glb_bytes(&pack_raw_glb(&r_sparse, &bin)).is_err());
 
     // 2. Non-zero bufferView.buffer rejected.
     let mut r_buf1 = make_base();
-    if let Some(JsonValue::Array(bvs)) = r_buf1.get_mut("bufferViews")
-        && let JsonValue::Object(b0) = &mut bvs[0]
-    {
-        b0.insert("buffer".to_owned(), JsonValue::Number(1.0));
-    }
-    assert!(load_glb_bytes(&pack_raw_glb(&JsonValue::Object(r_buf1), &bin)).is_err());
+    r_buf1["bufferViews"][0]["buffer"] = json!(1);
+    assert!(load_glb_bytes(&pack_raw_glb(&r_buf1, &bin)).is_err());
 
     // 3. Non-SCALAR index accessor rejected.
     let mut r_vec_idx = make_base();
-    if let Some(JsonValue::Array(accs)) = r_vec_idx.get_mut("accessors")
-        && let JsonValue::Object(a1) = &mut accs[1]
-    {
-        a1.insert("type".to_owned(), JsonValue::String("VEC2".to_owned()));
-    }
-    assert!(load_glb_bytes(&pack_raw_glb(&JsonValue::Object(r_vec_idx), &bin)).is_err());
+    r_vec_idx["accessors"][1]["type"] = json!("VEC2");
+    assert!(load_glb_bytes(&pack_raw_glb(&r_vec_idx, &bin)).is_err());
 
     // 4. Huge count exceeding bufferView rejected BEFORE allocation (no OOM).
     let mut r_oom = make_base();
-    if let Some(JsonValue::Array(accs)) = r_oom.get_mut("accessors")
-        && let JsonValue::Object(a0) = &mut accs[0]
-    {
-        a0.insert("count".to_owned(), JsonValue::Number(1_000_000_000.0));
-    }
-    assert!(load_glb_bytes(&pack_raw_glb(&JsonValue::Object(r_oom), &bin)).is_err());
+    r_oom["accessors"][0]["count"] = json!(1_000_000_000);
+    assert!(load_glb_bytes(&pack_raw_glb(&r_oom, &bin)).is_err());
 
     // 5. Overflowing f64 -> f32 Inf translation rejected.
     let mut r_inf = make_base();
-    if let Some(JsonValue::Array(nodes)) = r_inf.get_mut("nodes")
-        && let JsonValue::Object(n0) = &mut nodes[0]
-    {
-        n0.insert(
-            "translation".to_owned(),
-            JsonValue::Array(vec![
-                JsonValue::Number(1e40),
-                JsonValue::Number(0.0),
-                JsonValue::Number(0.0),
-            ]),
-        );
-    }
-    assert!(load_glb_bytes(&pack_raw_glb(&JsonValue::Object(r_inf), &bin)).is_err());
+    r_inf["nodes"][0]["translation"] = json!([1e40, 0.0, 0.0]);
+    assert!(load_glb_bytes(&pack_raw_glb(&r_inf, &bin)).is_err());
 }
 
 #[test]
 fn json_surrogate_pairs_and_manifest_strictness_verified() {
     // Valid UTF-16 surrogate pair decodes cleanly (U+1F697 automobile).
-    let parsed = parse_json(r#"{"note": "\uD83D\uDE97 ok"}"#).expect("valid surrogate pair");
+    let parsed: Value =
+        serde_json::from_str(r#"{"note": "\uD83D\uDE97 ok"}"#).expect("valid surrogate pair");
     assert_eq!(
-        parsed.get("note").and_then(JsonValue::as_str),
+        parsed.get("note").and_then(Value::as_str),
         Some("\u{1F697} ok")
     );
 
     // Unpaired high/low surrogates and raw control chars rejected.
-    assert!(parse_json(r#"{"bad": "\uD83D"}"#).is_err());
-    assert!(parse_json(r#"{"bad": "\uDE97"}"#).is_err());
-    assert!(parse_json("{\"bad\": \"line1\nline2\"}").is_err());
+    assert!(serde_json::from_str::<Value>(r#"{"bad": "\uD83D"}"#).is_err());
+    assert!(serde_json::from_str::<Value>(r#"{"bad": "\uDE97"}"#).is_err());
+    assert!(serde_json::from_str::<Value>("{\"bad\": \"line1\nline2\"}").is_err());
 
     // Manifest control chars in display_name rejected.
     assert!(parse_manifest("id = \"car\"\ndisplay_name = \"Bad\\nName\"\n").is_err());

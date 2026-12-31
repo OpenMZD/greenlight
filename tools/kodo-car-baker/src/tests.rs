@@ -10,9 +10,8 @@ use crate::glcar_write::{
     RawVertex, VERT_FLAG_FEATURE_EDGE_NEG, VERT_FLAG_FEATURE_EDGE_POS, VERT_FLAG_FEATURE_LINE,
     crc32_ieee,
 };
-use crate::json::JsonValue;
 use crate::mazda3_details::build_default_mazda3;
-use std::collections::BTreeMap;
+use serde_json::json;
 
 fn push_box(mesh: &mut BakedMesh, center: [f32; 3], half: [f32; 3], mat_id: u8, wheel_id: u8) {
     let [cx, cy, cz] = center;
@@ -230,89 +229,33 @@ fn glb_node_trs_transform_and_blender_material_suffix_work() {
         }
     }
 
-    let mut root = BTreeMap::new();
-    root.insert(
-        "asset".to_owned(),
-        JsonValue::Object(BTreeMap::from([(
-            "version".to_owned(),
-            JsonValue::String("2.0".to_owned()),
-        )])),
-    );
-    root.insert("scene".to_owned(), JsonValue::Number(0.0));
-    root.insert(
-        "scenes".to_owned(),
-        JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
-            "nodes".to_owned(),
-            JsonValue::Array(vec![JsonValue::Number(0.0)]),
-        )]))]),
-    );
-    root.insert(
-        "nodes".to_owned(),
-        JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
-            (
-                "name".to_owned(),
-                JsonValue::String("wheel_fr.001".to_owned()),
-            ),
-            ("mesh".to_owned(), JsonValue::Number(0.0)),
-            (
-                "translation".to_owned(),
-                JsonValue::Array(vec![
-                    JsonValue::Number(0.5),
-                    JsonValue::Number(1.0),
-                    JsonValue::Number(2.0),
-                ]),
-            ),
-        ]))]),
-    );
-    root.insert(
-        "meshes".to_owned(),
-        JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
-            "primitives".to_owned(),
-            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
-                (
-                    "attributes".to_owned(),
-                    JsonValue::Object(BTreeMap::from([(
-                        "POSITION".to_owned(),
-                        JsonValue::Number(0.0),
-                    )])),
-                ),
-                ("material".to_owned(), JsonValue::Number(0.0)),
-            ]))]),
-        )]))]),
-    );
-    root.insert(
-        "materials".to_owned(),
-        JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
-            "name".to_owned(),
-            JsonValue::String("glass.001".to_owned()),
-        )]))]),
-    );
-    root.insert(
-        "buffers".to_owned(),
-        JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
-            "byteLength".to_owned(),
-            JsonValue::Number(bin.len() as f64),
-        )]))]),
-    );
-    root.insert(
-        "bufferViews".to_owned(),
-        JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
-            ("buffer".to_owned(), JsonValue::Number(0.0)),
-            ("byteOffset".to_owned(), JsonValue::Number(0.0)),
-            ("byteLength".to_owned(), JsonValue::Number(bin.len() as f64)),
-        ]))]),
-    );
-    root.insert(
-        "accessors".to_owned(),
-        JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
-            ("bufferView".to_owned(), JsonValue::Number(0.0)),
-            ("componentType".to_owned(), JsonValue::Number(5126.0)),
-            ("count".to_owned(), JsonValue::Number(3.0)),
-            ("type".to_owned(), JsonValue::String("VEC3".to_owned())),
-        ]))]),
-    );
+    let root = json!({
+        "asset": { "version": "2.0" },
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        "nodes": [{
+            "name": "wheel_fr.001",
+            "mesh": 0,
+            "translation": [0.5, 1.0, 2.0]
+        }],
+        "meshes": [{
+            "primitives": [{
+                "attributes": { "POSITION": 0 },
+                "material": 0
+            }]
+        }],
+        "materials": [{ "name": "glass.001" }],
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": bin.len() }],
+        "accessors": [{
+            "bufferView": 0,
+            "componentType": 5126,
+            "count": 3,
+            "type": "VEC3"
+        }]
+    });
 
-    let mut json_bytes = JsonValue::Object(root).to_json_string().into_bytes();
+    let mut json_bytes = serde_json::to_vec(&root).expect("encode gltf json");
     while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(b' ');
     }

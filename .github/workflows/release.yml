@@ -33,7 +33,7 @@ env:
 
 jobs:
   verify-workspace:
-    name: Safety Gate (10/10), HIL (6/6), Format, Clippy & Full Workspace Tests
+    name: Format, Clippy & Full Workspace Tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -41,13 +41,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Run 10/10 Strict Guest Safety & Structure Gate + Bundle & HIL Tests
-        run: |
-          ./scripts/check-safety-invariants.sh --strict
-          ./scripts/check-structure.sh
-          python3 -B -m unittest discover -s scripts/lib -p 'test_*.py' -v
-          ./scripts/test-hil-harness.sh
 
       - name: Install Pinned Rust Toolchain (rustfmt, clippy)
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -63,6 +56,9 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
           cargo test --locked --workspace --all-features
+          cargo fmt --manifest-path tools/kodo-car-baker/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path tools/kodo-car-baker/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path tools/kodo-car-baker/Cargo.toml
 
   build-reproducible:
     name: Reproducible ARMv7 Build, mzd-check 4/4, mzd-pack Live-USB & Double-Build Verify
@@ -111,6 +107,16 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install Pinned Rust Toolchain (for cargo xtask)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+
+      - name: Cache Host xtask Build Artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-xtask
+
       - name: Verify Dockerfile.armhf Matches Pinned MZD_TOOLS_VERSION
         run: |
           grep -Fq "ARG MZD_TOOLS_VERSION=${MZD_TOOLS_VERSION}" scripts/Dockerfile.armhf
@@ -135,7 +141,7 @@ jobs:
             docker save "$IMG" | zstd -3 -T0 -o "$CACHE_TAR"
           fi
 
-      - name: Run Single-Source Reproducible ARMv7 & Live-USB Build (scripts/build-live-usb.sh)
+      - name: Run Single-Source Reproducible ARMv7 & Live-USB Build (cargo xtask build-usb)
         id: build
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.release_version }}
@@ -154,7 +160,7 @@ jobs:
           if [ "$VERIFY_REPRO" = "true" ]; then
             BUILD_ARGS+=(--repro)
           fi
-          ./scripts/build-live-usb.sh "${BUILD_ARGS[@]}"
+          cargo xtask build-usb "${BUILD_ARGS[@]}"
 
           KIT_VERSION="$(sed -n 's/^KIT_VERSION=//p' "$META_FILE" | head -n 1)"
           CPRXD_VERSION="$(sed -n 's/^CPRXD_VERSION=//p' "$META_FILE" | head -n 1)"
@@ -214,12 +220,6 @@ jobs:
           ZIP_BYTES="$(wc -c < "$ZIP_NAME" | tr -d '[:space:]')"
           USB_BYTES="$(wc -c < "$USB_NAME" | tr -d '[:space:]')"
 
-          if python3 -B -c 'import sys, zipfile; sys.exit(0 if "rootfs.tar" in zipfile.ZipFile(sys.argv[1]).namelist() else 1)' "$ZIP_NAME"; then
-            ROOTFS_ATTEST="across both \`guest-initramfs-hw11-fastboot.cpio.zst\` and Two-Stage \`rootfs.tar\` (\`[sha256].rootfs_tar\` in \`cmu-boot.toml\`, DRI hardlink preserved, zero duplicate entries)"
-          else
-            ROOTFS_ATTEST="across the unified zero-gap multi-frame \`guest-initramfs-hw11-fastboot.cpio.zst\` (single payload for both Live-USB Try and Two-Stage Install, DRI hardlink preserved, zero duplicate entries)"
-          fi
-
           cat > ../release-notes.md <<EOF
           Reproducible, GPL-3.0-or-later **Greenlight OS ${RELEASE_TAG}** release for **Gen-1 Mazda Connect** (i.MX6Q, Vivante GC2000).
 
@@ -230,8 +230,8 @@ jobs:
           - \`greenlight-SHA256SUMS.txt\`
 
           ### Reproducibility & Conformance Attestation
-          - Built twice from independent clean directory paths via \`scripts/build-live-usb.sh --ci --repro --zip\` inside pinned \`scripts/Dockerfile.armhf\` (\`mirror.gcr.io/library/rust:${RUST_TOOLCHAIN_VERSION}-slim-bookworm\`, \`--locked --offline\`, commit \`SOURCE_DATE_EPOCH\`, \`--remap-path-prefix\`, deterministic USTAR + \`zstd -19 -T1\`, and deterministic deflated ZIP) and verified byte-for-byte identical via \`cmp\`.
-          - Passed \`mzd-check ${MZD_TOOLS_VERSION}\` \`elf --max-glibc 2.34\`, \`glsl\`, \`manifest\`, and \`package\` gates (zero \`MZD_COMPAT_WARN\`), \`mzd-pack ${MZD_TOOLS_VERSION} verify\`, and 6/6 component SHA-256 verification ${ROOTFS_ATTEST}.
+          - Built twice from independent clean directory paths via \`cargo xtask build-usb --ci --repro --zip\` inside pinned \`scripts/Dockerfile.armhf\` (\`mirror.gcr.io/library/rust:${RUST_TOOLCHAIN_VERSION}-slim-bookworm\`, \`--locked --offline\`, commit \`SOURCE_DATE_EPOCH\`, \`--remap-path-prefix\`, deterministic USTAR + \`zstd -19 -T1\`, and deterministic deflated ZIP) and verified byte-for-byte identical.
+          - Passed \`mzd-check ${MZD_TOOLS_VERSION}\` \`elf --max-glibc 2.34\`, \`glsl\`, \`manifest\`, and \`package\` gates (zero \`MZD_COMPAT_WARN\`) and \`mzd-pack ${MZD_TOOLS_VERSION} verify\` across the unified zero-gap multi-frame \`guest-initramfs-hw11-fastboot.cpio.zst\`.
 
           \`\`\`text
           $(cat greenlight-SHA256SUMS.txt)

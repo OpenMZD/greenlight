@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Structural complexity guardrails for Greenlight OS (enforced via [workspace.lints.clippy]
-# under CI's `-D warnings` and ratcheted monotonically by scripts/check-structure.sh).
+# under CI's `-D warnings`).
 # Thresholds target natural domain modularity rather than artificial code-golfing.
 too-many-lines-threshold = 150
 too-many-arguments-threshold = 8

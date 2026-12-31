@@ -6,7 +6,6 @@ mod glb_read;
 mod glb_write;
 mod glcar_inspect;
 mod glcar_write;
-mod json;
 mod manifest;
 mod math;
 mod mazda3_details;
@@ -20,6 +19,7 @@ mod tests;
 #[cfg(test)]
 mod tests_hardening;
 
+use clap::{Parser, Subcommand};
 use creases::{append_auto_feature_lines, weld_mesh};
 use glb_read::load_glb_bytes;
 use glb_write::write_glb_bytes;
@@ -27,44 +27,55 @@ use glcar_inspect::validate_and_inspect_glcar;
 use glcar_write::{BakeSummary, MATERIAL_NAMES, pack_glcar};
 use manifest::parse_manifest;
 use mazda3_details::build_default_mazda3;
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
+#[derive(Parser)]
+#[command(
+    name = "kodo-car-baker",
+    about = "Offline glTF 2.0 (.glb) -> .glcar vehicle pack baker"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Bake a glTF 2.0 .glb and manifest.toml into a .glcar pack.
+    Bake {
+        #[arg(long)]
+        glb: PathBuf,
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Emit the clean-room Mazda3 BM hatchback .glb + manifest.toml (and optional .glcar).
+    EmitDefaultMazda3 {
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long)]
+        bake_out: Option<PathBuf>,
+    },
+    /// Validate and inspect an existing .glcar vehicle pack.
+    Inspect { path: PathBuf },
+}
+
 fn main() {
-    if let Err(err) = run(env::args().skip(1).collect()) {
+    let cli = Cli::parse();
+    let res = match cli.command {
+        Cmd::Bake { glb, manifest, out } => cmd_bake(&glb, &manifest, &out),
+        Cmd::EmitDefaultMazda3 { out_dir, bake_out } => {
+            cmd_emit_default_mazda3(&out_dir, bake_out.as_deref())
+        }
+        Cmd::Inspect { path } => cmd_inspect(&path),
+    };
+    if let Err(err) = res {
         eprintln!("error: {err}");
         process::exit(1);
     }
-}
-
-fn run(args: Vec<String>) -> Result<(), String> {
-    let Some(cmd) = args.first().map(String::as_str) else {
-        print_usage();
-        return Err("missing subcommand".to_owned());
-    };
-    match cmd {
-        "bake" => cmd_bake(&args[1..]),
-        "emit-default-mazda3" => cmd_emit_default_mazda3(&args[1..]),
-        "inspect" => cmd_inspect(&args[1..]),
-        "-h" | "--help" | "help" => {
-            print_usage();
-            Ok(())
-        }
-        other => Err(format!("unknown subcommand '{other}' (run --help)")),
-    }
-}
-
-fn print_usage() {
-    eprintln!(
-        "kodo-car-baker: offline glTF 2.0 (.glb) -> .glcar vehicle pack baker\n\
-         \n\
-         USAGE:\n\
-           kodo-car-baker bake --glb <model.glb> --manifest <manifest.toml> --out <pack.glcar>\n\
-           kodo-car-baker emit-default-mazda3 --out-dir <assets/vehicles/mazda3-bm-hatch> [--bake-out <pack.glcar>]\n\
-           kodo-car-baker inspect <pack.glcar>"
-    );
 }
 
 pub fn bake_glb_to_glcar(glb_bytes: &[u8], manifest_src: &str) -> Result<BakeSummary, String> {
@@ -91,18 +102,14 @@ pub fn bake_glb_to_glcar(glb_bytes: &[u8], manifest_src: &str) -> Result<BakeSum
     Ok(summary)
 }
 
-fn cmd_bake(args: &[String]) -> Result<(), String> {
-    let glb_path = required_flag(args, "--glb")?;
-    let manifest_path = required_flag(args, "--manifest")?;
-    let out_path = required_flag(args, "--out")?;
-
+fn cmd_bake(glb_path: &Path, manifest_path: &Path, out_path: &Path) -> Result<(), String> {
     let glb_bytes =
-        fs::read(&glb_path).map_err(|e| format!("failed reading '{}': {e}", glb_path.display()))?;
-    let manifest_src = fs::read_to_string(&manifest_path)
+        fs::read(glb_path).map_err(|e| format!("failed reading '{}': {e}", glb_path.display()))?;
+    let manifest_src = fs::read_to_string(manifest_path)
         .map_err(|e| format!("failed reading '{}': {e}", manifest_path.display()))?;
 
     let summary = bake_glb_to_glcar(&glb_bytes, &manifest_src)?;
-    write_parent_and_file(&out_path, &summary.bytes)?;
+    write_parent_and_file(out_path, &summary.bytes)?;
 
     for w in &summary.warnings {
         eprintln!("warning: {w}");
@@ -118,10 +125,7 @@ fn cmd_bake(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_emit_default_mazda3(args: &[String]) -> Result<(), String> {
-    let out_dir = required_flag(args, "--out-dir")?;
-    let bake_out = optional_flag(args, "--bake-out")?;
-
+fn cmd_emit_default_mazda3(out_dir: &Path, bake_out: Option<&Path>) -> Result<(), String> {
     let generated = build_default_mazda3();
     let glb_bytes = write_glb_bytes(&generated.mesh)?;
     let glb_path = out_dir.join("model.glb");
@@ -137,7 +141,7 @@ fn cmd_emit_default_mazda3(args: &[String]) -> Result<(), String> {
 
     if let Some(out_glcar) = bake_out {
         let summary = bake_glb_to_glcar(&glb_bytes, &generated.manifest_toml)?;
-        write_parent_and_file(&out_glcar, &summary.bytes)?;
+        write_parent_and_file(out_glcar, &summary.bytes)?;
         for w in &summary.warnings {
             eprintln!("warning: {w}");
         }
@@ -153,11 +157,8 @@ fn cmd_emit_default_mazda3(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_inspect(args: &[String]) -> Result<(), String> {
-    let Some(path_str) = args.first() else {
-        return Err("inspect requires <pack.glcar>".to_owned());
-    };
-    let bytes = fs::read(path_str).map_err(|e| format!("failed reading '{path_str}': {e}"))?;
+fn cmd_inspect(path: &Path) -> Result<(), String> {
+    let bytes = fs::read(path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
     let info = validate_and_inspect_glcar(&bytes)?;
 
     println!("id:           {}", info.id);
@@ -202,24 +203,6 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         println!("  [{idx:2}] {label:<18} {cnt} verts");
     }
     Ok(())
-}
-
-fn required_flag(args: &[String], flag: &str) -> Result<PathBuf, String> {
-    optional_flag(args, flag)?.ok_or_else(|| format!("missing required flag {flag}"))
-}
-
-fn optional_flag(args: &[String], flag: &str) -> Result<Option<PathBuf>, String> {
-    let mut i = 0usize;
-    while i < args.len() {
-        if args[i] == flag {
-            let val = args
-                .get(i + 1)
-                .ok_or_else(|| format!("flag {flag} requires a value"))?;
-            return Ok(Some(PathBuf::from(val)));
-        }
-        i += 1;
-    }
-    Ok(None)
 }
 
 fn write_parent_and_file(path: &Path, data: &[u8]) -> Result<(), String> {

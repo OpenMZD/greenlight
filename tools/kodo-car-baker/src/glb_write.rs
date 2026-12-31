@@ -5,7 +5,7 @@ use crate::glcar_write::{
     BakedMesh, MAT_FEATURE_LINE, MATERIAL_NAMES, VERT_FLAG_FEATURE_EDGE_NEG,
     VERT_FLAG_FEATURE_EDGE_POS,
 };
-use crate::json::JsonValue;
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 const GLB_MAGIC: u32 = 0x4654_6C67;
@@ -86,11 +86,11 @@ pub fn write_glb_bytes(mesh: &BakedMesh) -> Result<Vec<u8>, String> {
     }
 
     let mut bin: Vec<u8> = Vec::new();
-    let mut buffer_views: Vec<JsonValue> = Vec::new();
-    let mut accessors: Vec<JsonValue> = Vec::new();
-    let mut meshes_json: Vec<JsonValue> = Vec::new();
-    let mut nodes_json: Vec<JsonValue> = Vec::new();
-    let mut scene_nodes: Vec<JsonValue> = Vec::new();
+    let mut buffer_views: Vec<Value> = Vec::new();
+    let mut accessors: Vec<Value> = Vec::new();
+    let mut meshes_json: Vec<Value> = Vec::new();
+    let mut nodes_json: Vec<Value> = Vec::new();
+    let mut scene_nodes: Vec<usize> = Vec::new();
 
     for (wheel_id, mats) in &by_node {
         let mut prims_json = Vec::new();
@@ -112,9 +112,9 @@ pub fn write_glb_bytes(mesh: &BakedMesh) -> Result<Vec<u8>, String> {
             let idx_acc =
                 push_u16_buffer(&mut bin, &mut buffer_views, &mut accessors, &bucket.indices);
 
-            let mut attrs = BTreeMap::new();
-            attrs.insert("POSITION".to_owned(), JsonValue::Number(pos_acc as f64));
-            attrs.insert("NORMAL".to_owned(), JsonValue::Number(nrm_acc as f64));
+            let mut attrs = Map::new();
+            attrs.insert("POSITION".to_owned(), json!(pos_acc));
+            attrs.insert("NORMAL".to_owned(), json!(nrm_acc));
             if bucket.has_edge_uv && bucket.texcoords.len() == bucket.positions.len() {
                 let uv_acc = push_vec2_buffer(
                     &mut bin,
@@ -122,15 +122,14 @@ pub fn write_glb_bytes(mesh: &BakedMesh) -> Result<Vec<u8>, String> {
                     &mut accessors,
                     &bucket.texcoords,
                 );
-                attrs.insert("TEXCOORD_0".to_owned(), JsonValue::Number(uv_acc as f64));
+                attrs.insert("TEXCOORD_0".to_owned(), json!(uv_acc));
             }
-
-            let mut prim = BTreeMap::new();
-            prim.insert("attributes".to_owned(), JsonValue::Object(attrs));
-            prim.insert("indices".to_owned(), JsonValue::Number(idx_acc as f64));
-            prim.insert("material".to_owned(), JsonValue::Number(f64::from(mat_id)));
-            prim.insert("mode".to_owned(), JsonValue::Number(4.0));
-            prims_json.push(JsonValue::Object(prim));
+            prims_json.push(json!({
+                "attributes": Value::Object(attrs),
+                "indices": idx_acc,
+                "material": mat_id,
+                "mode": 4
+            }));
         }
 
         let node_name = NODE_NAMES
@@ -138,32 +137,33 @@ pub fn write_glb_bytes(mesh: &BakedMesh) -> Result<Vec<u8>, String> {
             .copied()
             .unwrap_or("chassis");
         let mesh_idx = meshes_json.len();
-        let mut mesh_obj = BTreeMap::new();
-        mesh_obj.insert("name".to_owned(), JsonValue::String(node_name.to_owned()));
-        mesh_obj.insert("primitives".to_owned(), JsonValue::Array(prims_json));
-        meshes_json.push(JsonValue::Object(mesh_obj));
-
+        meshes_json.push(json!({ "name": node_name, "primitives": prims_json }));
         let node_idx = nodes_json.len();
-        let mut node_obj = BTreeMap::new();
-        node_obj.insert("name".to_owned(), JsonValue::String(node_name.to_owned()));
-        node_obj.insert("mesh".to_owned(), JsonValue::Number(mesh_idx as f64));
-        nodes_json.push(JsonValue::Object(node_obj));
-        scene_nodes.push(JsonValue::Number(node_idx as f64));
+        nodes_json.push(json!({ "name": node_name, "mesh": mesh_idx }));
+        scene_nodes.push(node_idx);
     }
 
     while !bin.len().is_multiple_of(4) {
         bin.push(0);
     }
 
-    let root = build_gltf_root(
-        bin.len(),
-        buffer_views,
-        accessors,
-        meshes_json,
-        nodes_json,
-        scene_nodes,
-    );
-    let mut json_bytes = root.to_json_string().into_bytes();
+    let materials: Vec<Value> = MATERIAL_NAMES
+        .iter()
+        .map(|&name| json!({ "name": name }))
+        .collect();
+    let root = json!({
+        "asset": { "version": "2.0", "generator": "kodo-car-baker" },
+        "scene": 0,
+        "scenes": [{ "nodes": scene_nodes }],
+        "nodes": nodes_json,
+        "meshes": meshes_json,
+        "materials": materials,
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": buffer_views,
+        "accessors": accessors
+    });
+
+    let mut json_bytes = serde_json::to_vec(&root).map_err(|e| format!("glTF JSON encode: {e}"))?;
     while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(b' ');
     }
@@ -182,59 +182,10 @@ pub fn write_glb_bytes(mesh: &BakedMesh) -> Result<Vec<u8>, String> {
     Ok(glb)
 }
 
-fn build_gltf_root(
-    bin_len: usize,
-    buffer_views: Vec<JsonValue>,
-    accessors: Vec<JsonValue>,
-    meshes: Vec<JsonValue>,
-    nodes: Vec<JsonValue>,
-    scene_nodes: Vec<JsonValue>,
-) -> JsonValue {
-    let mut asset = BTreeMap::new();
-    asset.insert("version".to_owned(), JsonValue::String("2.0".to_owned()));
-    asset.insert(
-        "generator".to_owned(),
-        JsonValue::String("kodo-car-baker".to_owned()),
-    );
-
-    let mut buffer = BTreeMap::new();
-    buffer.insert("byteLength".to_owned(), JsonValue::Number(bin_len as f64));
-
-    let mut scene = BTreeMap::new();
-    scene.insert("nodes".to_owned(), JsonValue::Array(scene_nodes));
-
-    let materials: Vec<JsonValue> = MATERIAL_NAMES
-        .iter()
-        .map(|&name| {
-            let mut m = BTreeMap::new();
-            m.insert("name".to_owned(), JsonValue::String(name.to_owned()));
-            JsonValue::Object(m)
-        })
-        .collect();
-
-    let mut root = BTreeMap::new();
-    root.insert("asset".to_owned(), JsonValue::Object(asset));
-    root.insert("scene".to_owned(), JsonValue::Number(0.0));
-    root.insert(
-        "scenes".to_owned(),
-        JsonValue::Array(vec![JsonValue::Object(scene)]),
-    );
-    root.insert("nodes".to_owned(), JsonValue::Array(nodes));
-    root.insert("meshes".to_owned(), JsonValue::Array(meshes));
-    root.insert("materials".to_owned(), JsonValue::Array(materials));
-    root.insert(
-        "buffers".to_owned(),
-        JsonValue::Array(vec![JsonValue::Object(buffer)]),
-    );
-    root.insert("bufferViews".to_owned(), JsonValue::Array(buffer_views));
-    root.insert("accessors".to_owned(), JsonValue::Array(accessors));
-    JsonValue::Object(root)
-}
-
 fn push_vec3_buffer(
     bin: &mut Vec<u8>,
-    bvs: &mut Vec<JsonValue>,
-    accs: &mut Vec<JsonValue>,
+    bvs: &mut Vec<Value>,
+    accs: &mut Vec<Value>,
     vecs: &[[f32; 3]],
     with_bounds: bool,
 ) -> usize {
@@ -253,51 +204,35 @@ fn push_vec3_buffer(
     }
     let byte_length = bin.len() - byte_offset;
     let bv_idx = bvs.len();
-    let mut bv = BTreeMap::new();
-    bv.insert("buffer".to_owned(), JsonValue::Number(0.0));
-    bv.insert(
-        "byteOffset".to_owned(),
-        JsonValue::Number(byte_offset as f64),
-    );
-    bv.insert(
-        "byteLength".to_owned(),
-        JsonValue::Number(byte_length as f64),
-    );
-    bv.insert("target".to_owned(), JsonValue::Number(34_962.0)); // ARRAY_BUFFER
-    bvs.push(JsonValue::Object(bv));
+    bvs.push(json!({
+        "buffer": 0,
+        "byteOffset": byte_offset,
+        "byteLength": byte_length,
+        "target": 34_962
+    }));
 
     let acc_idx = accs.len();
-    let mut acc = BTreeMap::new();
-    acc.insert("bufferView".to_owned(), JsonValue::Number(bv_idx as f64));
-    acc.insert("componentType".to_owned(), JsonValue::Number(5126.0)); // FLOAT
-    acc.insert("count".to_owned(), JsonValue::Number(vecs.len() as f64));
-    acc.insert("type".to_owned(), JsonValue::String("VEC3".to_owned()));
-    if with_bounds && !vecs.is_empty() {
-        acc.insert(
-            "min".to_owned(),
-            JsonValue::Array(
-                mn.iter()
-                    .map(|&v| JsonValue::Number(f64::from(v)))
-                    .collect(),
-            ),
-        );
-        acc.insert(
-            "max".to_owned(),
-            JsonValue::Array(
-                mx.iter()
-                    .map(|&v| JsonValue::Number(f64::from(v)))
-                    .collect(),
-            ),
-        );
+    let mut acc = json!({
+        "bufferView": bv_idx,
+        "componentType": 5126,
+        "count": vecs.len(),
+        "type": "VEC3"
+    });
+    if with_bounds
+        && !vecs.is_empty()
+        && let Some(obj) = acc.as_object_mut()
+    {
+        obj.insert("min".to_owned(), json!([mn[0], mn[1], mn[2]]));
+        obj.insert("max".to_owned(), json!([mx[0], mx[1], mx[2]]));
     }
-    accs.push(JsonValue::Object(acc));
+    accs.push(acc);
     acc_idx
 }
 
 fn push_vec2_buffer(
     bin: &mut Vec<u8>,
-    bvs: &mut Vec<JsonValue>,
-    accs: &mut Vec<JsonValue>,
+    bvs: &mut Vec<Value>,
+    accs: &mut Vec<Value>,
     vecs: &[[f32; 2]],
 ) -> usize {
     while !bin.len().is_multiple_of(4) {
@@ -310,33 +245,26 @@ fn push_vec2_buffer(
     }
     let byte_length = bin.len() - byte_offset;
     let bv_idx = bvs.len();
-    let mut bv = BTreeMap::new();
-    bv.insert("buffer".to_owned(), JsonValue::Number(0.0));
-    bv.insert(
-        "byteOffset".to_owned(),
-        JsonValue::Number(byte_offset as f64),
-    );
-    bv.insert(
-        "byteLength".to_owned(),
-        JsonValue::Number(byte_length as f64),
-    );
-    bv.insert("target".to_owned(), JsonValue::Number(34_962.0));
-    bvs.push(JsonValue::Object(bv));
-
+    bvs.push(json!({
+        "buffer": 0,
+        "byteOffset": byte_offset,
+        "byteLength": byte_length,
+        "target": 34_962
+    }));
     let acc_idx = accs.len();
-    let mut acc = BTreeMap::new();
-    acc.insert("bufferView".to_owned(), JsonValue::Number(bv_idx as f64));
-    acc.insert("componentType".to_owned(), JsonValue::Number(5126.0));
-    acc.insert("count".to_owned(), JsonValue::Number(vecs.len() as f64));
-    acc.insert("type".to_owned(), JsonValue::String("VEC2".to_owned()));
-    accs.push(JsonValue::Object(acc));
+    accs.push(json!({
+        "bufferView": bv_idx,
+        "componentType": 5126,
+        "count": vecs.len(),
+        "type": "VEC2"
+    }));
     acc_idx
 }
 
 fn push_u16_buffer(
     bin: &mut Vec<u8>,
-    bvs: &mut Vec<JsonValue>,
-    accs: &mut Vec<JsonValue>,
+    bvs: &mut Vec<Value>,
+    accs: &mut Vec<Value>,
     indices: &[u16],
 ) -> usize {
     while !bin.len().is_multiple_of(4) {
@@ -348,25 +276,18 @@ fn push_u16_buffer(
     }
     let byte_length = bin.len() - byte_offset;
     let bv_idx = bvs.len();
-    let mut bv = BTreeMap::new();
-    bv.insert("buffer".to_owned(), JsonValue::Number(0.0));
-    bv.insert(
-        "byteOffset".to_owned(),
-        JsonValue::Number(byte_offset as f64),
-    );
-    bv.insert(
-        "byteLength".to_owned(),
-        JsonValue::Number(byte_length as f64),
-    );
-    bv.insert("target".to_owned(), JsonValue::Number(34_963.0)); // ELEMENT_ARRAY_BUFFER
-    bvs.push(JsonValue::Object(bv));
-
+    bvs.push(json!({
+        "buffer": 0,
+        "byteOffset": byte_offset,
+        "byteLength": byte_length,
+        "target": 34_963
+    }));
     let acc_idx = accs.len();
-    let mut acc = BTreeMap::new();
-    acc.insert("bufferView".to_owned(), JsonValue::Number(bv_idx as f64));
-    acc.insert("componentType".to_owned(), JsonValue::Number(5123.0)); // UNSIGNED_SHORT
-    acc.insert("count".to_owned(), JsonValue::Number(indices.len() as f64));
-    acc.insert("type".to_owned(), JsonValue::String("SCALAR".to_owned()));
-    accs.push(JsonValue::Object(acc));
+    accs.push(json!({
+        "bufferView": bv_idx,
+        "componentType": 5123,
+        "count": indices.len(),
+        "type": "SCALAR"
+    }));
     acc_idx
 }

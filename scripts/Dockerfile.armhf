@@ -16,14 +16,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         binutils-arm-linux-gnueabihf \
         ca-certificates \
-        curl \
         gcc-arm-linux-gnueabihf \
-        git \
         libc6-dev-armhf-cross \
         pkg-config \
-        python3 \
         tar \
-        zip \
         zstd \
     && rm -rf /var/lib/apt/lists/* \
     && rustup component add clippy rustfmt \
