@@ -229,12 +229,12 @@ fn pack_pass(ctx: &PassCtx<'_>, src: &Path, tgt: &Path, dist: &Path) -> DynResul
         fs::write(&diag, b"")?;
         set_mode(&diag, 0o644)?;
     }
-    run_ok(
-        Command::new(&ctx.tools.pack_bin)
-            .args(["verify", "--dir"])
-            .arg(&usb_dir),
-        "mzd-pack verify",
-    )?;
+    let mut verify = Command::new(&ctx.tools.pack_bin);
+    verify.args(["verify", "--dir"]).arg(&usb_dir);
+    if !Path::new("/local-base/base.tar.zst").is_file() {
+        verify.arg("--strict-consumer");
+    }
+    run_ok(&mut verify, "mzd-pack verify")?;
 
     let fast = ctx.args.pack.fast && !ctx.args.mode.ci && !ctx.args.mode.repro;
     write_tar_zst(
@@ -410,8 +410,10 @@ fn stage_guest_toml(src: &Path, stage: &Path, ver: &str) -> DynResult<PathBuf> {
         return Ok(src.join("mzd-guest.toml"));
     }
     fs::create_dir_all(stage)?;
-    if src.join("assets").is_dir() {
-        copy_tree(&src.join("assets"), &stage.join("assets"))?;
+    for dir in ["assets", "rootfs"] {
+        if src.join(dir).is_dir() {
+            copy_tree(&src.join(dir), &stage.join(dir))?;
+        }
     }
     for f in ["Cargo.toml", "Cargo.lock"] {
         fs::copy(src.join(f), stage.join(f))?;

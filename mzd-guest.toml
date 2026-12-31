@@ -8,6 +8,7 @@ version = "2.0.0"
 license = "GPL-3.0-or-later"
 board = "mazda-gen1"
 entrypoint = "/usr/bin/greenlightd"
+rootfs = "rootfs"
 args = ["--cmu"]
 assets = ["assets/carplay-oem"]
 install_tips = [
