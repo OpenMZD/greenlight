@@ -48,17 +48,17 @@ To check persistence in a compatible `mzd-vm`, reuse the same data directory acr
 `cargo xtask build-usb` (`tools/xtask`) is the single-source-of-truth pure-Rust builder used identically by local development, GitHub Actions CI, and Releases. It builds inside the pinned Bookworm Docker image (`scripts/Dockerfile.armhf`, matching `MZD_TOOLS_VERSION` and `GLIBC <= 2.34`), runs ARMv7 Clippy and `mzd-check` 4/4 (`elf --max-glibc 2.34`, `glsl`, `manifest`, `package`), and packs a unified zero-gap multi-frame `guest-initramfs-hw11-fastboot.cpio.zst` serving both **Live-USB Try** and **Two-Stage `p3`/`p4` Install**.
 
 ```bash
-# Fast ARMv7 Clippy + stripped release ELF + mzd-check 4/4 gate only
+# Fast ARMv7 Clippy + stripped release ELF (greenlightd-armhf) + mzd-check 4/4 gate only
 cargo xtask build-usb --elf-only
 
-# Fast local unified Live-USB + Two-Stage bundle (defaults to multi-threaded zstd -3)
-cargo xtask build-usb --zip
+# Local unified USB + Companion OTA bundle (greenlight-<ver>-usb.zip, greenlight-<ver>.mzd, SHA256SUMS)
+cargo xtask build-usb
 
-# Bit-for-bit reproducible CI/Release build (strict zstd -19, two offline passes verified byte-for-byte)
-cargo xtask build-usb --ci --repro --zip
+# Bit-for-bit reproducible CI/Release build (two clean offline passes verified byte-for-byte)
+cargo xtask build-usb --ci --repro
 ```
 
-Local non-CI repacks default to multi-threaded `zstd -3` (`--fast`) for rapid iteration while `--ci`, `--repro`, `GITHUB_ACTIONS=true`, and explicit `SOURCE_DATE_EPOCH` enforce strict deterministic single-threaded `zstd -19`. Optional local-iteration flags for bench development: `--local-base <file>`, `--local-cprxd-layer <file>`, `--diag` (arms empty `MZD_DRIVE_DIAG` sentinel; forbidden with `--ci`), and `--clean`.
+Optional local-iteration flags for bench development: `--local-mzd-kit <dir>`, `--local-base <file>`, `--local-cprxd-layer <file>`, `--diag` (arms empty `MZD_DRIVE_DIAG` sentinel; forbidden with `--ci`), and `--clean`.
 
 All Layer-1 board payloads (Linux 7.3.7 `zImage`, DTS, sysroot, `mzdd`, `mzd-cam`, `mzd-vpu`, `mzd-persist`, Two-Stage `mzd-boot`) are assembled and locked by [`OpenMZD/mzd-kit`](https://github.com/OpenMZD/mzd-kit) and pinned via [`mzd-kit.lock`](../mzd-kit.lock).
 

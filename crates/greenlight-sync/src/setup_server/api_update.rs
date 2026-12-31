@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Stage 2 boot-error dismissal (`POST /api/clear-boot-error`) and streaming `.zip` Two-Stage
-//! update staging (`POST /api/update`) handlers for the parked Kodo Companion micro-HTTP server.
+//! Stage 2 boot-error dismissal (`POST /api/clear-boot-error`) and streaming `.mzd` / `.zip`
+//! Two-Stage update staging (`POST /api/update`) handlers for the parked Kodo Companion micro-HTTP
+//! server.
 
 use super::ServerState;
 use super::api::{refresh_non_companion_fields_from_disk, send_json_error, send_state_json};
@@ -19,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Overall streaming deadline for up to 64 MiB `.zip` uploads over 2.4 GHz CarPlay SoftAP.
+/// Overall streaming deadline for up to 64 MiB `.mzd`/`.zip` uploads over 2.4 GHz CarPlay SoftAP.
 const UPDATE_UPLOAD_DEADLINE: Duration = Duration::from_secs(180);
 const UPLOAD_TMP_PREFIX: &str = ".upload-update.zip.tmp.";
 

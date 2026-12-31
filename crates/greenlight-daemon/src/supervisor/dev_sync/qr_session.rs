@@ -380,12 +380,6 @@ impl DevSyncController {
                 Some("Mazda HAL is offline; cannot install system update.".to_string()),
             );
         }
-        if !self.env.staged_update_supported {
-            return (
-                false,
-                Some("System update installation requires a newer Layer-1 runtime.".to_string()),
-            );
-        }
         (true, None)
     }
 
@@ -411,12 +405,6 @@ impl DevSyncController {
         if !vctx.hal_connected {
             req.resolve(Err(ApplyStagedUpdateError::Unavailable(
                 "Mazda HAL is offline; cannot trigger system update.".to_string(),
-            )));
-            return;
-        }
-        if !self.env.staged_update_supported {
-            req.resolve(Err(ApplyStagedUpdateError::Unavailable(
-                "Layer-1 mzd-protocol does not yet expose UsbUpdateMode::ApplyStaged.".to_string(),
             )));
             return;
         }

@@ -75,7 +75,6 @@ pub(in crate::supervisor) struct DevSyncEnv {
     pub(in crate::supervisor) ap_iface: String,
     pub(in crate::supervisor) hostapd_conf_path: PathBuf,
     pub(in crate::supervisor) mzd_persist_dir: PathBuf,
-    pub(in crate::supervisor) staged_update_supported: bool,
     pub(in crate::supervisor) dev_diag_ram_marker: PathBuf,
     pub(in crate::supervisor) diag_queue_dir: PathBuf,
     pub(in crate::supervisor) ssh_runtime_dir: PathBuf,
@@ -118,8 +117,6 @@ impl DevSyncEnv {
             ap_iface: env_string_or("GREENLIGHT_AP_IFACE", DEFAULT_AP_IFACE),
             hostapd_conf_path: env_path_or("MZD_WIFI_AP_HOSTAPD_CONF", DEFAULT_HOSTAPD_CONF_PATH),
             mzd_persist_dir: env_path_or("GREENLIGHT_MZD_PERSIST_DIR", DEFAULT_MZD_PERSIST_DIR),
-            // Flipped to `true` once Layer-1 `mzd-protocol` exposes `UsbUpdateMode::ApplyStaged`.
-            staged_update_supported: false,
             dev_diag_ram_marker: env_path_or(
                 "GREENLIGHT_DEV_DIAG_RAM_MARKER",
                 DEFAULT_DEV_DIAG_RAM_MARKER,

@@ -4,7 +4,7 @@
 use crate::local_kit::{MzdTools, cargo_patch_args, prepare_build_src, resolve_mzd_tools};
 use crate::{
     BuildUsbArgs, DEFAULT_MAX_BINARY_BYTES, DynResult, KitLayer, KitLock, MIN_EPOCH,
-    find_cprxd_layer, load_lock, run_capture, run_ok, sha256_file,
+    SHA256SUMS_FILE, find_cprxd_layer, load_lock, run_capture, run_ok, sha256_file,
 };
 use std::env;
 use std::fs::{self, File, Permissions};
@@ -94,7 +94,7 @@ pub fn run_in_container(args: &BuildUsbArgs) -> DynResult<()> {
         copy_tree(src, b_src)?;
         pack_pass(&ctx, a_src, Path::new("/tmp/repro-ta"), d1)?;
         pack_pass(&ctx, b_src, Path::new("/tmp/repro-tb"), d2)?;
-        for name in artifact_names(ver, args.pack.zip) {
+        for name in repro_check_names(ver) {
             if fs::read(d1.join(&name))? != fs::read(d2.join(&name))? {
                 return Err(format!("reproducibility mismatch on {name}").into());
             }
@@ -108,18 +108,11 @@ pub fn run_in_container(args: &BuildUsbArgs) -> DynResult<()> {
         d
     };
 
-    let names = artifact_names(ver, args.pack.zip);
+    let names = release_artifact_names(ver);
     for name in &names {
         let dst = out.join(name);
         fs::copy(final_dist.join(name), &dst)?;
-        set_mode(
-            &dst,
-            if name == "greenlightd-armhf" {
-                0o755
-            } else {
-                0o644
-            },
-        )?;
+        set_mode(&dst, 0o644)?;
     }
     write_sums(out, &names, args)
 }
@@ -236,20 +229,9 @@ fn pack_pass(ctx: &PassCtx<'_>, src: &Path, tgt: &Path, dist: &Path) -> DynResul
     }
     run_ok(&mut verify, "mzd-pack verify")?;
 
-    let fast = ctx.args.pack.fast && !ctx.args.mode.ci && !ctx.args.mode.repro;
-    write_tar_zst(
-        &usb_dir,
-        &dist.join(format!("greenlight-{}-live-usb.tar.zst", ctx.ver)),
-        ctx.epoch,
-        fast,
-    )?;
-    if ctx.args.pack.zip {
-        write_zip(
-            &usb_dir,
-            &dist.join(format!("greenlight-{}-live-usb.zip", ctx.ver)),
-            ctx.epoch,
-        )?;
-    }
+    let [usb_zip_name, mzd_pkg_name] = release_artifact_names(ctx.ver);
+    write_zip(&usb_dir, &dist.join(&usb_zip_name), ctx.epoch)?;
+    write_mzd_package(&usb_dir, &dist.join(&mzd_pkg_name), ctx.epoch)?;
     let _ = fs::remove_dir_all(&usb_dir);
     Ok(())
 }
@@ -432,29 +414,6 @@ fn stage_guest_toml(src: &Path, stage: &Path, ver: &str) -> DynResult<PathBuf> {
     Ok(dst)
 }
 
-pub(crate) fn write_tar_zst(dir: &Path, out: &Path, epoch: u64, fast: bool) -> DynResult<()> {
-    let mut enc = zstd::Encoder::new(File::create(out)?, if fast { 3 } else { 19 })?;
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
-    if fast && workers > 1 {
-        enc.multithread(workers)?;
-    }
-    let mut tb = tar::Builder::new(enc);
-    tb.mode(tar::HeaderMode::Deterministic);
-    for (name, path, mode, size) in sorted_files(dir)? {
-        let mut h = tar::Header::new_ustar();
-        h.set_size(size);
-        h.set_mode(mode);
-        h.set_uid(0);
-        h.set_gid(0);
-        h.set_mtime(epoch);
-        h.set_entry_type(tar::EntryType::Regular);
-        let mut file = File::open(&path)?;
-        tb.append_data(&mut h, name, &mut file)?;
-    }
-    tb.into_inner()?.finish()?;
-    Ok(())
-}
-
 pub(crate) fn zip_compression_for(name: &str) -> CompressionMethod {
     let lower = name.to_ascii_lowercase();
     if [".zst", ".gz", ".lz4", ".xz", ".zip"]
@@ -471,7 +430,7 @@ pub(crate) fn write_zip(dir: &Path, out: &Path, epoch: u64) -> DynResult<()> {
     let odt = OffsetDateTime::from_unix_timestamp(epoch as i64)?;
     let dt = DateTime::try_from(PrimitiveDateTime::new(odt.date(), odt.time()))?;
     let mut zw = ZipWriter::new(File::create(out)?);
-    for (name, path, mode, _) in sorted_files(dir)? {
+    for (name, path, mode) in sorted_files(dir)? {
         let opts = SimpleFileOptions::default()
             .compression_method(zip_compression_for(&name))
             .last_modified_time(dt)
@@ -484,8 +443,14 @@ pub(crate) fn write_zip(dir: &Path, out: &Path, epoch: u64) -> DynResult<()> {
     Ok(())
 }
 
-fn sorted_files(root: &Path) -> DynResult<Vec<(String, PathBuf, u32, u64)>> {
-    fn walk(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf, u32, u64)>) -> DynResult<()> {
+/// Write the canonical single-file `.mzd` phone Companion update package (deterministic ZIP
+/// container of the verified bundle).
+pub(crate) fn write_mzd_package(dir: &Path, out: &Path, epoch: u64) -> DynResult<()> {
+    write_zip(dir, out, epoch)
+}
+
+fn sorted_files(root: &Path) -> DynResult<Vec<(String, PathBuf, u32)>> {
+    fn walk(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf, u32)>) -> DynResult<()> {
         for entry in fs::read_dir(cur)? {
             let entry = entry?;
             let path = entry.path();
@@ -505,7 +470,7 @@ fn sorted_files(root: &Path) -> DynResult<Vec<(String, PathBuf, u32, u64)>> {
                 } else {
                     0o644
                 };
-                out.push((rel, path, mode, meta.len()));
+                out.push((rel, path, mode));
             } else {
                 return Err(
                     format!("unsupported special file in bundle: {}", path.display()).into(),
@@ -520,15 +485,16 @@ fn sorted_files(root: &Path) -> DynResult<Vec<(String, PathBuf, u32, u64)>> {
     Ok(out)
 }
 
-fn artifact_names(ver: &str, zip: bool) -> Vec<String> {
-    let mut v = vec![
-        "greenlightd-armhf".to_owned(),
-        format!("greenlight-{ver}-live-usb.tar.zst"),
-    ];
-    if zip {
-        v.push(format!("greenlight-{ver}-live-usb.zip"));
-    }
-    v
+pub(crate) fn release_artifact_names(ver: &str) -> [String; 2] {
+    [
+        format!("greenlight-{ver}-usb.zip"),
+        format!("greenlight-{ver}.mzd"),
+    ]
+}
+
+pub(crate) fn repro_check_names(ver: &str) -> [String; 3] {
+    let [usb_zip, mzd_pkg] = release_artifact_names(ver);
+    ["greenlightd-armhf".to_owned(), usb_zip, mzd_pkg]
 }
 
 fn write_sums(out: &Path, names: &[String], args: &BuildUsbArgs) -> DynResult<()> {
@@ -537,7 +503,7 @@ fn write_sums(out: &Path, names: &[String], args: &BuildUsbArgs) -> DynResult<()
         body.push_str(&format!("{}  {n}\n", sha256_file(&out.join(n))?));
         chown_opt(&out.join(n), args.local.host_uid, args.local.host_gid);
     }
-    let sums = out.join("greenlight-SHA256SUMS.txt");
+    let sums = out.join(SHA256SUMS_FILE);
     fs::write(&sums, body)?;
     set_mode(&sums, 0o644)?;
     chown_opt(&sums, args.local.host_uid, args.local.host_gid);

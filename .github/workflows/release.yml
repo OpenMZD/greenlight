@@ -149,7 +149,6 @@ jobs:
           META_FILE="${RUNNER_TEMP}/greenlight-build-meta.env"
           BUILD_ARGS=(
             --ci
-            --zip
             --version "${RELEASE_VERSION}"
             --out-dir "${GITHUB_WORKSPACE}/release-assets"
             --meta-out "${META_FILE}"
@@ -168,7 +167,7 @@ jobs:
           printf 'kit_version=%s\n' "$KIT_VERSION" >> "$GITHUB_OUTPUT"
           printf 'cprxd_version=%s\n' "$CPRXD_VERSION" >> "$GITHUB_OUTPUT"
           ls -lh release-assets/
-          (cd release-assets && sha256sum -c greenlight-SHA256SUMS.txt)
+          (cd release-assets && sha256sum -c SHA256SUMS)
 
       - name: Upload Verified Release Assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -204,34 +203,32 @@ jobs:
           CPRXD_VERSION: ${{ needs.build-reproducible.outputs.cprxd_version }}
         run: |
           cd release-assets
-          sha256sum -c greenlight-SHA256SUMS.txt
+          sha256sum -c SHA256SUMS
 
           if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             echo "ERROR: GitHub Release $RELEASE_TAG already exists in $GH_REPO; refusing to overwrite" >&2
             exit 1
           fi
 
-          ZIP_NAME="greenlight-${RELEASE_VERSION}-live-usb.zip"
-          USB_NAME="greenlight-${RELEASE_VERSION}-live-usb.tar.zst"
-          BIN_BYTES="$(wc -c < greenlightd-armhf | tr -d '[:space:]')"
-          ZIP_BYTES="$(wc -c < "$ZIP_NAME" | tr -d '[:space:]')"
-          USB_BYTES="$(wc -c < "$USB_NAME" | tr -d '[:space:]')"
+          USB_ZIP="greenlight-${RELEASE_VERSION}-usb.zip"
+          MZD_PKG="greenlight-${RELEASE_VERSION}.mzd"
+          USB_ZIP_BYTES="$(wc -c < "$USB_ZIP" | tr -d '[:space:]')"
+          MZD_PKG_BYTES="$(wc -c < "$MZD_PKG" | tr -d '[:space:]')"
 
           cat > ../release-notes.md <<EOF
           Reproducible, GPL-3.0-or-later **Greenlight OS ${RELEASE_TAG}** release for **Gen-1 Mazda Connect** (i.MX6Q, Vivante GC2000).
 
           ### Verified Release Assets
-          - \`${ZIP_NAME}\` (${ZIP_BYTES} bytes: deterministic deflated ZIP of the verified \`mzd-pack\` \`live-usb\` + Two-Stage bundle built on \`mzd-kit v${KIT_VERSION}\` and \`cprxd v${CPRXD_VERSION}\`; extract directly to the root of a FAT32 USB drive for **both** zero-install Live-USB Try and on-car Two-Stage Install)
-          - \`${USB_NAME}\` (${USB_BYTES} bytes: deterministic USTAR + \`zstd -19 -T1\` archive of the exact same verified Live-USB + Two-Stage bundle)
-          - \`greenlightd-armhf\` (${BIN_BYTES} bytes: stripped ARMv7-A Cortex-A9 hard-float Layer-2 guest binary, \`GLIBC <= 2.34\`, \`0 libatomic\`, \`0\` X11, \`<= 6.0 MiB\`)
-          - \`greenlight-SHA256SUMS.txt\`
+          - \`${USB_ZIP}\` (${USB_ZIP_BYTES} bytes: deterministic ZIP of the verified \`mzd-pack\` \`live-usb\` + Two-Stage bundle built on \`mzd-kit v${KIT_VERSION}\` and \`cprxd v${CPRXD_VERSION}\`; extract directly to the root of a FAT32 USB drive for **both** zero-install Live-USB Try and on-car Two-Stage Install)
+          - \`${MZD_PKG}\` (${MZD_PKG_BYTES} bytes: canonical single-file phone Companion update package for parked over-the-air updates via \`Settings -> System -> Wi-Fi & Updates\`)
+          - \`SHA256SUMS\`
 
           ### Reproducibility & Conformance Attestation
-          - Built twice from independent clean directory paths via \`cargo xtask build-usb --ci --repro --zip\` inside pinned \`scripts/Dockerfile.armhf\` (\`mirror.gcr.io/library/rust:${RUST_TOOLCHAIN_VERSION}-slim-bookworm\`, \`--locked --offline\`, commit \`SOURCE_DATE_EPOCH\`, \`--remap-path-prefix\`, deterministic USTAR + \`zstd -19 -T1\`, and deterministic deflated ZIP) and verified byte-for-byte identical.
-          - Passed \`mzd-check ${KIT_VERSION}\` \`elf --max-glibc 2.34\`, \`glsl\`, \`manifest\`, and \`package\` gates (zero \`MZD_COMPAT_WARN\`) and \`mzd-pack ${KIT_VERSION} verify\` across the unified zero-gap multi-frame \`guest-initramfs-hw11-fastboot.cpio.zst\`.
+          - Built twice from independent clean directory paths via \`cargo xtask build-usb --ci --repro\` inside pinned \`scripts/Dockerfile.armhf\` (\`mirror.gcr.io/library/rust:${RUST_TOOLCHAIN_VERSION}-slim-bookworm\`, \`--locked --offline\`, commit \`SOURCE_DATE_EPOCH\`, \`--remap-path-prefix\`, and deterministic ZIP packaging) and verified byte-for-byte identical.
+          - Passed \`mzd-check ${KIT_VERSION}\` \`elf --max-glibc 2.34\`, \`glsl\`, \`manifest\`, and \`package\` gates (zero \`MZD_COMPAT_WARN\`) and \`mzd-pack ${KIT_VERSION} verify --strict-consumer\` across the unified zero-gap multi-frame \`guest-initramfs-hw11-fastboot.cpio.zst\`.
 
           \`\`\`text
-          $(cat greenlight-SHA256SUMS.txt)
+          $(cat SHA256SUMS)
           \`\`\`
           EOF
 
@@ -248,7 +245,6 @@ jobs:
 
           gh release create \
             "${GH_REL_ARGS[@]}" \
-            "$ZIP_NAME" \
-            "$USB_NAME" \
-            greenlightd-armhf \
-            greenlight-SHA256SUMS.txt
+            "$USB_ZIP" \
+            "$MZD_PKG" \
+            SHA256SUMS

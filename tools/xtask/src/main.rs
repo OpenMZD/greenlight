@@ -25,6 +25,7 @@ pub type DynResult<T> = Result<T, Box<dyn Error>>;
 pub const MIN_EPOCH: u64 = 315_532_800; // 1980-01-01T00:00:00Z (ZIP DOS floor)
 pub const MAX_EPOCH: u64 = 4_354_819_198; // 2107-12-31T23:59:58Z (ZIP DOS cap)
 pub const DEFAULT_MAX_BINARY_BYTES: u64 = 6_291_456; // 6 MiB soft cap
+pub const SHA256SUMS_FILE: &str = "SHA256SUMS";
 
 #[derive(Parser)]
 #[command(
@@ -46,7 +47,7 @@ enum Cmd {
 
 #[derive(Args, Default)]
 pub struct ModeFlags {
-    /// Fail-closed CI/Release mode (forbids --diag, --fast, and --local-* overrides).
+    /// Fail-closed CI/Release mode (forbids --diag and --local-* overrides).
     #[arg(long)]
     pub ci: bool,
     /// Build ARMv7 greenlightd ELF + ARMv7 Clippy + mzd-check 4/4 only.
@@ -59,15 +60,9 @@ pub struct ModeFlags {
 
 #[derive(Args, Default)]
 pub struct PackFlags {
-    /// Also create a deterministic flat .zip archive for FAT32 USB extraction.
-    #[arg(long)]
-    pub zip: bool,
     /// Arm an empty MZD_DRIVE_DIAG sentinel at the Live-USB root.
     #[arg(long)]
     pub diag: bool,
-    /// Fast multi-threaded zstd -3 compression (forbidden with --ci/--repro/SOURCE_DATE_EPOCH).
-    #[arg(long)]
-    pub fast: bool,
 }
 
 #[derive(Args, Default)]
@@ -139,16 +134,11 @@ fn main() -> ExitCode {
 }
 
 fn run_on_host(args: &BuildUsbArgs) -> DynResult<()> {
-    let in_gha = env::var("GITHUB_ACTIONS").ok().as_deref() == Some("true");
-    let explicit_epoch = env::var("SOURCE_DATE_EPOCH")
-        .ok()
-        .is_some_and(|s| !s.trim().is_empty());
-    validate_flags(args, in_gha, explicit_epoch)?;
+    validate_flags(args)?;
 
     let root = repo_root()?;
     let version = resolve_version(&root, args)?;
     let epoch = resolve_epoch(&root);
-    let fast = args.pack.fast || (!args.mode.ci && !args.mode.repro && !in_gha && !explicit_epoch);
     let out_dir = prepare_host_dir(
         args.out_dir.as_deref().unwrap_or(&root.join("dist")),
         "--out-dir",
@@ -229,9 +219,7 @@ fn run_on_host(args: &BuildUsbArgs) -> DynResult<()> {
         (args.mode.ci, "--ci"),
         (args.mode.elf_only, "--elf-only"),
         (args.mode.repro, "--repro"),
-        (args.pack.zip, "--zip"),
         (args.pack.diag, "--diag"),
-        (fast, "--fast"),
     ] {
         if enabled {
             cmd.arg(flag);
@@ -245,7 +233,7 @@ fn run_on_host(args: &BuildUsbArgs) -> DynResult<()> {
         t0.elapsed().as_secs(),
         out_dir.display()
     );
-    if let Ok(sums) = fs::read_to_string(out_dir.join("greenlight-SHA256SUMS.txt")) {
+    if let Ok(sums) = fs::read_to_string(out_dir.join(SHA256SUMS_FILE)) {
         print!("{sums}");
     }
     Ok(())
@@ -295,12 +283,7 @@ fn mount_bundles(
     Ok(())
 }
 
-fn validate_flags(args: &BuildUsbArgs, in_gha: bool, explicit_epoch: bool) -> DynResult<()> {
-    if args.pack.fast && (args.mode.ci || args.mode.repro || in_gha || explicit_epoch) {
-        return Err(
-            "--fast cannot be combined with --ci, --repro, CI, or SOURCE_DATE_EPOCH".into(),
-        );
-    }
+fn validate_flags(args: &BuildUsbArgs) -> DynResult<()> {
     let has_local_bundle =
         args.local.local_base.is_some() || args.local.local_cprxd_layer.is_some();
     let has_local_any = has_local_bundle || args.local.local_mzd_kit.is_some();
@@ -313,16 +296,9 @@ fn validate_flags(args: &BuildUsbArgs, in_gha: bool, explicit_epoch: bool) -> Dy
                 .into(),
         );
     }
-    if args.mode.elf_only
-        && (args.pack.zip
-            || args.mode.repro
-            || args.pack.diag
-            || args.pack.fast
-            || has_local_bundle)
-    {
+    if args.mode.elf_only && (args.mode.repro || args.pack.diag || has_local_bundle) {
         return Err(
-            "--elf-only forbids --zip, --repro, --diag, --fast, --local-base, and --local-cprxd-layer"
-                .into(),
+            "--elf-only forbids --repro, --diag, --local-base, and --local-cprxd-layer".into(),
         );
     }
     Ok(())
@@ -560,7 +536,10 @@ pub fn run_capture(cmd: &mut Command, label: &str) -> DynResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::container::{write_tar_zst, write_zip, zip_compression_for};
+    use crate::container::{
+        release_artifact_names, repro_check_names, write_mzd_package, write_zip,
+        zip_compression_for,
+    };
     use std::os::unix::fs::symlink;
     use zip::{CompressionMethod, ZipArchive};
 
@@ -575,39 +554,55 @@ mod tests {
     fn validate_flags_enforces_ci_and_elf_only_invariants() {
         let mut a = BuildUsbArgs::default();
         a.mode.ci = true;
-        a.pack.fast = true;
-        assert!(validate_flags(&a, false, false).is_err());
-
-        let mut b = BuildUsbArgs::default();
-        b.pack.fast = true;
-        assert!(validate_flags(&b, true, false).is_err());
-        assert!(validate_flags(&b, false, true).is_err());
-        assert!(validate_flags(&b, false, false).is_ok());
+        a.pack.diag = true;
+        assert!(validate_flags(&a).is_err());
 
         let mut c = BuildUsbArgs::default();
         c.mode.ci = true;
         c.local.local_base = Some(PathBuf::from("base.tar.zst"));
-        assert!(validate_flags(&c, false, false).is_err());
+        assert!(validate_flags(&c).is_err());
 
         let mut d = BuildUsbArgs::default();
         d.mode.elf_only = true;
-        d.pack.zip = true;
-        assert!(validate_flags(&d, false, false).is_err());
+        d.mode.repro = true;
+        assert!(validate_flags(&d).is_err());
 
         let mut ci_kit = BuildUsbArgs::default();
         ci_kit.mode.ci = true;
         ci_kit.local.local_mzd_kit = Some(PathBuf::from("/mzd-kit"));
-        assert!(validate_flags(&ci_kit, false, false).is_err());
+        assert!(validate_flags(&ci_kit).is_err());
 
         let mut repro_kit = BuildUsbArgs::default();
         repro_kit.mode.repro = true;
         repro_kit.local.local_mzd_kit = Some(PathBuf::from("/mzd-kit"));
-        assert!(validate_flags(&repro_kit, false, false).is_err());
+        assert!(validate_flags(&repro_kit).is_err());
 
         let mut elf_kit = BuildUsbArgs::default();
         elf_kit.mode.elf_only = true;
         elf_kit.local.local_mzd_kit = Some(PathBuf::from("/mzd-kit"));
-        assert!(validate_flags(&elf_kit, false, false).is_ok());
+        assert!(validate_flags(&elf_kit).is_ok());
+
+        let mut ci_repro = BuildUsbArgs::default();
+        ci_repro.mode.ci = true;
+        ci_repro.mode.repro = true;
+        assert!(validate_flags(&ci_repro).is_ok());
+    }
+
+    #[test]
+    fn release_artifacts_are_trimmed_to_usb_zip_and_mzd_while_repro_checks_elf() {
+        assert_eq!(
+            release_artifact_names("2.0.0-rc10"),
+            ["greenlight-2.0.0-rc10-usb.zip", "greenlight-2.0.0-rc10.mzd"]
+        );
+        assert_eq!(
+            repro_check_names("2.0.0-rc10"),
+            [
+                "greenlightd-armhf",
+                "greenlight-2.0.0-rc10-usb.zip",
+                "greenlight-2.0.0-rc10.mzd",
+            ]
+        );
+        assert_eq!(SHA256SUMS_FILE, "SHA256SUMS");
     }
 
     #[test]
@@ -673,15 +668,16 @@ mod tests {
         )
         .expect("zst");
 
-        let (t1, t2) = (dir.join("a.tar.zst"), dir.join("b.tar.zst"));
-        write_tar_zst(&bundle, &t1, 1_700_000_000, false).expect("tar1");
-        write_tar_zst(&bundle, &t2, 1_700_000_000, false).expect("tar2");
-        assert_eq!(fs::read(&t1).expect("t1"), fs::read(&t2).expect("t2"));
-
-        let (z1, z2) = (dir.join("a.zip"), dir.join("b.zip"));
+        let (z1, z2) = (dir.join("a-usb.zip"), dir.join("b-usb.zip"));
         write_zip(&bundle, &z1, 1_700_000_000).expect("zip1");
         write_zip(&bundle, &z2, 1_700_000_000).expect("zip2");
         assert_eq!(fs::read(&z1).expect("z1"), fs::read(&z2).expect("z2"));
+
+        let (m1, m2) = (dir.join("a.mzd"), dir.join("b.mzd"));
+        write_mzd_package(&bundle, &m1, 1_700_000_000).expect("mzd1");
+        write_mzd_package(&bundle, &m2, 1_700_000_000).expect("mzd2");
+        assert_eq!(fs::read(&m1).expect("m1"), fs::read(&m2).expect("m2"));
+        assert_eq!(fs::read(&z1).expect("z1"), fs::read(&m1).expect("m1"));
 
         let mut za = ZipArchive::new(File::open(&z1).expect("open zip")).expect("zip archive");
         assert_eq!(
@@ -705,7 +701,7 @@ mod tests {
 
         symlink("cmu-boot.toml", bundle.join("escape")).expect("symlink");
         assert!(write_zip(&bundle, &dir.join("bad.zip"), 1_700_000_000).is_err());
-        assert!(write_tar_zst(&bundle, &dir.join("bad.tar.zst"), 1_700_000_000, false).is_err());
+        assert!(write_mzd_package(&bundle, &dir.join("bad.mzd"), 1_700_000_000).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

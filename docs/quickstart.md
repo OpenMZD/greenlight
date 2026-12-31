@@ -11,7 +11,7 @@ Greenlight OS runs as a **Layer-2 infotainment Guest** packaged onto **[`OpenMZD
 Best for trying Greenlight OS risk-free. Pull the USB drive at any time to boot 100% factory Mazda Connect.
 
 1. **Build or download a unified Live-USB + Two-Stage bundle:**
-   Run `cargo xtask build-usb --zip` (see [`docs/developing.md`](developing.md)) or download a verified release ZIP built from this repo's [`mzd-guest.toml`](../mzd-guest.toml) and [`mzd-kit.lock`](../mzd-kit.lock), then extract it directly to the root of a 1-partition FAT32 USB drive. (Install `mzd-kit`'s reversible one-time USB bootstrap hook on Stock Mazda Connect if not already installed.)
+   Run `cargo xtask build-usb` (see [`docs/developing.md`](developing.md)) or download a verified `greenlight-<ver>-usb.zip` release archive built from this repo's [`mzd-guest.toml`](../mzd-guest.toml) and [`mzd-kit.lock`](../mzd-kit.lock), then extract it directly to the root of a 1-partition FAT32 USB drive. (Install `mzd-kit`'s reversible one-time USB bootstrap hook on Stock Mazda Connect if not already installed. For installed Two-Stage cars, download `greenlight-<ver>.mzd` to your phone to update over Wi-Fi via `Settings -> System -> Wi-Fi & Updates`.)
 2. **Plug in & drive:**
    Insert the Live USB with ignition **ACC ON**. Guest UI preferences (`$MZD_GUEST_DIR`), Bluetooth/CarPlay vaults, and the Mesa `24.0.9` shader cache persist automatically via `mzd-persist` in coalesced atomic bursts under `<USB>/greenlight-data/`.
 3. **Instant Return to Stock:**

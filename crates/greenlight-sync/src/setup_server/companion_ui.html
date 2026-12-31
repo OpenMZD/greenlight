@@ -692,7 +692,7 @@ button.row:disabled .row-label {
     <div class="sec-hd"><span class="sec-hd-left">System Update</span></div>
     <div class="group">
       <button id="btn-update" class="row" type="button" disabled>
-        <span id="update-lbl" class="row-label action">Install System Update (.zip)</span>
+        <span id="update-lbl" class="row-label action">Install System Update (.mzd)</span>
         <span class="row-right">
           <span id="update-spin" class="spin hidden" aria-hidden="true"></span>
           <span id="update-val" class="row-val"></span>
@@ -701,10 +701,10 @@ button.row:disabled .row-label {
       <div id="update-bar-track" class="update-bar-track hidden">
         <div id="update-bar-fill" class="update-bar-fill"></div>
       </div>
-      <input id="f-update" class="file-hidden" type="file" accept=".zip,application/zip,application/octet-stream">
+      <input id="f-update" class="file-hidden" type="file" accept=".mzd,.zip,application/zip,application/octet-stream">
     </div>
     <div id="update-err" class="form-err hidden"></div>
-    <div class="sec-ft" id="update-footer">Select a Greenlight release .zip from your phone. Your car verifies and installs it while parked.</div>
+    <div class="sec-ft" id="update-footer">Select a Greenlight update (.mzd or .zip) from your phone. Your car verifies and installs it while parked.</div>
 
     <div class="sec-hd"><span class="sec-hd-left">Settings</span></div>
     <div class="group">
@@ -995,7 +995,7 @@ button.row:disabled .row-label {
     const canInstall = !!(S && S.can_install_update);
     $('btn-update').disabled = !canInstall || updateBusy || uploadBusy;
     if (!updateBusy) {
-      $('update-lbl').textContent = 'Install System Update (.zip)';
+      $('update-lbl').textContent = 'Install System Update (.mzd)';
       $('update-spin').classList.add('hidden');
       $('update-bar-track').classList.add('hidden');
       $('update-bar-fill').style.width = '0%';
@@ -1003,7 +1003,7 @@ button.row:disabled .row-label {
       $('update-val').textContent = '';
     }
     $('update-footer').textContent = canInstall
-      ? 'Select a Greenlight release .zip from your phone. Your car verifies and installs it while parked.'
+      ? 'Select a Greenlight update (.mzd or .zip) from your phone. Your car verifies and installs it while parked.'
       : ((S && S.install_update_reason) || 'System update installation is unavailable on this boot.');
   }
 
@@ -1060,7 +1060,7 @@ button.row:disabled .row-label {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/update', true);
     xhr.timeout = UPDATE_UPLOAD_TIMEOUT_MS;
-    xhr.setRequestHeader('Content-Type', 'application/zip');
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
 
     xhr.upload.onprogress = e => {
       if (!e.lengthComputable || e.total <= 0) return;

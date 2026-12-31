@@ -9,11 +9,9 @@ publish = false
 clap = { version = "4", features = ["derive"] }
 serde = { workspace = true }
 sha2 = "0.10"
-tar = "0.4"
 time = "0.3"
 toml = "0.8"
 zip = { version = "4", default-features = false, features = ["deflate-flate2-zlib-rs", "time"] }
-zstd = { version = "0.13", features = ["zstdmt"] }
 
 [lints]
 workspace = true
