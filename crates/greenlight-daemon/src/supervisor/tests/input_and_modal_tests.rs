@@ -62,7 +62,7 @@ impl InputHarness {
     ) -> Self {
         let mut engine = KodoEngine::new_live();
         let mut subsys = GuestSubsystems::new(cfg, None);
-        subsys.on_continuity_connected();
+        subsys.on_continuity_connected(0, &mut engine, 0.0);
         engine.handle_input(KodoInput::CarPlayVideoReady(true), 0.9);
         subsys.on_continuity_event(
             ContinuityEvent::SessionState {

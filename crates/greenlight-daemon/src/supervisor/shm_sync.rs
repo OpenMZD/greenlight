@@ -36,7 +36,7 @@ pub(super) fn apply_continuity_poll_batch(
     on_unix_disconnected: impl FnOnce(&mut KodoEngine),
 ) {
     if poll.connected {
-        subsys.on_continuity_connected();
+        subsys.on_continuity_connected(clock.now_ms, engine, clock.elapsed_s);
     }
     for cev in cont_batch.drain(..) {
         subsys.on_continuity_event(cev, clock.now_ms, engine, clock.elapsed_s);

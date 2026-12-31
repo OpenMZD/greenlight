@@ -7,16 +7,19 @@ use super::super::{
     ActiveCarPlayTransport, CarPlayReconnectPolicy, ConnectCarPlayRequest, DaemonDirective,
     ForgetCarPlayScope, GuestSubsystems, PendingTargetState,
 };
-use super::mode_snapshot;
+use super::{base_route_guidance, mode_snapshot};
 use greenlight_carplay::{
-    ButtonRouterConfig, ContinuityCommand, ContinuityEvent, Entity, ModeTransferType,
+    ButtonRouterConfig, CallDirection, CallStatus, CarPlayCallState, CarPlayManeuverType,
+    CarPlayRouteState, ContinuityCommand, ContinuityEvent, Entity, ModeTransferType,
+    NmeaSentenceMask,
 };
 use greenlight_kodo::state::{KodoEngine, KodoInput, Screen};
+use mzd_protocol::{AudioStream as MzdAudioStream, HalCommand, HudGuidanceSource};
 
 fn live_pair() -> (GuestSubsystems, KodoEngine) {
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
-    let engine = KodoEngine::new_live();
-    subsys.on_continuity_connected();
+    let mut engine = KodoEngine::new_live();
+    subsys.on_continuity_connected(0, &mut engine, 0.0);
     subsys.outbox_continuity.clear();
     (subsys, engine)
 }
@@ -409,7 +412,7 @@ fn continuity_eof_resets_monotonic_session_ids_and_zero_id_rules_enforce_strict_
     assert_eq!(subsys.tearing_down_session_id(), None);
 
     // Restarted cprxd starts back at session_id=1 -> connects cleanly!
-    subsys.on_continuity_connected();
+    subsys.on_continuity_connected(2_100, &mut engine, 2.1);
     subsys.on_continuity_event(
         session_event(true, Some("Phone B"), true, Some("AA:BB:CC:DD:EE:02"), 1),
         2_500,
@@ -584,10 +587,19 @@ fn hello_resets_monotonic_session_epoch_after_ended_and_tearing_down_sessions() 
     assert_eq!(subsys.active_session_id(), Some(1));
     assert_eq!(subsys.latest_seen_session_id(), Some(1));
 
-    // 2. Tearing-down session (`tearing_down=3, latest_seen=3`) followed directly by `Hello`:
-    //    MUST clear both `tearing_down` and `latest_seen` so fresh `session_id=1` connects.
+    // 2. Tearing-down session (`tearing_down=3, latest_seen=3`, armed Wi-Fi STA eviction)
+    //    followed directly by `Hello`: MUST run full `on_continuity_disconnected` teardown
+    //    (flushing armed `EvictWifiSta`, restoring `SetRadioCoex { wifi_priority: false }`, and
+    //    clearing `tearing_down`/`latest_seen`) so fresh `session_id=1` connects cleanly.
     subsys.on_continuity_event(
-        session_event(true, Some("Phone A"), true, Some(mac_a), 3),
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Phone A".into()),
+            wireless: true,
+            peer_ip: Some("192.168.100.105".into()),
+            bt_mac: Some(mac_a.into()),
+            session_id: 3,
+        },
         3_000,
         &mut engine,
         3.0,
@@ -602,10 +614,21 @@ fn hello_resets_monotonic_session_epoch_after_ended_and_tearing_down_sessions() 
     );
     assert_eq!(subsys.tearing_down_session_id(), Some(3));
     assert_eq!(subsys.latest_seen_session_id(), Some(3));
+    subsys.outbox_hal.clear();
 
     subsys.on_continuity_event(hello_event(), 3_500, &mut engine, 3.5);
     assert_eq!(subsys.tearing_down_session_id(), None);
     assert_eq!(subsys.latest_seen_session_id(), None);
+    let hal_cmds: Vec<HalCommand> = subsys.outbox_hal.drain(..).collect();
+    assert!(
+        hal_cmds.contains(&HalCommand::EvictWifiSta {
+            ipv4: [192, 168, 100, 105],
+        }),
+        "Hello tearing down pending forget must flush armed EvictWifiSta: {hal_cmds:?}"
+    );
+    assert!(hal_cmds.contains(&HalCommand::SetRadioCoex {
+        wifi_priority: false,
+    }));
     subsys.on_continuity_event(
         session_event(true, Some("Phone B"), true, Some(mac_b), 1),
         3_600,
@@ -660,8 +683,11 @@ fn hello_tears_down_active_session_and_connect_resets_stale_epoch() {
     assert_eq!(subsys.active_session_id(), Some(1));
     assert_eq!(subsys.latest_seen_session_id(), Some(1));
 
-    // 2. Direct `on_continuity_connected()` after an ended session (`latest_seen=4`) also resets
-    //    monotonic tracking cleanly for the new connection.
+    // 2. Direct `on_continuity_connected()` while a live session (`active=4`, `Screen::CarPlay`,
+    //    active NMEA location) is still present MUST run full teardown (never half-resetting
+    //    `active_session` while leaving `modes`/`Screen::CarPlay`/location stuck) so follow-up
+    //    `Hello` is a clean dedup no-op and fresh `session_id=1` attaches cleanly.
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), 3.9);
     subsys.on_continuity_event(
         session_event(true, Some("Phone A"), true, Some(mac_a), 4),
         4_000,
@@ -669,15 +695,35 @@ fn hello_tears_down_active_session_and_connect_resets_stale_epoch() {
         4.0,
     );
     subsys.on_continuity_event(
-        session_event(false, Some("Phone A"), true, Some(mac_a), 4),
-        4_100,
+        ContinuityEvent::LocationControl {
+            active: true,
+            mask: NmeaSentenceMask::iap2_standard(),
+        },
+        4_050,
         &mut engine,
-        4.1,
+        4.05,
     );
-    assert_eq!(subsys.latest_seen_session_id(), Some(4));
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+    assert!(subsys.is_location_streaming());
+    subsys.outbox_continuity.clear();
 
-    subsys.on_continuity_connected();
+    subsys.on_continuity_connected(4_100, &mut engine, 4.1);
+    assert!(!subsys.modes.carplay_connected());
+    assert_eq!(engine.frame().screen, Screen::Home);
+    assert!(!subsys.is_location_streaming());
+    assert_eq!(subsys.active_session_id(), None);
     assert_eq!(subsys.latest_seen_session_id(), None);
+    assert!(
+        drain_continuity(&mut subsys)
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::SetNightMode { .. }))
+    );
+
+    // Follow-up `Hello` on the fresh connection stays deduplicated (no duplicate boot sync).
+    subsys.on_continuity_event(hello_event(), 4_120, &mut engine, 4.12);
+    assert!(drain_continuity(&mut subsys).is_empty());
+
     subsys.on_continuity_event(
         session_event(true, Some("Phone A"), true, Some(mac_a), 1),
         4_200,
@@ -700,4 +746,189 @@ fn hello_tears_down_active_session_and_connect_resets_stale_epoch() {
     boot_subsys.on_continuity_event(hello_event(), 150, &mut boot_engine, 0.15);
     assert!(boot_subsys.modes.carplay_connected());
     assert!(drain_continuity(&mut boot_subsys).is_empty());
+}
+
+#[test]
+fn same_phone_epoch_replace_and_distinct_takeover_clear_dead_epoch_call_hud_and_location() {
+    let (mut subsys, mut engine) = live_pair();
+    let mac_a = "AA:BB:CC:DD:EE:01";
+    let mac_b = "AA:BB:CC:DD:EE:02";
+
+    // 1. Phone A connects on session_id=1, driver backs out to FM Radio, and dead-epoch Call,
+    //    Speech/AltAudio, HUD route guidance, and NMEA location streaming are all active.
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), 0.9);
+    subsys.on_continuity_event(
+        session_event(true, Some("Phone A"), true, Some(mac_a), 1),
+        1_000,
+        &mut engine,
+        1.0,
+    );
+    subsys.return_from_carplay(1_500, &mut engine, 1.5);
+    engine.handle_input(KodoInput::GoScreen(Screen::Fm), 1.6);
+    subsys.sync_local_screen_owner(Screen::Fm, 1_600, &mut engine, 1.6);
+    assert!(subsys.is_carplay_backgrounded());
+
+    let mut snap = mode_snapshot(Entity::Accessory, Entity::Accessory, false);
+    snap.phone_call = Some(Entity::Controller);
+    snap.turn_by_turn = Some(Entity::Controller);
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged { snapshot: snap },
+        1_700,
+        &mut engine,
+        1.7,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::CallState {
+            call: CarPlayCallState {
+                status: CallStatus::Active,
+                call_uuid: Some("call-1".into()),
+                display_name: Some("Alice".into()),
+                started_mono_ms: Some(1_700),
+                direction: Some(CallDirection::Outgoing),
+                muted: false,
+            },
+        },
+        1_710,
+        &mut engine,
+        1.71,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::AltAudioState { active: true },
+        1_720,
+        &mut engine,
+        1.72,
+    );
+    let mut guidance = base_route_guidance(CarPlayRouteState::Active, CarPlayManeuverType::Right);
+    guidance.distance_to_maneuver_m = Some(250);
+    guidance.road_name = Some("Main St".into());
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance { guidance },
+        1_730,
+        &mut engine,
+        1.73,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::LocationControl {
+            active: true,
+            mask: NmeaSentenceMask::iap2_standard(),
+        },
+        1_740,
+        &mut engine,
+        1.74,
+    );
+    assert!(subsys.is_call_active());
+    assert!(subsys.is_carplay_tbt_active());
+    assert!(subsys.is_location_streaming());
+    subsys.outbox_hal.clear();
+    subsys.outbox_directives.clear();
+
+    // 2. Disconnect-free SamePhoneEpochReplaced (Phone A, session_id=2): MUST clear dead-epoch
+    //    PhoneCall/TurnByTurn modes, call_timer, Call/Voice/Nav HAL focus, HUD turn, and NMEA
+    //    location streaming while still preserving FM Radio backgrounding & zero StopNativeUsbAudio!
+    subsys.on_continuity_event(
+        session_event(true, Some("Phone A"), true, Some(mac_a), 2),
+        2_500,
+        &mut engine,
+        2.5,
+    );
+    assert_eq!(subsys.active_session_id(), Some(2));
+    assert_eq!(engine.frame().screen, Screen::Fm);
+    assert!(subsys.is_carplay_backgrounded());
+    assert!(!subsys.is_call_active());
+    assert!(!subsys.is_carplay_tbt_active());
+    assert!(!subsys.is_location_streaming());
+    assert_eq!(subsys.call_timer.elapsed_secs(2_600), None);
+    assert!(
+        subsys
+            .outbox_directives
+            .contains(&DaemonDirective::ResumeNativeUsbAudio)
+    );
+    assert!(
+        !subsys
+            .outbox_directives
+            .contains(&DaemonDirective::StopNativeUsbAudio)
+    );
+    let hal_cmds: Vec<HalCommand> = subsys.outbox_hal.drain(..).collect();
+    assert!(hal_cmds.contains(&HalCommand::SetAudioFocus {
+        stream: MzdAudioStream::Call,
+        active: false,
+    }));
+    assert!(hal_cmds.contains(&HalCommand::SetAudioFocus {
+        stream: MzdAudioStream::Voice,
+        active: false,
+    }));
+    assert!(hal_cmds.contains(&HalCommand::SetAudioFocus {
+        stream: MzdAudioStream::Nav,
+        active: false,
+    }));
+    assert!(hal_cmds.contains(&HalCommand::ClearHud {
+        source: HudGuidanceSource::Carplay,
+    }));
+
+    // 3. Disconnect-free DistinctDevice takeover (Phone B, session_id=3) also clears location
+    //    streaming cleanly!
+    subsys.on_continuity_event(
+        ContinuityEvent::LocationControl {
+            active: true,
+            mask: NmeaSentenceMask::iap2_standard(),
+        },
+        3_000,
+        &mut engine,
+        3.0,
+    );
+    assert!(subsys.is_location_streaming());
+    subsys.on_continuity_event(
+        session_event(true, Some("Phone B"), true, Some(mac_b), 3),
+        3_500,
+        &mut engine,
+        3.5,
+    );
+    assert_eq!(subsys.active_session_id(), Some(3));
+    assert!(!subsys.is_location_streaming());
+}
+
+#[test]
+fn unsupported_non_wireless_connected_session_fails_loud_and_ignores_without_mutation() {
+    let (mut subsys, mut engine) = live_pair();
+
+    // Idle attach replay (`connected: false, wireless: false, session_id: 0`) stays accepted.
+    subsys.on_continuity_event(
+        session_event(false, None, false, None, 0),
+        100,
+        &mut engine,
+        0.1,
+    );
+    assert!(!subsys.modes.carplay_connected());
+
+    // Unexpected `connected: true, wireless: false` is ignored cleanly without attaching or
+    // mutating monotonic session tracking.
+    subsys.on_continuity_event(
+        session_event(true, Some("USB iPhone"), false, None, 1),
+        200,
+        &mut engine,
+        0.2,
+    );
+    assert!(!subsys.modes.carplay_connected());
+    assert_eq!(subsys.active_session_id(), None);
+    assert_eq!(subsys.latest_seen_session_id(), None);
+    assert_eq!(
+        *subsys.active_carplay_transport(),
+        ActiveCarPlayTransport::None
+    );
+
+    // Subsequent wireless session_id=1 attaches normally.
+    subsys.on_continuity_event(
+        session_event(
+            true,
+            Some("Wireless iPhone"),
+            true,
+            Some("AA:BB:CC:DD:EE:01"),
+            1,
+        ),
+        300,
+        &mut engine,
+        0.3,
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(subsys.active_session_id(), Some(1));
 }

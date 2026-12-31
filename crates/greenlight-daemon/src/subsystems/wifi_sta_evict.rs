@@ -101,15 +101,18 @@ impl WifiStaEvictionController {
         }
     }
 
-    /// Record a fresh or distinct-device `SessionState(true)` event.
+    /// Record a strictly newer, accepted live `SessionState(true)` session (`session_id > latest`).
     ///
-    /// Returns `Some(ipv4)` strictly when an armed single-peer eviction targets a DIFFERENT peer
-    /// that was replaced without an intervening `SessionState(false)` edge.
-    ///
-    /// When an intentional teardown already armed `pending_evict` (and `force_local_carplay_teardown`
-    /// cleared local session flags before `cprxd` emitted `SessionState(false)`), any in-flight
-    /// `SessionState(true)` from the dying session MUST keep `pending_evict` armed and MUST NOT
-    /// resurrect forgotten or cleared `BT_MAC -> peer_ip` entries.
+    /// Dying in-flight refreshes (`session_id <= latest_seen` / `tearing_down`) are rejected
+    /// earlier by `ActiveSessionIdentity::is_stale_connected()`, so reaching here always means a
+    /// new live session is taking ownership:
+    /// - `TargetIp`: if the new live session owns the same IP or same MAC (`same_peer`), cancel
+    ///   `pending_evict` loudly (`WIFI_STA_EVICT_CANCELLED`) so the live session records its
+    ///   `bt_mac -> ip` cleanly and is never evicted on a later involuntary RF drop; if it is a
+    ///   different peer, flush `evict_ip` immediately.
+    /// - `ClearAllNonService`: cancel `pending_evict` loudly (`WIFI_STA_EVICT_CANCELLED`) so the
+    ///   newly accepted live session is neither stripped of cache entries nor evicted on an
+    ///   involuntary RF drop.
     pub(super) fn on_session_connected(
         &mut self,
         wireless_peer_ip: Option<Ipv4Addr>,
@@ -117,36 +120,31 @@ impl WifiStaEvictionController {
     ) -> Option<[u8; 4]> {
         self.active_peer_ip = wireless_peer_ip;
         let normalized_mac = wireless_bt_mac.and_then(normalize_mac_key);
-        let flushed = match &self.pending_evict {
+        let flushed = match self.pending_evict.take() {
             None => None,
             Some(PendingWifiEvict::TargetIp {
                 ip: evict_ip,
                 bt_mac: pending_mac,
                 ..
             }) => {
-                let evict_ip = *evict_ip;
                 let same_peer = wireless_peer_ip == Some(evict_ip)
-                    || (wireless_peer_ip.is_none()
-                        && pending_mac.is_some()
-                        && *pending_mac == normalized_mac);
+                    || (pending_mac.is_some() && pending_mac == normalized_mac);
                 if same_peer {
-                    // Dying session refresh or bounce while teardown is in flight: keep armed.
+                    gl_log!(
+                        "WIFI_STA_EVICT_CANCELLED: reason=new_live_session_same_peer ip={evict_ip}"
+                    );
                     None
                 } else {
-                    self.pending_evict = None;
                     gl_log!("WIFI_STA_EVICT_FLUSH: trigger=replaced_by_new_session ip={evict_ip}");
                     Some(evict_ip.octets())
                 }
             }
             Some(PendingWifiEvict::ClearAllNonService) => {
-                // ClearPairings teardown in flight: keep 0.0.0.0 armed until SessionState(false)
-                // (or explicit new-phone pair / connect / shutdown cancel).
+                gl_log!("WIFI_STA_EVICT_CANCELLED: reason=new_live_session_accepted ipv4=0.0.0.0");
                 None
             }
         };
-        if let (Some(ip), Some(mac)) = (wireless_peer_ip, wireless_bt_mac)
-            && !self.should_suppress_cache_record(ip)
-        {
+        if let (Some(ip), Some(mac)) = (wireless_peer_ip, wireless_bt_mac) {
             self.record_mac_ip(mac, ip);
         }
         flushed

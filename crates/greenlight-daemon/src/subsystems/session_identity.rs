@@ -10,8 +10,6 @@
 pub enum ActiveCarPlayTransport {
     #[default]
     None,
-    /// Wired USB CarPlay (`SessionState { connected: true, wireless: false }`).
-    WiredUsb,
     /// Wireless CarPlay (`SessionState { connected: true, wireless: true, bt_mac }`).
     Wireless { bt_mac: Option<String> },
 }
@@ -21,13 +19,8 @@ impl ActiveCarPlayTransport {
     pub fn wireless_bt_mac(&self) -> Option<&str> {
         match self {
             Self::Wireless { bt_mac } => bt_mac.as_deref(),
-            Self::None | Self::WiredUsb => None,
+            Self::None => None,
         }
-    }
-
-    #[inline]
-    pub const fn is_wired_usb(&self) -> bool {
-        matches!(self, Self::WiredUsb)
     }
 }
 
@@ -216,20 +209,11 @@ impl ActiveSessionIdentity {
         }
     }
 
-    /// Replace active session identity for a fresh or distinct-session connect.
-    pub(super) fn set_new(
-        &mut self,
-        session_id: u64,
-        wireless: bool,
-        valid_wireless_mac: Option<String>,
-    ) {
+    /// Replace active wireless session identity for a fresh or distinct-session connect.
+    pub(super) fn set_new(&mut self, session_id: u64, valid_wireless_mac: Option<String>) {
         debug_assert!(session_id > 0);
-        self.transport = if wireless {
-            ActiveCarPlayTransport::Wireless {
-                bt_mac: valid_wireless_mac,
-            }
-        } else {
-            ActiveCarPlayTransport::WiredUsb
+        self.transport = ActiveCarPlayTransport::Wireless {
+            bt_mac: valid_wireless_mac,
         };
         self.active_session_id = Some(session_id);
         self.latest_seen_session_id = Some(

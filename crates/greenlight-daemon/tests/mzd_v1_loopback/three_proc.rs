@@ -893,8 +893,8 @@ fn wait_log_matches_at_least(path: &Path, needle: &str, min_count: usize, timeou
 
 fn phase2e_audio_output_ready_toggle(rig: &mut ThreeProcRig) {
     // Live CarPlay is active with TAU ready (MainAudio=Controller). Injecting Layer-1
-    // SimInject::AudioOutputReady { ready: false -> true -> false -> true } into mzd-vm 0.4.9
-    // must propagate through state.shm + EvtAudio -> greenlightd -> cprxd --sim v0.4.8,
+    // SimInject::AudioOutputReady { ready: false -> true -> false -> true } into mzd-vm
+    // must propagate through state.shm + EvtAudio -> greenlightd -> cprxd --sim,
     // reclaiming MainAudio to Accessory while keeping CarPlay Screen live on Controller.
     let gl_before = fs::read_to_string(&rig.gl_log_path).unwrap_or_default();
     let cprx_before = fs::read_to_string(&rig.cprxd_log_path).unwrap_or_default();

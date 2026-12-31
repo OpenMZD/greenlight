@@ -1448,7 +1448,7 @@ fn cprxd_crash_trailing_session_state_and_eof_same_tick_resets_epoch_for_respawn
     let listener1 = UnixListener::bind(&sock_path).unwrap();
     let mut bridge = ContinuityIpcBridge::connect_at(&sock_path);
     assert!(bridge.is_connected());
-    subsys.on_continuity_connected();
+    subsys.on_continuity_connected(0, &mut engine, 0.0);
     let (stream1, _) = listener1.accept().unwrap();
     let mut srv1 = ContinuityUnixConn::new(stream1);
     srv1.send(&ContinuityEnvelope::event(100, test_cprxd_hello()))

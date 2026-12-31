@@ -240,7 +240,11 @@ impl SupervisorCtx {
 
         let cb = ContinuityIpcBridge::connect_default();
         if cb.is_connected() {
-            self.subsys.on_continuity_connected();
+            self.subsys.on_continuity_connected(
+                mono_now_ms(),
+                &mut self.engine,
+                self.boot.boot_t.elapsed().as_secs_f64(),
+            );
         }
         self.continuity_bridge = Some(cb);
 

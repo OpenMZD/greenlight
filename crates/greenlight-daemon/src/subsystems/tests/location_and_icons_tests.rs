@@ -89,8 +89,9 @@ fn walkup3_oem_icons_fallback_atomic_0644_nofollow_and_immediate_connect_push() 
     assert_eq!(env_set.icons.len(), 3);
 
     // 4. `on_continuity_connected()` pushes `SetOemIcons` IMMEDIATELY before any Hello/SessionState!
+    let mut eng = KodoEngine::new_live();
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), Some(set.clone()));
-    subsys.on_continuity_connected();
+    subsys.on_continuity_connected(0, &mut eng, 0.0);
     let cmds: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
     assert!(
         cmds.iter().any(|c| matches!(
@@ -103,7 +104,7 @@ fn walkup3_oem_icons_fallback_atomic_0644_nofollow_and_immediate_connect_push() 
 
     // 4. Deferred `set_oem_icons` after `on_continuity_connected` pushes `SetOemIcons` immediately!
     let mut deferred = GuestSubsystems::new(ButtonRouterConfig::default(), None);
-    deferred.on_continuity_connected();
+    deferred.on_continuity_connected(0, &mut eng, 0.0);
     assert!(
         !deferred
             .outbox_continuity
@@ -124,9 +125,9 @@ fn walkup3_oem_icons_fallback_atomic_0644_nofollow_and_immediate_connect_push() 
 
 #[test]
 fn walkup3_connect_session_cancel_and_two_phone_hot_swap_fifo_order() {
-    let mut deferred = GuestSubsystems::new(ButtonRouterConfig::default(), None);
-    deferred.on_continuity_connected();
     let mut eng = KodoEngine::new_live();
+    let mut deferred = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    deferred.on_continuity_connected(0, &mut eng, 0.0);
     deferred.outbox_continuity.clear();
     deferred.outbox_hal.clear();
     deferred.on_connect_carplay_session(

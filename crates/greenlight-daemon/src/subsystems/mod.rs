@@ -281,10 +281,6 @@ impl GuestSubsystems {
         self.active_session.transport().wireless_bt_mac()
     }
 
-    pub const fn is_active_session_wired_usb(&self) -> bool {
-        self.active_session.transport().is_wired_usb()
-    }
-
     pub const fn active_wireless_peer_ip(&self) -> Option<std::net::Ipv4Addr> {
         self.wifi_evict.active_peer_ip()
     }

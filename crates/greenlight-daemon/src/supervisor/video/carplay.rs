@@ -30,8 +30,8 @@ pub(in crate::supervisor) struct TickCarPlayVideo {
     pub(super) dmabuf_live: bool,
 }
 
-/// In-session Bluetooth MAC update emitted when an already-live CarPlay session enriches its
-/// authoritative wireless peer MAC (for example after `disableBluetooth`) or switches to Wired USB.
+/// In-session Bluetooth MAC update emitted when an already-live wireless CarPlay session enriches
+/// its authoritative peer MAC (for example after `disableBluetooth`) or transitions to `None`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(in crate::supervisor) enum ActiveMacUpdate {
     #[default]
@@ -63,8 +63,7 @@ pub(in crate::supervisor) struct SessionEdgeSyncInputs<'a> {
 
 fn transports_match_ci(a: &ActiveCarPlayTransport, b: &ActiveCarPlayTransport) -> bool {
     match (a, b) {
-        (ActiveCarPlayTransport::None, ActiveCarPlayTransport::None)
-        | (ActiveCarPlayTransport::WiredUsb, ActiveCarPlayTransport::WiredUsb) => true,
+        (ActiveCarPlayTransport::None, ActiveCarPlayTransport::None) => true,
         (
             ActiveCarPlayTransport::Wireless { bt_mac: am },
             ActiveCarPlayTransport::Wireless { bt_mac: bm },
@@ -143,7 +142,6 @@ impl CarPlayVideoState {
                     inp.last_carplay_device,
                 );
                 let _ = maybe_promote_cached_carplay_device(
-                    inp.transport,
                     edge.resolved_active_mac.as_deref(),
                     inp.last_carplay_device,
                     inp.engine,
@@ -172,7 +170,6 @@ impl CarPlayVideoState {
         match inp.transport {
             ActiveCarPlayTransport::Wireless { bt_mac: Some(mac) } => {
                 let _ = maybe_promote_cached_carplay_device(
-                    inp.transport,
                     Some(mac),
                     inp.last_carplay_device,
                     inp.engine,
@@ -190,7 +187,6 @@ impl CarPlayVideoState {
                 );
                 if let Some(mac) = resolved {
                     let _ = maybe_promote_cached_carplay_device(
-                        inp.transport,
                         Some(&mac),
                         inp.last_carplay_device,
                         inp.engine,
@@ -203,7 +199,7 @@ impl CarPlayVideoState {
                     edge.active_mac_update = ActiveMacUpdate::Clear;
                 }
             }
-            ActiveCarPlayTransport::WiredUsb | ActiveCarPlayTransport::None => {
+            ActiveCarPlayTransport::None => {
                 edge.active_mac_update = ActiveMacUpdate::Clear;
             }
         }
@@ -380,18 +376,13 @@ impl VideoPresentationPipeline {
 }
 
 /// Promote the active wireless CarPlay phone to `cached_paired_devices[0]` by MAC first then
-/// folded display name. Strictly ignores Wired USB sessions so plugged-in phones never override
-/// the wireless primary phone cached for the next cold boot.
+/// folded display name.
 pub(in crate::supervisor) fn maybe_promote_cached_carplay_device(
-    transport: &crate::subsystems::ActiveCarPlayTransport,
     resolved_active_mac: Option<&str>,
     last_carplay_device: Option<&str>,
     engine: &KodoEngine,
     storage: &mut crate::guest_storage::GuestStorage,
 ) -> bool {
-    if transport.is_wired_usb() {
-        return false;
-    }
     let cp_mac = resolved_active_mac.or_else(|| engine.preferred_primary_mac());
     let cp_name = last_carplay_device.or_else(|| engine.preferred_primary_name());
     storage.promote_cached_paired_device(cp_mac, cp_name)

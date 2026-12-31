@@ -359,7 +359,6 @@ impl TestHarness {
             ap_iface: "wlan0".to_string(),
             hostapd_conf_path: hostapd_conf,
             mzd_persist_dir,
-            staged_update_supported: true,
             dev_diag_ram_marker: sys_dir.join("dev-diag-ram"),
             diag_queue_dir,
             ssh_runtime_dir,
@@ -3995,8 +3994,7 @@ fn hal_bridge_apply_staged_resolves_only_on_deferred_ack_and_fails_on_disconnect
 
 #[test]
 fn companion_update_policy_gates_live_usb_and_routes_synchronous_apply_trigger() {
-    let mut h = TestHarness::new("comp-upd-sync", vec!["wlan0".into()], false, false);
-    h.env.staged_update_supported = true;
+    let h = TestHarness::new("comp-upd-sync", vec!["wlan0".into()], false, false);
     fs::write(
         h.env
             .mzd_persist_dir
@@ -4005,7 +4003,7 @@ fn companion_update_policy_gates_live_usb_and_routes_synchronous_apply_trigger()
     )
     .unwrap();
 
-    // Live-USB Try disables update install even when staged_update_supported is true.
+    // Live-USB Try disables update install.
     let mut live_vctx = parked_running();
     live_vctx.storage = StorageTarget::LiveUsbTry;
     let mut ctrl_live = h.build_controller();

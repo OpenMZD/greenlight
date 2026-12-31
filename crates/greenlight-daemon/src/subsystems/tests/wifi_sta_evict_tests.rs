@@ -27,7 +27,7 @@ fn live_subsys() -> (KodoEngine, GuestSubsystems) {
     eng.begin_cold_boot_reveal();
     eng.step(0.5, 0.5);
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
-    subsys.on_continuity_connected();
+    subsys.on_continuity_connected(0, &mut eng, 0.0);
     subsys.set_power_awake(true);
     subsys.outbox_hal.clear();
     subsys.outbox_continuity.clear();
@@ -325,7 +325,7 @@ fn wifi_sta_evict_immediate_on_idle_forget_and_clear_pairings_clear_all() {
 }
 
 #[test]
-fn wifi_sta_evict_never_fires_on_involuntary_drop_wired_usb_or_shutdown_quiesce() {
+fn wifi_sta_evict_never_fires_on_involuntary_drop_unsupported_non_wireless_or_shutdown_quiesce() {
     let (mut eng, mut subsys) = live_subsys();
     let mac_a = "02:00:00:00:00:AA";
 
@@ -355,26 +355,26 @@ fn wifi_sta_evict_never_fires_on_involuntary_drop_wired_usb_or_shutdown_quiesce(
     disconnect_session(&mut subsys, &mut eng, true, 2_010);
     assert!(evict_cmds(&mut subsys).is_empty());
 
-    // 3. Wired USB session never records a wlan0 peer IP and never emits EvictWifiSta on
-    //    disconnect, even if the caller passes a bt_mac cached from an earlier wireless session.
+    // 3. Unexpected non-wireless connected SessionState fails loud and never attaches or records
+    //    a wlan0 peer IP.
     subsys.set_power_awake(true);
-    let usb_sid = next_session_id(&subsys);
+    let non_wireless_sid = next_session_id(&subsys);
     send_session(
         &mut subsys,
         &mut eng,
         SessionEvt {
             connected: true,
-            name: Some("USB iPhone"),
+            name: Some("Unsupported Wired iPhone"),
             wireless: false,
             peer_ip: Some("192.168.100.109"),
             bt_mac: None,
-            session_id: usb_sid,
+            session_id: non_wireless_sid,
             ts_ms: 3_000,
         },
     );
+    assert!(!subsys.modes.carplay_connected());
+    assert_eq!(subsys.active_session_id(), None);
     assert_eq!(subsys.active_wireless_peer_ip(), None);
-    subsys.on_disconnect_carplay_session(Some(mac_a.into()), false, true, 3_500, &mut eng, 3.5);
-    disconnect_session(&mut subsys, &mut eng, false, 3_505);
     assert!(evict_cmds(&mut subsys).is_empty());
 
     // 4. ShutdownRequested quiesce cancels any armed pending eviction so zero EvictWifiSta fires
@@ -721,4 +721,172 @@ fn wifi_sta_evict_cancels_on_rapid_reconnect_without_bt_mac_and_preserves_clear_
         }),
         "EvictWifiSta"
     );
+}
+
+#[test]
+fn wifi_sta_evict_cancels_armed_target_on_strictly_newer_live_session_same_ip() {
+    let (mut eng, mut subsys) = live_subsys();
+    let mac_a = "02:00:00:00:00:AA";
+
+    // Pairing reject (.105, session_id=1) -> CancelPairing -> Phone A reconnects on strictly
+    // newer session_id=2 (.105) before SessionState(false, 1) arrives: MUST cancel armed
+    // pending_evict so stale SessionState(false, 1) is ignored AND a subsequent involuntary
+    // RF drop (SessionState(false, 2)) emits ZERO EvictWifiSta!
+    subsys.on_set_pairing_mode(true);
+    send_session(
+        &mut subsys,
+        &mut eng,
+        SessionEvt {
+            connected: true,
+            name: Some("Phone A"),
+            wireless: true,
+            peer_ip: Some("192.168.100.105"),
+            bt_mac: Some(mac_a),
+            session_id: 1,
+            ts_ms: 1_000,
+        },
+    );
+    assert!(evict_cmds(&mut subsys).is_empty());
+    subsys.on_set_pairing_mode(false);
+    send_session(
+        &mut subsys,
+        &mut eng,
+        SessionEvt {
+            connected: true,
+            name: Some("Phone A"),
+            wireless: true,
+            peer_ip: Some("192.168.100.105"),
+            bt_mac: Some(mac_a),
+            session_id: 2,
+            ts_ms: 1_100,
+        },
+    );
+    assert!(evict_cmds(&mut subsys).is_empty());
+    assert_eq!(
+        subsys.known_peer_ip_for_mac(mac_a),
+        Some(Ipv4Addr::new(192, 168, 100, 105))
+    );
+    send_session(
+        &mut subsys,
+        &mut eng,
+        SessionEvt {
+            connected: false,
+            name: None,
+            wireless: true,
+            peer_ip: None,
+            bt_mac: None,
+            session_id: 1,
+            ts_ms: 1_150,
+        },
+    );
+    assert!(subsys.modes.carplay_connected());
+    send_session(
+        &mut subsys,
+        &mut eng,
+        SessionEvt {
+            connected: false,
+            name: None,
+            wireless: true,
+            peer_ip: None,
+            bt_mac: None,
+            session_id: 2,
+            ts_ms: 1_300,
+        },
+    );
+    assert!(
+        evict_cmds(&mut subsys).is_empty(),
+        "involuntary RF drop of strictly newer live session_id=2 must never detonate stale TargetIp"
+    );
+}
+
+#[test]
+fn wifi_sta_evict_cancels_on_dhcp_ip_recycle_after_forget_and_clear_all() {
+    let (mut eng, mut subsys) = live_subsys();
+    let mac_a = "02:00:00:00:00:AA";
+    let mac_b = "02:00:00:00:00:BB";
+
+    // 1. DHCP IP recycle after ForgetDevice(ActiveSession): Phone A (.105, session_id=1) is
+    //    forgotten; Phone B receives recycled DHCP .105 and connects on session_id=2 BEFORE
+    //    SessionState(false, 1) arrives -> MUST cancel pending_evict, record mac_b -> .105, and
+    //    NEVER evict Phone B on involuntary RF drop!
+    connect_wireless(
+        &mut subsys,
+        &mut eng,
+        "Phone A",
+        "192.168.100.105",
+        Some(mac_a),
+        2_000,
+    );
+    subsys.on_forget_carplay_device(
+        Some(mac_a.into()),
+        None,
+        ForgetCarPlayScope::ActiveSession,
+        2_050,
+        &mut eng,
+        2.05,
+    );
+    assert_eq!(subsys.known_peer_ip_for_mac(mac_a), None);
+    assert!(evict_cmds(&mut subsys).is_empty());
+
+    connect_wireless(
+        &mut subsys,
+        &mut eng,
+        "Phone B",
+        "192.168.100.105",
+        Some(mac_b),
+        2_100,
+    );
+    assert!(evict_cmds(&mut subsys).is_empty());
+    assert_eq!(
+        subsys.known_peer_ip_for_mac(mac_b),
+        Some(Ipv4Addr::new(192, 168, 100, 105)),
+        "new live occupant Phone B must record its recycled DHCP IP"
+    );
+    assert_eq!(subsys.known_peer_ip_for_mac(mac_a), None);
+    // Stale SessionState(false, 1) is ignored; involuntary drop of session_id=2 emits ZERO evict.
+    send_session(
+        &mut subsys,
+        &mut eng,
+        SessionEvt {
+            connected: false,
+            name: None,
+            wireless: true,
+            peer_ip: None,
+            bt_mac: None,
+            session_id: 1,
+            ts_ms: 2_120,
+        },
+    );
+    disconnect_session(&mut subsys, &mut eng, true, 2_300);
+    assert!(evict_cmds(&mut subsys).is_empty());
+
+    // 2. ClearPairings (ClearAllNonService) followed by an accepted strictly newer wireless
+    //    session: MUST cancel ClearAllNonService, record mac_b -> .106, and emit ZERO
+    //    EvictWifiSta on a later involuntary RF drop!
+    connect_wireless(
+        &mut subsys,
+        &mut eng,
+        "Phone A",
+        "192.168.100.105",
+        Some(mac_a),
+        3_000,
+    );
+    subsys.on_clear_carplay_pairings(true, 3_050, &mut eng, 3.05);
+    assert!(evict_cmds(&mut subsys).is_empty());
+
+    connect_wireless(
+        &mut subsys,
+        &mut eng,
+        "Phone B",
+        "192.168.100.106",
+        Some(mac_b),
+        3_100,
+    );
+    assert!(evict_cmds(&mut subsys).is_empty());
+    assert_eq!(
+        subsys.known_peer_ip_for_mac(mac_b),
+        Some(Ipv4Addr::new(192, 168, 100, 106))
+    );
+    disconnect_session(&mut subsys, &mut eng, true, 3_300);
+    assert!(evict_cmds(&mut subsys).is_empty());
 }

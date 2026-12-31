@@ -8,9 +8,7 @@ use greenlight_carplay::{
     ButtonRouterConfig, CarPlayHidAction, CarPlayUiUrl, ContinuityCommand, ContinuityEvent, Entity,
     ModeStateSnapshot, ModeTransferType,
 };
-use greenlight_kodo::state::{
-    AudioSource, HardKey, KodoAction, KodoEngine, KodoInput, PairedDeviceUi, Screen, StackStr,
-};
+use greenlight_kodo::state::{AudioSource, HardKey, KodoAction, KodoEngine, KodoInput, Screen};
 use mzd_protocol::{CarKey, HalCommand};
 
 #[test]
@@ -860,51 +858,6 @@ fn forget_unrelated_carplay_device_preserves_active_wireless_and_wired_sessions(
             controller_id: None,
         } if m.eq_ignore_ascii_case("02:00:00:00:00:AA")
     )));
-
-    // 3. Active wired USB CarPlay -> mirrors WiredUsb into Kodo so even a same-name BT row is
-    //    NOT marked Connected, and forgetting that BT device leaves wired USB session intact!
-    subsys.outbox_continuity.clear();
-    eng.set_paired_devices_with_macs(
-        &[PairedDeviceUi::new("Work USB iPhone", true, false)],
-        &[StackStr::from_str_trunc("02:00:00:00:00:BB")],
-    );
-    eng.handle_input(KodoInput::CarPlayVideoReady(true), 2.5);
-    subsys.on_continuity_event(
-        ContinuityEvent::SessionState {
-            connected: true,
-            device_name: Some("Work USB iPhone".into()),
-            wireless: false,
-            peer_ip: None,
-            bt_mac: None,
-            session_id: 2,
-        },
-        2_600,
-        &mut eng,
-        2.6,
-    );
-    assert!(subsys.is_active_session_wired_usb());
-    assert!(subsys.modes.carplay_connected());
-    assert!(!eng.is_device_carplay_connected(0));
-    subsys.outbox_continuity.clear();
-
-    subsys.on_forget_carplay_device(
-        Some("02:00:00:00:00:BB".into()),
-        None,
-        ForgetCarPlayScope::Unrelated,
-        2_800,
-        &mut eng,
-        2.8,
-    );
-    assert!(subsys.is_active_session_wired_usb());
-    assert!(subsys.modes.carplay_connected());
-    assert!(eng.frame().carplay.live);
-    assert_eq!(
-        subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
-        vec![ContinuityCommand::ForgetDevice {
-            bt_mac: Some("02:00:00:00:00:BB".into()),
-            controller_id: None,
-        }]
-    );
 }
 
 #[test]

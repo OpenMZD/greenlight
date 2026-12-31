@@ -1751,7 +1751,7 @@ fn first_time_pair_session_identity_refresh_keeps_pending_foreground_until_first
     );
 
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
-    subsys.on_continuity_connected();
+    subsys.on_continuity_connected(0, &mut eng, 0.0);
     subsys.outbox_continuity.clear();
 
     // 1. Fresh first-time pairing completes (`BtDeviceBonded` -> `on_new_phone_paired`).
@@ -2100,24 +2100,23 @@ fn deferred_mac_proof_emits_take_controller_and_wired_switch_is_distinct() {
     assert!(subsys.on_video_stream_live(true, 4_700, &mut eng, 4.7));
     assert_eq!(eng.frame().screen, Screen::CarPlay);
 
-    // 2. Wireless -> Wired USB transport switch without disconnect is treated as DistinctSession.
+    // 2. Distinct second wireless phone without disconnect replaces active session and foregrounds.
     subsys.return_from_carplay(5_000, &mut eng, 5.0);
     assert!(subsys.is_carplay_backgrounded());
     subsys.on_continuity_event(
         ContinuityEvent::SessionState {
             connected: true,
-            device_name: Some("Renamed CarPlay".into()),
-            wireless: false,
+            device_name: Some("Passenger iPhone".into()),
+            wireless: true,
             peer_ip: None,
-            bt_mac: None,
+            bt_mac: Some("AA:BB:CC:DD:EE:02".into()),
             session_id: 2,
         },
         5_200,
         &mut eng,
         5.2,
     );
-    assert!(subsys.is_active_session_wired_usb());
-    assert_eq!(subsys.active_wireless_bt_mac(), None);
+    assert_eq!(subsys.active_wireless_bt_mac(), Some("AA:BB:CC:DD:EE:02"));
     assert_eq!(eng.frame().screen, Screen::CarPlay);
 }
 
@@ -2143,7 +2142,7 @@ fn same_session_identity_refresh_preserves_cancelled_quiesce_and_user_disconnect
     eng.begin_cold_boot_reveal();
     eng.step(0.5, 0.5);
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
-    subsys.on_continuity_connected();
+    subsys.on_continuity_connected(0, &mut eng, 0.0);
     subsys.set_power_awake(true);
 
     subsys.on_continuity_event(

@@ -465,7 +465,7 @@ pub(super) fn plan_forget_paired_device(inp: ForgetDeviceMatchInput<'_>) -> Forg
 
 fn matches_active_wireless_carplay(inp: ForgetDeviceMatchInput<'_>) -> bool {
     let sess = inp.active_session;
-    if !sess.session_live || sess.transport.is_wired_usb() {
+    if !sess.session_live {
         return false;
     }
     if let Some(active_mac) = sess.transport.wireless_bt_mac() {

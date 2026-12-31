@@ -146,21 +146,19 @@ impl GuestSubsystems {
         if mark_bg {
             engine.disarm_boot_auto_launch();
         }
-        if !self.is_active_session_wired_usb() {
-            let await_session_end = self.link.is_connected()
-                && (self.link.is_session_active() || self.modes.carplay_connected());
-            let active_mac = self
-                .active_session
-                .transport()
-                .wireless_bt_mac()
-                .map(str::to_string);
-            if let Some(ipv4) = self.wifi_evict.request_evict_on_disconnect(
-                active_mac.as_deref(),
-                bt_mac.as_deref(),
-                await_session_end,
-            ) {
-                self.push_hal(HalCommand::EvictWifiSta { ipv4 });
-            }
+        let await_session_end = self.link.is_connected()
+            && (self.link.is_session_active() || self.modes.carplay_connected());
+        let active_mac = self
+            .active_session
+            .transport()
+            .wireless_bt_mac()
+            .map(str::to_string);
+        if let Some(ipv4) = self.wifi_evict.request_evict_on_disconnect(
+            active_mac.as_deref(),
+            bt_mac.as_deref(),
+            await_session_end,
+        ) {
+            self.push_hal(HalCommand::EvictWifiSta { ipv4 });
         }
         self.push_continuity(ContinuityCommand::DisconnectSession {
             clear_bt_last,

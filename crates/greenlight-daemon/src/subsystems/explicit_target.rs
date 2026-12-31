@@ -182,7 +182,6 @@ impl ExplicitTargetTracker {
         &mut self,
         incoming_name: Option<&str>,
         incoming_bt_mac: Option<&str>,
-        wired_usb: bool,
         session_replaced: bool,
         now_ms: u64,
     ) -> IncomingDeviceEval {
@@ -229,9 +228,7 @@ impl ExplicitTargetTracker {
         if let Some(trimmed) = incoming_trimmed {
             self.last_device = Some(trimmed.to_string());
         }
-        if wired_usb {
-            self.last_bt_mac = None;
-        } else if let Some(mac) = incoming_bt_mac {
+        if let Some(mac) = incoming_bt_mac {
             self.last_bt_mac = Some(mac.to_string());
         } else if distinct_device {
             // New wireless phone arrived before `disableBluetooth` verified its MAC; clear the

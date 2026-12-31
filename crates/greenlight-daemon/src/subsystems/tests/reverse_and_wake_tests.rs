@@ -576,7 +576,7 @@ fn boot_veil_to_carplay_via_subsystems_preserves_exiting_to_carplay_transition()
     assert_eq!(eng.boot_veil_phase(), BootVeilPhase::Active);
 
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
-    subsys.on_continuity_connected();
+    subsys.on_continuity_connected(0, &mut eng, 0.0);
     subsys.on_continuity_event(
         ContinuityEvent::SessionState {
             connected: true,
@@ -608,7 +608,7 @@ fn boot_veil_to_carplay_via_subsystems_preserves_exiting_to_carplay_transition()
     assert!(eng2.try_arm_boot_veil());
     eng2.handle_input(KodoInput::CarPlayVideoReady(true), 0.5);
     let mut subsys2 = GuestSubsystems::new(ButtonRouterConfig::default(), None);
-    subsys2.on_continuity_connected();
+    subsys2.on_continuity_connected(0, &mut eng2, 0.0);
     subsys2.on_continuity_event(
         ContinuityEvent::SessionState {
             connected: true,

@@ -953,7 +953,7 @@ fn display_power_sync_screen_off_wake_recovers_audio_output_ready() {
     engine.handle_input(KodoInput::WakeSleep { awake: false }, 0.0);
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
     subsys.set_power_awake(sync.is_power_awake());
-    subsys.on_continuity_connected();
+    subsys.on_continuity_connected(0, &mut engine, 0.0);
     subsys.outbox_continuity.clear();
 
     snap.seq = 2;
@@ -984,9 +984,10 @@ fn display_power_sync_screen_off_wake_recovers_audio_output_ready() {
         ..Default::default()
     };
     let mut sync2 = DisplayPowerSync::from_initial_snapshot(&snap2);
+    let mut engine2 = KodoEngine::new_live();
     let mut subsys2 = GuestSubsystems::new(ButtonRouterConfig::default(), None);
     subsys2.set_power_awake(sync2.is_power_awake());
-    subsys2.on_continuity_connected();
+    subsys2.on_continuity_connected(0, &mut engine2, 0.0);
     subsys2.outbox_continuity.clear();
     snap2.seq = 2;
     snap2.flags = MzdFlags::ACC_ON;
@@ -1053,9 +1054,10 @@ fn display_power_sync_rides_through_crank_sag_acc_off_debounce_and_sleeps_on_qui
     assert!(sync.is_power_awake());
     assert!(!sync.initial_should_sleep());
 
+    let mut engine = KodoEngine::new_live();
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
     subsys.set_power_awake(sync.is_power_awake());
-    subsys.on_continuity_connected();
+    subsys.on_continuity_connected(0, &mut engine, 0.0);
     subsys.outbox_continuity.clear();
 
     // Starter-crank `AccOffDebounce` is normalized by Layer 1 as `DisplayPowerMode::Awake`.
@@ -1153,7 +1155,7 @@ fn display_power_sync_rides_through_crank_sag_acc_off_debounce_and_sleeps_on_qui
 fn verify_reverse_shutdown_cancelled_quiesce(snap: &StateSnapshot) {
     let mut rev_engine = KodoEngine::new_live();
     let mut rev_subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
-    rev_subsys.on_continuity_connected();
+    rev_subsys.on_continuity_connected(0, &mut rev_engine, 0.0);
     let mut rev_sync = DisplayPowerSync::from_initial_snapshot(snap);
     rev_subsys.sync_reverse_state(true, 10_000, &mut rev_engine, 10.0);
     assert_eq!(rev_engine.frame().screen, Screen::Reverse);
@@ -1244,7 +1246,7 @@ fn cancelled_quiesce_carplay_recovery_emits_connect_session_and_respects_user_di
     let wf = BootWaterfall::new(FlightEmitter::new("cancelled-quiesce-test"));
     let mut acc_emitted = true;
 
-    subsys.on_continuity_connected();
+    subsys.on_continuity_connected(0, &mut engine, 0.0);
     subsys.on_continuity_event(
         ContinuityEvent::SessionState {
             connected: true,
@@ -1423,7 +1425,7 @@ fn verify_user_disconnect_and_prewake_quiesce(
     let mut prewake_subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
     let mut prewake_engine = KodoEngine::new_live();
     prewake_engine.handle_input(KodoInput::WakeSleep { awake: false }, 0.0);
-    prewake_subsys.on_continuity_connected();
+    prewake_subsys.on_continuity_connected(0, &mut prewake_engine, 0.0);
     prewake_subsys.outbox_continuity.clear();
     apply_power_wake_sleep(
         wake_input(false, 1_500, 1.5, snap, 80),
@@ -1447,7 +1449,7 @@ fn cancelled_quiesce_targets_paired_bt_mac_suppresses_forgotten_and_defers_call_
     let paired = [make_bt_device(mac, "Driver iPhone", false, false)];
     let mut engine = KodoEngine::new_live();
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
-    subsys.on_continuity_connected();
+    subsys.on_continuity_connected(0, &mut engine, 0.0);
 
     // 1. Live wireless session carries bt_mac -> ShutdownRequested captures it -> wake waits
     //    AP_SETTLE_MS + live non-cached BT snapshot -> emits targeted ConnectSession(Some(mac)).
@@ -1590,7 +1592,7 @@ fn cancelled_quiesce_survives_wake_before_session_false_and_disarms_on_screen_of
     let paired = [make_bt_device(mac, "Driver iPhone", false, false)];
     let mut engine = KodoEngine::new_live();
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
-    subsys.on_continuity_connected();
+    subsys.on_continuity_connected(0, &mut engine, 0.0);
 
     // 1. CarPlay is live when ShutdownRequested transmits DisconnectSession; ACC wakes BEFORE
     //    `cprxd`'s asynchronous `SessionState { connected: false }` arrives.
@@ -1815,7 +1817,7 @@ fn bare_no_tau_bench_cancelled_quiesce_recovers_carplay_while_keeping_audio_unre
     assert!(!subsys.is_audio_output_ready());
 
     // Connecting control.sock emits SetAudioOutputReady { ready: false } immediately.
-    subsys.on_continuity_connected();
+    subsys.on_continuity_connected(0, &mut engine, 0.0);
     assert!(
         subsys
             .outbox_continuity
