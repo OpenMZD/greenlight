@@ -3847,3 +3847,81 @@ fn companion_update_policy_gates_live_usb_and_routes_synchronous_apply_trigger()
     assert!(resp2.contains("System update cancelled before Layer-1 confirmed"));
     ctrl2.shutdown_all();
 }
+
+#[test]
+fn companion_update_parked_stop_defers_until_apply_staged_settles() {
+    let h = TestHarness::new("comp-upd-defer", vec!["wlan0".into()], false, false);
+    let vctx = parked_running();
+    let mut ctrl = h.build_controller();
+    let _ = ctrl.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
+    let addr: SocketAddr = ctrl
+        .setup_url()
+        .unwrap()
+        .strip_prefix("HTTP://")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let mut cur = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cur);
+        zw.start_file("cmu-boot.toml", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"schema = 1\nversion = \"2.0.1\"\n").unwrap();
+        zw.finish().unwrap();
+    }
+    let zip_bytes = cur.into_inner();
+    let mut raw_post = format!(
+        "POST /api/update HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        zip_bytes.len()
+    )
+    .into_bytes();
+    raw_post.extend_from_slice(&zip_bytes);
+
+    let t = thread::spawn(move || {
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(&raw_post).unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    });
+    let mut pending = None;
+    let dl = Instant::now() + Duration::from_secs(3);
+    while pending.is_none() && Instant::now() < dl {
+        let out = ctrl.poll(vctx, Instant::now());
+        if out.apply_staged_update.is_some() {
+            pending = out.apply_staged_update;
+        } else {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let req = pending.expect("ApplyStagedUpdateRequest");
+
+    // Parked dash dismissal (`StopDevWifiSetup`) keeps ApCompanion alive & waiter open.
+    let _ = ctrl.handle_action(DevSyncAction::StopDevWifiSetup, vctx, Instant::now());
+    let _ = ctrl.poll(vctx, Instant::now());
+    assert_eq!(ctrl.wlan0_state(), Wlan0RadioTag::ApCompanion);
+    thread::sleep(Duration::from_millis(40));
+    assert!(
+        !t.is_finished(),
+        "parked StopDevWifiSetup must not falsely abort in-flight ApplyStaged HTTP waiter"
+    );
+
+    // Once Layer-1 Ack(Ok) arrives, HTTP returns 200 OK and deferred teardown completes cleanly.
+    req.resolve(Ok(()));
+    let resp = t.join().unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(resp.contains("\"rebooting\":true"));
+    let dl_stop = Instant::now() + Duration::from_secs(2);
+    while ctrl.wlan0_state() != Wlan0RadioTag::ApIdle && Instant::now() < dl_stop {
+        let _ = ctrl.poll(vctx, Instant::now());
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        ctrl.wlan0_state(),
+        Wlan0RadioTag::ApIdle,
+        "deferred StopDevWifiSetup must complete once ApplyStaged settles"
+    );
+    ctrl.shutdown_all();
+}

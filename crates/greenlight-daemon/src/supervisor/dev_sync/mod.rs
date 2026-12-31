@@ -288,7 +288,7 @@ impl DevSyncController {
                 self.persist_config_and_sync_markers(vctx, &mut out);
             }
             DevSyncAction::StartDevWifiSetup => self.start_qr_setup(vctx, now, &mut out),
-            DevSyncAction::StopDevWifiSetup => self.stop_qr_setup(false, &mut out),
+            DevSyncAction::StopDevWifiSetup => self.stop_qr_setup_from_ui(vctx, &mut out),
             DevSyncAction::TriggerDevUploadNow => self.start_manual_upload(vctx, &mut out),
             DevSyncAction::SetDevLiveSshDebug { enabled } => {
                 if enabled {

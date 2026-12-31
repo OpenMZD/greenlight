@@ -258,7 +258,7 @@ impl HalBridge {
             } else {
                 let detail = ack.detail.trim();
                 let (notice, msg) = match ack.status {
-                    AckStatus::BlockedByInterlock | AckStatus::InhibitedByReverse => (
+                    AckStatus::InhibitedByReverse => (
                         "Shift to Park to Update",
                         if detail.is_empty() {
                             "Shift to Park to install a system update.".to_string()
@@ -266,6 +266,18 @@ impl HalBridge {
                             detail.to_string()
                         },
                     ),
+                    AckStatus::BlockedByInterlock => {
+                        let generic =
+                            detail.is_empty() || detail.eq_ignore_ascii_case("usb_update blocked");
+                        if generic {
+                            (
+                                "Park with engine on (>11V)",
+                                "Car must be parked with sufficient battery (>11V) to install a system update.".to_string(),
+                            )
+                        } else {
+                            ("Shift to Park to Update", detail.to_string())
+                        }
+                    }
                     _ => (
                         if detail.is_empty() {
                             "System update rejected"

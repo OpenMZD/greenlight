@@ -28,6 +28,8 @@ pub(super) struct QrSetupTrack {
     pub(super) host_port: String,
     pub(super) ap_ssid: String,
     pub(super) hal_live: Arc<AtomicBool>,
+    pub(super) apply_in_flight: Arc<AtomicBool>,
+    pub(super) deferred_stop: bool,
     pub(super) apply_staged_rx: mpsc::Receiver<ApplyStagedReplyTx>,
 }
 

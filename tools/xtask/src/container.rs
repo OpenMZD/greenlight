@@ -230,8 +230,9 @@ fn pack_pass(ctx: &PassCtx<'_>, src: &Path, tgt: &Path, dist: &Path) -> DynResul
     run_ok(&mut verify, "mzd-pack verify")?;
 
     let [usb_zip_name, mzd_pkg_name] = release_artifact_names(ctx.ver);
-    write_zip(&usb_dir, &dist.join(&usb_zip_name), ctx.epoch)?;
-    write_mzd_package(&usb_dir, &dist.join(&mzd_pkg_name), ctx.epoch)?;
+    let usb_zip_path = dist.join(&usb_zip_name);
+    write_zip(&usb_dir, &usb_zip_path, ctx.epoch)?;
+    fs::copy(&usb_zip_path, dist.join(&mzd_pkg_name))?;
     let _ = fs::remove_dir_all(&usb_dir);
     Ok(())
 }
@@ -441,12 +442,6 @@ pub(crate) fn write_zip(dir: &Path, out: &Path, epoch: u64) -> DynResult<()> {
     }
     zw.finish()?;
     Ok(())
-}
-
-/// Write the canonical single-file `.mzd` phone Companion update package (deterministic ZIP
-/// container of the verified bundle).
-pub(crate) fn write_mzd_package(dir: &Path, out: &Path, epoch: u64) -> DynResult<()> {
-    write_zip(dir, out, epoch)
 }
 
 fn sorted_files(root: &Path) -> DynResult<Vec<(String, PathBuf, u32)>> {

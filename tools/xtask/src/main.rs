@@ -537,8 +537,7 @@ pub fn run_capture(cmd: &mut Command, label: &str) -> DynResult<String> {
 mod tests {
     use super::*;
     use crate::container::{
-        release_artifact_names, repro_check_names, write_mzd_package, write_zip,
-        zip_compression_for,
+        release_artifact_names, repro_check_names, write_zip, zip_compression_for,
     };
     use std::os::unix::fs::symlink;
     use zip::{CompressionMethod, ZipArchive};
@@ -673,10 +672,8 @@ mod tests {
         write_zip(&bundle, &z2, 1_700_000_000).expect("zip2");
         assert_eq!(fs::read(&z1).expect("z1"), fs::read(&z2).expect("z2"));
 
-        let (m1, m2) = (dir.join("a.mzd"), dir.join("b.mzd"));
-        write_mzd_package(&bundle, &m1, 1_700_000_000).expect("mzd1");
-        write_mzd_package(&bundle, &m2, 1_700_000_000).expect("mzd2");
-        assert_eq!(fs::read(&m1).expect("m1"), fs::read(&m2).expect("m2"));
+        let m1 = dir.join("a.mzd");
+        fs::copy(&z1, &m1).expect("copy mzd");
         assert_eq!(fs::read(&z1).expect("z1"), fs::read(&m1).expect("m1"));
 
         let mut za = ZipArchive::new(File::open(&z1).expect("open zip")).expect("zip archive");
@@ -701,7 +698,6 @@ mod tests {
 
         symlink("cmu-boot.toml", bundle.join("escape")).expect("symlink");
         assert!(write_zip(&bundle, &dir.join("bad.zip"), 1_700_000_000).is_err());
-        assert!(write_mzd_package(&bundle, &dir.join("bad.mzd"), 1_700_000_000).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

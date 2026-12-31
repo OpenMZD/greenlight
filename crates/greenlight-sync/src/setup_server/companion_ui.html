@@ -1029,7 +1029,7 @@ button.row:disabled .row-label {
     $('f-update').click();
   });
 
-  $('f-update').addEventListener('change', () => {
+  $('f-update').addEventListener('change', async () => {
     const inp = $('f-update');
     const file = inp.files && inp.files[0];
     inp.value = '';
@@ -1040,6 +1040,16 @@ button.row:disabled .row-label {
     }
     if (file.size > MAX_UPDATE_ZIP_BYTES) {
       setErr('update-err', 'Update file exceeds the 64 MB limit.');
+      return;
+    }
+    try {
+      const hdr = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+      if (hdr.length < 4 || hdr[0] !== 0x50 || hdr[1] !== 0x4b || hdr[2] !== 0x03 || hdr[3] !== 0x04) {
+        setErr('update-err', 'Select a valid Greenlight .mzd or .zip update file.');
+        return;
+      }
+    } catch (_e) {
+      setErr('update-err', 'Could not read the selected update file.');
       return;
     }
     startUpdateUpload(file);
