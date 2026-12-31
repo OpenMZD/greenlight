@@ -22,7 +22,6 @@ use crate::crypto::{
 use crate::wifi::{
     WifiError, WifiPlatform, ensure_secure_dir, remove_wpa_config_secure, write_wpa_config_secure,
 };
-use std::fmt;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
@@ -45,26 +44,17 @@ pub const DEFAULT_SSH_PORT: u16 = 22;
 const STOP_GRACE_MS: u64 = 1_500;
 
 /// Errors produced when configuring, spawning, or tearing down Live SSH Debug.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SshError {
+    #[error("invalid SSH debug config: {0}")]
     InvalidConfig(String),
+    #[error("SSH debug I/O error: {0}")]
     Io(String),
+    #[error("failed to launch sshd: {0}")]
     SpawnFailed(String),
-    Firewall(WifiError),
+    #[error("SSH firewall update failed: {0}")]
+    Firewall(#[source] WifiError),
 }
-
-impl fmt::Display for SshError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidConfig(s) => write!(f, "invalid SSH debug config: {s}"),
-            Self::Io(s) => write!(f, "SSH debug I/O error: {s}"),
-            Self::SpawnFailed(s) => write!(f, "failed to launch sshd: {s}"),
-            Self::Firewall(e) => write!(f, "SSH firewall update failed: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for SshError {}
 
 /// Optional `AuthorizedKeysCommand` target binary and explicit `--sock` flag rendered into `sshd_config`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,19 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Zero-dependency, cancel-aware RFC 4330 UDP SNTPv4 clock fallback for cold-boot `1970-01-01`
-//! RTC recovery prior to HTTPS telemetry uploads.
+//! Cancel-aware RFC 4330 / RFC 5905 UDP SNTPv4 clock fallback (backed by `sntpc`) for cold-boot
+//! `1970-01-01` RTC recovery prior to HTTPS telemetry uploads and SSH certificate validation.
 //!
 //! When a 12 V battery disconnect leaves `CLOCK_REALTIME` before `2025-01-01` and neither GPS
 //! nor CarPlay has set wall time yet, `rustls` rejects valid HTTPS certificates with
-//! `NotValidYet`. This helper queries public SNTP servers over UDP 123 (bounded `<= 2 s` total),
-//! validates stratum `1..=15`, `LI != 3`, server mode `4`, exact 8-byte originate timestamp nonce,
-//! and UTC bounds `2025..=2100`, and steps `CLOCK_REALTIME` on Linux strictly when unsynced.
+//! `NotValidYet` and OpenSSH rejects time-bounded user certificates. This helper queries public
+//! SNTP servers over UDP 123 (bounded `<= 2 s` total), validates stratum `1..=15`, `LI != 3`,
+//! server mode `4`, exact 8-byte originate timestamp nonce, root distance, and UTC bounds
+//! `2025..=2100`, and steps `CLOCK_REALTIME` on Linux strictly when unsynced.
 
 use crate::crypto::fill_os_random;
-use std::fmt;
+use sntpc::{
+    Error as SntpcError, NtpContext, NtpTimestampGenerator, NtpUdpSocket, SendRequestResult,
+    fraction_to_nanoseconds, sntp_process_response, sntp_send_request,
+};
+use std::cell::Cell;
+use std::future::{Future, ready};
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,6 +37,12 @@ pub const MIN_VALID_UTC_SECS: u64 = 1_735_689_600;
 /// Maximum accepted UTC timestamp (`2100-12-31T23:59:59Z`, inclusive `2025..=2100`).
 pub const MAX_VALID_UTC_SECS: u64 = 4_133_980_799;
 
+/// Midpoint of `MIN_VALID_UTC_SECS..=MAX_VALID_UTC_SECS` (~2063), within 38 years of both ends
+/// (< 68-year half-era) so `sntpc` reconstructs Era-0 and Era-1 timestamps accurately even when
+/// local `CLOCK_REALTIME` cold-boots at `1970-01-01`.
+const SNTP_ERA_PIVOT_UTC_SECS: u64 =
+    MIN_VALID_UTC_SECS + (MAX_VALID_UTC_SECS - MIN_VALID_UTC_SECS) / 2;
+
 /// Default bounded total SNTP fallback budget across all servers (`2 s`).
 pub const DEFAULT_SNTP_TOTAL_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -39,14 +52,20 @@ pub const DEFAULT_SNTP_SERVERS: &[&str] = &["time.cloudflare.com:123", "pool.ntp
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const PER_SERVER_MAX_WAIT: Duration = Duration::from_millis(850);
 const MAX_ADDRS_PER_HOST: usize = 2;
+const DUMMY_PEER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 123);
 
-/// Validated UTC timestamp parsed from an RFC 4330 SNTPv4 server reply.
+/// Validated UTC timestamp parsed from an RFC 4330 / RFC 5905 SNTPv4 server reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SntpTime {
     pub unix_secs: u64,
     pub nanos: u32,
     pub stratum: u8,
 }
+
+/// Opaque originate-nonce token produced by [`build_sntp_request`] and checked by
+/// [`parse_sntp_response`].
+#[derive(Debug, Clone, Copy)]
+pub struct SntpRequestToken(SendRequestResult);
 
 /// Outcome of [`sync_clock_if_unsynced`] / [`sync_clock_if_unsynced_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,47 +76,38 @@ pub enum SntpSyncOutcome {
     Stepped(SntpTime),
 }
 
-/// Errors produced during RFC 4330 SNTP exchange or validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Errors produced during RFC 4330 / RFC 5905 SNTP exchange or validation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SntpError {
+    #[error("SNTP sync cancelled")]
     Cancelled,
+    #[error("SNTP nonce RNG failed: {0}")]
     RngFailed(String),
+    #[error("SNTP UDP I/O error: {0}")]
     Io(String),
+    #[error("no reachable IPv4 SNTP servers")]
     NoReachableServers,
+    #[error("SNTP query timed out")]
     Timeout,
+    #[error("SNTP reply too short ({0} < {SNTP_PACKET_LEN})")]
     PacketTooShort(usize),
+    #[error("SNTP server LI=3 (unsynchronized)")]
     UnsynchronizedLeapIndicator,
-    InvalidVersionOrMode { version: u8, mode: u8 },
-    InvalidStratum(u8),
+    #[error("SNTP invalid version or mode: {0}")]
+    InvalidVersionOrMode(&'static str),
+    #[error("SNTP server returned Kiss-o'-Death (stratum 0)")]
+    KissOfDeath,
+    #[error("SNTP invalid stratum (expected 1..=15)")]
+    InvalidStratum,
+    #[error("SNTP server response rejected: {0}")]
+    InvalidServerResponse(&'static str),
+    #[error("SNTP originate timestamp nonce mismatch")]
     NonceMismatch,
+    #[error("SNTP UTC timestamp {0} outside 2025..=2100")]
     TimestampOutOfRange(u64),
+    #[error("failed stepping CLOCK_REALTIME: {0}")]
     ClockSetFailed(String),
 }
-
-impl fmt::Display for SntpError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Cancelled => write!(f, "SNTP sync cancelled"),
-            Self::RngFailed(s) => write!(f, "SNTP nonce RNG failed: {s}"),
-            Self::Io(s) => write!(f, "SNTP UDP I/O error: {s}"),
-            Self::NoReachableServers => write!(f, "no reachable IPv4 SNTP servers"),
-            Self::Timeout => write!(f, "SNTP query timed out"),
-            Self::PacketTooShort(n) => write!(f, "SNTP reply too short ({n} < {SNTP_PACKET_LEN})"),
-            Self::UnsynchronizedLeapIndicator => write!(f, "SNTP server LI=3 (unsynchronized)"),
-            Self::InvalidVersionOrMode { version, mode } => {
-                write!(f, "SNTP invalid version={version} mode={mode}")
-            }
-            Self::InvalidStratum(s) => write!(f, "SNTP invalid stratum={s} (expected 1..=15)"),
-            Self::NonceMismatch => write!(f, "SNTP originate timestamp nonce mismatch"),
-            Self::TimestampOutOfRange(s) => {
-                write!(f, "SNTP UTC timestamp {s} outside 2025..=2100")
-            }
-            Self::ClockSetFailed(s) => write!(f, "failed stepping CLOCK_REALTIME: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for SntpError {}
 
 /// Return current wall-clock seconds since `UNIX_EPOCH` (0 if before 1970).
 pub fn current_wall_clock_unix_secs() -> u64 {
@@ -113,72 +123,137 @@ pub const fn is_clock_unsynced(unix_secs: u64) -> bool {
     unix_secs < MIN_VALID_UTC_SECS
 }
 
-/// Build a 48-byte RFC 4330 SNTPv4 client request (`LI=0, VN=4, Mode=3`) embedding an 8-byte
-/// anti-spoofing nonce in the Transmit Timestamp field (bytes `40..48`).
-pub fn build_sntp_request(nonce: &[u8; 8]) -> [u8; SNTP_PACKET_LEN] {
-    let mut pkt = [0u8; SNTP_PACKET_LEN];
-    pkt[0] = 0x23; // LI=0 (0b00), VN=4 (0b100), Mode=3 client (0b011)
-    pkt[40..48].copy_from_slice(nonce);
-    pkt
-}
-
-/// Strictly validate an RFC 4330 SNTPv4 server reply against `expected_nonce`, checking packet
-/// length, leap indicator (`LI != 3`), version (`3..=4`), server mode (`4`), stratum (`1..=15`),
-/// exact originate timestamp echo (`bytes[24..32]`), and UTC year bounds (`2025..=2100`).
-pub fn parse_sntp_response(pkt: &[u8], expected_nonce: &[u8; 8]) -> Result<SntpTime, SntpError> {
-    if pkt.len() < SNTP_PACKET_LEN {
-        return Err(SntpError::PacketTooShort(pkt.len()));
-    }
-    // Verify the echoed originate timestamp nonce first so delayed/spoofed wrong-nonce datagrams
-    // with LI=3 or stratum=0 return NonceMismatch instead of aborting an active query.
-    if &pkt[24..32] != expected_nonce {
-        return Err(SntpError::NonceMismatch);
-    }
-    let li = (pkt[0] >> 6) & 0x03;
-    let version = (pkt[0] >> 3) & 0x07;
-    let mode = pkt[0] & 0x07;
-    if li == 3 {
-        return Err(SntpError::UnsynchronizedLeapIndicator);
-    }
-    if !(3..=4).contains(&version) || mode != 4 {
-        return Err(SntpError::InvalidVersionOrMode { version, mode });
-    }
-    let stratum = pkt[1];
-    if !(1..=15).contains(&stratum) {
-        return Err(SntpError::InvalidStratum(stratum));
-    }
-
-    let ntp_secs = u32::from_be_bytes([pkt[40], pkt[41], pkt[42], pkt[43]]);
-    let ntp_frac = u32::from_be_bytes([pkt[44], pkt[45], pkt[46], pkt[47]]);
-    if ntp_secs == 0 && ntp_frac == 0 {
-        return Err(SntpError::TimestampOutOfRange(0));
-    }
-
-    // RFC 4330 Section 3 era disambiguation: MSB=1 maps to Era 0 (1968..2036), MSB=0 maps to
-    // Era 1 (2036..2104), covering the entire 2025..=2100 validity range seamlessly.
-    let unix_secs = if (ntp_secs & 0x8000_0000) != 0 {
-        u64::from(ntp_secs)
-            .checked_sub(NTP_TO_UNIX_EPOCH_SECS)
-            .ok_or(SntpError::TimestampOutOfRange(0))?
-    } else {
-        (u64::from(ntp_secs) + (1u64 << 32)) - NTP_TO_UNIX_EPOCH_SECS
-    };
-    if !(MIN_VALID_UTC_SECS..=MAX_VALID_UTC_SECS).contains(&unix_secs) {
-        return Err(SntpError::TimestampOutOfRange(unix_secs));
-    }
-
-    let nanos = ((u64::from(ntp_frac) * 1_000_000_000) >> 32) as u32;
-    Ok(SntpTime {
-        unix_secs,
-        nanos,
-        stratum,
-    })
-}
-
 /// Convert a Unix UTC timestamp (`2025..=2100`) to its 32-bit NTP seconds value (Era 0 or Era 1).
 #[inline]
 pub fn unix_secs_to_ntp_u32(unix_secs: u64) -> u32 {
     unix_secs.wrapping_add(NTP_TO_UNIX_EPOCH_SECS) as u32
+}
+
+#[derive(Clone, Copy)]
+struct FixedTimestampGen(u64, u32);
+
+impl FixedTimestampGen {
+    fn from_seed(seed: &[u8; 8]) -> Self {
+        let unix_secs = u64::from(u32::from_be_bytes([seed[0], seed[1], seed[2], seed[3]]));
+        let mut subsec_micros =
+            u32::from_be_bytes([seed[4], seed[5], seed[6], seed[7]]) % 1_000_000;
+        // Guarantee a non-zero wire transmit/originate timestamp even for the 1-in-2^52 wrap seed.
+        if unix_secs_to_ntp_u32(unix_secs) == 0 && subsec_micros == 0 {
+            subsec_micros = 1;
+        }
+        Self(unix_secs, subsec_micros)
+    }
+}
+
+impl NtpTimestampGenerator for FixedTimestampGen {
+    fn init(&mut self) {}
+    fn timestamp_sec(&self) -> u64 {
+        self.0
+    }
+    fn timestamp_subsec_micros(&self) -> u32 {
+        self.1
+    }
+}
+
+enum InMemorySntpSocket<'a> {
+    Capture(&'a Cell<[u8; SNTP_PACKET_LEN]>),
+    Reply(&'a [u8]),
+}
+
+impl NtpUdpSocket for InMemorySntpSocket<'_> {
+    fn send_to(&self, buf: &[u8], _addr: SocketAddr) -> impl Future<Output = sntpc::Result<usize>> {
+        let Self::Capture(slot) = self else {
+            return ready(Err(SntpcError::Network));
+        };
+        let Ok(pkt): Result<[u8; SNTP_PACKET_LEN], _> = buf.try_into() else {
+            return ready(Err(SntpcError::Network));
+        };
+        slot.set(pkt);
+        ready(Ok(SNTP_PACKET_LEN))
+    }
+
+    fn recv_from(
+        &self,
+        buf: &mut [u8],
+    ) -> impl Future<Output = sntpc::Result<(usize, SocketAddr)>> {
+        let Self::Reply(pkt) = self else {
+            return ready(Err(SntpcError::Network));
+        };
+        let n = pkt.len().min(buf.len());
+        buf[..n].copy_from_slice(&pkt[..n]);
+        ready(Ok((n, DUMMY_PEER_ADDR)))
+    }
+}
+
+fn poll_ready<F: Future>(fut: F) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => unreachable!("in-memory sntpc socket futures always resolve immediately"),
+    }
+}
+
+/// Build a 48-byte RFC 4330 SNTPv4 client request (`LI=0, VN=4, Mode=3`) via `sntpc`, embedding
+/// a CSPRNG-derived anti-spoofing originate timestamp nonce and returning its verification token.
+pub fn build_sntp_request(seed: &[u8; 8]) -> ([u8; SNTP_PACKET_LEN], SntpRequestToken) {
+    let slot = Cell::new([0u8; SNTP_PACKET_LEN]);
+    let send_res = poll_ready(sntp_send_request(
+        DUMMY_PEER_ADDR,
+        &InMemorySntpSocket::Capture(&slot),
+        NtpContext::new(FixedTimestampGen::from_seed(seed)),
+    ))
+    .expect("in-memory SNTP request encoding is infallible");
+    (slot.get(), SntpRequestToken(send_res))
+}
+
+/// Strictly validate an RFC 4330 / RFC 5905 SNTPv4 server reply via `sntpc`, checking packet
+/// length, exact originate timestamp echo, mode (`4`), stratum (`1..=15` and KoD rejection),
+/// leap indicator (`LI != 3`), version, root distance, reference timestamp ordering, Era-0/Era-1
+/// rollover reconstruction, and UTC year bounds (`2025..=2100`).
+pub fn parse_sntp_response(pkt: &[u8], token: SntpRequestToken) -> Result<SntpTime, SntpError> {
+    let res = poll_ready(sntp_process_response(
+        DUMMY_PEER_ADDR,
+        &InMemorySntpSocket::Reply(pkt),
+        NtpContext::new(FixedTimestampGen(SNTP_ERA_PIVOT_UTC_SECS, 0)),
+        token.0,
+    ))
+    .map_err(|err| map_sntpc_error(err, pkt.len()))?;
+
+    let unix_secs = res.sec();
+    if !(MIN_VALID_UTC_SECS..=MAX_VALID_UTC_SECS).contains(&unix_secs) {
+        return Err(SntpError::TimestampOutOfRange(unix_secs));
+    }
+    Ok(SntpTime {
+        unix_secs,
+        nanos: fraction_to_nanoseconds(res.sec_fraction()),
+        stratum: res.stratum(),
+    })
+}
+
+fn map_sntpc_error(err: SntpcError, pkt_len: usize) -> SntpError {
+    match err {
+        SntpcError::IncorrectPayload => SntpError::PacketTooShort(pkt_len),
+        SntpcError::IncorrectOriginTimestamp => SntpError::NonceMismatch,
+        SntpcError::UnsynchronizedClock => SntpError::UnsynchronizedLeapIndicator,
+        SntpcError::IncorrectMode => SntpError::InvalidVersionOrMode("unexpected mode"),
+        SntpcError::IncorrectResponseVersion => {
+            SntpError::InvalidVersionOrMode("unsupported version")
+        }
+        SntpcError::KissOfDeath(_) => SntpError::KissOfDeath,
+        SntpcError::IncorrectStratumHeaders => SntpError::InvalidStratum,
+        SntpcError::InvalidTimestamp => SntpError::TimestampOutOfRange(0),
+        SntpcError::ExcessiveRootDistance => {
+            SntpError::InvalidServerResponse("excessive root distance")
+        }
+        SntpcError::BackwardReferenceTimestamp => {
+            SntpError::InvalidServerResponse("backward reference timestamp")
+        }
+        SntpcError::ResponseAddressMismatch | SntpcError::Network | SntpcError::AddressResolve => {
+            SntpError::Io("SNTP datagram validation error".to_string())
+        }
+        _ => SntpError::InvalidServerResponse("unrecognized SNTP error"),
+    }
 }
 
 /// Query explicit IPv4 SNTP socket addresses sequentially within `total_budget`, honoring `cancel`
@@ -233,12 +308,9 @@ fn query_single_addr(
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<SntpTime, SntpError> {
-    let mut nonce = [0u8; 8];
-    fill_os_random(&mut nonce).map_err(|e| SntpError::RngFailed(e.to_string()))?;
-    if nonce == [0u8; 8] {
-        nonce[7] = 1;
-    }
-    let req = build_sntp_request(&nonce);
+    let mut seed = [0u8; 8];
+    fill_os_random(&mut seed).map_err(|e| SntpError::RngFailed(e.to_string()))?;
+    let (req, token) = build_sntp_request(&seed);
     sock.send_to(&req, addr)
         .map_err(|e| SntpError::Io(format!("send_to {addr}: {e}")))?;
 
@@ -258,16 +330,18 @@ fn query_single_addr(
                 if peer != addr {
                     continue;
                 }
-                match parse_sntp_response(&buf[..n], &nonce) {
+                match parse_sntp_response(&buf[..n], token) {
                     Ok(t) => return Ok(t),
                     Err(e) => {
-                        // Fail fast on explicit server rejection (KoD/LI=3/bad stratum) rather
-                        // than idling until the server timeout slice expires.
+                        // Fail fast on explicit server rejection (KoD/LI=3/bad stratum/clock)
+                        // rather than idling until the server timeout slice expires.
                         if matches!(
                             e,
                             SntpError::UnsynchronizedLeapIndicator
-                                | SntpError::InvalidStratum(_)
+                                | SntpError::KissOfDeath
+                                | SntpError::InvalidStratum
                                 | SntpError::TimestampOutOfRange(_)
+                                | SntpError::InvalidServerResponse(_)
                         ) {
                             return Err(e);
                         }

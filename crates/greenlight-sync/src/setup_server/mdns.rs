@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Pure-Rust RFC 6762 `greenlight.local` mDNS A-record responder for the parked Kodo Companion.
+//! RFC 6762 `greenlight.local` mDNS A-record responder (`simple-dns` wire codec over a bounded
+//! single-interface UDP socket) for the parked Kodo Companion.
 //!
 //! Answers IPv4 multicast (`224.0.0.251:5353`) and unicast DNS queries (`QR=0`, `QTYPE=A` or
 //! `ANY`) for `greenlight.local` (case-insensitive) with a 44-byte RFC 6762 A record pointing at
@@ -9,7 +10,11 @@
 //! the bound AP IPv4 (`IP_ADD_MEMBERSHIP` + `IP_MULTICAST_IF`) so it coexists cleanly with
 //! `cprxd`'s UDP 5353 AirPlay responder on `wlan0`. Startup bind failures are strictly fail-open.
 
-use std::io::{self, ErrorKind};
+use simple_dns::rdata::{A, RData};
+use simple_dns::{
+    CLASS, Name, OPCODE, Packet, PacketFlag, QCLASS, QTYPE, Question, ResourceRecord, TYPE,
+};
+use std::io::{self, Cursor, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::sync::Arc;
@@ -47,16 +52,6 @@ pub const MDNS_A_RESPONSE_LEN: usize = 44;
 /// Exact wire byte length of the RFC 6762 §6.7 legacy unicast response (`QDCOUNT=1`, `ANCOUNT=1`).
 pub const MDNS_LEGACY_UNICAST_RESPONSE_LEN: usize = 66;
 
-const DNS_HEADER_LEN: usize = 12;
-const DNS_FLAG_RD: u16 = 0x0100;
-const DNS_TYPE_A: u16 = 1;
-const DNS_TYPE_ANY: u16 = 255;
-const DNS_CLASS_IN: u16 = 1;
-const DNS_CLASS_ANY: u16 = 255;
-const DNS_CLASS_QU_BIT: u16 = 0x8000;
-const DNS_CLASS_CACHE_FLUSH_IN: u16 = 0x8001;
-const DNS_MAX_QUESTIONS: u16 = 32;
-const DNS_MAX_NAME_JUMPS: usize = 16;
 const MDNS_MAX_PACKET_BYTES: usize = 1500;
 const MDNS_POLL_SLICE: Duration = Duration::from_millis(25);
 
@@ -149,39 +144,27 @@ impl Drop for MdnsResponderHandle {
     }
 }
 
-fn write_greenlight_local_name(dst: &mut [u8]) {
-    dst[0] = 10;
-    dst[1..11].copy_from_slice(b"greenlight");
-    dst[11] = 5;
-    dst[12..17].copy_from_slice(b"local");
-    dst[17] = 0;
-}
-
-fn write_greenlight_local_a_answer(dst: &mut [u8], ipv4: Ipv4Addr, rr_class: u16, ttl_secs: u32) {
-    // Owner name: `\x0agreenlight\x05local\x00` (18 B) + TYPE/CLASS/TTL/RDLENGTH/RDATA (14 B) = 32 B
-    write_greenlight_local_name(&mut dst[0..18]);
-    dst[18..20].copy_from_slice(&DNS_TYPE_A.to_be_bytes());
-    dst[20..22].copy_from_slice(&rr_class.to_be_bytes());
-    dst[22..26].copy_from_slice(&ttl_secs.to_be_bytes());
-    dst[26..28].copy_from_slice(&4u16.to_be_bytes());
-    dst[28..32].copy_from_slice(&ipv4.octets());
-}
-
 /// Build an authoritative 44-byte RFC 6762 A-record response packet for `greenlight.local`
 /// pointing at `ipv4` (`QDCOUNT=0`, `ANCOUNT=1`, TTL 120 s, `AA=1`, cache-flush bit set on `IN`).
 pub fn build_mdns_a_response(ipv4: Ipv4Addr, tx_id: u16) -> [u8; MDNS_A_RESPONSE_LEN] {
-    let mut pkt = [0u8; MDNS_A_RESPONSE_LEN];
-    // DNS Header (12 B): ID, Flags (QR=1, AA=1 -> 0x8400), QDCOUNT=0, ANCOUNT=1, NSCOUNT=0, ARCOUNT=0
-    pkt[0..2].copy_from_slice(&tx_id.to_be_bytes());
-    pkt[2..4].copy_from_slice(&0x8400u16.to_be_bytes());
-    pkt[6..8].copy_from_slice(&1u16.to_be_bytes());
-    write_greenlight_local_a_answer(
-        &mut pkt[12..44],
-        ipv4,
-        DNS_CLASS_CACHE_FLUSH_IN,
-        MDNS_RECORD_TTL_SECS,
+    let mut pkt = Packet::new_reply(tx_id);
+    pkt.set_flags(PacketFlag::AUTHORITATIVE_ANSWER);
+    pkt.answers.push(
+        ResourceRecord::new(
+            Name::new_unchecked(COMPANION_MDNS_HOSTNAME),
+            CLASS::IN,
+            MDNS_RECORD_TTL_SECS,
+            RData::A(A {
+                address: u32::from(ipv4),
+            }),
+        )
+        .with_cache_flush(true),
     );
-    pkt
+    let mut out = Cursor::new([0u8; MDNS_A_RESPONSE_LEN]);
+    pkt.write_to(&mut out)
+        .expect("fixed greenlight.local A-record mDNS response encoding is infallible");
+    debug_assert_eq!(out.position() as usize, MDNS_A_RESPONSE_LEN);
+    out.into_inner()
 }
 
 /// Build a 66-byte RFC 6762 §6.7 legacy unicast A-record response for queries arriving from a
@@ -192,78 +175,57 @@ pub fn build_mdns_legacy_unicast_a_response(
     ipv4: Ipv4Addr,
     query: MdnsQueryMatch,
 ) -> [u8; MDNS_LEGACY_UNICAST_RESPONSE_LEN] {
-    let mut pkt = [0u8; MDNS_LEGACY_UNICAST_RESPONSE_LEN];
-    let flags = 0x8400u16
-        | if query.recursion_desired {
-            DNS_FLAG_RD
-        } else {
-            0
-        };
-    // DNS Header (12 B): ID, Flags (QR=1, AA=1, RD echoed), QDCOUNT=1, ANCOUNT=1
-    pkt[0..2].copy_from_slice(&query.tx_id.to_be_bytes());
-    pkt[2..4].copy_from_slice(&flags.to_be_bytes());
-    pkt[4..6].copy_from_slice(&1u16.to_be_bytes());
-    pkt[6..8].copy_from_slice(&1u16.to_be_bytes());
-
-    // Echoed Question section (22 B at offset 12..34): QNAME + QTYPE + QCLASS (QU cleared)
-    write_greenlight_local_name(&mut pkt[12..30]);
-    pkt[30..32].copy_from_slice(&query.qtype.to_be_bytes());
-    pkt[32..34].copy_from_slice(&(query.qclass & !DNS_CLASS_QU_BIT).to_be_bytes());
-
-    // Answer section (32 B at offset 34..66): A record, CLASS=IN (no cache-flush), TTL=10 s
-    write_greenlight_local_a_answer(
-        &mut pkt[34..66],
-        ipv4,
-        DNS_CLASS_IN,
+    let mut pkt = Packet::new_reply(query.tx_id);
+    pkt.set_flags(PacketFlag::AUTHORITATIVE_ANSWER);
+    if query.recursion_desired {
+        pkt.set_flags(PacketFlag::RECURSION_DESIRED);
+    }
+    let name = Name::new_unchecked(COMPANION_MDNS_HOSTNAME);
+    let qtype = QTYPE::try_from(query.qtype).unwrap_or(QTYPE::TYPE(TYPE::A));
+    let qclass = QCLASS::try_from(query.qclass & 0x7FFF).unwrap_or(QCLASS::CLASS(CLASS::IN));
+    pkt.questions
+        .push(Question::new(name.clone(), qtype, qclass, false));
+    pkt.answers.push(ResourceRecord::new(
+        name,
+        CLASS::IN,
         MDNS_LEGACY_UNICAST_TTL_SECS,
-    );
-    pkt
+        RData::A(A {
+            address: u32::from(ipv4),
+        }),
+    ));
+    let mut out = Cursor::new([0u8; MDNS_LEGACY_UNICAST_RESPONSE_LEN]);
+    pkt.write_to(&mut out)
+        .expect("fixed greenlight.local legacy unicast mDNS response encoding is infallible");
+    debug_assert_eq!(out.position() as usize, MDNS_LEGACY_UNICAST_RESPONSE_LEN);
+    out.into_inner()
 }
 
-/// Parse an inbound DNS/mDNS UDP packet and return [`MdnsQueryMatch`] if it is a standard query
-/// (`QR=0`, `OPCODE=0`) asking for `greenlight.local` (case-insensitive) with `QTYPE=A` or `ANY`
-/// and `QCLASS=IN` or `ANY`.
+/// Parse an inbound DNS/mDNS UDP packet via `simple-dns` and return [`MdnsQueryMatch`] if it is a
+/// standard query (`QR=0`, `OPCODE=0`) asking for `greenlight.local` (case-insensitive) with
+/// `QTYPE=A` or `ANY` and `QCLASS=IN` or `ANY`.
 pub fn parse_mdns_query(pkt: &[u8]) -> Option<MdnsQueryMatch> {
-    if pkt.len() < DNS_HEADER_LEN {
-        return None;
-    }
-    let tx_id = u16::from_be_bytes([pkt[0], pkt[1]]);
-    let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
-    // Ignore responses (QR=1) and non-standard opcodes.
-    if (flags & 0xF800) != 0 {
-        return None;
-    }
-    let recursion_desired = (flags & DNS_FLAG_RD) != 0;
-    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]).min(DNS_MAX_QUESTIONS);
-    if qdcount == 0 {
+    let packet = Packet::parse(pkt).ok()?;
+    if packet.has_flags(PacketFlag::RESPONSE)
+        || packet.opcode() != OPCODE::StandardQuery
+        || packet.questions.is_empty()
+    {
         return None;
     }
 
-    let mut off = DNS_HEADER_LEN;
+    let target = Name::new_unchecked(COMPANION_MDNS_HOSTNAME);
     let mut matched_q: Option<(u16, u16)> = None;
     let mut any_multicast = false;
     let mut any_unicast = false;
 
-    for _ in 0..qdcount {
-        let (is_greenlight, next_off) = match_greenlight_local_name(pkt, off)?;
-        off = next_off;
-        if off.checked_add(4)? > pkt.len() {
-            return None;
-        }
-        let qtype = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
-        let qclass_raw = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
-        off += 4;
-
-        let qu = (qclass_raw & DNS_CLASS_QU_BIT) != 0;
-        let qclass = qclass_raw & !DNS_CLASS_QU_BIT;
-        if is_greenlight
-            && matches!(qtype, DNS_TYPE_A | DNS_TYPE_ANY)
-            && matches!(qclass, DNS_CLASS_IN | DNS_CLASS_ANY)
+    for q in &packet.questions {
+        if q.qname == target
+            && matches!(q.qtype, QTYPE::TYPE(TYPE::A) | QTYPE::ANY)
+            && matches!(q.qclass, QCLASS::CLASS(CLASS::IN) | QCLASS::ANY)
         {
             if matched_q.is_none() {
-                matched_q = Some((qtype, qclass));
+                matched_q = Some((u16::from(q.qtype), u16::from(q.qclass)));
             }
-            if qu {
+            if q.unicast_response {
                 any_unicast = true;
             } else {
                 any_multicast = true;
@@ -273,60 +235,12 @@ pub fn parse_mdns_query(pkt: &[u8]) -> Option<MdnsQueryMatch> {
 
     // If multiple matching questions appear in one query and any requests multicast, answer multicast.
     matched_q.map(|(qtype, qclass)| MdnsQueryMatch {
-        tx_id,
+        tx_id: packet.id(),
         unicast_response: any_unicast && !any_multicast,
         qtype,
         qclass,
-        recursion_desired,
+        recursion_desired: packet.has_flags(PacketFlag::RECURSION_DESIRED),
     })
-}
-
-/// Match a wire DNS name at `start` against `greenlight.local` (case-insensitive) while following
-/// RFC 1035 compression pointers safely with a strict jump bound.
-///
-/// Returns `Some((matches_greenlight_local, wire_next_offset))` or `None` on malformed wire data.
-fn match_greenlight_local_name(pkt: &[u8], start: usize) -> Option<(bool, usize)> {
-    const TARGET: [&[u8]; 2] = [b"greenlight", b"local"];
-
-    let mut cur = start;
-    let mut wire_next: Option<usize> = None;
-    let mut jumps = 0usize;
-    let mut label_idx = 0usize;
-    let mut name_matches = true;
-
-    loop {
-        let len_byte = *pkt.get(cur)?;
-        if len_byte == 0 {
-            let end = wire_next.unwrap_or(cur + 1);
-            return Some((name_matches && label_idx == TARGET.len(), end));
-        }
-        match len_byte & 0xC0 {
-            0x00 => {
-                let len = len_byte as usize;
-                let label_start = cur + 1;
-                let label_end = label_start.checked_add(len)?;
-                let label = pkt.get(label_start..label_end)?;
-                if label_idx >= TARGET.len() || !label.eq_ignore_ascii_case(TARGET[label_idx]) {
-                    name_matches = false;
-                }
-                label_idx += 1;
-                cur = label_end;
-            }
-            0xC0 => {
-                let b2 = *pkt.get(cur + 1)?;
-                let ptr = (((len_byte & 0x3F) as usize) << 8) | (b2 as usize);
-                if !(DNS_HEADER_LEN..pkt.len()).contains(&ptr) || jumps >= DNS_MAX_NAME_JUMPS {
-                    return None;
-                }
-                if wire_next.is_none() {
-                    wire_next = Some(cur + 2);
-                }
-                jumps += 1;
-                cur = ptr;
-            }
-            _ => return None,
-        }
-    }
 }
 
 /// Select the destination address, DNS transaction ID, and RFC 6762 §6.7 legacy-unicast flag for

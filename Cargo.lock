@@ -564,6 +564,7 @@ dependencies = [
  "mzd-protocol",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -594,6 +595,7 @@ dependencies = [
  "libc",
  "mzd-protocol",
  "qrcode",
+ "thiserror",
 ]
 
 [[package]]
@@ -603,6 +605,7 @@ dependencies = [
  "crc32fast",
  "libc",
  "serde",
+ "thiserror",
 ]
 
 [[package]]
@@ -612,6 +615,7 @@ dependencies = [
  "libc",
  "mzd-protocol",
  "serde",
+ "thiserror",
 ]
 
 [[package]]
@@ -638,9 +642,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "simple-dns",
+ "sntpc",
  "ssh-key",
  "subtle",
  "tar",
+ "thiserror",
  "ureq",
  "zeroize",
  "zip 9.10.1",
@@ -1179,6 +1186,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
+name = "simple-dns"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8aea2b78df6bbe38fb98d2c8140ada65fb63a314246a0c38626140dd21c69ff7"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
+name = "sntpc"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "294278b134cd7d06d7f22eca970aebe38707864c080f66547f9ad26327534af3"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "spki"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1301,6 +1326,27 @@ dependencies = [
  "filetime",
  "libc",
  "xattr",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+ "unicode-ident",
 ]
 
 [[package]]

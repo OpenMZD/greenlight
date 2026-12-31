@@ -35,44 +35,27 @@ pub use upload::{
     is_resolved_upload_ipv4_allowed, load_pem_root_certs,
 };
 
-use std::fmt;
-
 /// Errors produced by drive log bundling, away-from-home queueing, or HTTP upload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LogBundleError {
+    #[error("log bundle error: {0}")]
     Bundle(String),
+    #[error("diag queue blocked: {0}")]
     QueueBlocked(String),
+    #[error("diag queue policy violation: {0}")]
     QueuePolicy(String),
+    #[error("insufficient free space for diag queue ({available_bytes} < {required_bytes} bytes)")]
     InsufficientFreeSpace {
         available_bytes: u64,
         required_bytes: u64,
     },
+    #[error("log upload failed: {0}")]
     Upload(String),
+    #[error("log upload cancelled")]
     Cancelled,
+    #[error("log I/O error: {0}")]
     Io(String),
 }
-
-impl fmt::Display for LogBundleError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Bundle(s) => write!(f, "log bundle error: {s}"),
-            Self::QueueBlocked(s) => write!(f, "diag queue blocked: {s}"),
-            Self::QueuePolicy(s) => write!(f, "diag queue policy violation: {s}"),
-            Self::InsufficientFreeSpace {
-                available_bytes,
-                required_bytes,
-            } => write!(
-                f,
-                "insufficient free space for diag queue ({available_bytes} < {required_bytes} bytes)"
-            ),
-            Self::Upload(s) => write!(f, "log upload failed: {s}"),
-            Self::Cancelled => write!(f, "log upload cancelled"),
-            Self::Io(s) => write!(f, "log I/O error: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for LogBundleError {}
 
 /// Outcome of a parked drive log sync pass.
 #[derive(Debug, Clone, PartialEq, Eq)]

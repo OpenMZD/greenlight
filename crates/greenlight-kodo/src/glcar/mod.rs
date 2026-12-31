@@ -10,7 +10,6 @@ mod parser;
 #[cfg(test)]
 mod tests;
 
-use std::fmt;
 use std::path::PathBuf;
 
 pub use parser::{
@@ -137,102 +136,58 @@ pub fn bundled_default_glcar() -> Result<GlCarMesh, GlCarError> {
 }
 
 /// Validation or I/O error returned when loading a `.glcar` pack.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GlCarError {
     /// Failed opening or reading the `.glcar` file from disk.
+    #[error("glcar I/O error: {0}")]
     Io(String),
     /// Rejected symlink or non-regular file path.
+    #[error("glcar file must be a regular non-symlink file")]
     UnsafeFilePath,
     /// File exceeded `MAX_GLCAR_FILE_BYTES`.
+    #[error("glcar file size {len} exceeds maximum {max} bytes")]
     FileTooLarge { len: usize, max: usize },
     /// Input buffer was shorter than the 304-byte header or declared payload length.
+    #[error("glcar buffer truncated: got {actual}, expected {expected} bytes")]
     Truncated { actual: usize, expected: usize },
     /// Input buffer had unexpected trailing bytes beyond declared payload length.
+    #[error("glcar buffer has trailing bytes: got {actual}, expected {expected}")]
     TrailingBytes { actual: usize, expected: usize },
     /// First 8 bytes did not match `GLCAR_MAGIC`.
+    #[error("glcar magic header mismatch")]
     InvalidMagic,
     /// Format version field did not match `GLCAR_VERSION`.
+    #[error("unsupported glcar version {0}")]
     UnsupportedVersion(u32),
     /// IEEE CRC32 checksum over bytes `16..` did not match header field `12..16`.
+    #[error("glcar CRC32 mismatch: header 0x{expected:08x} != 0x{actual:08x}")]
     CrcMismatch { expected: u32, actual: u32 },
     /// Header string (`id` or `display_name`) was empty, invalid UTF-8, or malformed.
+    #[error("invalid glcar header string '{0}'")]
     InvalidHeaderString(&'static str),
     /// Numeric header field was non-finite or outside valid physical bounds.
+    #[error("invalid glcar header value '{0}'")]
     InvalidHeaderValue(&'static str),
     /// Vertex or index count violated GC2000 limits or triangle alignment.
+    #[error("invalid glcar mesh counts: vertices={vertex_count}, indices={index_count}")]
     InvalidCounts { vertex_count: u32, index_count: u32 },
     /// Vertex attribute (`mat_id`, `wheel_id`, or `flags`) was out of range.
+    #[error("invalid glcar vertex {vertex_index} field '{field}' value {value}")]
     InvalidVertexAttribute {
         vertex_index: usize,
         field: &'static str,
         value: u16,
     },
     /// Triangle index referenced a vertex at or beyond `vertex_count`.
+    #[error(
+        "glcar index[{index_offset}] = {index_value} out of bounds for {vertex_count} vertices"
+    )]
     IndexOutOfBounds {
         index_offset: usize,
         index_value: u16,
         vertex_count: usize,
     },
 }
-
-impl fmt::Display for GlCarError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(msg) => write!(f, "glcar I/O error: {msg}"),
-            Self::UnsafeFilePath => write!(f, "glcar file must be a regular non-symlink file"),
-            Self::FileTooLarge { len, max } => {
-                write!(f, "glcar file size {len} exceeds maximum {max} bytes")
-            }
-            Self::Truncated { actual, expected } => {
-                write!(
-                    f,
-                    "glcar buffer truncated: got {actual}, expected {expected} bytes"
-                )
-            }
-            Self::TrailingBytes { actual, expected } => {
-                write!(
-                    f,
-                    "glcar buffer has trailing bytes: got {actual}, expected {expected}"
-                )
-            }
-            Self::InvalidMagic => write!(f, "glcar magic header mismatch"),
-            Self::UnsupportedVersion(v) => write!(f, "unsupported glcar version {v}"),
-            Self::CrcMismatch { expected, actual } => {
-                write!(
-                    f,
-                    "glcar CRC32 mismatch: header 0x{expected:08x} != 0x{actual:08x}"
-                )
-            }
-            Self::InvalidHeaderString(field) => write!(f, "invalid glcar header string '{field}'"),
-            Self::InvalidHeaderValue(field) => write!(f, "invalid glcar header value '{field}'"),
-            Self::InvalidCounts {
-                vertex_count,
-                index_count,
-            } => write!(
-                f,
-                "invalid glcar mesh counts: vertices={vertex_count}, indices={index_count}"
-            ),
-            Self::InvalidVertexAttribute {
-                vertex_index,
-                field,
-                value,
-            } => write!(
-                f,
-                "invalid glcar vertex {vertex_index} field '{field}' value {value}"
-            ),
-            Self::IndexOutOfBounds {
-                index_offset,
-                index_value,
-                vertex_count,
-            } => write!(
-                f,
-                "glcar index[{index_offset}] = {index_value} out of bounds for {vertex_count} vertices"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for GlCarError {}
 
 /// Parsed `GLCAR1` 304-byte metadata header.
 #[derive(Debug, Clone, PartialEq)]

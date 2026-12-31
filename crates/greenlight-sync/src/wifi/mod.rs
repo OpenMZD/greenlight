@@ -249,44 +249,31 @@ pub struct StaLease {
 }
 
 /// Errors produced during AP -> STA switching, firewall setup, or teardown.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WifiError {
+    #[error("invalid Wi-Fi profile: {0}")]
     InvalidConfig(String),
+    #[error("failed stopping CarPlay AP services: {0}")]
     StopApFailed(String),
+    #[error("failed switching STA iface to managed: {0}")]
     ModeSwitchFailed(String),
+    #[error("failed applying strict STA firewall / IPv6 RA drop: {0}")]
     FirewallFailed(String),
+    #[error("failed bringing STA link up: {0}")]
     LinkUpFailed(String),
+    #[error("failed writing 0600 wpa_supplicant.conf: {0}")]
     WpaConfigFailed(String),
+    #[error("failed starting wpa_supplicant: {0}")]
     WpaStartFailed(String),
+    #[error("Home Wi-Fi STA association failed: {0}")]
     AssociationTimeout(String),
+    #[error("DHCPv4 lease acquisition failed: {0}")]
     DhcpFailed(String),
+    #[error("STA teardown error: {0}")]
     TeardownFailed(String),
+    #[error("failed restoring CarPlay AP mode / IPv4-only state: {0}")]
     RestoreApFailed(String),
 }
-
-impl fmt::Display for WifiError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidConfig(s) => write!(f, "invalid Wi-Fi profile: {s}"),
-            Self::StopApFailed(s) => write!(f, "failed stopping CarPlay AP services: {s}"),
-            Self::ModeSwitchFailed(s) => write!(f, "failed switching STA iface to managed: {s}"),
-            Self::FirewallFailed(s) => {
-                write!(f, "failed applying strict STA firewall / IPv6 RA drop: {s}")
-            }
-            Self::LinkUpFailed(s) => write!(f, "failed bringing STA link up: {s}"),
-            Self::WpaConfigFailed(s) => write!(f, "failed writing 0600 wpa_supplicant.conf: {s}"),
-            Self::WpaStartFailed(s) => write!(f, "failed starting wpa_supplicant: {s}"),
-            Self::AssociationTimeout(s) => write!(f, "Home Wi-Fi STA association failed: {s}"),
-            Self::DhcpFailed(s) => write!(f, "DHCPv4 lease acquisition failed: {s}"),
-            Self::TeardownFailed(s) => write!(f, "STA teardown error: {s}"),
-            Self::RestoreApFailed(s) => {
-                write!(f, "failed restoring CarPlay AP mode / IPv4-only state: {s}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for WifiError {}
 
 /// Testable OS interface for AP <-> STA transitions and per-interface firewall enforcement.
 pub trait WifiPlatform: Send {

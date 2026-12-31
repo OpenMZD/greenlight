@@ -3,7 +3,6 @@
 
 use super::ContinuityCommand;
 use serde::{Deserialize, Serialize};
-use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
@@ -40,132 +39,68 @@ pub struct PngInfo {
     pub interlace: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OemIconError {
+    #[error("PNG too short ({0} bytes)")]
     TooShort(usize),
-    FileTooLarge {
-        max: usize,
-        actual: usize,
-    },
+    #[error("PNG exceeds maximum size ({actual} bytes > max {max})")]
+    FileTooLarge { max: usize, actual: usize },
+    #[error("OEM icon path is not a regular file: {0}")]
     NotRegularFile(String),
+    #[error("invalid 8-byte PNG signature")]
     InvalidSignature,
+    #[error("first PNG chunk is not IHDR")]
     MissingIhdr,
+    #[error("invalid IHDR length {0} (expected 13)")]
     InvalidIhdrLength(u32),
+    #[error("invalid PNG IHDR field: {0}")]
     InvalidIhdrField(&'static str),
-    InvalidIhdrCrc {
-        expected: u32,
-        actual: u32,
-    },
+    #[error("IHDR CRC-32 mismatch: expected {expected:#010x}, got {actual:#010x}")]
+    InvalidIhdrCrc { expected: u32, actual: u32 },
+    #[error(
+        "PNG chunk {:?} CRC-32 mismatch: expected {expected:#010x}, got {actual:#010x}",
+        String::from_utf8_lossy(chunk)
+    )]
     InvalidChunkCrc {
         chunk: [u8; 4],
         expected: u32,
         actual: u32,
     },
+    #[error("indexed PNG (color_type=3) missing required PLTE palette chunk")]
     MissingPlte,
+    #[error("PNG contains duplicate PLTE palette chunk")]
     DuplicatePlte,
+    #[error("PNG PLTE palette chunk appears after IDAT")]
     PlteAfterIdat,
+    #[error("invalid PNG PLTE chunk length {0} (expected 3..=768 bytes, multiple of 3)")]
     InvalidPlteLength(u32),
-    UnexpectedPlte {
-        color_type: u8,
-    },
+    #[error("PNG PLTE palette chunk is forbidden for grayscale color_type={color_type}")]
+    UnexpectedPlte { color_type: u8 },
+    #[error("PNG contains no non-empty IDAT pixel data chunk")]
     MissingIdat,
+    #[error("PNG missing terminating IEND chunk")]
     MissingIend,
+    #[error("invalid IEND chunk length {0} (expected 0)")]
     InvalidIendLength(u32),
+    #[error("PNG has {0} unexpected trailing bytes after IEND")]
     TrailingBytes(usize),
+    #[error(
+        "unsupported CarPlay OEM icon PNG format (color_type={color_type}, bit_depth={bit_depth}, interlace={interlace}; expected 8-bit non-interlaced RGB/indexed/RGBA)"
+    )]
     UnsupportedColorFormat {
         color_type: u8,
         bit_depth: u8,
         interlace: u8,
     },
-    NonSquare {
-        width: u32,
-        height: u32,
-    },
+    #[error("CarPlay OEM icon must be square, got {width}x{height}")]
+    NonSquare { width: u32, height: u32 },
+    #[error("unsupported CarPlay OEM icon size {0}px (expected 120, 180, or 256)")]
     UnsupportedSize(u32),
-    DimensionMismatch {
-        expected: u16,
-        actual: u32,
-    },
+    #[error("OEM icon dimension mismatch: expected {expected}px, got {actual}px")]
+    DimensionMismatch { expected: u16, actual: u32 },
+    #[error("OEM icon I/O error: {0}")]
     Io(String),
 }
-
-impl fmt::Display for OemIconError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooShort(n) => write!(f, "PNG too short ({n} bytes)"),
-            Self::FileTooLarge { max, actual } => {
-                write!(f, "PNG exceeds maximum size ({actual} bytes > max {max})")
-            }
-            Self::NotRegularFile(p) => write!(f, "OEM icon path is not a regular file: {p}"),
-            Self::InvalidSignature => f.write_str("invalid 8-byte PNG signature"),
-            Self::MissingIhdr => f.write_str("first PNG chunk is not IHDR"),
-            Self::InvalidIhdrLength(n) => write!(f, "invalid IHDR length {n} (expected 13)"),
-            Self::InvalidIhdrField(field) => write!(f, "invalid PNG IHDR field: {field}"),
-            Self::InvalidIhdrCrc { expected, actual } => {
-                write!(
-                    f,
-                    "IHDR CRC-32 mismatch: expected {expected:#010x}, got {actual:#010x}"
-                )
-            }
-            Self::InvalidChunkCrc {
-                chunk,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "PNG chunk {:?} CRC-32 mismatch: expected {expected:#010x}, got {actual:#010x}",
-                String::from_utf8_lossy(chunk)
-            ),
-            Self::MissingPlte => {
-                f.write_str("indexed PNG (color_type=3) missing required PLTE palette chunk")
-            }
-            Self::DuplicatePlte => f.write_str("PNG contains duplicate PLTE palette chunk"),
-            Self::PlteAfterIdat => f.write_str("PNG PLTE palette chunk appears after IDAT"),
-            Self::InvalidPlteLength(n) => {
-                write!(
-                    f,
-                    "invalid PNG PLTE chunk length {n} (expected 3..=768 bytes, multiple of 3)"
-                )
-            }
-            Self::UnexpectedPlte { color_type } => {
-                write!(
-                    f,
-                    "PNG PLTE palette chunk is forbidden for grayscale color_type={color_type}"
-                )
-            }
-            Self::MissingIdat => f.write_str("PNG contains no non-empty IDAT pixel data chunk"),
-            Self::MissingIend => f.write_str("PNG missing terminating IEND chunk"),
-            Self::InvalidIendLength(n) => write!(f, "invalid IEND chunk length {n} (expected 0)"),
-            Self::TrailingBytes(n) => write!(f, "PNG has {n} unexpected trailing bytes after IEND"),
-            Self::UnsupportedColorFormat {
-                color_type,
-                bit_depth,
-                interlace,
-            } => write!(
-                f,
-                "unsupported CarPlay OEM icon PNG format (color_type={color_type}, bit_depth={bit_depth}, interlace={interlace}; expected 8-bit non-interlaced RGB/indexed/RGBA)"
-            ),
-            Self::NonSquare { width, height } => {
-                write!(f, "CarPlay OEM icon must be square, got {width}x{height}")
-            }
-            Self::UnsupportedSize(px) => {
-                write!(
-                    f,
-                    "unsupported CarPlay OEM icon size {px}px (expected 120, 180, or 256)"
-                )
-            }
-            Self::DimensionMismatch { expected, actual } => {
-                write!(
-                    f,
-                    "OEM icon dimension mismatch: expected {expected}px, got {actual}px"
-                )
-            }
-            Self::Io(msg) => write!(f, "OEM icon I/O error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for OemIconError {}
 
 /// Standard IEEE 802.3 CRC-32 used by PNG chunks (`IHDR`, `IDAT`, `IEND`), backed by `crc32fast`.
 pub fn png_crc32(bytes: &[u8]) -> u32 {

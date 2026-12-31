@@ -32,7 +32,6 @@ pub use transport::{NightModeOverride, NightModeSync};
 use crate::location::{GnssFix, NmeaSentenceMask};
 use crate::modes::{CarPlayHidAction, ModeChangeRequest, ModeStateSnapshot};
 use serde::{Deserialize, Serialize};
-use std::fmt;
 use std::io;
 use std::path::Path;
 
@@ -94,62 +93,23 @@ pub const MAX_NAV_GAIN_DB: f32 = 12.0;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ContinuityIpcError {
-    Io(io::Error),
-    Json(serde_json::Error),
-    UnsupportedVersion {
-        expected: u16,
-        actual: u16,
-    },
-    MessageTooLarge {
-        max: usize,
-        actual: usize,
-    },
+    #[error("continuity IPC I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("continuity IPC JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("unsupported continuity IPC version {actual} (expected {expected})")]
+    UnsupportedVersion { expected: u16, actual: u16 },
+    #[error("continuity IPC message too large ({actual} bytes > max {max})")]
+    MessageTooLarge { max: usize, actual: usize },
+    #[error("invalid continuity IPC field '{field}': {reason}")]
     InvalidField {
         field: &'static str,
         reason: &'static str,
     },
+    #[error("empty continuity IPC message")]
     EmptyMessage,
-}
-
-impl fmt::Display for ContinuityIpcError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "continuity IPC I/O error: {e}"),
-            Self::Json(e) => write!(f, "continuity IPC JSON error: {e}"),
-            Self::UnsupportedVersion { expected, actual } => {
-                write!(
-                    f,
-                    "unsupported continuity IPC version {actual} (expected {expected})"
-                )
-            }
-            Self::MessageTooLarge { max, actual } => {
-                write!(
-                    f,
-                    "continuity IPC message too large ({actual} bytes > max {max})"
-                )
-            }
-            Self::InvalidField { field, reason } => {
-                write!(f, "invalid continuity IPC field '{field}': {reason}")
-            }
-            Self::EmptyMessage => f.write_str("empty continuity IPC message"),
-        }
-    }
-}
-
-impl std::error::Error for ContinuityIpcError {}
-
-impl From<io::Error> for ContinuityIpcError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-impl From<serde_json::Error> for ContinuityIpcError {
-    fn from(e: serde_json::Error) -> Self {
-        Self::Json(e)
-    }
 }
 
 // ── Versioned NDJSON Wire Envelope ────────────────────────────────────────────

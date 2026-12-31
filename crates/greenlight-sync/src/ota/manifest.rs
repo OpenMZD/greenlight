@@ -5,7 +5,6 @@ use crate::crypto::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::path::{Component, Path};
 
 /// Supported signed OTA manifest schema version.
@@ -147,138 +146,67 @@ impl Default for OtaVerifyPolicy {
 }
 
 /// Errors produced during OTA verification, RAM staging, or Two-Stage `p4` ZIP extraction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OtaError {
+    #[error("untrusted OTA signing key_id {0:?}")]
     UntrustedKeyId(String),
-    Crypto(CryptoError),
+    #[error("OTA cryptographic verification failed: {0}")]
+    Crypto(#[from] CryptoError),
+    #[error("OTA JSON error: {0}")]
     Json(String),
-    UnsupportedSchema {
-        got: u32,
-        expected: u32,
-    },
-    InvalidManifestField {
-        field: String,
-        reason: String,
-    },
-    BoardMismatch {
-        got: String,
-        expected: String,
-    },
-    RollbackRejected {
-        incoming: u64,
-        current: u64,
-    },
+    #[error("unsupported OTA schema {got} (expected {expected})")]
+    UnsupportedSchema { got: u32, expected: u32 },
+    #[error("invalid OTA manifest field `{field}`: {reason}")]
+    InvalidManifestField { field: String, reason: String },
+    #[error("OTA board mismatch: got {got:?}, expected {expected:?}")]
+    BoardMismatch { got: String, expected: String },
+    #[error("OTA anti-rollback rejected version_code {incoming} <= current {current}")]
+    RollbackRejected { incoming: u64, current: u64 },
+    #[error(
+        "OTA verification requires a valid wall-clock epoch (now_epoch_s > 0) unless allow_unverified_clock is explicitly enabled"
+    )]
     UnverifiedClock,
-    ManifestExpired {
-        expires: u64,
-        now: u64,
-    },
+    #[error("OTA manifest expired at {expires} (now={now})")]
+    ManifestExpired { expires: u64, now: u64 },
+    #[error("OTA URL must be a valid https:// URL with host (got {0:?})")]
     InsecureUrl(String),
+    #[error("unsafe OTA asset relative path {0:?}")]
     UnsafePath(String),
+    #[error("duplicate or colliding OTA asset: {0}")]
     DuplicateAsset(String),
+    #[error("OTA manifest contains zero assets")]
     EmptyAssets,
-    BudgetExceeded {
-        total_bytes: u64,
-        limit: u64,
-    },
+    #[error("OTA payload total {total_bytes} bytes exceeds limit {limit}")]
+    BudgetExceeded { total_bytes: u64, limit: u64 },
+    #[error("OTA asset `{rel_path}` size mismatch: expected {expected}, got {actual}")]
     SizeMismatch {
         rel_path: String,
         expected: u64,
         actual: u64,
     },
+    #[error("OTA asset `{rel_path}` SHA-256 mismatch: expected {expected}, got {actual}")]
     HashMismatch {
         rel_path: String,
         expected: String,
         actual: String,
     },
+    #[error("invalid update ZIP archive: {0}")]
     InvalidZip(String),
+    #[error("incomplete update bundle: {0}")]
     IncompleteBootBundle(String),
+    #[error(
+        "insufficient free space on persistent storage ({available_bytes} bytes available, {required_bytes} required)"
+    )]
     InsufficientSpace {
         available_bytes: u64,
         required_bytes: u64,
     },
+    #[error("update operation cancelled")]
     Cancelled,
+    #[error("OTA transport error: {0}")]
     Transport(String),
+    #[error("OTA I/O error: {0}")]
     Io(String),
-}
-
-impl fmt::Display for OtaError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UntrustedKeyId(id) => write!(f, "untrusted OTA signing key_id {id:?}"),
-            Self::Crypto(e) => write!(f, "OTA cryptographic verification failed: {e}"),
-            Self::Json(s) => write!(f, "OTA JSON error: {s}"),
-            Self::UnsupportedSchema { got, expected } => {
-                write!(f, "unsupported OTA schema {got} (expected {expected})")
-            }
-            Self::InvalidManifestField { field, reason } => {
-                write!(f, "invalid OTA manifest field `{field}`: {reason}")
-            }
-            Self::BoardMismatch { got, expected } => {
-                write!(f, "OTA board mismatch: got {got:?}, expected {expected:?}")
-            }
-            Self::RollbackRejected { incoming, current } => write!(
-                f,
-                "OTA anti-rollback rejected version_code {incoming} <= current {current}"
-            ),
-            Self::UnverifiedClock => write!(
-                f,
-                "OTA verification requires a valid wall-clock epoch (now_epoch_s > 0) unless allow_unverified_clock is explicitly enabled"
-            ),
-            Self::ManifestExpired { expires, now } => {
-                write!(f, "OTA manifest expired at {expires} (now={now})")
-            }
-            Self::InsecureUrl(u) => {
-                write!(
-                    f,
-                    "OTA URL must be a valid https:// URL with host (got {u:?})"
-                )
-            }
-            Self::UnsafePath(p) => write!(f, "unsafe OTA asset relative path {p:?}"),
-            Self::DuplicateAsset(s) => write!(f, "duplicate or colliding OTA asset: {s}"),
-            Self::EmptyAssets => write!(f, "OTA manifest contains zero assets"),
-            Self::BudgetExceeded { total_bytes, limit } => write!(
-                f,
-                "OTA payload total {total_bytes} bytes exceeds limit {limit}"
-            ),
-            Self::SizeMismatch {
-                rel_path,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "OTA asset `{rel_path}` size mismatch: expected {expected}, got {actual}"
-            ),
-            Self::HashMismatch {
-                rel_path,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "OTA asset `{rel_path}` SHA-256 mismatch: expected {expected}, got {actual}"
-            ),
-            Self::InvalidZip(s) => write!(f, "invalid update ZIP archive: {s}"),
-            Self::IncompleteBootBundle(s) => write!(f, "incomplete update bundle: {s}"),
-            Self::InsufficientSpace {
-                available_bytes,
-                required_bytes,
-            } => write!(
-                f,
-                "insufficient free space on persistent storage ({available_bytes} bytes available, {required_bytes} required)"
-            ),
-            Self::Cancelled => write!(f, "update operation cancelled"),
-            Self::Transport(s) => write!(f, "OTA transport error: {s}"),
-            Self::Io(s) => write!(f, "OTA I/O error: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for OtaError {}
-
-impl From<CryptoError> for OtaError {
-    fn from(e: CryptoError) -> Self {
-        Self::Crypto(e)
-    }
 }
 
 pub(super) fn validate_no_control_chars(

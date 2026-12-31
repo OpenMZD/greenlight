@@ -3,7 +3,6 @@
 use crate::geo::{TILE_EXTENT, TileId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fmt;
 
 /// Magic header identifying a Greenlight Offline Map Pack (`.glmap`).
 pub const MAP_PACK_MAGIC: [u8; 4] = *b"GLMP";
@@ -27,98 +26,59 @@ pub const MAX_LABEL_BYTES: usize = 64;
 pub(super) const HEADER_FIXED_BYTES: usize = 4 + 2 + 2 + 8 + 8 + 4 + 2;
 pub(super) const DIR_ENTRY_BYTES: usize = 24;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MapError {
+    #[error("map I/O error: {0}")]
     Io(String),
-    PackTooLarge {
-        size: usize,
-        max: usize,
-    },
+    #[error("map pack size {size} exceeds hard ceiling {max}")]
+    PackTooLarge { size: usize, max: usize },
+    #[error("truncated map pack")]
     Truncated,
+    #[error("invalid map pack magic (expected GLMP)")]
     InvalidMagic,
+    #[error("unsupported map pack version {0}")]
     UnsupportedVersion(u16),
+    #[error("non-zero reserved header or directory bytes")]
     NonZeroReserved,
-    PackCrcMismatch {
-        expected: u32,
-        actual: u32,
-    },
+    #[error("pack CRC32 mismatch: expected 0x{expected:08X}, got 0x{actual:08X}")]
+    PackCrcMismatch { expected: u32, actual: u32 },
+    #[error(
+        "tile {}/{}/{} CRC32 mismatch: expected 0x{expected:08X}, got 0x{actual:08X}",
+        .tile.z, .tile.x, .tile.y
+    )]
     TileCrcMismatch {
         tile: TileId,
         expected: u32,
         actual: u32,
     },
-    InvalidTileId {
-        z: u8,
-        x: u32,
-        y: u32,
-    },
+    #[error("invalid tile id {z}/{x}/{y}")]
+    InvalidTileId { z: u8, x: u32, y: u32 },
+    #[error("duplicate tile {}/{}/{}", .0.z, .0.x, .0.y)]
     DuplicateTile(TileId),
+    #[error("invalid tile payload slice {}/{}/{}", .0.z, .0.x, .0.y)]
     InvalidTileSlice(TileId),
+    #[error("map pack safety limit exceeded: {0}")]
     LimitExceeded(&'static str),
+    #[error("invalid vector feature: {0}")]
     InvalidFeature(&'static str),
+    #[error("invalid UTF-8 label or region string")]
     InvalidUtf8,
+    #[error("unexpected {0} trailing bytes in map pack")]
     TrailingBytes(usize),
+    #[error("map loader security policy denied: {0}")]
     PermissionDenied(&'static str),
+    #[error(
+        "OTA map rollback rejected: candidate v{candidate_version} < active v{current_version}"
+    )]
     RollbackRejected {
         current_version: u64,
         candidate_version: u64,
     },
+    #[error("invalid navigation route: {0}")]
     InvalidRoute(&'static str),
+    #[error("turn-by-turn guidance is currently owned by CarPlay")]
     TurnByTurnOwnedByCarPlay,
 }
-
-impl fmt::Display for MapError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(msg) => write!(f, "map I/O error: {msg}"),
-            Self::PackTooLarge { size, max } => {
-                write!(f, "map pack size {size} exceeds hard ceiling {max}")
-            }
-            Self::Truncated => write!(f, "truncated map pack"),
-            Self::InvalidMagic => write!(f, "invalid map pack magic (expected GLMP)"),
-            Self::UnsupportedVersion(v) => write!(f, "unsupported map pack version {v}"),
-            Self::NonZeroReserved => write!(f, "non-zero reserved header or directory bytes"),
-            Self::PackCrcMismatch { expected, actual } => {
-                write!(
-                    f,
-                    "pack CRC32 mismatch: expected 0x{expected:08X}, got 0x{actual:08X}"
-                )
-            }
-            Self::TileCrcMismatch {
-                tile,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "tile {}/{}/{} CRC32 mismatch: expected 0x{expected:08X}, got 0x{actual:08X}",
-                tile.z, tile.x, tile.y
-            ),
-            Self::InvalidTileId { z, x, y } => write!(f, "invalid tile id {z}/{x}/{y}"),
-            Self::DuplicateTile(t) => write!(f, "duplicate tile {}/{}/{}", t.z, t.x, t.y),
-            Self::InvalidTileSlice(t) => {
-                write!(f, "invalid tile payload slice {}/{}/{}", t.z, t.x, t.y)
-            }
-            Self::LimitExceeded(what) => write!(f, "map pack safety limit exceeded: {what}"),
-            Self::InvalidFeature(what) => write!(f, "invalid vector feature: {what}"),
-            Self::InvalidUtf8 => write!(f, "invalid UTF-8 label or region string"),
-            Self::TrailingBytes(n) => write!(f, "unexpected {n} trailing bytes in map pack"),
-            Self::PermissionDenied(what) => write!(f, "map loader security policy denied: {what}"),
-            Self::RollbackRejected {
-                current_version,
-                candidate_version,
-            } => write!(
-                f,
-                "OTA map rollback rejected: candidate v{candidate_version} < active v{current_version}"
-            ),
-            Self::InvalidRoute(what) => write!(f, "invalid navigation route: {what}"),
-            Self::TurnByTurnOwnedByCarPlay => {
-                write!(f, "turn-by-turn guidance is currently owned by CarPlay")
-            }
-        }
-    }
-}
-
-impl std::error::Error for MapError {}
 
 /// Renderable semantic map layer ordered back-to-front for Kodo GLES2 / CPU rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
