@@ -3,8 +3,9 @@
 //! legacy `dev-sync.json` SSH key migration, and strict wire-blob validation for modal-appended
 //! public keys and `cert-authority[,principals="..."]` User CA lines.
 
-use super::certs;
-use super::{ConfigError, DevSyncConfig, MAX_DEV_SYNC_CONFIG_BYTES, config_path};
+use super::{
+    ConfigError, DevSyncConfig, MAX_DEV_SYNC_CONFIG_BYTES, config_path, write_atomic_0600,
+};
 use crate::crypto::base64_decode_strict;
 use crate::wifi::ensure_secure_dir;
 use serde::Deserialize;
@@ -124,7 +125,7 @@ pub fn append_authorized_key_file(path: &Path, line: &str) -> Result<usize, Conf
         .and_then(|n| n.to_str())
         .unwrap_or(AUTHORIZED_KEYS_FILENAME);
     let tmp_path = parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
-    certs::write_atomic_0600(&tmp_path, path, parent, next.as_bytes())?;
+    write_atomic_0600(&tmp_path, path, parent, next.as_bytes())?;
     Ok(count_authorized_keys_str(&next))
 }
 

@@ -121,13 +121,10 @@ pub(super) fn select_sta_candidates(
     if cancel.load(Ordering::Acquire) {
         return Vec::new();
     }
-    let visible = if let Some(ref scanner) = env.sta_wifi_scanner {
-        scanner(sta_iface, cancel)
-    } else if let Some(ref scanner) = env.wifi_scanner {
-        scanner()
-    } else {
+    let Some(ref scanner) = env.sta_wifi_scanner else {
         return eligible;
     };
+    let visible = scanner(sta_iface, cancel);
     if cancel.load(Ordering::Acquire) {
         return Vec::new();
     }

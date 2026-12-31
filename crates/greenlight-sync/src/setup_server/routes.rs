@@ -8,7 +8,7 @@
 use super::ServerState;
 use super::api::{
     handle_api_get_state, handle_api_logs_latest, handle_api_logs_relay_complete,
-    handle_api_logs_relay_meta, handle_api_post_settings, handle_api_wifi_scan, send_json_error,
+    handle_api_logs_relay_meta, handle_api_post_settings, send_json_error,
 };
 use super::api_networks::{handle_api_delete_network, handle_api_post_network};
 use super::api_update::{handle_api_clear_boot_error, handle_api_post_update};
@@ -104,10 +104,6 @@ pub(super) fn handle_client(stream: &mut TcpStream, state: &ServerState, req_dea
         ("GET", "/api/state") => {
             state.mark_client_connected();
             handle_api_get_state(stream, state);
-        }
-        ("GET", "/api/wifi/scan") => {
-            state.mark_client_connected();
-            handle_api_wifi_scan(stream, state);
         }
         ("GET", "/api/logs/latest") => {
             state.mark_client_connected();

@@ -14,9 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-/// Hard cap on incoming buffered HTTP request bytes (320 KiB: fits up to three 64 KiB base64
-/// 802.1X certificate uploads plus JSON envelope while staying tiny in RAM).
-const MAX_HTTP_REQUEST_BYTES: usize = 320 * 1024;
+/// Hard cap on incoming buffered HTTP JSON request bytes (64 KiB).
+const MAX_HTTP_REQUEST_BYTES: usize = 64 * 1024;
 
 /// Hard pre-parse cap on incoming HTTP request header bytes (16 KiB).
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;

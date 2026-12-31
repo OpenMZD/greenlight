@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Integration tests for Zero-USB Kodo Companion upgrades:
-//! - HomeLink-style multi-slot Wi-Fi (5 slots), backward-compatible legacy deserialization,
-//!   UTF-8 emoji hex SSID rendering, `AutoOnPark` vs `OnDemandOnly` filtering
-//! - 802.1X EAP-TLS (.p12 & .pem) + EAP-PEAP `wpa_supplicant.conf`, `<= 64 KiB` cert storage/cleanup
+//! - HomeLink-style multi-slot WPA2-PSK Wi-Fi (5 slots), backward-compatible legacy
+//!   deserialization, UTF-8 emoji hex SSID rendering, `AutoOnPark` vs `OnDemandOnly` filtering
 //! - Unified S3-compatible public-PUT uploader (`PUT <base>/<device_id>/<ts>-<ver>.tar.gz`),
 //!   on-car privacy scrubber (GPS, names, SSIDs, salted MAC hash), and `<= 2 KiB` `summary.json`
 //! - Quiet Kodo Obsidian Mobile Companion Server (direct bookmarkable `HTTP://192.168.100.1`,
-//!   same-origin Host/Origin/Sec-Fetch-Site + `application/json` enforcement, `can_scan_wifi`,
-//!   live RAM log download, and `iw` scan unescaping)
+//!   same-origin Host/Origin/Sec-Fetch-Site + `application/json` enforcement, WPA2-PSK-only
+//!   manual Wi-Fi form, live RAM log download, and STA away-from-home `iw` SSID unescaping)
 
 mod common;
 
@@ -15,21 +14,18 @@ use flate2::read::GzDecoder;
 use greenlight_sync::{
     CARPLAY_AP_IP, CompanionEvent, CompanionStatusSnapshot, DEFAULT_SETUP_SERVER_PORT,
     DEFAULT_TELEMETRY_UPLOAD_URL, DevSyncConfig, HomeWifiProfile, HttpLogUploader,
-    HttpUploadConfig, LogBundleSources, LogUploader, MAX_SUMMARY_JSON_BYTES, MAX_WIFI_CERT_BYTES,
-    MockWifiPlatform, PrivacyScrubConfig, SavedWifiNetwork, SetupServerConfig, SetupServerHandle,
-    StaFirewallPolicy, UploadMethod, UploadUrlPolicy, WifiAuth, WifiCertKind, WifiConnectMode,
-    WifiStaController, base64_encode, build_ram_log_bundle, build_s3_object_url,
-    default_setup_bind_addr, format_companion_sync_age, format_s3_bundle_filename,
-    hash_mac_address, is_default_telemetry_url, parse_iw_scan_ssids, scrub_public_log_bytes,
-    store_wifi_cert, validate_upload_url, validate_uuid_v4, wifi_certs_dir,
+    HttpUploadConfig, LogBundleSources, LogUploader, MAX_SUMMARY_JSON_BYTES, MockWifiPlatform,
+    PrivacyScrubConfig, SavedWifiNetwork, SetupServerConfig, SetupServerHandle, StaFirewallPolicy,
+    UploadMethod, UploadUrlPolicy, WifiAuth, WifiConnectMode, WifiStaController,
+    build_ram_log_bundle, build_s3_object_url, default_setup_bind_addr, format_companion_sync_age,
+    format_s3_bundle_filename, hash_mac_address, is_default_telemetry_url, parse_iw_scan_ssids,
+    scrub_public_log_bytes, validate_upload_url, validate_uuid_v4,
 };
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -59,21 +55,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
-}
-
-const SAMPLE_CA_PEM: &[u8] =
-    b"-----BEGIN CERTIFICATE-----\nMIIBTESTCA==\n-----END CERTIFICATE-----\n";
-const SAMPLE_CLIENT_PEM: &[u8] =
-    b"-----BEGIN CERTIFICATE-----\nMIIBTESTCLIENT==\n-----END CERTIFICATE-----\n";
-const SAMPLE_KEY_PEM: &[u8] =
-    b"-----BEGIN PRIVATE KEY-----\nMIIEVQIBADANBg==\n-----END PRIVATE KEY-----\n";
-
-fn sample_der_p12() -> Vec<u8> {
-    // Valid DER SEQUENCE envelope: 0x30 0x12 <18 bytes>
-    let mut b = vec![0x30, 0x12];
-    b.extend_from_slice(&[0x02, 0x01, 0x03, 0x30, 0x0d]);
-    b.extend_from_slice(&[0xaa; 13]);
-    b
 }
 
 fn raw_http_bytes(addr: SocketAddr, req: &[u8]) -> (u16, String, Vec<u8>) {
@@ -188,113 +169,31 @@ fn multislot_wifi_supports_utf8_emoji_hex_ssids_legacy_compat_and_connect_mode_f
 }
 
 #[test]
-fn eap_tls_peap_wpa_conf_cert_cap_and_cleanup_work_cleanly() {
-    let td = TempDir::new("eap-certs");
+fn saved_wpa2_psk_connect_and_forget_work_cleanly() {
+    let td = TempDir::new("wpa2-saved");
     let state_dir = td.path().join("state");
 
-    // Cert validation enforces <= 64 KiB cap and PEM/PKCS#12 structure
-    let oversized = vec![b'A'; MAX_WIFI_CERT_BYTES + 1];
-    assert!(store_wifi_cert(&state_dir, "slot-1", WifiCertKind::CaPem, &oversized).is_err());
-    assert!(store_wifi_cert(&state_dir, "slot-1", WifiCertKind::CaPem, SAMPLE_KEY_PEM).is_err());
-    assert!(store_wifi_cert(&state_dir, "slot-1", WifiCertKind::ClientPkcs12, b"not-der").is_err());
-
-    let ca_path =
-        store_wifi_cert(&state_dir, "slot-1", WifiCertKind::CaPem, SAMPLE_CA_PEM).unwrap();
-    let p12_path = store_wifi_cert(
-        &state_dir,
-        "slot-1",
-        WifiCertKind::ClientPkcs12,
-        &sample_der_p12(),
-    )
-    .unwrap();
-    assert_eq!(fs::metadata(&ca_path).unwrap().mode() & 0o777, 0o600);
-    assert_eq!(fs::metadata(&p12_path).unwrap().mode() & 0o777, 0o600);
-    assert_eq!(
-        fs::metadata(wifi_certs_dir(&state_dir)).unwrap().mode() & 0o777,
-        0o700
-    );
-
-    let tls_p12 = SavedWifiNetwork {
+    let home = SavedWifiNetwork {
         id: "slot-1".to_string(),
-        ssid: "Corp-TLS".to_string(),
+        ssid: "Garage-24G".to_string(),
         mode: WifiConnectMode::AutoOnPark,
-        auth: WifiAuth::EapTls {
-            identity: "mazda3@example.org".to_string(),
-            ca_cert_path: Some(ca_path.clone()),
-            client_cert_path: p12_path.clone(),
-            private_key_path: None,
-            key_passphrase: Some("P12UnlockSecret".to_string()),
-            domain_suffix_match: Some("radius.example.org".to_string()),
+        auth: WifiAuth::WpaPsk {
+            psk: "GarageSecret2026".to_string(),
         },
     };
-    let tls_dbg = format!("{tls_p12:?}");
-    assert!(!tls_dbg.contains("P12UnlockSecret"));
-    assert!(tls_dbg.contains("<redacted>"));
+    let dbg = format!("{home:?}");
+    assert!(!dbg.contains("GarageSecret2026"));
+    assert!(dbg.contains("<redacted>"));
+    let conf = home.render_wpa_supplicant_conf("US").unwrap();
+    assert!(conf.contains("    key_mgmt=WPA-PSK\n"));
+    assert!(conf.contains("    proto=RSN\n"));
+    assert!(conf.contains("    pairwise=CCMP\n"));
+    assert!(conf.contains("    group=CCMP\n"));
 
-    let tls_conf = tls_p12.render_wpa_supplicant_conf("US").unwrap();
-    assert!(tls_conf.contains("    key_mgmt=WPA-EAP\n"));
-    assert!(tls_conf.contains("    eap=TLS\n"));
-    assert!(tls_conf.contains("    identity=\"mazda3@example.org\"\n"));
-    assert!(tls_conf.contains(&format!("    ca_cert=\"{}\"\n", ca_path.display())));
-    assert!(tls_conf.contains(&format!("    private_key=\"{}\"\n", p12_path.display())));
-    assert!(!tls_conf.contains("client_cert="));
-    assert!(tls_conf.contains("    private_key_passwd=\"P12UnlockSecret\"\n"));
-    assert!(tls_conf.contains("    domain_suffix_match=\"radius.example.org\"\n"));
-
-    // Separate PEM client_cert + private_key + PEAP rendering
-    let cli_pem = store_wifi_cert(
-        &state_dir,
-        "slot-2",
-        WifiCertKind::ClientCertPem,
-        SAMPLE_CLIENT_PEM,
-    )
-    .unwrap();
-    let key_pem = store_wifi_cert(
-        &state_dir,
-        "slot-2",
-        WifiCertKind::PrivateKeyPem,
-        SAMPLE_KEY_PEM,
-    )
-    .unwrap();
-    let tls_pem = SavedWifiNetwork {
-        id: "slot-2".to_string(),
-        ssid: "Lab-PEM".to_string(),
-        mode: WifiConnectMode::AutoOnPark,
-        auth: WifiAuth::EapTls {
-            identity: "car@lab.example".to_string(),
-            ca_cert_path: None,
-            client_cert_path: cli_pem.clone(),
-            private_key_path: Some(key_pem.clone()),
-            key_passphrase: None,
-            domain_suffix_match: None,
-        },
-    };
-    let pem_conf = tls_pem.render_wpa_supplicant_conf("US").unwrap();
-    assert!(pem_conf.contains(&format!("    client_cert=\"{}\"\n", cli_pem.display())));
-    assert!(pem_conf.contains(&format!("    private_key=\"{}\"\n", key_pem.display())));
-
-    let peap = SavedWifiNetwork {
-        id: "slot-3".to_string(),
-        ssid: "Campus-PEAP".to_string(),
-        mode: WifiConnectMode::AutoOnPark,
-        auth: WifiAuth::EapPeap {
-            identity: "driver".to_string(),
-            password: "PeapSecretPassword".to_string(),
-            ca_cert_path: Some(ca_path.clone()),
-            domain_suffix_match: Some("auth.example.edu".to_string()),
-        },
-    };
-    assert!(!format!("{peap:?}").contains("PeapSecretPassword"));
-    let peap_conf = peap.render_wpa_supplicant_conf("US").unwrap();
-    assert!(peap_conf.contains("    eap=PEAP\n"));
-    assert!(peap_conf.contains("    phase2=\"auth=MSCHAPV2\"\n"));
-    assert!(peap_conf.contains("    password=\"PeapSecretPassword\"\n"));
-
-    // WifiStaController connects a SavedWifiNetwork cleanly with firewall-before-link-up
     let mut ctrl = WifiStaController::new(MockWifiPlatform::default());
     let lease = ctrl
         .connect_saved_network(
-            &peap,
+            &home,
             "wlan1",
             "US",
             StaFirewallPolicy::default(),
@@ -305,20 +204,15 @@ fn eap_tls_peap_wpa_conf_cert_cap_and_cleanup_work_cleanly() {
     assert_eq!(lease.iface, "wlan1");
     ctrl.teardown_and_restore_ap().unwrap();
 
-    // Removing a slot removes its certs; forget_wifi_in_dir scrubs all remaining certs
     let mut cfg = DevSyncConfig::default();
-    cfg.upsert_network(tls_p12).unwrap();
-    cfg.upsert_network(tls_pem).unwrap();
+    cfg.upsert_network(home).unwrap();
     cfg.save_to_dir(&state_dir).unwrap();
     assert!(
         cfg.remove_network_in_dir("slot-1", Some(&state_dir))
             .unwrap()
     );
-    assert!(!ca_path.exists() && !p12_path.exists());
-    assert!(cli_pem.exists() && key_pem.exists());
-
+    assert!(cfg.saved_networks.is_empty());
     cfg.forget_wifi_in_dir(&state_dir).unwrap();
-    assert!(!cli_pem.exists() && !key_pem.exists());
     assert!(cfg.saved_networks.is_empty());
 }
 
@@ -482,11 +376,30 @@ fn assert_redesigned_companion_ui_html(ui_html: &str) {
     assert!(ui_html.contains("Save Flight Log (.tar.gz)"));
     assert!(ui_html.contains("Scrub Personal Info"));
     assert!(ui_html.contains("Join Automatically When Parked"));
+    assert!(ui_html.contains("Requires 2.4 GHz WPA2 (not WPA3-only or 5 GHz)."));
+    assert!(ui_html.contains("Add Network"));
     assert!(!ui_html.contains("role=\"tablist\""));
     assert!(!ui_html.contains("Vehicle Profile"));
     assert!(!ui_html.contains('\u{2014}'));
     assert!(!ui_html.contains("csrf_token"));
     assert!(!ui_html.contains("X-CSRF-Token"));
+    // Zero Wi-Fi scan or 802.1X enterprise cert controls remain in Companion UI.
+    for removed in [
+        "/api/wifi/scan",
+        "Nearby Networks",
+        "btn-refresh",
+        "eap_tls",
+        "eap_peap",
+        "cert-section",
+        "Client Certificate",
+        "CA Certificate",
+        "/api/upload-now",
+    ] {
+        assert!(
+            !ui_html.contains(removed),
+            "Companion HTML must not contain removed {removed:?}"
+        );
+    }
     // Real-iPhone UX invariants: 17 px inputs (no Safari auto-zoom), Show/Hide password toggles,
     // centered delete confirmation dialog, keyboard attrs, and friendly disconnect message.
     assert!(ui_html.contains("font-size: 17px;"));
@@ -494,10 +407,23 @@ fn assert_redesigned_companion_ui_html(ui_html: &str) {
     assert!(ui_html.contains("class=\"pw-btn\""));
     assert!(ui_html.contains("id=\"del-modal\""));
     assert!(ui_html.contains("Disconnected from car. Re-open Wi-Fi Setup on the dash."));
+    // Phone LTE diagnostics relay markers.
+    for relay in [
+        "Send Diagnostics",
+        "without interrupting CarPlay",
+        "/api/logs/relay-meta",
+        "/api/logs/latest",
+        "/api/logs/relay-complete",
+        "X-Greenlight-Device-Id",
+        "X-Greenlight-Version",
+        "xhr.withCredentials = false;",
+    ] {
+        assert!(ui_html.contains(relay), "Companion HTML missing {relay:?}");
+    }
 }
 
 #[test]
-fn companion_server_direct_http_ui_ux_and_eap_tls_upload() {
+fn companion_server_direct_http_ui_ux_and_wpa2_psk_save() {
     let td = TempDir::new("companion-api");
     let state_dir = td.path().join("state");
     let tmp_logs = td.path().join("tmp-logs");
@@ -522,12 +448,8 @@ fn companion_server_direct_http_ui_ux_and_eap_tls_upload() {
                 last_sync_label: "2m ago".to_string(),
                 os_version: "2.0.0-rc7".to_string(),
                 vip_link_label: "Online".to_string(),
-                wifi_scan_iface: None,
                 ..CompanionStatusSnapshot::default()
             },
-            wifi_scanner: Some(Arc::new(|| {
-                vec!["🍂".to_string(), "HomeNet-8021X".to_string()]
-            })),
             ..SetupServerConfig::default()
         },
         None,
@@ -556,7 +478,8 @@ fn companion_server_direct_http_ui_ux_and_eap_tls_upload() {
         CompanionEvent::ClientConnected
     );
 
-    // 2. `GET /api/state` exposes `can_scan_wifi: true` (custom scanner present) and zero csrf_token
+    // 2. `GET /api/state` exposes metadata with zero csrf_token/can_scan_wifi; removed
+    //    `GET /api/wifi/scan` returns 404.
     let (st_s, _, body_s) = raw_http_bytes(
         addr,
         format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
@@ -564,29 +487,22 @@ fn companion_server_direct_http_ui_ux_and_eap_tls_upload() {
     assert_eq!(st_s, 200);
     let state_json: serde_json::Value = serde_json::from_slice(&body_s).unwrap();
     assert!(state_json.get("csrf_token").is_none());
-    assert_eq!(state_json["can_scan_wifi"], true);
+    assert!(state_json.get("can_scan_wifi").is_none());
     assert_eq!(state_json["queued_logs_count"], 2);
 
-    let (st_scan, _, body_scan) = raw_http_bytes(
+    let (st_scan, _, _) = raw_http_bytes(
         addr,
         format!("GET /api/wifi/scan HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
     );
-    assert_eq!(st_scan, 200);
-    let scan_val: serde_json::Value = serde_json::from_slice(&body_scan).unwrap();
-    assert_eq!(scan_val["supported"], true);
-    assert_eq!(scan_val["ssids"][0], "🍂");
+    assert_eq!(st_scan, 404);
 
-    // 3. Cross-origin POST rejected with 403; non-JSON rejected with 415; valid JSON adds EAP-TLS slot!
+    // 3. Cross-origin POST rejected with 403; 802.1X auth_type rejected with 400; valid WPA2-PSK succeeds!
     let add_json = serde_json::json!({
         "id": "slot-1",
         "ssid": "🍂",
         "mode": "auto_on_park",
-        "auth_type": "eap_tls",
-        "identity": "car@example.org",
-        "ca_cert_b64": base64_encode(SAMPLE_CA_PEM),
-        "client_pkcs12_b64": base64_encode(&sample_der_p12()),
-        "key_passphrase": "TopSecretP12",
-        "domain_suffix_match": "radius.example.org"
+        "auth_type": "wpa_psk",
+        "psk": "TopSecretPass123"
     })
     .to_string();
     let (st_xorigin, _, _) = raw_http_bytes(
@@ -599,6 +515,26 @@ fn companion_server_direct_http_ui_ux_and_eap_tls_upload() {
     );
     assert_eq!(st_xorigin, 403);
 
+    for bad_auth in ["eap_tls", "eap_peap"] {
+        let bad_body = serde_json::json!({
+            "id": "slot-1",
+            "ssid": "CorpNet",
+            "mode": "auto_on_park",
+            "auth_type": bad_auth,
+            "psk": "TopSecretPass123"
+        })
+        .to_string();
+        let (st_bad, _, _) = raw_http_bytes(
+            addr,
+            format!(
+                "POST /api/networks HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_body}",
+                bad_body.len()
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st_bad, 400, "{bad_auth} must be rejected");
+    }
+
     let (st_add, _, body_add) = raw_http_bytes(
         addr,
         format!(
@@ -609,8 +545,8 @@ fn companion_server_direct_http_ui_ux_and_eap_tls_upload() {
     );
     assert_eq!(st_add, 200);
     let add_resp_text = String::from_utf8(body_add).unwrap();
-    assert!(!add_resp_text.contains("TopSecretP12"));
-    assert!(add_resp_text.contains("802.1X TLS"));
+    assert!(!add_resp_text.contains("TopSecretPass123"));
+    assert!(add_resp_text.contains("WPA2-PSK"));
     assert!(matches!(
         srv.recv_event_timeout(Duration::from_secs(2)).unwrap(),
         CompanionEvent::ConfigUpdated(_)
@@ -620,7 +556,7 @@ fn companion_server_direct_http_ui_ux_and_eap_tls_upload() {
 }
 
 #[test]
-fn companion_server_handles_delete_settings_upload_now_log_download_and_no_scan_mode() {
+fn companion_server_handles_delete_settings_and_log_download() {
     let td = TempDir::new("companion-api-2");
     let state_dir = td.path().join("state");
     let tmp_logs = td.path().join("tmp-logs");
@@ -646,45 +582,30 @@ fn companion_server_handles_delete_settings_upload_now_log_download_and_no_scan_
     .unwrap();
     let addr = srv.bind_addr();
 
-    // Without a scan-capable interface or custom scanner, `can_scan_wifi` is false!
-    let (st_state, _, body_state) = raw_http_bytes(
+    let (st_state, _, _) = raw_http_bytes(
         addr,
         format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
     );
     assert_eq!(st_state, 200);
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body_state).unwrap()["can_scan_wifi"],
-        false
-    );
-    assert_eq!(
         srv.recv_event_timeout(Duration::from_secs(2)).unwrap(),
         CompanionEvent::ClientConnected
     );
-    let (st_scan, _, body_scan) = raw_http_bytes(
-        addr,
-        format!("GET /api/wifi/scan HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
-    );
-    assert_eq!(st_scan, 200);
-    let scan_json: serde_json::Value = serde_json::from_slice(&body_scan).unwrap();
-    assert_eq!(scan_json["supported"], false);
-    assert!(scan_json["ssids"].as_array().unwrap().is_empty());
 
-    // JSON cert upload + DELETE cleanup + settings + upload-now + log download
-    let peap_body = serde_json::json!({
+    // Save WPA2-PSK slot + DELETE + settings + log download
+    let psk_body = serde_json::json!({
         "id": "slot-2",
-        "ssid": "Corp-Json",
+        "ssid": "Home-Json",
         "mode": "on_demand_only",
-        "auth_type": "eap_peap",
-        "identity": "user1",
-        "password": "JsonPass123",
-        "ca_cert_b64": base64_encode(SAMPLE_CA_PEM)
+        "auth_type": "wpa_psk",
+        "psk": "JsonPass123"
     })
     .to_string();
     let (st_add, _, _) = raw_http_bytes(
         addr,
         format!(
-            "POST /api/networks HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{peap_body}",
-            peap_body.len()
+            "POST /api/networks HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{psk_body}",
+            psk_body.len()
         )
         .as_bytes(),
     );
@@ -693,11 +614,6 @@ fn companion_server_handles_delete_settings_upload_now_log_download_and_no_scan_
         srv.recv_event_timeout(Duration::from_secs(2)).unwrap(),
         CompanionEvent::ConfigUpdated(_)
     ));
-    assert!(
-        wifi_certs_dir(&state_dir)
-            .join("slot_slot-2_ca.pem")
-            .exists()
-    );
 
     let (st_del, _, _) = raw_http_bytes(
         addr,
@@ -705,11 +621,6 @@ fn companion_server_handles_delete_settings_upload_now_log_download_and_no_scan_
             .as_bytes(),
     );
     assert_eq!(st_del, 200);
-    assert!(
-        !wifi_certs_dir(&state_dir)
-            .join("slot_slot-2_ca.pem")
-            .exists()
-    );
     assert!(matches!(
         srv.recv_event_timeout(Duration::from_secs(2)).unwrap(),
         CompanionEvent::ConfigUpdated(_)
@@ -1357,95 +1268,4 @@ fn companion_server_safari_probes_404_and_reopen_works_without_stale_session_err
     );
     assert_eq!(st_mut, 200);
     srv2.shutdown();
-}
-
-#[test]
-fn companion_server_rejects_bare_pem_without_key_and_prunes_stale_certs() {
-    let td = TempDir::new("companion-cert-hygiene");
-    let state_dir = td.path().join("state");
-
-    let srv = SetupServerHandle::start(
-        SetupServerConfig {
-            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            timeout: None,
-            state_dir: Some(state_dir.clone()),
-            ..SetupServerConfig::default()
-        },
-        None,
-    )
-    .unwrap();
-    let addr = srv.bind_addr();
-
-    // 1. Bare PEM client_cert without private_key fails closed AND leaves ZERO orphan certs!
-    let bad_pem = serde_json::json!({
-        "id": "slot-1",
-        "ssid": "BadPem",
-        "mode": "auto_on_park",
-        "auth_type": "eap_tls",
-        "identity": "car@example.org",
-        "ca_cert_b64": base64_encode(SAMPLE_CA_PEM),
-        "client_cert_b64": base64_encode(SAMPLE_CLIENT_PEM)
-    })
-    .to_string();
-    let (st_bad, _, _) = raw_http_bytes(
-        addr,
-        format!(
-            "POST /api/networks HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_pem}",
-            bad_pem.len()
-        )
-        .as_bytes(),
-    );
-    assert_eq!(st_bad, 400);
-    assert!(!wifi_certs_dir(&state_dir).exists());
-
-    // 2. Save valid EAP-PEAP with CA cert, then switch same slot to WPA-PSK -> CA cert is pruned!
-    let peap = serde_json::json!({
-        "id": "slot-1",
-        "ssid": "CampusNet",
-        "mode": "auto_on_park",
-        "auth_type": "eap_peap",
-        "identity": "alice",
-        "password": "CampusPassword123",
-        "ca_cert_b64": base64_encode(SAMPLE_CA_PEM)
-    })
-    .to_string();
-    let (st_peap, _, _) = raw_http_bytes(
-        addr,
-        format!(
-            "POST /api/networks HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{peap}",
-            peap.len()
-        )
-        .as_bytes(),
-    );
-    assert_eq!(st_peap, 200);
-    assert!(
-        wifi_certs_dir(&state_dir)
-            .join("slot_slot-1_ca.pem")
-            .exists()
-    );
-
-    let psk = serde_json::json!({
-        "id": "slot-1",
-        "ssid": "CampusNet",
-        "mode": "auto_on_park",
-        "auth_type": "wpa_psk",
-        "psk": "HomePassphrase123"
-    })
-    .to_string();
-    let (st_psk, _, _) = raw_http_bytes(
-        addr,
-        format!(
-            "POST /api/networks HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{psk}",
-            psk.len()
-        )
-        .as_bytes(),
-    );
-    assert_eq!(st_psk, 200);
-    assert!(
-        !wifi_certs_dir(&state_dir)
-            .join("slot_slot-1_ca.pem")
-            .exists()
-    );
-
-    srv.shutdown();
 }

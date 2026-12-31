@@ -507,7 +507,7 @@ impl DevSyncController {
         }
     }
 
-    /// Strictly Wi-Fi-only forget: removes saved Wi-Fi networks, 802.1X certs, and upload URL/token,
+    /// Strictly Wi-Fi-only forget: removes saved Wi-Fi networks and upload URL/token,
     /// stops parked Home Wi-Fi STA / Companion / Upload leases, and preserves native
     /// `<state_dir>/authorized_keys` and standing all-interface SSH untouched.
     fn forget_home_wifi(&mut self, vctx: DevSyncVehicleCtx, out: &mut DevSyncOutputs) {

@@ -2,20 +2,13 @@
 //! Typed Layer-2 Developer Sync configuration and atomic `0600` `O_NOFOLLOW` persistence
 //! (`<state_dir>/dev-sync.json`), with volatile secret zeroization and Debug redaction.
 
-mod certs;
 mod networks;
 mod ssh_keys;
 mod url;
 
-pub use certs::{
-    DEFAULT_WIFI_CERTS_SUBDIR, MAX_WIFI_CERT_BYTES, WifiCertKind, next_slot_cert_path,
-    prune_unused_slot_certs, remove_all_wifi_certs, remove_slot_certs, slot_cert_path,
-    store_wifi_cert, store_wifi_cert_at_path, validate_slot_id, validate_wifi_cert_bytes,
-    wifi_certs_dir,
-};
 pub use networks::{
     DEFAULT_TELEMETRY_UPLOAD_URL, MAX_SAVED_WIFI_NETWORKS, SavedWifiNetwork, WifiAuth,
-    WifiConnectMode, validate_ssid_utf8, validate_wpa_psk,
+    WifiConnectMode, validate_slot_id, validate_ssid_utf8, validate_wpa_psk,
 };
 pub use ssh_keys::{
     AUTHORIZED_KEYS_FILENAME, MAX_AUTHORIZED_KEYS_FILE_BYTES, MAX_SSH_KEY_LINE_BYTES,
@@ -35,10 +28,11 @@ use crate::wifi::{DEFAULT_WLAN_IFACE, HomeWifiProfile, ensure_secure_dir};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs::OpenOptions;
-use std::io::{self, Read};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::net::Ipv4Addr;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -82,8 +76,8 @@ fn default_true() -> bool {
 /// `0600` in `<state_dir>/dev-sync.json`.
 ///
 /// Preserves backward-compatible deserialization of legacy single-slot `wifi_ssid`/`wifi_psk`
-/// configs alongside HomeLink-style multi-slot `saved_networks` (up to 5 slots, WPA-PSK /
-/// 802.1X EAP-TLS / 802.1X PEAP). All secrets are redacted in [`fmt::Debug`] and zeroized on [`Drop`].
+/// configs alongside HomeLink-style multi-slot `saved_networks` (up to 5 WPA2-PSK slots). All
+/// secrets are redacted in [`fmt::Debug`] and zeroized on [`Drop`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DevSyncConfig {
     #[serde(default)]
@@ -308,8 +302,8 @@ impl DevSyncConfig {
         Ok(self.saved_networks.len() < before)
     }
 
-    /// Atomically remove a saved network slot by `id`, persist `<state_dir>/dev-sync.json` first
-    /// (when `state_dir` is `Some`), and only then scrub its `<state_dir>/wifi-certs/` files.
+    /// Atomically remove a saved network slot by `id` and persist `<state_dir>/dev-sync.json`
+    /// when `state_dir` is `Some`.
     pub fn remove_network_in_dir(
         &mut self,
         slot_id: &str,
@@ -321,11 +315,8 @@ impl DevSyncConfig {
         }
         if let Some(dir) = state_dir {
             next.save_to_dir(dir)?;
-            *self = next;
-            let _ = remove_slot_certs(dir, slot_id)?;
-        } else {
-            *self = next;
         }
+        *self = next;
         Ok(true)
     }
 
@@ -387,14 +378,13 @@ impl DevSyncConfig {
                 "incomplete Wi-Fi credentials".to_string(),
             ));
         }
-        for net in &self.saved_networks {
-            if let WifiAuth::WpaPsk { psk } = &net.auth {
-                let profile = HomeWifiProfile::new(net.ssid.clone(), psk.clone(), iface);
-                profile
-                    .validate()
-                    .map_err(|e| ConfigError::InvalidWifi(e.to_string()))?;
-                return Ok(Some(profile));
-            }
+        if let Some(net) = self.saved_networks.first() {
+            let WifiAuth::WpaPsk { psk } = &net.auth;
+            let profile = HomeWifiProfile::new(net.ssid.clone(), psk.clone(), iface);
+            profile
+                .validate()
+                .map_err(|e| ConfigError::InvalidWifi(e.to_string()))?;
+            return Ok(Some(profile));
         }
         Ok(None)
     }
@@ -423,15 +413,13 @@ impl DevSyncConfig {
         self.upload_bearer_token = None;
     }
 
-    /// Zeroize and clear saved Wi-Fi credentials, persist `<state_dir>/dev-sync.json` atomically
-    /// FIRST, and only then scrub `<state_dir>/wifi-certs/` so a save failure never destroys live
-    /// certs. Leaves native `<state_dir>/authorized_keys` untouched.
+    /// Zeroize and clear saved Wi-Fi credentials and persist `<state_dir>/dev-sync.json`
+    /// atomically. Leaves native `<state_dir>/authorized_keys` untouched.
     pub fn forget_wifi_in_dir(&mut self, state_dir: &Path) -> Result<(), ConfigError> {
         let mut cleared = self.clone();
         cleared.forget_wifi();
         cleared.save_to_dir(state_dir)?;
         *self = cleared;
-        let _ = remove_all_wifi_certs(state_dir)?;
         Ok(())
     }
 
@@ -509,10 +497,85 @@ impl DevSyncConfig {
         let tmp_path = state_dir.join(&tmp_name);
         let dst_path = config_path(state_dir);
 
-        let write_res = certs::write_atomic_0600(&tmp_path, &dst_path, state_dir, json.as_bytes());
+        let write_res = write_atomic_0600(&tmp_path, &dst_path, state_dir, json.as_bytes());
         zeroize_string(&mut json);
         write_res
     }
+}
+
+pub(super) fn write_atomic_0600(
+    tmp_path: &Path,
+    dst_path: &Path,
+    parent_dir: &Path,
+    bytes: &[u8],
+) -> Result<(), ConfigError> {
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(tmp_path)
+        .map_err(|e| ConfigError::Io(format!("create {}: {e}", tmp_path.display())))?;
+
+    let write_step = (|| -> io::Result<()> {
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        sync_file_strict(&f)?;
+        Ok(())
+    })();
+    if let Err(e) = write_step {
+        drop(f);
+        let _ = fs::remove_file(tmp_path);
+        return Err(ConfigError::Io(format!(
+            "write {}: {e}",
+            tmp_path.display()
+        )));
+    }
+    drop(f);
+
+    if let Err(e) = fs::rename(tmp_path, dst_path) {
+        let _ = fs::remove_file(tmp_path);
+        return Err(ConfigError::Io(format!(
+            "rename {} -> {}: {e}",
+            tmp_path.display(),
+            dst_path.display()
+        )));
+    }
+    if let Ok(dir_fd) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(parent_dir)
+    {
+        let _ = sync_file_strict(&dir_fd);
+    }
+    Ok(())
+}
+
+fn sync_file_strict(file: &File) -> io::Result<()> {
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e) if is_fullfsync_unsupported(&e) => loop {
+            // SAFETY: `file.as_raw_fd()` is a valid open descriptor owned by `file`.
+            let rc = unsafe { libc::fsync(file.as_raw_fd()) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        },
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(unreachable_patterns)]
+fn is_fullfsync_unsupported(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EINVAL) | Some(libc::ENOTSUP) | Some(libc::EOPNOTSUPP)
+    )
 }
 
 /// Return `true` when `raw` is blank or normalizes to [`DEFAULT_TELEMETRY_UPLOAD_URL`]

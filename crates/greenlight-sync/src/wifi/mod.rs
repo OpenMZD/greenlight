@@ -7,6 +7,7 @@ mod fs_hygiene;
 mod linux;
 mod linux_rules;
 mod mock;
+mod scan;
 
 pub use fs_hygiene::{
     enforce_iface_ipv4_only_at, ensure_secure_dir, remove_wpa_config_secure,
@@ -20,6 +21,7 @@ pub use linux_rules::{
     render_erofs_eth0_udhcpc_script, render_erofs_udhcpc_script,
 };
 pub use mock::{MockWifiPlatform, WifiOp};
+pub use scan::{parse_iw_scan_ssids, scan_nearby_ssids_cancelable, unescape_iw_ssid};
 
 use crate::config::{SavedWifiNetwork, validate_ssid_utf8, validate_wpa_psk};
 use crate::crypto::{encode_hex, zeroize_string};
@@ -170,7 +172,7 @@ fn default_country() -> String {
     "US".to_string()
 }
 fn default_assoc_timeout_ms() -> u64 {
-    12_000
+    15_000
 }
 fn default_dhcp_timeout_ms() -> u64 {
     10_000
@@ -373,8 +375,8 @@ impl<P: WifiPlatform> WifiStaController<P> {
         self.connect_sta_with_policy(profile, StaFirewallPolicy::default())
     }
 
-    /// Connect STA using a multi-slot [`SavedWifiNetwork`] (WPA-PSK, 802.1X EAP-TLS, or PEAP)
-    /// with the same fail-closed firewall-before-link-up guarantee.
+    /// Connect STA using a multi-slot WPA2-PSK [`SavedWifiNetwork`] with the same fail-closed
+    /// firewall-before-link-up guarantee.
     pub fn connect_saved_network(
         &mut self,
         network: &SavedWifiNetwork,

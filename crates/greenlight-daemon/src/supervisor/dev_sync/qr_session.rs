@@ -13,7 +13,7 @@ use greenlight_kodo::state::{
 };
 use greenlight_sync::{
     ApplyStagedUpdateError, ApplyStagedUpdateFn, CompanionEvent, CompanionStatusSnapshot,
-    SetupServerConfig, SetupServerHandle, StagedBundleReceipt, UpdateInstallGateFn, WifiScanMode,
+    SetupServerConfig, SetupServerHandle, StagedBundleReceipt, UpdateInstallGateFn,
     format_companion_sync_age, select_sta_iface,
 };
 use std::fmt;
@@ -112,19 +112,8 @@ impl DevSyncController {
         }
 
         let ifaces = self.env.available_wlan_ifaces();
-        let scan_iface = select_sta_iface(&self.env.ap_iface, &ifaces, false);
-        let has_dedicated_sta_wifi = scan_iface != self.env.ap_iface;
-        let (wifi_scan_iface, wifi_scan_mode) = if has_dedicated_sta_wifi {
-            // Dedicated non-AP STA radio (e.g. USB wlan1): scan directly without touching AP.
-            (
-                Some(scan_iface.clone()),
-                Some(WifiScanMode::DedicatedStaIface(scan_iface)),
-            )
-        } else {
-            // Single-radio WL1285Q (`wl128x-fw-5-sr.bin` SR-only) or no wireless interface:
-            // keep CarPlay SoftAP untouched and use Companion's manual SSID entry.
-            (None, None)
-        };
+        let has_dedicated_sta_wifi =
+            select_sta_iface(&self.env.ap_iface, &ifaces, false) != self.env.ap_iface;
         let (queued_count, queued_bytes) = self.queued_stats();
         let last_sync = self
             .last_upload_at
@@ -172,15 +161,10 @@ impl DevSyncController {
                 } else {
                     "Offline".to_string()
                 },
-                wifi_scan_iface,
-                wifi_scan_mode,
                 has_dedicated_sta_wifi,
-                ap_ssid: Some(ap_ssid.clone()),
                 can_install_update,
                 install_update_reason,
             },
-            wifi_scanner: self.env.wifi_scanner.clone(),
-            wifi_scan_backend: self.env.wifi_scan_backend.clone(),
             update_install_gate,
             on_apply_staged_update,
             min_update_free_bytes: None,
@@ -256,8 +240,8 @@ impl DevSyncController {
         if let Wlan0RadioState::ApCompanion(qr) =
             std::mem::replace(&mut self.wlan0, Wlan0RadioState::ApIdle)
         {
-            // Non-blocking cancel: move into `draining_qr` so an active `/api/wifi/scan`,
-            // `/api/logs/latest`, or slow HTTP write never stalls the 60 Hz FMVSS-111 loop.
+            // Non-blocking cancel: move into `draining_qr` so an active `/api/logs/latest` or
+            // slow HTTP write never stalls the 60 Hz FMVSS-111 loop.
             qr.handle.cancel();
             self.draining_qr.push(qr.handle);
             gl_log!("DEV_SYNC_QR_STOP_REQUESTED");
