@@ -361,9 +361,12 @@ pub enum ContinuityCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bt_mac: Option<String>,
     },
+    /// Synchronize head-unit entertainment mute state into `cprxd`'s `Media` mixer lane
+    /// (`cprxd` `IPC_V1.md` §3.3 #16).
+    SetMediaMuted { muted: bool },
     /// Inform `cprxd` whether vehicle speakers / ACC audio output are awake so incoming
     /// CarPlay call audio setup defers cleanly during Door-Open Stealth Pre-Wake (`cprxd`
-    /// `IPC_V1.md` §3.3 #16).
+    /// `IPC_V1.md` §3.3 #17).
     SetAudioOutputReady { ready: bool },
 }
 
@@ -395,6 +398,9 @@ pub enum ContinuityEvent {
         /// Optional receiver-provided Bluetooth MAC for wireless sessions (`IPC_V1.md` §3.4).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bt_mac: Option<String>,
+        /// Required monotonic per-process RTSP session identifier (`0` strictly for idle replay
+        /// before any session; `>= 1` across every live connect, refresh, and matching disconnect).
+        session_id: u64,
     },
     /// CarPlay reported a resource / mode state update.
     ModesChanged { snapshot: ModeStateSnapshot },

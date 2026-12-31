@@ -264,6 +264,24 @@ pub(super) struct PowerWakeInput<'a> {
     pub(super) day_brightness_pct: u8,
 }
 
+/// Resolve authoritative Layer-1 external audio sink readiness from `state.shm`
+/// (`MzdFlags::HAS_AUDIO_OUTPUT_READY`) combined with local display-power readiness and
+/// `last_hal_audio_ready` fallback (for pre-`0.4.9` daemons without SHM bit 23).
+pub(super) fn resolve_audio_output_ready(
+    snap: &StateSnapshot,
+    power_awake: bool,
+    last_hal_audio_ready: Option<bool>,
+) -> bool {
+    if !power_awake {
+        return false;
+    }
+    if snap.seq != 0 && snap.is_valid_header() && snap.has_flag(MzdFlags::HAS_AUDIO_OUTPUT_READY) {
+        snap.is_audio_output_ready()
+    } else {
+        last_hal_audio_ready.unwrap_or(true)
+    }
+}
+
 /// Apply an ignition/display `WakeSleep` edge across `KodoEngine`, `GuestSubsystems` (Door-Open
 /// Stealth Pre-Wake -> direct CarPlay / Boot Veil focus sync), and one-shot reveal diagnostics
 /// (`acc_on_reveal` + `GREENLIGHT_BOOT_REVEAL`).
@@ -279,9 +297,6 @@ pub(super) fn apply_power_wake_sleep(
         KodoInput::WakeSleep { awake: input.awake },
         input.clock.elapsed_s,
     );
-    if input.awake {
-        subsys.set_audio_output_ready(true);
-    }
     if input.awake && !was_awake {
         subsys.on_wake_from_sleep(input.clock.now_ms, engine, input.clock.elapsed_s);
         if !*acc_on_reveal_emitted {

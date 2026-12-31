@@ -135,11 +135,7 @@ impl KodoEngine {
     }
 
     /// Record the active wireless CarPlay phone as the sticky preferred primary phone.
-    /// Wired USB sessions never clobber the preferred wireless phone.
     pub(crate) fn record_active_wireless_carplay_as_preferred(&mut self) {
-        if self.bt.session_identity == CarPlaySessionIdentity::WiredUsb {
-            return;
-        }
         if let CarPlaySessionIdentity::Wireless {
             bt_mac: Some(active_mac),
         } = self.bt.session_identity
@@ -203,9 +199,6 @@ impl KodoEngine {
     /// and MUST NEVER be labelled `"Connected"`!
     pub fn is_device_carplay_connected(&self, idx: usize) -> bool {
         if !self.carplay_live || idx >= self.paired_devices.len() {
-            return false;
-        }
-        if self.bt.session_identity == CarPlaySessionIdentity::WiredUsb {
             return false;
         }
         if let CarPlaySessionIdentity::Wireless {
@@ -332,9 +325,7 @@ impl KodoEngine {
                                     self.bt.preferred_primary_name.as_str(),
                                 )))
                 });
-                let protected_by_live_wireless = self.carplay_live
-                    && self.bt.session_identity != CarPlaySessionIdentity::WiredUsb;
-                if !protected_by_unseen_hold && !protected_by_live_wireless {
+                if !protected_by_unseen_hold && !self.carplay_live {
                     self.clear_preferred_primary();
                 }
             }

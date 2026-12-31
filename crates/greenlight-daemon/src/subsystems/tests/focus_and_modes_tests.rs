@@ -21,6 +21,7 @@ fn greenlight_73_explicit_back_out_blocks_status_replay_and_reconnect_steal() {
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -62,6 +63,7 @@ fn greenlight_73_explicit_back_out_blocks_status_replay_and_reconnect_steal() {
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         2_200,
         &mut engine,
@@ -95,6 +97,7 @@ fn greenlight_73_explicit_back_out_blocks_status_replay_and_reconnect_steal() {
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         3_000,
         &mut engine,
@@ -113,6 +116,7 @@ fn greenlight_73_explicit_back_out_blocks_status_replay_and_reconnect_steal() {
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 2,
         },
         3_500,
         &mut engine,
@@ -156,6 +160,7 @@ fn greenlight_73_explicit_back_out_survives_continuity_eof_and_reenters_on_focus
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -185,6 +190,7 @@ fn greenlight_73_explicit_back_out_survives_continuity_eof_and_reenters_on_focus
             device_name: None,
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         5_100,
         &mut engine,
@@ -225,6 +231,7 @@ fn greenlight_73_physical_home_favorites_oem_return_and_explicit_disconnect_all_
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -265,6 +272,7 @@ fn greenlight_73_physical_home_favorites_oem_return_and_explicit_disconnect_all_
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         3_000,
         &mut engine,
@@ -276,6 +284,7 @@ fn greenlight_73_physical_home_favorites_oem_return_and_explicit_disconnect_all_
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 2,
         },
         3_500,
         &mut engine,
@@ -318,6 +327,7 @@ fn greenlight_73_physical_home_favorites_oem_return_and_explicit_disconnect_all_
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 2,
         },
         after_grace_ms + 500,
         &mut engine,
@@ -329,6 +339,7 @@ fn greenlight_73_physical_home_favorites_oem_return_and_explicit_disconnect_all_
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 3,
         },
         after_grace_ms + 1_000,
         &mut engine,
@@ -356,6 +367,7 @@ fn greenlight_73_physical_home_favorites_oem_return_and_explicit_disconnect_all_
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 4,
         },
         9_500,
         &mut engine,
@@ -384,6 +396,7 @@ fn greenlight_73_borrow_unborrow_preserves_native_screen_and_background_intent()
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -453,6 +466,7 @@ fn greenlight_73_borrow_unborrow_preserves_native_screen_and_background_intent()
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         5_500,
         &mut engine,
@@ -467,6 +481,7 @@ fn greenlight_73_borrow_unborrow_preserves_native_screen_and_background_intent()
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 2,
         },
         6_000,
         &mut engine,
@@ -488,6 +503,7 @@ fn greenlight_73_distinct_device_or_explicit_connect_rearms_foreground_focus() {
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -506,6 +522,7 @@ fn greenlight_73_distinct_device_or_explicit_connect_rearms_foreground_focus() {
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         3_000,
         &mut engine,
@@ -517,6 +534,7 @@ fn greenlight_73_distinct_device_or_explicit_connect_rearms_foreground_focus() {
             device_name: Some("Passenger iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 2,
         },
         3_500,
         &mut engine,
@@ -542,6 +560,7 @@ fn greenlight_73_distinct_device_or_explicit_connect_rearms_foreground_focus() {
             device_name: Some("Passenger iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 3,
         },
         4_500,
         &mut engine,
@@ -565,6 +584,7 @@ fn greenlight_73_reverse_gear_never_interrupted_and_preserves_background_intent(
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -588,6 +608,7 @@ fn greenlight_73_reverse_gear_never_interrupted_and_preserves_background_intent(
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         3_200,
         &mut engine,
@@ -599,6 +620,7 @@ fn greenlight_73_reverse_gear_never_interrupted_and_preserves_background_intent(
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 2,
         },
         3_400,
         &mut engine,
@@ -642,6 +664,7 @@ fn greenlight_73_active_session_resumes_on_drop_and_pre_connect_native_screen_st
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -656,6 +679,7 @@ fn greenlight_73_active_session_resumes_on_drop_and_pre_connect_native_screen_st
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         2_000,
         &mut engine,
@@ -670,6 +694,7 @@ fn greenlight_73_active_session_resumes_on_drop_and_pre_connect_native_screen_st
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 2,
         },
         2_500,
         &mut engine,
@@ -694,6 +719,7 @@ fn greenlight_73_active_session_resumes_on_drop_and_pre_connect_native_screen_st
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         3_000,
         &mut engine2,
@@ -733,6 +759,7 @@ fn greenlight_73_p1_1_back_out_during_active_call_keeps_native_routing_and_block
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -881,6 +908,7 @@ fn greenlight_73_p1_2_fresh_boot_home_knob_device_horizon_and_sleep_never_hijack
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine,
@@ -924,6 +952,7 @@ fn greenlight_73_p1_2_fresh_boot_home_knob_device_horizon_and_sleep_never_hijack
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine2,
@@ -951,6 +980,7 @@ fn greenlight_73_p1_2_fresh_boot_home_knob_device_horizon_and_sleep_never_hijack
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine3,
@@ -976,6 +1006,7 @@ fn greenlight_73_p1_2_fresh_boot_home_knob_device_horizon_and_sleep_never_hijack
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut engine4,
@@ -988,6 +1019,7 @@ fn greenlight_73_p1_2_fresh_boot_home_knob_device_horizon_and_sleep_never_hijack
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         2_000,
         &mut engine4,
@@ -1004,6 +1036,7 @@ fn greenlight_73_p1_2_fresh_boot_home_knob_device_horizon_and_sleep_never_hijack
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 2,
         },
         2_500,
         &mut engine4,
@@ -1036,6 +1069,7 @@ fn wave10_targeted_explicit_connect_blocks_old_phone_hijack_and_foregrounds_targ
             device_name: Some("Alexander\u{2019}s iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng,
@@ -1079,6 +1113,7 @@ fn wave10_targeted_explicit_connect_blocks_old_phone_hijack_and_foregrounds_targ
             device_name: Some("Alexander's iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 2,
         },
         2_300,
         &mut eng,
@@ -1096,6 +1131,7 @@ fn wave10_targeted_explicit_connect_blocks_old_phone_hijack_and_foregrounds_targ
             device_name: Some("iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 3,
         },
         3_200,
         &mut eng,
@@ -1127,6 +1163,7 @@ fn wave12_pending_carplay_foreground_holds_native_until_idr_and_routes_buttons()
             device_name: Some("iPhone SE".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_200,
         &mut eng,
@@ -1184,6 +1221,7 @@ fn wave12_pending_carplay_foreground_holds_native_until_idr_and_routes_buttons()
             device_name: Some("iPhone SE".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_200,
         &mut eng2,
@@ -1225,6 +1263,7 @@ fn wave12_pending_carplay_foreground_disarm_and_timeout() {
             device_name: Some("iPhone SE".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         2_000,
         &mut eng3,
@@ -1250,6 +1289,7 @@ fn wave12_pending_carplay_foreground_disarm_and_timeout() {
             device_name: Some("Broken Stream iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         5_000,
         &mut eng4,
@@ -1285,6 +1325,7 @@ fn wave12_pending_carplay_foreground_race_triggers_and_cold_idr_abort() {
             device_name: Some("iPhone SE".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng5,
@@ -1315,6 +1356,7 @@ fn wave12_pending_carplay_foreground_race_triggers_and_cold_idr_abort() {
             device_name: Some("iPhone SE".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng6,
@@ -1342,6 +1384,7 @@ fn wave12_pending_carplay_foreground_race_triggers_and_cold_idr_abort() {
             device_name: Some("iPhone SE".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng7,
@@ -1374,6 +1417,7 @@ fn wave12_pending_carplay_foreground_race_triggers_and_cold_idr_abort() {
             device_name: Some("iPhone SE".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng8,
@@ -1424,6 +1468,7 @@ fn carplay_oem_return_icon_restores_stateful_target_and_preserves_critical_modal
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng,
@@ -1530,6 +1575,7 @@ fn carplay_oem_return_icon_restores_stateful_target_and_preserves_critical_modal
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         modal_oem_ms + 700,
         &mut eng,
@@ -1560,6 +1606,7 @@ fn involuntary_carplay_drop_from_vehicle_lands_on_home_stop_0_and_resumes_on_rec
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng,
@@ -1581,6 +1628,7 @@ fn involuntary_carplay_drop_from_vehicle_lands_on_home_stop_0_and_resumes_on_rec
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         2_500,
         &mut eng,
@@ -1598,6 +1646,7 @@ fn involuntary_carplay_drop_from_vehicle_lands_on_home_stop_0_and_resumes_on_rec
             device_name: Some("Driver iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 2,
         },
         3_100,
         &mut eng,
@@ -1674,6 +1723,7 @@ fn first_time_pair_session_identity_refresh_keeps_pending_foreground_until_first
             device_name: Some("Alexander\u{2019}s iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         32_251_615,
         &mut eng,
@@ -1710,6 +1760,7 @@ fn first_time_pair_session_identity_refresh_keeps_pending_foreground_until_first
             device_name: Some("Alexander\u{2019}s iPhone".into()),
             wireless: true,
             bt_mac: Some(mac.into()),
+            session_id: 1,
         },
         32_251_816,
         &mut eng,
@@ -1760,15 +1811,15 @@ fn first_time_pair_session_identity_refresh_keeps_pending_foreground_until_first
 }
 
 #[test]
-fn session_identity_refresh_monotonic_and_distinct_device_or_transport_switches() {
+fn session_identity_refresh_monotonic_and_distinct_session_id_takeover() {
     let mut eng = KodoEngine::new_live();
     eng.begin_cold_boot_reveal();
     eng.step(0.5, 0.5);
     eng.step(0.5, 1.0);
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
 
-    // 1. Monotonicity: once verified bt_mac is captured, a repeat SessionState with bt_mac=None
-    //    preserves the verified MAC and leaves focus intact.
+    // 1. Monotonicity: once verified bt_mac is captured, a repeat SessionState with same session_id
+    //    and bt_mac=None preserves the verified MAC and leaves focus intact.
     eng.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
     subsys.on_continuity_event(
         ContinuityEvent::SessionState {
@@ -1776,6 +1827,7 @@ fn session_identity_refresh_monotonic_and_distinct_device_or_transport_switches(
             device_name: Some("Alex's iPhone".into()),
             wireless: true,
             bt_mac: Some("02:00:00:00:00:AA".into()),
+            session_id: 1,
         },
         1_000,
         &mut eng,
@@ -1791,6 +1843,7 @@ fn session_identity_refresh_monotonic_and_distinct_device_or_transport_switches(
             device_name: Some("Alex's iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_200,
         &mut eng,
@@ -1801,9 +1854,9 @@ fn session_identity_refresh_monotonic_and_distinct_device_or_transport_switches(
     assert!(subsys.outbox_continuity.is_empty());
 
     // 2. Duplicate-named phones ("iPhone" A = ..:AA, "iPhone" B = ..:BB):
-    //    Explicit connect targets Phone B. Phone A bounces back with its MAC -> rejected as
-    //    WrongPhone even though display names are identical! Then Phone B replaces it directly
-    //    without disconnect -> classified DistinctSession, matched by MAC, enters CarPlay!
+    //    Explicit connect targets Phone B. Phone A bounces back with new session_id=2 -> rejected
+    //    as WrongPhone even though display names are identical! Then Phone B replaces it directly
+    //    with session_id=3 -> classified DistinctSession, matched by MAC, enters CarPlay!
     eng.handle_input(KodoInput::CarPlayVideoReady(false), 2.0);
     subsys.on_connect_carplay_session(
         ConnectCarPlayRequest {
@@ -1824,6 +1877,7 @@ fn session_identity_refresh_monotonic_and_distinct_device_or_transport_switches(
             device_name: Some("iPhone".into()),
             wireless: true,
             bt_mac: Some("02:00:00:00:00:AA".into()),
+            session_id: 2,
         },
         2_300,
         &mut eng,
@@ -1839,6 +1893,7 @@ fn session_identity_refresh_monotonic_and_distinct_device_or_transport_switches(
             device_name: Some("iPhone".into()),
             wireless: true,
             bt_mac: Some("02:00:00:00:00:BB".into()),
+            session_id: 3,
         },
         2_700,
         &mut eng,
@@ -1852,7 +1907,7 @@ fn session_identity_refresh_monotonic_and_distinct_device_or_transport_switches(
 }
 
 #[test]
-fn deferred_mac_proof_emits_take_controller_and_wired_switch_is_distinct() {
+fn deferred_mac_proof_emits_take_controller_and_rejects_unsupported_wired_session() {
     let mut eng = KodoEngine::new_live();
     eng.begin_cold_boot_reveal();
     eng.step(0.5, 0.5);
@@ -1860,9 +1915,10 @@ fn deferred_mac_proof_emits_take_controller_and_wired_switch_is_distinct() {
     let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
 
     // 1. Renamed phone deferred MAC proof: target armed for ("..:CC", "Old BlueZ Name"),
-    //    SessionState #1 arrives as ("Renamed CarPlay", bt_mac=None) -> sends Take(Accessory) and
-    //    iOS ACKs ModesChanged(Accessory); SessionState #2 enriches bt_mac=Some("..:CC") -> proves
-    //    identity, MUST emit ChangeModes(Take Controller) + RequestKeyframe (with zero duplicate
+    //    SessionState #1 arrives as ("Renamed CarPlay", bt_mac=None, session_id=1) -> sends
+    //    Take(Accessory) and iOS ACKs ModesChanged(Accessory); SessionState #2 enriches
+    //    bt_mac=Some("..:CC") with same session_id=1 -> proves identity, MUST emit
+    //    ChangeModes(Take Controller) + RequestUi("") + RequestKeyframe (zero duplicate
     //    SetNightMode/SetOemIcons), resist stale ModesChanged(Accessory) within grace, and enter
     //    Screen::CarPlay on first IDR!
     subsys.on_connect_carplay_session(
@@ -1883,6 +1939,7 @@ fn deferred_mac_proof_emits_take_controller_and_wired_switch_is_distinct() {
             device_name: Some("Renamed CarPlay".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         4_300,
         &mut eng,
@@ -1915,6 +1972,7 @@ fn deferred_mac_proof_emits_take_controller_and_wired_switch_is_distinct() {
             device_name: Some("Renamed CarPlay".into()),
             wireless: true,
             bt_mac: Some("02:00:00:00:00:CC".into()),
+            session_id: 1,
         },
         4_500,
         &mut eng,
@@ -1986,23 +2044,177 @@ fn deferred_mac_proof_emits_take_controller_and_wired_switch_is_distinct() {
     assert!(subsys.on_video_stream_live(true, 4_700, &mut eng, 4.7));
     assert_eq!(eng.frame().screen, Screen::CarPlay);
 
-    // 2. Wireless -> Wired USB transport switch without disconnect is treated as DistinctSession.
+    // 2. Unsupported SessionState(connected=true, wireless=false) fails loud and is ignored
+    //    without clobbering the active wireless session or latest_session_id.
     subsys.return_from_carplay(5_000, &mut eng, 5.0);
     assert!(subsys.is_carplay_backgrounded());
     subsys.on_continuity_event(
         ContinuityEvent::SessionState {
             connected: true,
-            device_name: Some("Renamed CarPlay".into()),
+            device_name: Some("USB Phone".into()),
             wireless: false,
             bt_mac: None,
+            session_id: 2,
         },
         5_200,
         &mut eng,
         5.2,
     );
-    assert!(subsys.is_active_session_wired_usb());
+    assert_eq!(subsys.active_wireless_bt_mac(), Some("02:00:00:00:00:CC"));
+    assert_eq!(subsys.latest_session_id(), 1);
+    assert_eq!(eng.frame().screen, Screen::Home);
+}
+
+#[test]
+fn session_id_ignores_stale_events_and_resets_across_disconnect_and_hello() {
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    eng.step(0.5, 0.5);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.on_continuity_connected();
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 0.9);
+
+    // 1. Live session with invalid session_id=0 is rejected loudly.
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Bad".into()),
+            wireless: true,
+            bt_mac: None,
+            session_id: 0,
+        },
+        950,
+        &mut eng,
+        0.95,
+    );
+    assert!(!subsys.modes.carplay_connected());
+    assert_eq!(subsys.latest_session_id(), 0);
+
+    // 2. Session 1 connects, then Session 2 takes over directly (even with identical display name
+    //    and bt_mac=None -> DistinctSession driven strictly by session_id, zero name-guessing!).
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("iPhone".into()),
+            wireless: true,
+            bt_mac: Some("02:00:00:00:00:AA".into()),
+            session_id: 1,
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    assert_eq!(subsys.latest_session_id(), 1);
+    assert_eq!(subsys.active_wireless_bt_mac(), Some("02:00:00:00:00:AA"));
+
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+            session_id: 2,
+        },
+        1_500,
+        &mut eng,
+        1.5,
+    );
+    assert_eq!(subsys.latest_session_id(), 2);
     assert_eq!(subsys.active_wireless_bt_mac(), None);
-    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(subsys.modes.carplay_connected());
+
+    // 3. Stale session_id=1 disconnect AND refresh are ignored without disturbing live session 2!
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: true,
+            bt_mac: None,
+            session_id: 1,
+        },
+        1_600,
+        &mut eng,
+        1.6,
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(subsys.latest_session_id(), 2);
+
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Old Phone".into()),
+            wireless: true,
+            bt_mac: Some("02:00:00:00:00:AA".into()),
+            session_id: 1,
+        },
+        1_650,
+        &mut eng,
+        1.65,
+    );
+    assert_eq!(subsys.active_wireless_bt_mac(), None);
+    assert_eq!(subsys.latest_session_id(), 2);
+
+    // 4. Matching session_id=2 teardown succeeds; lagging connected=true for ended session_id=2
+    //    is rejected as stale (never revives an ended session!).
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: true,
+            bt_mac: None,
+            session_id: 2,
+        },
+        2_000,
+        &mut eng,
+        2.0,
+    );
+    assert!(!subsys.modes.carplay_connected());
+    assert_eq!(subsys.latest_session_id(), 2);
+
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+            session_id: 2,
+        },
+        2_050,
+        &mut eng,
+        2.05,
+    );
+    assert!(!subsys.modes.carplay_connected());
+
+    // 5. ContinuityEvent::Hello resets latest_session_id to 0 so a restarted cprxd's session_id=1
+    //    attaches cleanly; on_continuity_disconnected also resets latest_session_id to 0.
+    subsys.on_continuity_event(
+        ContinuityEvent::Hello {
+            rx_version: "cprxd-0.4.9".into(),
+            capabilities: vec![],
+        },
+        2_500,
+        &mut eng,
+        2.5,
+    );
+    assert_eq!(subsys.latest_session_id(), 0);
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Restarted Phone".into()),
+            wireless: true,
+            bt_mac: None,
+            session_id: 1,
+        },
+        2_600,
+        &mut eng,
+        2.6,
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(subsys.latest_session_id(), 1);
+
+    subsys.on_continuity_disconnected(3_000, &mut eng, 3.0);
+    assert_eq!(subsys.latest_session_id(), 0);
+    assert!(!subsys.modes.carplay_connected());
 }
 
 #[test]
@@ -2036,6 +2248,7 @@ fn same_session_identity_refresh_preserves_cancelled_quiesce_and_user_disconnect
             device_name: Some("Alexander\u{2019}s iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 1,
         },
         1_000,
         &mut eng,
@@ -2062,6 +2275,7 @@ fn same_session_identity_refresh_preserves_cancelled_quiesce_and_user_disconnect
             device_name: Some("Alexander\u{2019}s iPhone".into()),
             wireless: true,
             bt_mac: Some(mac.into()),
+            session_id: 1,
         },
         1_200,
         &mut eng,
@@ -2083,6 +2297,7 @@ fn same_session_identity_refresh_preserves_cancelled_quiesce_and_user_disconnect
             device_name: Some("Alexander\u{2019}s iPhone".into()),
             wireless: true,
             bt_mac: Some(mac.into()),
+            session_id: 1,
         },
         1_300,
         &mut eng,
@@ -2114,6 +2329,7 @@ fn same_session_identity_refresh_preserves_cancelled_quiesce_and_user_disconnect
             device_name: Some("Alexander\u{2019}s iPhone".into()),
             wireless: true,
             bt_mac: None,
+            session_id: 2,
         },
         5_000,
         &mut eng,
@@ -2130,6 +2346,7 @@ fn same_session_identity_refresh_preserves_cancelled_quiesce_and_user_disconnect
             device_name: Some("Alexander\u{2019}s iPhone".into()),
             wireless: true,
             bt_mac: Some(mac.into()),
+            session_id: 2,
         },
         5_150,
         &mut eng,
@@ -2169,4 +2386,310 @@ fn sync_local_screen_owner_carplay_reclaim_emits_request_ui_alongside_take_contr
     assert!(has_controller_screen_take(&cmds[..1]));
     assert_eq!(cmds[1], ContinuityCommand::RequestUi { url: String::new() });
     assert_eq!(cmds[2], ContinuityCommand::RequestKeyframe);
+}
+
+#[test]
+fn same_phone_session_replacement_preserves_backgrounded_and_clears_stale_state() {
+    use super::base_route_guidance;
+    use greenlight_carplay::{
+        CallDirection, CallStatus, CarPlayCallState, CarPlayManeuverType, CarPlayRouteState,
+        NmeaSentenceMask,
+    };
+    use mzd_protocol::{HalCommand, HudGuidanceSource};
+
+    let mac_a = "02:00:00:00:00:AA";
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    eng.step(0.5, 0.5);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.on_continuity_connected();
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 0.9);
+
+    // 1. Connect Phone A (session_id=1), back out to FM Radio (CarPlayFocus::Backgrounded), and
+    //    attach active call + HUD guidance + location streaming on the superseded session.
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac_a.into()),
+            session_id: 1,
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    subsys.return_from_carplay(1_100, &mut eng, 1.1);
+    eng.handle_input(KodoInput::GoScreen(Screen::Fm), 1.2);
+    subsys.sync_local_screen_owner(Screen::Fm, 1_200, &mut eng, 1.2);
+    assert_eq!(eng.frame().screen, Screen::Fm);
+    assert!(subsys.is_carplay_backgrounded());
+
+    subsys.on_continuity_event(
+        ContinuityEvent::CallState {
+            call: CarPlayCallState {
+                status: CallStatus::Active,
+                call_uuid: Some("c1".into()),
+                display_name: Some("Caller".into()),
+                started_mono_ms: Some(1_250),
+                direction: Some(CallDirection::Incoming),
+                muted: false,
+            },
+        },
+        1_250,
+        &mut eng,
+        1.25,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance {
+            guidance: base_route_guidance(CarPlayRouteState::Active, CarPlayManeuverType::Left),
+        },
+        1_300,
+        &mut eng,
+        1.3,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::LocationControl {
+            active: true,
+            mask: NmeaSentenceMask::all(),
+        },
+        1_350,
+        &mut eng,
+        1.35,
+    );
+    assert!(subsys.is_call_active());
+    assert!(subsys.is_location_streaming());
+    subsys.outbox_continuity.clear();
+    subsys.outbox_hal.clear();
+    subsys.outbox_directives.clear();
+
+    // 2. Same phone reconnects disconnect-free (session_id 1 -> 2, same bt_mac):
+    //    MUST clear superseded call/HUD/location state, re-send SetNightMode + Take(Accessory),
+    //    keep Screen::Fm + Backgrounded (#73), and NOT emit StopNativeUsbAudio!
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac_a.into()),
+            session_id: 2,
+        },
+        2_000,
+        &mut eng,
+        2.0,
+    );
+    assert_eq!(eng.frame().screen, Screen::Fm);
+    assert!(subsys.is_carplay_backgrounded());
+    assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
+    assert!(!subsys.is_call_active());
+    assert_eq!(eng.frame().volume.active_call_secs, None);
+    assert!(!subsys.is_location_streaming());
+    assert_eq!(subsys.latest_session_id(), 2);
+    assert_eq!(subsys.last_carplay_bt_mac(), Some(mac_a));
+    let cont_cmds: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+    assert!(
+        cont_cmds
+            .iter()
+            .any(|c| matches!(c, ContinuityCommand::SetNightMode { .. })),
+        "replacement RTSP session must re-send SetNightMode: {cont_cmds:?}"
+    );
+    assert!(
+        has_accessory_screen_take(&cont_cmds),
+        "backgrounded same-phone replacement must emit Take(Accessory) for new RTSP session: {cont_cmds:?}"
+    );
+    assert!(
+        !subsys
+            .outbox_directives
+            .contains(&DaemonDirective::StopNativeUsbAudio),
+        "backgrounded same-phone replacement must never stop Native USB audio"
+    );
+    assert!(subsys.outbox_hal.iter().any(|c| matches!(
+        c,
+        HalCommand::ClearHud {
+            source: HudGuidanceSource::Carplay
+        }
+    )));
+}
+
+#[test]
+fn same_phone_borrow_replacement_restores_screen_and_nameless_mac_clears_stale_last_mac() {
+    let mac_a = "02:00:00:00:00:AA";
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    eng.step(0.5, 0.5);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.on_continuity_connected();
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 0.9);
+
+    // 1. Connect Phone A, back out to FM Radio, then transiently borrow screen for a call.
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac_a.into()),
+            session_id: 1,
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    subsys.return_from_carplay(1_100, &mut eng, 1.1);
+    eng.handle_input(KodoInput::GoScreen(Screen::Fm), 1.2);
+    subsys.sync_local_screen_owner(Screen::Fm, 1_200, &mut eng, 1.2);
+
+    let mut call_borrow = mode_snapshot(Entity::Controller, Entity::Accessory, true);
+    call_borrow.phone_call = Some(Entity::Controller);
+    subsys.on_continuity_event(
+        ContinuityEvent::ModesChanged {
+            snapshot: call_borrow,
+        },
+        2_200,
+        &mut eng,
+        2.2,
+    );
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(subsys.carplay_focus().is_borrowed_by_controller());
+    subsys.outbox_continuity.clear();
+    subsys.outbox_directives.clear();
+
+    // 2. Same-phone disconnect-free replacement while BorrowedByController restores Screen::Fm
+    //    and remains Backgrounded without stopping Native USB audio.
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: Some(mac_a.into()),
+            session_id: 2,
+        },
+        2_500,
+        &mut eng,
+        2.5,
+    );
+    assert_eq!(eng.frame().screen, Screen::Fm);
+    assert!(subsys.is_carplay_backgrounded());
+    assert!(!subsys.carplay_focus().is_borrowed_by_controller());
+    assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
+    assert!(
+        !subsys
+            .outbox_directives
+            .contains(&DaemonDirective::StopNativeUsbAudio)
+    );
+
+    // 3. Same-name disconnect-free replacement with bt_mac=None clears stale last_bt_mac.
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+            session_id: 3,
+        },
+        3_000,
+        &mut eng,
+        3.0,
+    );
+    assert_eq!(subsys.active_wireless_bt_mac(), None);
+    assert_eq!(subsys.last_carplay_bt_mac(), None);
+}
+
+#[test]
+fn unexpected_hello_while_session_active_tears_down_before_epoch_reset() {
+    use super::base_route_guidance;
+    use crate::clock_sync::PhoneTimeUpdate;
+    use greenlight_carplay::{
+        CallDirection, CallStatus, CarPlayCallState, CarPlayManeuverType, CarPlayRouteState,
+    };
+    use mzd_protocol::{HalCommand, HudGuidanceSource};
+
+    let mut eng = KodoEngine::new_live();
+    eng.begin_cold_boot_reveal();
+    eng.step(0.5, 0.5);
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.on_continuity_connected();
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 0.9);
+
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: Some("02:00:00:00:00:AA".into()),
+            session_id: 3,
+        },
+        1_000,
+        &mut eng,
+        1.0,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::CallState {
+            call: CarPlayCallState {
+                status: CallStatus::Active,
+                call_uuid: Some("c3".into()),
+                display_name: Some("Caller".into()),
+                started_mono_ms: Some(1_100),
+                direction: Some(CallDirection::Incoming),
+                muted: false,
+            },
+        },
+        1_100,
+        &mut eng,
+        1.1,
+    );
+    subsys.on_continuity_event(
+        ContinuityEvent::RouteGuidance {
+            guidance: base_route_guidance(CarPlayRouteState::Active, CarPlayManeuverType::Right),
+        },
+        1_150,
+        &mut eng,
+        1.15,
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert!(subsys.is_call_active());
+    subsys.outbox_hal.clear();
+    let _ = subsys.drain_phone_time_updates().count();
+
+    // Unexpected Hello without intervening disconnect tears down local session cleanly and resets epoch.
+    subsys.on_continuity_event(
+        ContinuityEvent::Hello {
+            rx_version: "cprxd-0.4.9".into(),
+            capabilities: vec![],
+        },
+        2_000,
+        &mut eng,
+        2.0,
+    );
+    assert!(!subsys.modes.carplay_connected());
+    assert!(!subsys.is_call_active());
+    assert_eq!(subsys.active_wireless_bt_mac(), None);
+    assert_eq!(subsys.latest_session_id(), 0);
+    assert!(subsys.outbox_hal.iter().any(|c| matches!(
+        c,
+        HalCommand::ClearHud {
+            source: HudGuidanceSource::Carplay
+        }
+    )));
+    assert!(
+        subsys
+            .drain_phone_time_updates()
+            .any(|u| matches!(u, PhoneTimeUpdate::Disconnected))
+    );
+
+    // Fresh session_id=1 from the restarted cprxd attaches cleanly.
+    subsys.on_continuity_event(
+        ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some("Driver iPhone".into()),
+            wireless: true,
+            bt_mac: None,
+            session_id: 1,
+        },
+        2_100,
+        &mut eng,
+        2.1,
+    );
+    assert!(subsys.modes.carplay_connected());
+    assert_eq!(subsys.latest_session_id(), 1);
 }

@@ -1375,7 +1375,7 @@ fn carplay_oem_return_touch_corner_restores_stateful_target_and_emits_return_act
 }
 
 #[test]
-fn forget_unrelated_phone_preserves_live_carplay_and_wired_usb() {
+fn forget_unrelated_phone_preserves_live_carplay() {
     let mut eng = KodoEngine::new_live();
     eng.begin_cold_boot_reveal();
     let t = step_frames(&mut eng, 60, 1.0 / 60.0, 0.0) + 1.0;
@@ -1418,26 +1418,6 @@ fn forget_unrelated_phone_preserves_live_carplay_and_wired_usb() {
     assert!(!eng.frame().carplay.live);
     assert!(!eng.frame().carplay.video_ready);
     assert!(eng.paired_devices().is_empty());
-
-    // 3. Wired USB CarPlay active with a single BT phone sharing the EXACT SAME display name:
-    //    forgetting the sole BT phone MUST NOT kill live wired USB CarPlay or clear its name!
-    eng.set_paired_devices_with_macs(
-        &[PairedDeviceUi::new("Home iPhone", false, false)],
-        &[StackStr::from_str_trunc("02:00:00:00:00:BB")],
-    );
-    eng.set_carplay_session_identity(CarPlaySessionIdentity::WiredUsb);
-    eng.handle_input(
-        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Home iPhone")),
-        t + 1.0,
-    );
-    eng.handle_input(KodoInput::CarPlayVideoReady(true), t + 1.0);
-    eng.handle_input(KodoInput::CarPlayConnected(true), t + 1.0);
-    assert!(!eng.is_device_carplay_connected(0));
-    eng.forget_paired_device_immediate(0, StackStr::from_str_trunc("Home iPhone"));
-    assert!(eng.paired_devices().is_empty());
-    assert!(eng.frame().carplay.live);
-    assert!(eng.frame().carplay.video_ready);
-    assert_eq!(eng.frame().carplay.device_name.as_str(), "Home iPhone");
 }
 
 #[test]
@@ -2112,7 +2092,7 @@ fn sticky_primary_fresh_pair_holds_30s_and_stays_primary_over_earlier_mac() {
 }
 
 #[test]
-fn sticky_primary_explicit_connect_wireless_session_and_wired_usb_isolation() {
+fn sticky_primary_explicit_connect_and_wireless_session_tracking() {
     let dt = 1.0 / 60.0;
     let mac_se = StackStr::from_str_trunc("58:E2:00:00:00:01");
     let mac_17 = StackStr::from_str_trunc("E4:53:00:00:00:17");
@@ -2150,8 +2130,7 @@ fn sticky_primary_explicit_connect_wireless_session_and_wired_usb_isolation() {
     eng.handle_input(KodoInput::CarPlayConnected(false), t + 1.0);
     assert_eq!(eng.primary_display_device_index(), Some(0));
 
-    // 3. Wireless CarPlay session on slot 1 moves sticky primary to slot 1; subsequent Wired USB
-    //    session MUST NOT overwrite wireless preferred primary!
+    // 3. Wireless CarPlay session on slot 1 moves sticky primary to slot 1 across disconnect.
     eng.set_carplay_session_identity(CarPlaySessionIdentity::Wireless {
         bt_mac: Some(mac_17),
     });
@@ -2160,26 +2139,8 @@ fn sticky_primary_explicit_connect_wireless_session_and_wired_usb_isolation() {
         t + 2.0,
     );
     eng.handle_input(KodoInput::CarPlayConnected(true), t + 2.0);
-    eng.handle_input(KodoInput::CarPlayConnected(false), t + 3.0);
-    assert_eq!(eng.primary_display_device_index(), Some(1));
-
-    // Wired USB connect AND exact daemon disconnect sequence (session_identity -> Unknown before
-    // CarPlayDeviceName + CarPlayConnected(false), even sharing paired slot 0's name "iPhone SE")
-    // MUST NOT clobber wireless preferred primary (slot 1)!
-    eng.set_carplay_session_identity(CarPlaySessionIdentity::WiredUsb);
-    eng.handle_input(
-        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("iPhone SE")),
-        t + 4.0,
-    );
-    eng.handle_input(KodoInput::CarPlayConnected(true), t + 4.0);
-    assert!(!eng.is_device_carplay_connected(0));
-    assert!(!eng.is_device_carplay_connected(1));
     eng.set_carplay_session_identity(CarPlaySessionIdentity::Unknown);
-    eng.handle_input(
-        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("iPhone SE")),
-        t + 5.0,
-    );
-    eng.handle_input(KodoInput::CarPlayConnected(false), t + 5.0);
+    eng.handle_input(KodoInput::CarPlayConnected(false), t + 3.0);
     assert_eq!(eng.primary_display_device_index(), Some(1));
     assert_eq!(
         eng.frame().carplay.device_name.as_str(),

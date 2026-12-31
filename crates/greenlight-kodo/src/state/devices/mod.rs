@@ -283,7 +283,7 @@ impl KodoEngine {
     }
 
     /// Mirror the authoritative CarPlay transport and wireless Bluetooth MAC from
-    /// `greenlight-daemon` so Wired USB never claims any Bluetooth paired row and duplicate-named
+    /// `greenlight-daemon` so duplicate-named phones disambiguate cleanly by Bluetooth MAC.
     /// or renamed wireless iPhones resolve accurately without post-hoc UI workarounds.
     pub fn set_carplay_session_identity(&mut self, identity: CarPlaySessionIdentity) {
         self.bt.session_identity = identity;
@@ -550,7 +550,7 @@ impl KodoEngine {
                 self.bt.standby_wait_elapsed_s = 0.0;
             }
             // Sync Home Stop 0 label cleanly onto the sticky primary phone (whether an incoming
-            // hot-swap target or the preferred wireless phone after a Wired USB or wireless drop).
+            // hot-swap target or the preferred wireless phone after a wireless drop).
             if let Some(p_idx) = self.primary_display_device_index() {
                 self.bt.carplay_device_name = self.paired_devices[p_idx].name;
             } else if self.live_mode {

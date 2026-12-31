@@ -7,11 +7,36 @@ use super::ctx::SupervisorCtx;
 use super::power::{PowerWakeInput, apply_power_wake_sleep};
 use super::settings_maint::maybe_sync_maint_cluster_plan;
 use crate::clock_sync::PhoneTimeUpdate;
+use crate::subsystems::GuestSubsystems;
+use crate::subsystems::unix_ipc::ContinuityPollResult;
 use greenlight_carplay::ContinuityEvent;
-use greenlight_kodo::state::KodoInput;
+use greenlight_kodo::state::{KodoEngine, KodoInput};
 use mzd_protocol::{HalCommand, MzdFlags, PowerPhase, StateSnapshot};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
+
+/// Apply one polled `/run/cprxd/control.sock` batch in strict chronological order:
+/// connect sync -> trailing inbound events -> EOF teardown (so trailing events on the closing
+/// socket drain before `on_continuity_disconnected` resets `latest_session_id` and link state).
+pub(super) fn dispatch_continuity_poll(
+    poll: ContinuityPollResult,
+    cont_batch: &mut Vec<ContinuityEvent>,
+    clock: FrameClock,
+    subsys: &mut GuestSubsystems,
+    engine: &mut KodoEngine,
+    teardown_video: impl FnOnce(&mut KodoEngine),
+) {
+    if poll.connected {
+        subsys.on_continuity_connected();
+    }
+    for cev in cont_batch.drain(..) {
+        subsys.on_continuity_event(cev, clock.now_ms, engine, clock.elapsed_s);
+    }
+    if poll.unix_disconnected {
+        teardown_video(engine);
+        subsys.on_continuity_disconnected(clock.now_ms, engine, clock.elapsed_s);
+    }
+}
 
 /// Refresh the per-tick `StateSnapshot` whenever DRM master reclaim ran (`Ok(true)`), since
 /// `claim_drm_master()` may block up to 250 ms and reconcile Reverse against a fresher post-claim
@@ -87,27 +112,34 @@ impl SupervisorCtx {
             }
         }
         cont_batch.clear();
-        let mut connected = false;
-        let mut unix_disconnected = false;
-        if let Some(ref mut cb) = self.continuity_bridge {
-            let cont_poll = cb.poll_events(cont_batch, 32);
-            connected = cont_poll.connected;
-            unix_disconnected = cont_poll.unix_disconnected;
-        }
-        if connected {
-            self.subsys.on_continuity_connected();
-        }
-        if unix_disconnected {
-            if self.video.is_carplay_live() {
-                self.teardown_local_carplay_video(clock.elapsed_s);
-            }
-            self.subsys
-                .on_continuity_disconnected(clock.now_ms, &mut self.engine, clock.elapsed_s);
-        }
-        for cev in cont_batch.drain(..) {
-            self.subsys
-                .on_continuity_event(cev, clock.now_ms, &mut self.engine, clock.elapsed_s);
-        }
+        let cont_poll = self
+            .continuity_bridge
+            .as_mut()
+            .map_or_else(ContinuityPollResult::default, |cb| {
+                cb.poll_events(cont_batch, 32)
+            });
+        let run_dir = self.hal.run_dir();
+        let video = &mut self.video;
+        let waterfall = &self.waterfall;
+        let ui_rec = &self.ui_rec;
+        dispatch_continuity_poll(
+            cont_poll,
+            cont_batch,
+            clock,
+            &mut self.subsys,
+            &mut self.engine,
+            |engine| {
+                if video.is_carplay_live() {
+                    video.teardown_carplay_video(
+                        engine,
+                        run_dir,
+                        waterfall,
+                        ui_rec,
+                        clock.elapsed_s,
+                    );
+                }
+            },
+        );
         let mut phone_time_changed = false;
         for pt in self.subsys.drain_phone_time_updates() {
             phone_time_changed = true;
@@ -264,8 +296,6 @@ impl SupervisorCtx {
         if !woke {
             return;
         }
-        self.subsys
-            .set_audio_output_ready(self.power_sync.is_power_awake());
         if !self.engine.frame().awake {
             self.apply_wake_sleep_now(true, snap, clock);
         }

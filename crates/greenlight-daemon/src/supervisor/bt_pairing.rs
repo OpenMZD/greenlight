@@ -185,17 +185,14 @@ pub(super) fn resolve_active_carplay_bt_mac(
     None
 }
 
-/// Resolve the Bluetooth MAC for a newly live CarPlay session, returning `None` for wired USB
-/// CarPlay and preferring the authoritative wireless `bt_mac` over name/BT-ACL heuristics.
+/// Resolve the Bluetooth MAC for a newly live wireless CarPlay session, preferring the
+/// authoritative wireless `bt_mac` over name/BT-ACL heuristics.
 pub(super) fn resolve_live_session_bt_mac(
     transport: &ActiveCarPlayTransport,
     devices: &[BluetoothDevice],
     tracked_mac: Option<&str>,
     live_device_name: Option<&str>,
 ) -> Option<String> {
-    if transport.is_wired_usb() {
-        return None;
-    }
     transport
         .wireless_bt_mac()
         .map(str::to_string)

@@ -15,7 +15,9 @@ use super::dev_sync::DevSyncController;
 use super::env_flag_enabled;
 use super::hal_bridge::HalBridge;
 use super::input_dispatch::InputPipeline;
-use super::power::{BacklightScaleSync, ColdBootBacklightConfig, DisplayPowerSync};
+use super::power::{
+    BacklightScaleSync, ColdBootBacklightConfig, DisplayPowerSync, resolve_audio_output_ready,
+};
 use super::settings_maint::{
     MaintSyncState, hydrate_kodo_and_subsys_from_settings, push_display_prefs_to_mzdd,
 };
@@ -34,7 +36,7 @@ use greenlight_daemon::profiler::BootStage;
 use greenlight_kodo::state::{KodoEngine, KodoInput, KodoVehicleState};
 use greenlight_recorder::FlightEmitter;
 use mzd_protocol::{
-    AudioStream as MzdAudioStream, IgnitionState, MzdFlags, PowerPhase, StateSnapshot, VehicleGear,
+    AudioStream as MzdAudioStream, IgnitionState, PowerPhase, StateSnapshot, VehicleGear,
 };
 use std::sync::mpsc;
 use std::thread;
@@ -287,7 +289,7 @@ fn initial_motion_cache(init_snap: &StateSnapshot) -> VehicleMotionCache {
     }
 }
 
-fn init_engine_from_snapshot(
+pub(super) fn init_engine_from_snapshot(
     init_snap: &StateSnapshot,
     storage: &GuestStorage,
 ) -> (
@@ -311,7 +313,7 @@ fn init_engine_from_snapshot(
                 display_stream: kodo_stream,
                 latched_stream: kodo_stream,
                 level: mzd_vol_to_kodo(init_snap.volume, last_max_vol),
-                music_muted: (init_snap.flags & MzdFlags::MUTED) != 0,
+                music_muted: init_snap.is_muted(),
                 show_overlay: false,
                 is_user_mute: false,
             },
@@ -322,7 +324,11 @@ fn init_engine_from_snapshot(
     if power_sync.is_screen_blanked() {
         engine.snap_screen_off_curtain(true);
     }
-    subsys.set_audio_output_ready(power_sync.is_power_awake());
+    subsys.set_audio_output_ready(resolve_audio_output_ready(
+        init_snap,
+        power_sync.is_power_awake(),
+        None,
+    ));
     if init_snap.scrim_alpha != 0 {
         engine.handle_input(
             KodoInput::SetNightScrim(f32::from(init_snap.scrim_alpha) / 255.0),
@@ -349,6 +355,7 @@ fn init_engine_from_snapshot(
         last_hud_hold: false,
         last_max_vol,
         last_latched_mzd_stream,
+        last_hal_audio_output_ready: None,
         last_battery_mv,
         last_utc_day: None,
     };

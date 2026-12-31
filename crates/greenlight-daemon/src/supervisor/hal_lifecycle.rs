@@ -52,6 +52,7 @@ impl SupervisorCtx {
         let was_not_guest_ready = !self.hal.is_guest_ready_sent();
         if was_not_guest_ready {
             self.bt.live_devices_authoritative = false;
+            self.display_cache.last_hal_audio_output_ready = None;
             self.vehicle_echo_guard.clear_pending();
             self.hal.clear_ack_tracker();
             self.maint_sync.pending_cmds.clear();
