@@ -181,6 +181,9 @@ impl FocusOutboxes<'_> {
 #[derive(Debug, Default)]
 pub(super) struct CarPlayFocusController {
     focus: CarPlayFocus,
+    // Media selection is distinct from a temporary screen borrow or opening Maps.
+    media_requested: bool,
+    pending_controller_main_audio_until_ms: Option<u64>,
     pending_foreground_since_ms: Option<u64>,
     borrow_suppression: BorrowSuppression,
     remote_screen: RemoteScreenMirror,
@@ -433,6 +436,7 @@ impl CarPlayFocusController {
                 self.focus = CarPlayFocus::default();
                 return;
             }
+            self.media_requested = true;
             self.focus = CarPlayFocus::Foreground {
                 entering_until_ms: now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS),
             };
@@ -531,6 +535,7 @@ impl CarPlayFocusController {
             engine.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), clock.now_s);
             return;
         }
+        self.media_requested |= !matches!(request_ui, Some(CarPlayUiUrl::Maps));
         let target_grace_until = clock.now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS);
         if request_ui.is_none()
             && matches!(

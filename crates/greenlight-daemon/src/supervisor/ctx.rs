@@ -106,6 +106,8 @@ pub(super) struct SupervisorCtx {
     pub(super) motion: VehicleMotionCache,
     pub(super) display_cache: VehicleDisplayCache,
     pub(super) bt: BtRuntimeState,
+    pub(super) fm_opt_in: bool,
+    pub(super) native_fm: super::fm::NativeFm,
     pub(super) usb_audio: UsbAudioRuntimeState,
     pub(super) dev_sync: DevSyncController,
     pub(super) last_1hz_sec: u64,

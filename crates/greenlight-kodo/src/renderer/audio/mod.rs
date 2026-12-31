@@ -19,17 +19,24 @@ impl KodoRenderer {
         let mvp = f.pose_fm.to_mvp_800x480();
         let plane_alpha = ui_vis * smoothstep(0.50, 0.90, f.screen_w[2]);
         let is_usb = f.audio.source == AudioSource::Usb;
-        let is_fine = !is_usb && f.audio.fm_mode == FmMode::FineTune;
+        let fm_unavailable = !is_usb && !f.audio.fm_tuner_available;
+        let is_fine = !is_usb && !fm_unavailable && f.audio.fm_mode == FmMode::FineTune;
         let fm_only = 1.0 - f.audio.usb_w;
         let usb_empty = is_usb && engine.usb_tracks().is_empty();
 
         self.ribbons.clear();
         self.text.clear();
 
-        let (live_amp, fm_rgb) =
-            self.draw_audio_wave_and_needle(f, fm_only, usb_empty, fm_vis, day_boost);
+        let (live_amp, fm_rgb) = self.draw_audio_wave_and_needle(
+            f,
+            fm_only,
+            usb_empty,
+            fm_unavailable,
+            fm_vis,
+            day_boost,
+        );
 
-        if fm_only > 0.02 {
+        if fm_only > 0.02 && !fm_unavailable {
             self.draw_fm_preset_nodes(engine, f, fm_only, live_amp, fm_rgb, fm_vis, day_boost);
         }
 
@@ -41,6 +48,8 @@ impl KodoRenderer {
             } else {
                 self.draw_usb_empty_state(f, plane_alpha);
             }
+        } else if fm_unavailable {
+            self.draw_fm_unavailable_state(f, plane_alpha);
         } else {
             self.draw_fm_hero_and_rds(engine, f, is_fine, plane_alpha);
             self.draw_fm_scale_and_presets(engine, f, is_fine, plane_alpha);
@@ -55,11 +64,13 @@ impl KodoRenderer {
         f: &KodoFrameState,
         fm_only: f32,
         usb_empty: bool,
+        fm_unavailable: bool,
         fm_vis: f32,
         day_boost: f32,
     ) -> (f32, [f32; 3]) {
         // 1. 7-strand audio-breathing woven silk wave
-        let live_amp = if usb_empty {
+        let calm_empty = usb_empty || fm_unavailable;
+        let live_amp = if calm_empty {
             0.14
         } else {
             f.audio.fm_energy * (0.86 + 0.34 * f.audio.audio_rms)
@@ -67,6 +78,8 @@ impl KodoRenderer {
         let fine_tint = (f.audio.fm_fine_w * fm_only).clamp(0.0, 1.0);
         let fm_rgb = if usb_empty {
             [0.64, 0.78, 0.96]
+        } else if fm_unavailable {
+            [0.88, 0.82, 0.74]
         } else {
             [
                 0.95 + (0.72 - 0.95) * fine_tint,
@@ -76,7 +89,7 @@ impl KodoRenderer {
         };
         self.ribbons.push_woven_silk_wave(SilkWaveStyle {
             base_y: 266.0,
-            focus_x: if usb_empty {
+            focus_x: if calm_empty {
                 400.0
             } else {
                 f.audio.fm_needle_x
@@ -85,11 +98,11 @@ impl KodoRenderer {
             t_sec: f.time_s,
             base_rgb: fm_rgb,
             cp_wave: f.cp_wave,
-            alpha: (if usb_empty { 0.85 } else { 1.0 }) * fm_vis * day_boost,
+            alpha: (if calm_empty { 0.85 } else { 1.0 }) * fm_vis * day_boost,
         });
 
-        // 2. Vertical optical needle + aura (suppressed on empty USB drive)
-        if !usb_empty {
+        // 2. Vertical optical needle + aura (suppressed on empty USB drive or unavailable FM)
+        if !calm_empty {
             self.ribbons.push_gaussian_aura(
                 f.audio.fm_needle_x,
                 266.0,

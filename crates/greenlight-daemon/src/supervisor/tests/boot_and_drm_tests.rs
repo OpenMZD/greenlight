@@ -111,6 +111,7 @@ fn verify_drm_yield_wire_sequence(
                                 | GUEST_CAP_BOOT_UI
                                 | GUEST_CAP_EXTENDED_TELEMETRY
                                 | GUEST_CAP_BT_PAIRING_EVENTS
+                                | mzd_protocol::GUEST_CAP_TUNER_STATE
                         );
                         order.push("guest_ready");
                         let _ = c.send_ack(
@@ -226,6 +227,7 @@ fn p1_3_guest_ready_caps_fails_safe_without_display() {
             | GUEST_CAP_BOOT_UI
             | GUEST_CAP_EXTENDED_TELEMETRY
             | GUEST_CAP_BT_PAIRING_EVENTS
+            | mzd_protocol::GUEST_CAP_TUNER_STATE
     );
     assert_eq!(guest_ready_caps_for_display(false), 0);
 }

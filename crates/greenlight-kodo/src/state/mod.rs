@@ -289,6 +289,7 @@ impl KodoEngine {
         engine.usb_tracks.clear();
         engine.audio.usb_drive_state = UsbDriveState::Unplugged;
         engine.audio.usb_playing = false;
+        engine.audio.fm_tuner_available = false;
         engine.reverse.steer_deg = 0.0;
         engine.reverse.has_live_steering = false;
         engine.reverse.camera = ReverseCameraTracker::Lost;
@@ -300,6 +301,7 @@ impl KodoEngine {
         engine.frame.reverse.camera = ReverseCameraReadiness::NoSignalIdle;
         engine.frame.audio.usb_playing = false;
         engine.frame.audio.usb_drive_state = UsbDriveState::Unplugged;
+        engine.frame.audio.fm_tuner_available = false;
         engine.frame.clock.outside_temp_f = None;
         engine.frame.clock.valid = false;
         engine.frame.clock.date_label.clear();

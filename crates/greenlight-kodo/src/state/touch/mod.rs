@@ -379,10 +379,7 @@ impl KodoEngine {
         }
 
         // Priority 3: Direct touch scrub/tune along FM/USB woven silk wave
-        if self.screen == Screen::Fm
-            && HIT_AUDIO_WAVE.contains(x, y)
-            && (self.audio.source == AudioSource::Fm || !self.usb_tracks.is_empty())
-        {
+        if self.screen == Screen::Fm && HIT_AUDIO_WAVE.contains(x, y) && self.can_drag_fm_wave() {
             drag.mode = DragMode::FmWave;
         }
 
@@ -397,5 +394,12 @@ impl KodoEngine {
         }
 
         self.drag = Some(drag);
+    }
+
+    fn can_drag_fm_wave(&self) -> bool {
+        match self.audio.source {
+            AudioSource::Fm => self.audio.fm_tuner_available,
+            AudioSource::Usb => !self.usb_tracks.is_empty(),
+        }
     }
 }

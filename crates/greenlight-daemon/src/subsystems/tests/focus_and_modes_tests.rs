@@ -408,6 +408,7 @@ fn greenlight_73_borrow_unborrow_preserves_native_screen_and_background_intent()
     assert_eq!(engine.frame().screen, Screen::Fm);
     assert!(subsys.is_carplay_backgrounded());
     subsys.outbox_directives.clear();
+    assert!(subsys.can_switch_main_audio());
 
     // 1. Siri transiently BORROWS Screen -> honors Borrow without clearing background intent
     //    and without stopping native USB audio permanently.
@@ -425,6 +426,8 @@ fn greenlight_73_borrow_unborrow_preserves_native_screen_and_background_intent()
         3.0,
     );
     assert_eq!(engine.frame().screen, Screen::CarPlay);
+    assert!(!subsys.can_switch_main_audio());
+    assert!(!subsys.take_carplay_media_request());
     assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
     assert!(subsys.is_carplay_backgrounded());
     assert!(
@@ -447,6 +450,8 @@ fn greenlight_73_borrow_unborrow_preserves_native_screen_and_background_intent()
     assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
     assert!(subsys.is_carplay_backgrounded());
 
+    assert!(subsys.can_switch_main_audio());
+
     // 3. Incoming Phone Call borrows Screen, then session drops mid-call -> restores Screen::Fm
     //    and subsequent reconnect still does NOT steal focus!
     let mut call_borrow = mode_snapshot(Entity::Controller, Entity::Accessory, true);
@@ -460,6 +465,8 @@ fn greenlight_73_borrow_unborrow_preserves_native_screen_and_background_intent()
         5.0,
     );
     assert_eq!(engine.frame().screen, Screen::CarPlay);
+    assert!(!subsys.can_switch_main_audio());
+    assert!(!subsys.take_carplay_media_request());
     subsys.on_continuity_event(
         ContinuityEvent::SessionState {
             connected: false,

@@ -8,6 +8,7 @@ use super::boot_waterfall::flush_guest_storage_barrier;
 use super::bt_actions::BtAction;
 use super::ctx::SupervisorCtx;
 use super::dev_sync::DevSyncAction;
+use super::fm::FmInputs;
 use super::input_dispatch::compute_in_live_carplay_state;
 use super::settings_maint::{apply_canonical_setting_change, volume_action_to_hal_cmds};
 use crate::guest_storage::AsyncGuestStorageFlusher;
@@ -23,6 +24,21 @@ use mzd_protocol::{
     UsbUpdateMode, VehicleSettingKey, VehicleSettingValue,
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+pub(super) fn stop_usb_audio_if_leaving(
+    src: AudioSource,
+    player: Option<&mut crate::media::UsbAudioPlayer>,
+) -> bool {
+    if src != AudioSource::Usb
+        && let Some(ap) = player
+        && ap.is_playing()
+    {
+        ap.stop();
+        true
+    } else {
+        false
+    }
+}
 
 enum VehicleAction {
     SetAudioEq {
@@ -60,9 +76,11 @@ impl SupervisorCtx {
         self.engine.step(dt, clock.elapsed_s);
         kodo_actions.clear();
         kodo_actions.extend(self.engine.drain_actions());
+        let mut fm_inputs = FmInputs::default();
         for act in kodo_actions.drain(..) {
-            self.dispatch_kodo_action(act, clock);
+            self.dispatch_kodo_action(act, clock, &mut fm_inputs);
         }
+        self.flush_native_fm(fm_inputs, clock.now_ms);
         let live_bt_devices = (!self.bt.hydrating_from_cache && self.bt.live_devices_authoritative)
             .then_some(self.bt.devices.as_slice());
         self.subsys.tick_cancelled_quiesce_recovery(
@@ -96,7 +114,12 @@ impl SupervisorCtx {
         }
     }
 
-    fn dispatch_kodo_action(&mut self, act: KodoAction, clock: FrameClock) {
+    fn dispatch_kodo_action(
+        &mut self,
+        act: KodoAction,
+        clock: FrameClock,
+        fm_inputs: &mut FmInputs,
+    ) {
         if let Some(dev_act) = map_dev_sync_action(act) {
             self.dispatch_dev_sync_action(dev_act, clock);
             return;
@@ -114,19 +137,22 @@ impl SupervisorCtx {
                 self.subsys
                     .return_from_carplay(clock.now_ms, &mut self.engine, clock.elapsed_s);
             }
+            KodoAction::SetFmFrequencyKhz(freq_khz) if self.live_fm() => {
+                fm_inputs.frequency = Some(freq_khz);
+            }
             KodoAction::SetFmFrequencyKhz(freq_khz) => {
-                let _ = self.hal.send_hal(HalCommand::TuneRadio {
-                    band: RadioBand::Fm,
-                    freq_khz,
-                });
+                if self.fm_tuner_available() {
+                    let _ = self.hal.send_hal(HalCommand::TuneRadio {
+                        band: RadioBand::Fm,
+                        freq_khz,
+                    });
+                } else {
+                    self.show_fm_disabled_notice();
+                }
             }
             KodoAction::SetAudioSource(src) => {
-                if src != AudioSource::Usb
-                    && let Some(ref mut ap) = self.usb_audio.player
-                    && ap.is_playing()
-                {
-                    ap.stop();
-                }
+                fm_inputs.selection = Some(src);
+                let _ = stop_usb_audio_if_leaving(src, self.usb_audio.player.as_mut());
             }
             KodoAction::UsbSetPlaying(play) => {
                 if let Some(ref mut ap) = self.usb_audio.player {
@@ -414,12 +440,27 @@ impl SupervisorCtx {
                 }
             }
         }
+        let live_fm = self.live_fm();
         if let Some(ref mut ap) = self.usb_audio.player {
             for acmd in ap.drain_hal_commands() {
                 let _ = self.hal.send_hal(acmd);
             }
         }
         while let Some(cmd) = self.subsys.outbox_hal.pop_front() {
+            if let HalCommand::SeekRadio { up } = cmd {
+                if live_fm {
+                    if self.fm_tuner_available() {
+                        self.native_fm.seek(up, &mut self.engine);
+                    } else {
+                        self.show_fm_disabled_notice();
+                    }
+                    continue;
+                }
+                if !self.fm_tuner_available() {
+                    self.show_fm_disabled_notice();
+                    continue;
+                }
+            }
             if rev_hw && matches!(cmd, HalCommand::SetHudNav { .. }) {
                 self.subsys.defer_hud_nav_while_reverse(cmd);
                 continue;

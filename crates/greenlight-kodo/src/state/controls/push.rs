@@ -304,6 +304,9 @@ impl KodoEngine {
             }
             return;
         }
+        if !self.audio.fm_tuner_available {
+            return;
+        }
         self.audio.fm_mode = match self.audio.fm_mode {
             FmMode::Presets => FmMode::FineTune,
             FmMode::FineTune => {

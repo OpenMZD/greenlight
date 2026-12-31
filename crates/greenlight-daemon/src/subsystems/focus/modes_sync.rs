@@ -16,6 +16,49 @@ struct BorrowedScreenRestore {
 }
 
 impl CarPlayFocusController {
+    pub(in crate::subsystems) fn take_media_request(&mut self) -> bool {
+        std::mem::take(&mut self.media_requested)
+    }
+
+    // Ignore our own delayed ModesChanged echo so it cannot cancel a later FM selection.
+    pub(in crate::subsystems) fn expect_audio_echo(
+        &mut self,
+        entity: Entity,
+        now_ms: u64,
+        modes: &ModeArbitrator,
+    ) {
+        self.pending_controller_main_audio_until_ms = (entity == Entity::Controller
+            && modes.main_audio_permanent_owner() != Entity::Controller)
+            .then(|| now_ms.saturating_add(3_000));
+    }
+
+    fn observe_audio_owner(
+        &mut self,
+        snapshot: &ModeStateSnapshot,
+        modes: &ModeArbitrator,
+        now_ms: u64,
+    ) {
+        if snapshot.main_audio_permanent_owner == Entity::Controller
+            && modes.main_audio_permanent_owner() != Entity::Controller
+            && !snapshot.main_audio_borrowed
+            && snapshot.speech.is_none()
+            && snapshot.phone_call.is_none()
+        {
+            let expected_echo = self
+                .pending_controller_main_audio_until_ms
+                .take()
+                .is_some_and(|until| now_ms < until);
+            if !expected_echo {
+                self.media_requested = true;
+            }
+        } else if self
+            .pending_controller_main_audio_until_ms
+            .is_some_and(|until| now_ms >= until)
+        {
+            self.pending_controller_main_audio_until_ms = None;
+        }
+    }
+
     pub(in crate::subsystems) fn on_modes_changed(
         &mut self,
         snapshot: &ModeStateSnapshot,
@@ -70,6 +113,7 @@ impl CarPlayFocusController {
         let _ = modes.set_phone_call(snapshot.phone_call);
         let _ = modes.set_speech(snapshot.speech);
         if !bt_pairing_active && snapshot.carplay_connected {
+            self.observe_audio_owner(snapshot, modes, clock.now_ms);
             modes.sync_main_audio_snapshot(
                 snapshot.main_audio_permanent_owner,
                 snapshot.main_audio_owner,

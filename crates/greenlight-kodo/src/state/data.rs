@@ -889,6 +889,7 @@ pub enum LdwsSensitivityMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KodoVehicleState {
     pub bose_amp_present: bool,
+    pub has_tuner: bool,
     pub eq_verified: [bool; 7],
     pub eq_values: [i8; 7],
     pub hud_verified: bool,
@@ -916,6 +917,7 @@ impl Default for KodoVehicleState {
         }
         Self {
             bose_amp_present: false,
+            has_tuner: false,
             eq_verified: [false; 7],
             eq_values: [0; 7],
             hud_verified: false,
@@ -936,6 +938,7 @@ impl KodoVehicleState {
     pub fn apply_hal_hello_capabilities(&mut self, hello: &HalHello) {
         let prev_region = self.region;
         self.bose_amp_present = hello.bose_amp;
+        self.has_tuner = hello.has_tuner;
         self.region = hello.region;
         self.hud_verified = hello.has_hud
             && hello.hud_support == CapabilitySupport::Verified

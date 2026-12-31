@@ -51,6 +51,7 @@ impl SupervisorCtx {
         self.display_cache.last_max_vol = hello.max_volume.max(1);
         let was_not_guest_ready = !self.hal.is_guest_ready_sent();
         if was_not_guest_ready {
+            self.native_fm.reset_hal();
             self.bt.live_devices_authoritative = false;
             self.display_cache.last_hal_audio_output_ready = None;
             self.vehicle_echo_guard.clear_pending();
@@ -71,6 +72,7 @@ impl SupervisorCtx {
                 clock.elapsed_s,
             );
         }
+        self.sync_fm_tuner_availability();
         let rev_hw = self.is_reverse_engaged();
         let caps = self.video.guest_ready_caps();
         {
@@ -179,6 +181,12 @@ impl SupervisorCtx {
         clock: FrameClock,
     ) {
         let ack_cmd_label = self.hal.take_ack_label(id);
+        let handled_by_live_fm = if self.live_fm() {
+            self.native_fm
+                .on_ack(id, ack, clock.now_ms, &mut self.engine)
+        } else {
+            false
+        };
         if ack.status != AckStatus::Ok {
             gl_warn!(
                 "MZD_HAL_CMD_NACK: id={id} cmd={} status={:?} detail={}",
@@ -186,6 +194,14 @@ impl SupervisorCtx {
                 ack.status,
                 ack.detail
             );
+            if !handled_by_live_fm
+                && matches!(
+                    ack_cmd_label,
+                    Some("TuneRadio" | "SeekRadio" | "ReleaseTuner")
+                )
+            {
+                self.handle_non_live_fm_nack(ack.status);
+            }
         }
         self.video.on_hal_ack(id, snap, clock.now);
         if let Some((key, status, state_changed)) =

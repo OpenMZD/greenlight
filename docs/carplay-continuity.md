@@ -40,6 +40,17 @@ Every continuity control message uses `ContinuityEnvelope { v: 1, ts_ms, cmd | e
   4. `BorrowReason::NavPrompt` (`40`) / `TransientUi` (`20`)
 - **Mutual Exclusion (`turnByTurn`):** Starting a CarPlay route emits `CancelNativeNavigation`; starting a native offline map route clears native HUD ownership cleanly so two navigation engines never talk over each other.
 
+### Native FM handoff in Live USB Try
+
+Use the matching mzd-kit tuner protocol from aeharding/mzd-kit#45. The vehicle trial requires `GREENLIGHT_NATIVE_FM=1` for Greenlight, plus `MZD_FM_LIVE_TX=1`, `MZD_REGION=NA` and confirmed Bose equipment for the HAL. Leave the two FM opt-ins unset on normal builds.
+
+- Display clients subscribe to `GUEST_CAP_TUNER_STATE` at each HAL connection. The trial waits for the initial `EvtTunerState` replay and the tuner capability. An older or disabled HAL cannot confirm physical tuning.
+- Opening FM requests the current dial position. New detents replace the queued target. Greenlight waits for a successful ACK and a matching `Tuned` observation before requesting accessory main audio. Steering seek requires a confirmed station. `EvtTuner` only supplies metadata. Neither a zero frequency nor the ACK persistence flag can transfer ownership.
+- Explicit CarPlay and USB selections request `ReleaseTuner`. Only `Released` after an accepted request permits the handoff. USB keeps accessory ownership. An unsolicited `Lost` or `Unavailable` clears the station without reclaiming phone audio. A new selection supersedes pending transfers and a final USB selection takes precedence over earlier dial changes.
+- Opening Maps and temporary screen borrows leave permanent audio ownership alone. Calls, speech, guidance, Reverse and unavailable output defer transfer. The hardware confirmation window restarts when media becomes available again. A receiver timeout uses the last observed permanent owner.
+
+For vehicle verification, check FM dispatch, station confirmation, audio handoff and release in order. Compare `FM_MAIN_AUDIO_REQUEST` with `FM_MAIN_AUDIO_CONFIRMED`. Check reception, prompt and call restoration, and that losing FM during Reverse or shutdown never starts phone music on wake. The simulator cannot verify vehicle reception or amplifier behavior.
+
 ### Smart Physical Commander Routing (`crates/greenlight-carplay/src/modes/button_router.rs`)
 
 | Mazda Commander Key | Inside CarPlay (`screen = Controller`) | Outside CarPlay (`screen = Accessory`) |

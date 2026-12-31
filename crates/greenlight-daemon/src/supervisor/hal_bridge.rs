@@ -86,6 +86,14 @@ impl HalBridge {
         self.mzd.is_connected()
     }
 
+    pub(super) fn has_tuner(&self) -> Option<bool> {
+        self.mzd.hello().map(|hello| hello.has_tuner)
+    }
+
+    pub(super) fn board_id(&self) -> Option<&str> {
+        self.mzd.hello().map(|hello| hello.board_id.as_str())
+    }
+
     pub(super) fn is_guest_ready_sent(&self) -> bool {
         self.mzd.is_guest_ready_sent()
     }

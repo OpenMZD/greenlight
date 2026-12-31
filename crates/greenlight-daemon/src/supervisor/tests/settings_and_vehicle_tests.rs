@@ -479,6 +479,7 @@ fn wave29_extended_telemetry_caps_and_signed_hud_brightness_step_echoes() {
             | GUEST_CAP_BOOT_UI
             | GUEST_CAP_EXTENDED_TELEMETRY
             | GUEST_CAP_BT_PAIRING_EVENTS
+            | mzd_protocol::GUEST_CAP_TUNER_STATE
     );
     assert_eq!(guest_ready_caps_for_display(false), 0);
 
@@ -767,6 +768,10 @@ fn pending_hal_ack_tracker_bounds_lookup_and_clear() {
 
 #[test]
 fn hal_tuner_zero_freq_and_non_fm_never_clamps_dial_or_wipes_rds() {
+    use crate::supervisor::fm::{NativeFm, Request};
+    use greenlight_carplay::{ContinuityCommand, Entity};
+    use mzd_protocol::TunerState;
+
     let mut engine = KodoEngine::new_live();
 
     // Seed a valid FM station with RDS metadata.
@@ -833,6 +838,77 @@ fn hal_tuner_zero_freq_and_non_fm_never_clamps_dial_or_wipes_rds() {
     let rds_new = engine.live_rds().expect("expected updated live RDS");
     assert_eq!(rds_new.ps.as_str(), "KODO");
     assert_eq!(rds_new.rt.as_str(), "Night Drive");
+
+    // A matched tuner state (not metadata or a persisted ACK) yields main audio.
+    let mut fm = NativeFm::default();
+    let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+    subsys.modes.on_carplay_connected();
+    subsys
+        .modes
+        .sync_main_audio_snapshot(Entity::Controller, Entity::Controller, false);
+    let ok = HalAck {
+        status: AckStatus::Ok,
+        persisted: false,
+        detail: String::new(),
+    };
+    let next_owner = |sys: &mut GuestSubsystems| match sys.outbox_continuity.pop_front() {
+        Some(ContinuityCommand::ChangeModes { request }) => request.main_audio.map(|r| r.entity),
+        _ => None,
+    };
+    assert!(!fm.ready());
+    fm.on_tuner_state(TunerState::Released, 0, &mut engine);
+    assert_eq!(
+        fm.update(&mut engine, &mut subsys, None, Some(98_700), 1),
+        Some(Request::Tune(98_700))
+    );
+    fm.dispatched(Some(1), 1, &mut engine);
+    fm.on_ack(1, &ok, 2, &mut engine);
+    fm.on_tuner_state(TunerState::Tuning, 0, &mut engine);
+    assert!(!fm.accepts_metadata(98_700));
+    assert!(fm.update(&mut engine, &mut subsys, None, None, 3).is_none());
+    assert!(subsys.outbox_continuity.is_empty());
+    fm.on_tuner_state(TunerState::Tuned, 98_700, &mut engine);
+    assert!(fm.accepts_metadata(98_700));
+    assert!(!fm.accepts_metadata(0));
+    assert!(fm.update(&mut engine, &mut subsys, None, None, 4).is_none());
+    assert_eq!(next_owner(&mut subsys), Some(Entity::Accessory));
+    subsys
+        .modes
+        .sync_main_audio_snapshot(Entity::Accessory, Entity::Accessory, false);
+
+    // Loss under Reverse must never transfer main audio back to the phone on wake.
+    subsys.modes.set_reverse_engaged(true);
+    fm.on_tuner_state(TunerState::Lost, 0, &mut engine);
+    assert!(fm.update(&mut engine, &mut subsys, None, None, 5).is_none());
+    subsys.modes.set_reverse_engaged(false);
+    assert!(fm.update(&mut engine, &mut subsys, None, None, 6).is_none());
+    assert!(subsys.outbox_continuity.is_empty());
+
+    // An explicit return waits for release even across a long call.
+    subsys.focus_carplay(None, 7, &mut engine, 0.007);
+    subsys.outbox_continuity.clear();
+    let request = fm.update(&mut engine, &mut subsys, None, None, 7).unwrap();
+    assert_eq!(request.command(), HalCommand::ReleaseTuner);
+    fm.dispatched(Some(2), 7, &mut engine);
+    fm.on_ack(2, &ok, 8, &mut engine);
+    fm.on_tuner_state(TunerState::Releasing, 0, &mut engine);
+    subsys.modes.set_phone_call(Some(Entity::Controller));
+    assert!(
+        fm.update(&mut engine, &mut subsys, None, None, 12_000)
+            .is_none()
+    );
+    subsys.modes.set_phone_call(None);
+    assert!(
+        fm.update(&mut engine, &mut subsys, None, None, 12_001)
+            .is_none()
+    );
+    assert!(subsys.outbox_continuity.is_empty());
+    fm.on_tuner_state(TunerState::Released, 0, &mut engine);
+    assert!(
+        fm.update(&mut engine, &mut subsys, None, None, 12_002)
+            .is_none()
+    );
+    assert_eq!(next_owner(&mut subsys), Some(Entity::Controller));
 }
 
 fn drain_maint_cmds(conn: &mut mzd_protocol::HalConn) -> Vec<MaintenanceAction> {

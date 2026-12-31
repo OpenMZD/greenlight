@@ -417,7 +417,7 @@ impl KodoEngine {
                 let max_pos = (trk.dur_s - 1.0).max(0.0);
                 trk.pos_s = (audio_wave_x_to_frac(x) * trk.dur_s).clamp(0.0, max_pos);
             }
-        } else {
+        } else if self.audio.fm_tuner_available {
             let pct = audio_wave_x_to_frac(x).clamp(0.02, 0.98);
             let raw_freq = FM_FREQ_MIN + pct * FM_FREQ_SPAN;
             let odd_tenth = (((raw_freq - 0.1) * 5.0).round() / 5.0 + 0.1).clamp(87.9, 107.9);

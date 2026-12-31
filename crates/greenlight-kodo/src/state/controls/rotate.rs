@@ -280,6 +280,7 @@ impl KodoEngine {
                 self.audio.usb_idx = ((self.audio.usb_idx as i32) + delta).rem_euclid(len) as usize;
                 self.push_action(KodoAction::UsbSelectTrack(self.audio.usb_idx));
             }
+        } else if !self.audio.fm_tuner_available {
         } else if self.audio.fm_mode == FmMode::Presets {
             self.ripple_energy = 1.0;
             let len = FM_PRESETS.len() as i32;

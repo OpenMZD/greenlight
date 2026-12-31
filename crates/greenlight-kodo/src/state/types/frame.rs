@@ -238,6 +238,7 @@ impl Default for ConfirmFrameState {
 pub struct AudioFrameState {
     pub source: AudioSource,
     pub usb_drive_state: UsbDriveState,
+    pub fm_tuner_available: bool,
     pub usb_w: f32,
     pub fm_mode: FmMode,
     pub preset_idx: usize,
@@ -257,6 +258,7 @@ impl Default for AudioFrameState {
         Self {
             source: AudioSource::Fm,
             usb_drive_state: UsbDriveState::Ready,
+            fm_tuner_available: true,
             usb_w: 0.0,
             fm_mode: FmMode::Presets,
             preset_idx: 2,

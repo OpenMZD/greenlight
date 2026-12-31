@@ -19,6 +19,7 @@ pub(super) const fn guest_ready_caps_for_display(has_display: bool) -> u32 {
             | GUEST_CAP_BOOT_UI
             | GUEST_CAP_EXTENDED_TELEMETRY
             | GUEST_CAP_BT_PAIRING_EVENTS
+            | mzd_protocol::GUEST_CAP_TUNER_STATE
     } else {
         0
     }
