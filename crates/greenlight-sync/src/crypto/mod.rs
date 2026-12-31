@@ -22,7 +22,7 @@ pub use openssh_key::{
 pub use sha::{Sha256, Sha512};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use std::error::Error as StdError;
+use std::error::Error as _;
 use std::fmt;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
@@ -192,30 +192,19 @@ impl Ed25519SigningKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CryptoError {
+    #[error("invalid hex encoding: {0}")]
     InvalidHex(String),
+    #[error("invalid or non-canonical Ed25519 public key")]
     InvalidPublicKey,
+    #[error("invalid or non-canonical Ed25519 signature point")]
     InvalidSignatureEncoding,
+    #[error("non-canonical Ed25519 scalar S >= L")]
     NonCanonicalScalar,
+    #[error("Ed25519 signature verification failed")]
     SignatureMismatch,
 }
-
-impl fmt::Display for CryptoError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidHex(s) => write!(f, "invalid hex encoding: {s}"),
-            Self::InvalidPublicKey => write!(f, "invalid or non-canonical Ed25519 public key"),
-            Self::InvalidSignatureEncoding => {
-                write!(f, "invalid or non-canonical Ed25519 signature point")
-            }
-            Self::NonCanonicalScalar => write!(f, "non-canonical Ed25519 scalar S >= L"),
-            Self::SignatureMismatch => write!(f, "Ed25519 signature verification failed"),
-        }
-    }
-}
-
-impl StdError for CryptoError {}
 
 pub fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";

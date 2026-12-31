@@ -58,30 +58,21 @@ pub const LEGACY_MIGRATED_SLOT_ID: &str = "slot-1";
 static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Errors produced when validating, loading, or persisting [`DevSyncConfig`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
+    #[error("invalid Wi-Fi config: {0}")]
     InvalidWifi(String),
+    #[error("invalid upload URL: {0}")]
     InvalidUploadUrl(String),
+    #[error("invalid bearer token: {0}")]
     InvalidBearerToken(String),
+    #[error("invalid SSH key: {0}")]
     InvalidSshKey(String),
+    #[error("config I/O error: {0}")]
     Io(String),
+    #[error("config JSON error: {0}")]
     Json(String),
 }
-
-impl fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidWifi(s) => write!(f, "invalid Wi-Fi config: {s}"),
-            Self::InvalidUploadUrl(s) => write!(f, "invalid upload URL: {s}"),
-            Self::InvalidBearerToken(s) => write!(f, "invalid bearer token: {s}"),
-            Self::InvalidSshKey(s) => write!(f, "invalid SSH key: {s}"),
-            Self::Io(s) => write!(f, "config I/O error: {s}"),
-            Self::Json(s) => write!(f, "config JSON error: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for ConfigError {}
 
 fn default_true() -> bool {
     true

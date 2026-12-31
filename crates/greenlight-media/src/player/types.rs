@@ -3,7 +3,6 @@
 use crate::metadata::TrackMetadata;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -57,32 +56,16 @@ pub enum PumpOutcome {
     TrackEnded { advanced_to: Option<usize> },
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum MediaError {
+    #[error("USB media library is empty")]
     EmptyLibrary,
+    #[error("track index {0} out of bounds")]
     InvalidTrackIndex(usize),
-    Decoder(io::Error),
-    Sink(io::Error),
-}
-
-impl fmt::Display for MediaError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyLibrary => write!(f, "USB media library is empty"),
-            Self::InvalidTrackIndex(i) => write!(f, "track index {i} out of bounds"),
-            Self::Decoder(e) => write!(f, "audio decoder error: {e}"),
-            Self::Sink(e) => write!(f, "ALSA audio sink error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for MediaError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Decoder(e) | Self::Sink(e) => Some(e),
-            Self::EmptyLibrary | Self::InvalidTrackIndex(_) => None,
-        }
-    }
+    #[error("audio decoder error: {0}")]
+    Decoder(#[source] io::Error),
+    #[error("ALSA audio sink error: {0}")]
+    Sink(#[source] io::Error),
 }
 
 /// UI-ready immutable snapshot of playback state & smoothed silk-wave RMS level.

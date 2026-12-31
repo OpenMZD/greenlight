@@ -22,36 +22,23 @@ use crate::crypto::{
     parse_openssh_user_cert,
 };
 use serde::{Deserialize, Serialize};
-use std::fmt;
 
 pub(super) const MAX_IPC_LINE_BYTES: u64 = 8 * 1024;
 
 /// Errors returned by [`SshAuthBroker`] or the `ssh-auth` CLI helper.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SshAuthError {
+    #[error("invalid SSH auth request: {0}")]
     InvalidRequest(String),
+    #[error("SSH auth IPC I/O error: {0}")]
     Io(String),
+    #[error("no pending SSH authorization prompt")]
     NoPendingRequest,
+    #[error("SSH auth request_id mismatch (expected {expected}, got {got})")]
     RequestMismatch { expected: u64, got: u64 },
+    #[error("SSH auth config persistence error: {0}")]
     Config(String),
 }
-
-impl fmt::Display for SshAuthError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidRequest(s) => write!(f, "invalid SSH auth request: {s}"),
-            Self::Io(s) => write!(f, "SSH auth IPC I/O error: {s}"),
-            Self::NoPendingRequest => write!(f, "no pending SSH authorization prompt"),
-            Self::RequestMismatch { expected, got } => write!(
-                f,
-                "SSH auth request_id mismatch (expected {expected}, got {got})"
-            ),
-            Self::Config(s) => write!(f, "SSH auth config persistence error: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for SshAuthError {}
 
 /// On-screen ADB-style approval prompt surfaced by [`SshAuthBroker`] to `greenlight-daemon` / Kodo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

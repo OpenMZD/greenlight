@@ -29,7 +29,6 @@ pub use nmea::{
 };
 
 use serde::{Deserialize, Serialize};
-use std::fmt;
 
 // ── Apple iAP2 Control Session Location Component Constants ───────────────────
 
@@ -106,52 +105,25 @@ impl Iap2LocationComponentConfig {
 pub const KPH_PER_KNOT: f32 = 1.852;
 
 /// Errors returned while encoding or decoding iAP2 Location binary frames.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LocationError {
+    #[error("iAP2 location frame too short ({0} bytes)")]
     FrameTooShort(usize),
+    #[error("invalid iAP2 start sentinel: [{:#04x}, {:#04x}]", .0[0], .0[1])]
     InvalidStartSentinel([u8; 2]),
+    #[error("iAP2 length mismatch: header={declared}, actual={actual}")]
     LengthMismatch { declared: usize, actual: usize },
+    #[error("unexpected iAP2 message id: expected {expected:#06x}, got {actual:#06x}")]
     UnexpectedMessageId { expected: u16, actual: u16 },
+    #[error("invalid iAP2 TLV param length {len} at offset {offset}")]
     InvalidParamLength { offset: usize, len: usize },
+    #[error("invalid UTF-8 inside iAP2 NMEA parameter")]
     InvalidUtf8,
+    #[error("embedded NUL byte inside iAP2 string parameter")]
     EmbeddedNulByte,
+    #[error("iAP2 frame exceeds u16 maximum ({0} bytes)")]
     FrameOverflow(usize),
 }
-
-impl fmt::Display for LocationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::FrameTooShort(n) => write!(f, "iAP2 location frame too short ({n} bytes)"),
-            Self::InvalidStartSentinel(b) => {
-                write!(
-                    f,
-                    "invalid iAP2 start sentinel: [{:#04x}, {:#04x}]",
-                    b[0], b[1]
-                )
-            }
-            Self::LengthMismatch { declared, actual } => {
-                write!(
-                    f,
-                    "iAP2 length mismatch: header={declared}, actual={actual}"
-                )
-            }
-            Self::UnexpectedMessageId { expected, actual } => {
-                write!(
-                    f,
-                    "unexpected iAP2 message id: expected {expected:#06x}, got {actual:#06x}"
-                )
-            }
-            Self::InvalidParamLength { offset, len } => {
-                write!(f, "invalid iAP2 TLV param length {len} at offset {offset}")
-            }
-            Self::InvalidUtf8 => f.write_str("invalid UTF-8 inside iAP2 NMEA parameter"),
-            Self::EmbeddedNulByte => f.write_str("embedded NUL byte inside iAP2 string parameter"),
-            Self::FrameOverflow(n) => write!(f, "iAP2 frame exceeds u16 maximum ({n} bytes)"),
-        }
-    }
-}
-
-impl std::error::Error for LocationError {}
 
 /// NMEA 0183 GGA fix quality indicator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

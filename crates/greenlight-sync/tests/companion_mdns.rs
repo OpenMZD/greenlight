@@ -263,6 +263,29 @@ fn mdns_query_parser_handles_case_compression_rd_and_malformed_packets() {
         })
     );
 
+    // Multi-question iOS-style query bundling HTTPS (65) + AAAA (28) + A (1) + EDNS0 OPT record.
+    let mut ios_bundle = Vec::new();
+    ios_bundle.extend_from_slice(&0u16.to_be_bytes()); // ID=0
+    ios_bundle.extend_from_slice(&0u16.to_be_bytes()); // Flags=0
+    ios_bundle.extend_from_slice(&3u16.to_be_bytes()); // QDCOUNT=3
+    ios_bundle.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
+    ios_bundle.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+    ios_bundle.extend_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1 (OPT)
+    ios_bundle.extend_from_slice(b"\x0agreenlight\x05local\x00\x00\x41\x00\x01"); // HTTPS (65)
+    ios_bundle.extend_from_slice(b"\xc0\x0c\x00\x1c\x00\x01"); // AAAA (28)
+    ios_bundle.extend_from_slice(b"\xc0\x0c\x00\x01\x80\x01"); // A (1), QU
+    ios_bundle.extend_from_slice(b"\x00\x00\x29\x05\xa0\x00\x00\x00\x00\x00\x00"); // EDNS0 OPT
+    assert_eq!(
+        parse_mdns_query(&ios_bundle),
+        Some(MdnsQueryMatch {
+            tx_id: 0,
+            unicast_response: true,
+            qtype: 1,
+            qclass: 1,
+            recursion_desired: false,
+        })
+    );
+
     // Cyclic compression pointer, header-targeted pointer, & truncated packets must fail closed.
     let mut cyclic = vec![0u8; 12];
     cyclic[5] = 1; // QDCOUNT=1

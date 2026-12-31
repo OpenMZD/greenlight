@@ -10,6 +10,7 @@ crc32fast.workspace = true
 mzd-protocol.workspace = true
 greenlight-maps.workspace = true
 qrcode.workspace = true
+thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

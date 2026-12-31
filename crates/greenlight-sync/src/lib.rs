@@ -96,10 +96,10 @@ pub use setup_server::{
 };
 pub use sntp::{
     DEFAULT_SNTP_SERVERS, DEFAULT_SNTP_TOTAL_TIMEOUT, MAX_VALID_UTC_SECS, MIN_VALID_UTC_SECS,
-    NTP_TO_UNIX_EPOCH_SECS, SNTP_PACKET_LEN, SntpError, SntpSyncOutcome, SntpTime,
-    build_sntp_request, current_wall_clock_unix_secs, is_clock_unsynced, parse_sntp_response,
-    query_sntp_addrs, query_sntp_hosts, sync_clock_if_unsynced, sync_clock_if_unsynced_with,
-    unix_secs_to_ntp_u32,
+    NTP_TO_UNIX_EPOCH_SECS, SNTP_PACKET_LEN, SntpError, SntpRequestToken, SntpSyncOutcome,
+    SntpTime, build_sntp_request, current_wall_clock_unix_secs, is_clock_unsynced,
+    parse_sntp_response, query_sntp_addrs, query_sntp_hosts, sync_clock_if_unsynced,
+    sync_clock_if_unsynced_with, unix_secs_to_ntp_u32,
 };
 pub use ssh::{
     DEFAULT_SSH_AUTH_CMD_BIN, DEFAULT_SSH_PORT, DEFAULT_SSH_RUNTIME_DIR, DEFAULT_SSHD_BIN,

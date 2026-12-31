@@ -80,22 +80,13 @@ pub fn default_setup_bind_addr() -> SocketAddr {
 }
 
 /// Errors returned when starting the parked companion micro-HTTP server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SetupServerError {
+    #[error("setup server bind failed: {0}")]
     BindFailed(String),
+    #[error("setup server invalid config: {0}")]
     InvalidConfig(String),
 }
-
-impl fmt::Display for SetupServerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::BindFailed(s) => write!(f, "setup server bind failed: {s}"),
-            Self::InvalidConfig(s) => write!(f, "setup server invalid config: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for SetupServerError {}
 
 /// Configuration for [`SetupServerHandle::start`].
 #[derive(Clone)]

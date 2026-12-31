@@ -50,23 +50,24 @@ where
 
 #[test]
 fn sntp_packet_parsing_validates_nonce_stratum_leap_mode_and_year_bounds() {
-    let nonce = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-    let req = build_sntp_request(&nonce);
+    let seed = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let (req, token) = build_sntp_request(&seed);
     assert_eq!(req.len(), SNTP_PACKET_LEN);
     assert_eq!(req[0], 0x23);
-    assert_eq!(&req[40..48], &nonce);
+    let nonce: [u8; 8] = req[40..48].try_into().unwrap();
+    assert_ne!(nonce, [0u8; 8]);
 
     // 1. Valid Era-0 UTC timestamp (2026-12-30) and Era-1 post-2036 rollover (2040-01-01)
     let ts_2026 = 1_798_588_800u64;
     let ok_2026 = build_mock_sntp_reply(0, 4, 4, 2, &nonce, ts_2026, 0x8000_0000);
-    let parsed_2026 = parse_sntp_response(&ok_2026, &nonce).unwrap();
+    let parsed_2026 = parse_sntp_response(&ok_2026, token).unwrap();
     assert_eq!(parsed_2026.unix_secs, ts_2026);
     assert_eq!(parsed_2026.nanos, 500_000_000);
     assert_eq!(parsed_2026.stratum, 2);
 
     let ts_2040 = 2_208_988_800u64; // Era 1 (past 2036-02-07 rollover)
     let ok_2040 = build_mock_sntp_reply(0, 4, 4, 1, &nonce, ts_2040, 0);
-    let parsed_2040 = parse_sntp_response(&ok_2040, &nonce).unwrap();
+    let parsed_2040 = parse_sntp_response(&ok_2040, token).unwrap();
     assert_eq!(parsed_2040.unix_secs, ts_2040);
     assert_eq!(parsed_2040.stratum, 1);
 
@@ -74,28 +75,28 @@ fn sntp_packet_parsing_validates_nonce_stratum_leap_mode_and_year_bounds() {
     assert!(
         parse_sntp_response(
             &build_mock_sntp_reply(0, 4, 4, 2, &nonce, MIN_VALID_UTC_SECS, 0),
-            &nonce
+            token
         )
         .is_ok()
     );
     assert!(
         parse_sntp_response(
             &build_mock_sntp_reply(0, 4, 4, 2, &nonce, MAX_VALID_UTC_SECS, 0),
-            &nonce
+            token
         )
         .is_ok()
     );
     assert!(matches!(
         parse_sntp_response(
             &build_mock_sntp_reply(0, 4, 4, 2, &nonce, MIN_VALID_UTC_SECS - 1, 0),
-            &nonce
+            token
         ),
         Err(SntpError::TimestampOutOfRange(_))
     ));
     assert!(matches!(
         parse_sntp_response(
             &build_mock_sntp_reply(0, 4, 4, 2, &nonce, MAX_VALID_UTC_SECS + 1, 0),
-            &nonce
+            token
         ),
         Err(SntpError::TimestampOutOfRange(_))
     ));
@@ -104,41 +105,39 @@ fn sntp_packet_parsing_validates_nonce_stratum_leap_mode_and_year_bounds() {
     assert_eq!(
         parse_sntp_response(
             &build_mock_sntp_reply(0, 4, 4, 0, &nonce, ts_2026, 0),
-            &nonce
+            token
         ),
-        Err(SntpError::InvalidStratum(0))
+        Err(SntpError::KissOfDeath)
     );
     assert_eq!(
         parse_sntp_response(
             &build_mock_sntp_reply(0, 4, 4, 16, &nonce, ts_2026, 0),
-            &nonce
+            token
         ),
-        Err(SntpError::InvalidStratum(16))
+        Err(SntpError::InvalidStratum)
     );
 
-    // 3. LI == 3 (unsynchronized), wrong mode, wrong nonce, and short packets rejected
+    // 3. LI == 3 (unsynchronized), wrong mode/version, wrong nonce, and short packets rejected
     assert_eq!(
         parse_sntp_response(
             &build_mock_sntp_reply(3, 4, 4, 2, &nonce, ts_2026, 0),
-            &nonce
+            token
         ),
         Err(SntpError::UnsynchronizedLeapIndicator)
     );
-    assert_eq!(
+    assert!(matches!(
         parse_sntp_response(
             &build_mock_sntp_reply(0, 4, 3, 2, &nonce, ts_2026, 0),
-            &nonce
+            token
         ),
-        Err(SntpError::InvalidVersionOrMode {
-            version: 4,
-            mode: 3
-        })
-    );
-    let wrong_nonce = [0xAA; 8];
+        Err(SntpError::InvalidVersionOrMode(_))
+    ));
+    let mut wrong_nonce = nonce;
+    wrong_nonce[0] ^= 0xFF;
     assert_eq!(
         parse_sntp_response(
             &build_mock_sntp_reply(0, 4, 4, 2, &wrong_nonce, ts_2026, 0),
-            &nonce
+            token
         ),
         Err(SntpError::NonceMismatch)
     );
@@ -146,18 +145,54 @@ fn sntp_packet_parsing_validates_nonce_stratum_leap_mode_and_year_bounds() {
     assert_eq!(
         parse_sntp_response(
             &build_mock_sntp_reply(3, 4, 4, 0, &wrong_nonce, ts_2026, 0),
-            &nonce
+            token
         ),
         Err(SntpError::NonceMismatch)
     );
     assert_eq!(
-        parse_sntp_response(&ok_2026[..47], &nonce),
+        parse_sntp_response(&ok_2026[..47], token),
         Err(SntpError::PacketTooShort(47))
     );
 
     assert!(is_clock_unsynced(0));
     assert!(is_clock_unsynced(MIN_VALID_UTC_SECS - 1));
     assert!(!is_clock_unsynced(MIN_VALID_UTC_SECS));
+}
+
+#[test]
+fn sntp_rejects_zero_tx_bad_version_root_dispersion_and_wrap_seed() {
+    let seed = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let (req, token) = build_sntp_request(&seed);
+    let nonce: [u8; 8] = req[40..48].try_into().unwrap();
+    let ts_2026 = 1_798_588_800u64;
+    let ok_2026 = build_mock_sntp_reply(0, 4, 4, 2, &nonce, ts_2026, 0x8000_0000);
+
+    // Zero transmit timestamp, unsupported NTP version, and excessive root dispersion rejected.
+    let mut zero_tx = ok_2026;
+    zero_tx[40..48].fill(0);
+    assert_eq!(
+        parse_sntp_response(&zero_tx, token),
+        Err(SntpError::TimestampOutOfRange(0))
+    );
+    assert!(matches!(
+        parse_sntp_response(
+            &build_mock_sntp_reply(0, 5, 4, 2, &nonce, ts_2026, 0),
+            token
+        ),
+        Err(SntpError::InvalidVersionOrMode(_))
+    ));
+    let mut bad_disp = ok_2026;
+    bad_disp[8..12].copy_from_slice(&0x0010_0000u32.to_be_bytes()); // root_dispersion = 16 s (MAXDISP)
+    assert!(matches!(
+        parse_sntp_response(&bad_disp, token),
+        Err(SntpError::InvalidServerResponse(_))
+    ));
+    // Wraparound seed where unix_secs + NTP_TO_UNIX_EPOCH_SECS == 0 still yields non-zero nonce.
+    let wrap_secs = (1u64 << 32) - greenlight_sync::NTP_TO_UNIX_EPOCH_SECS;
+    let mut wrap_seed = [0u8; 8];
+    wrap_seed[0..4].copy_from_slice(&(wrap_secs as u32).to_be_bytes());
+    let (wrap_req, _) = build_sntp_request(&wrap_seed);
+    assert_ne!(&wrap_req[40..48], &[0u8; 8]);
 }
 
 #[test]
