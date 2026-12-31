@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+crc32fast.workspace = true
 serde.workspace = true
 
 [target.'cfg(unix)'.dependencies]

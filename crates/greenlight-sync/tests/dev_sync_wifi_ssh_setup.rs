@@ -2,6 +2,8 @@
 //! Integration tests for dual-radio per-interface AP/STA controller, Linux firewall & EROFS
 //! udhcpc rule builders, OpenSSH Ed25519 keygen & `SshDebugManager`, and parked iPhone QR setup server.
 
+mod common;
+
 use greenlight_sync::{
     CARPLAY_AP_IP, DevSyncConfig, Ed25519SigningKey, HomeWifiProfile, MockWifiPlatform,
     SetupServerConfig, SetupServerHandle, SshDebugConfig, SshDebugManager, SshError,
@@ -54,21 +56,10 @@ fn sample_ed25519_key(seed_byte: u8, comment: &str) -> String {
 }
 
 fn raw_http_exchange(addr: SocketAddr, request: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    stream.write_all(request.as_bytes()).unwrap();
-    stream.flush().unwrap();
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp).unwrap();
-    let status = resp
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok())
-        .unwrap_or(0);
-    (status, resp)
+    let (status, head, body) =
+        common::raw_http_exchange_bytes(addr, request.as_bytes(), Duration::from_secs(3), true);
+    let body_str = String::from_utf8(body).unwrap();
+    (status, format!("{head}\r\n\r\n{body_str}"))
 }
 
 #[test]
@@ -863,8 +854,15 @@ fn setup_server_handles_safari_preconnect_fast_cancel_and_strict_http_framing() 
     );
     assert_eq!(st_dup_host, 400);
 
-    let (st_bad_reqline, _) = raw_http_exchange(addr, "GET / HTTP/2.0\r\nHost: localhost\r\n\r\n");
+    let (st_bad_ver, _) = raw_http_exchange(addr, "GET / HTTP/2.0\r\nHost: localhost\r\n\r\n");
+    assert_eq!(st_bad_ver, 400);
+
+    let (st_bad_reqline, _) = raw_http_exchange(addr, "GET / BADPROTO\r\nHost: localhost\r\n\r\n");
     assert_eq!(st_bad_reqline, 400);
+
+    let (st_bad_hdr, _) =
+        raw_http_exchange(addr, "GET / HTTP/1.1\r\nMalformedHeaderNoColon\r\n\r\n");
+    assert_eq!(st_bad_hdr, 400);
 
     // 3. Real POST /save completes immediately even while the preconnect socket stays open!
     let ok_json = serde_json::json!({ "developer_mode_enabled": true }).to_string();
@@ -913,4 +911,58 @@ fn setup_server_handles_safari_preconnect_fast_cancel_and_strict_http_framing() 
         "Drop::join() blocked on Slowloris client: {:?}",
         t_cancel.elapsed()
     );
+}
+
+#[test]
+fn setup_server_rejects_chunked_smuggled_second_request_without_executing_it() {
+    let loopback_zero = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let srv = SetupServerHandle::start(
+        SetupServerConfig {
+            bind_addr: loopback_zero,
+            timeout: None,
+            initial_config: DevSyncConfig::default(),
+            ..SetupServerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let addr = srv.bind_addr();
+
+    let smuggled_body = "{\"developer_mode_enabled\":true}";
+    let raw = format!(
+        "POST /save HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n\
+         POST /save HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{smuggled_body}",
+        smuggled_body.len()
+    );
+
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    s.write_all(raw.as_bytes()).unwrap();
+    s.flush().unwrap();
+
+    let mut resp = Vec::new();
+    let _ = s.read_to_end(&mut resp);
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(
+        resp_str.starts_with("HTTP/1.1 501"),
+        "expected 501 Not Implemented for chunked request, got {resp_str:?}"
+    );
+    assert!(
+        resp_str.to_ascii_lowercase().contains("connection: close"),
+        "expected Connection: close on 501 rejection, got {resp_str:?}"
+    );
+    assert!(
+        !resp_str.contains("200 OK"),
+        "smuggled second request must never produce a 200 OK response: {resp_str:?}"
+    );
+
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(
+        srv.try_recv_config().is_err(),
+        "smuggled POST /save after rejected Transfer-Encoding: chunked must never execute"
+    );
+
+    let t_shut = Instant::now();
+    srv.shutdown();
+    assert!(t_shut.elapsed() < Duration::from_millis(500));
 }

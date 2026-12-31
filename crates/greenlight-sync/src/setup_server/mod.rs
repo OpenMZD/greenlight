@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Parked-only Quiet Kodo Obsidian Mobile Companion micro-HTTP server (`std::net::TcpListener`).
+//! Parked-only Quiet Kodo Obsidian Mobile Companion micro-HTTP server (`httparse` + bounded
+//! `TcpListener` worker pool).
 //!
 //! Binds strictly to `192.168.100.1:80` by default (configurable `SocketAddr` for tests/sim) on
 //! the isolated WPA2-PSK CarPlay SoftAP, serves `GET /` directly (`200 OK`) with zero rotating
@@ -58,7 +59,7 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_SETUP_SERVER_PORT: u16 = 80;
 
 const PER_REQUEST_DEADLINE: Duration = Duration::from_secs(5);
-const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_CONCURRENT_CLIENTS: usize = 8;
 
@@ -453,6 +454,7 @@ fn run_server_loop(listener: TcpListener, state: Arc<ServerState>) {
                 let prev = active.fetch_add(1, Ordering::AcqRel);
                 if prev >= MAX_CONCURRENT_CLIENTS {
                     active.fetch_sub(1, Ordering::AcqRel);
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
                     let _ = write_response(
                         &mut stream,

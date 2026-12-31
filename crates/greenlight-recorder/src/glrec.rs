@@ -5,17 +5,9 @@ use std::io::{self, Read, Write};
 
 pub const GLREC_BLOCK_MAGIC: [u8; 4] = *b"GLR1";
 
-/// Standard IEEE 802.3 CRC32 (table-free, zero dependencies).
+/// Standard IEEE 802.3 CRC32 backed by `crc32fast`.
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    crc32fast::hash(data)
 }
 
 /// Power-loss-safe CRC32-framed `.glrec` block writer.

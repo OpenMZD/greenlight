@@ -92,6 +92,8 @@ pub(super) fn handle_client(stream: &mut TcpStream, state: &ServerState, req_dea
                 stream,
                 COMPANION_UI_HTML,
                 accepts_gzip(&req.headers),
+                &state.cancel,
+                &state.saved,
             );
         }
         ("GET", "/api/state") => {

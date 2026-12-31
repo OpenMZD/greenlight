@@ -290,15 +290,7 @@ pub fn sanitize_label(raw: &str) -> Option<String> {
     }
 }
 
-/// Standard IEEE 802.3 CRC32 (`0xEDB8_8320` reflected polynomial), zero external crates.
+/// Standard IEEE 802.3 CRC32 (`0xEDB8_8320` reflected polynomial) backed by `crc32fast`.
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
-    }
-    !crc
+    crc32fast::hash(data)
 }

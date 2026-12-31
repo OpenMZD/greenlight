@@ -463,9 +463,37 @@ fn http_raw(addr: SocketAddr, req: &str) -> String {
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     stream.write_all(req.as_bytes()).unwrap();
-    let mut resp = String::new();
-    let _ = stream.read_to_string(&mut resp);
-    resp
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut expected_total: Option<usize> = None;
+    loop {
+        if let Some(total) = expected_total
+            && raw.len() >= total
+        {
+            raw.truncate(total);
+            break;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if expected_total.is_none()
+                    && let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&raw[..sep]);
+                    if let Some(cl) = head.lines().skip(1).find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    }) {
+                        expected_total = Some(sep + 4 + cl);
+                    }
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&raw).into_owned()
 }
 
 fn extract_json_body(resp: &str) -> serde_json::Value {

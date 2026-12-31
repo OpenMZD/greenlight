@@ -117,15 +117,6 @@ pub(super) fn handle_api_post_update(
 
     state.mark_client_connected();
 
-    if head
-        .headers
-        .get("expect")
-        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
-        && (stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || stream.flush().is_err())
-    {
-        return;
-    }
-
     let (tmp_path, mut tmp_file) = match create_upload_temp_file(&persist_root) {
         Ok(pair) => pair,
         Err(msg) => {
@@ -137,6 +128,15 @@ pub(super) fn handle_api_post_update(
         path: tmp_path.clone(),
     };
 
+    if head
+        .headers
+        .get("expect")
+        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+        && (stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || stream.flush().is_err())
+    {
+        return;
+    }
+
     let upload_deadline = Instant::now() + UPDATE_UPLOAD_DEADLINE;
     if let Err(err) = stream_body_to_writer(
         stream,
@@ -146,25 +146,7 @@ pub(super) fn handle_api_post_update(
         &state.saved,
         upload_deadline,
     ) {
-        match err {
-            ReadReqError::Cancelled => {}
-            ReadReqError::StorageFull => {
-                send_json_error(
-                    stream,
-                    507,
-                    "Not enough free storage on car for system update",
-                );
-            }
-            ReadReqError::HttpStatus(408) => {
-                send_json_error(stream, 408, "Upload timed out before completion");
-            }
-            ReadReqError::HttpStatus(400) => {
-                send_json_error(stream, 400, "Connection closed before upload completed");
-            }
-            ReadReqError::HttpStatus(status) => {
-                send_json_error(stream, status, "Failed receiving update archive");
-            }
-        }
+        respond_upload_stream_error(stream, err);
         return;
     }
     drop(tmp_file);
@@ -207,12 +189,34 @@ pub(super) fn handle_api_post_update(
         return;
     }
 
-    send_update_ok_json(stream);
+    let _ = write_response(
+        stream,
+        200,
+        "application/json; charset=utf-8",
+        "{\"ok\":true,\"rebooting\":true}\n",
+    );
 }
 
-fn send_update_ok_json(stream: &mut TcpStream) {
-    let body = "{\"ok\":true,\"rebooting\":true}\n";
-    let _ = write_response(stream, 200, "application/json; charset=utf-8", body);
+fn respond_upload_stream_error(stream: &mut TcpStream, err: ReadReqError) {
+    match err {
+        ReadReqError::Cancelled => {}
+        ReadReqError::StorageFull => {
+            send_json_error(
+                stream,
+                507,
+                "Not enough free storage on car for system update",
+            );
+        }
+        ReadReqError::HttpStatus(408) => {
+            send_json_error(stream, 408, "Upload timed out before completion");
+        }
+        ReadReqError::HttpStatus(400) => {
+            send_json_error(stream, 400, "Connection closed before upload completed");
+        }
+        ReadReqError::HttpStatus(status) => {
+            send_json_error(stream, status, "Failed receiving update archive");
+        }
+    }
 }
 
 fn has_zip_upload_content_type(headers: &BTreeMap<String, String>) -> bool {

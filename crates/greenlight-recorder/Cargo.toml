@@ -6,6 +6,7 @@ license.workspace = true
 description = "Greenlight OS Black-Box Flight Recorder & Deterministic Replay Harness"
 
 [dependencies]
+crc32fast.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

@@ -1,13 +1,11 @@
-//! Pure-Rust, zero-external-dependency cryptographic primitives for signed OTA
-//! verification (with minimal `unsafe` confined solely to volatile secret zeroization):
-//! - FIPS 180-4 SHA-256 (streaming file verification & manifest hashing)
-//! - FIPS 180-4 SHA-512 (RFC 8032 Ed25519 digest engine)
-//! - RFC 8032 Ed25519 strict canonical signature verification & signing
-//!
-//! Verified against official NIST FIPS 180-4 and RFC 8032 §7.1 test vectors
-//! (and cross-checked against OpenSSL `ED25519` keys).
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Cryptographic primitives for signed OTA verification and OpenSSH key/certificate handling,
+//! backed by standard audited RustCrypto crates (`sha2`, `ed25519-dalek`, `ssh-key`, `base64`,
+//! `subtle`, `zeroize`):
+//! - FIPS 180-4 SHA-256 and SHA-512
+//! - RFC 8032 Ed25519 strict canonical signature verification and signing
+//! - OpenSSH v1 Ed25519 key generation and v01 certificate parsing
 
-mod ed25519;
 mod openssh_cert;
 mod openssh_key;
 mod sha;
@@ -23,29 +21,21 @@ pub use openssh_key::{
 };
 pub use sha::{Sha256, Sha512};
 
-use ed25519::{ed25519_public_from_seed, ed25519_sign, ed25519_verify};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use std::error::Error as StdError;
 use std::fmt;
-use std::sync::atomic::{Ordering, compiler_fence};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 
-/// Overwrite a sensitive byte slice with zeros using volatile writes + a `SeqCst`
-/// compiler fence so the optimizer cannot elide secret scrubbing.
+/// Overwrite a sensitive byte slice with zeros using volatile writes so the optimizer
+/// cannot elide secret scrubbing.
 pub fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        // SAFETY: `b` is a valid, uniquely borrowed `&mut u8` inside `buf`.
-        unsafe {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    compiler_fence(Ordering::SeqCst);
+    buf.zeroize();
 }
 
 /// Overwrite a sensitive `String`'s backing bytes with zeros before clearing it.
 pub fn zeroize_string(s: &mut String) {
-    // SAFETY: writing ASCII NUL (`0x00`) bytes preserves valid UTF-8 before `clear()`.
-    unsafe {
-        zeroize_bytes(s.as_bytes_mut());
-    }
-    s.clear();
+    s.zeroize();
 }
 
 // ── Hex & Digest Types ───────────────────────────────────────────────────────
@@ -96,8 +86,41 @@ impl Ed25519PublicKey {
     }
 
     pub fn verify(&self, message: &[u8], sig: &Ed25519Signature) -> Result<(), CryptoError> {
-        ed25519_verify(&self.0, message, &sig.0)
+        if !is_canonical_ed25519_y(&self.0) {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+        let vk = VerifyingKey::from_bytes(&self.0).map_err(|_| CryptoError::InvalidPublicKey)?;
+        if vk.is_weak() {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+
+        let r_bytes: [u8; 32] = sig.0[..32].try_into().expect("32-byte R");
+        if !is_canonical_ed25519_y(&r_bytes) {
+            return Err(CryptoError::InvalidSignatureEncoding);
+        }
+        let r_vk = VerifyingKey::from_bytes(&r_bytes)
+            .map_err(|_| CryptoError::InvalidSignatureEncoding)?;
+        if r_vk.is_weak() {
+            return Err(CryptoError::InvalidSignatureEncoding);
+        }
+
+        let dalek_sig = Signature::from_bytes(&sig.0);
+        vk.verify_strict(message, &dalek_sig).map_err(|err| {
+            if err
+                .source()
+                .is_some_and(|src| src.to_string().contains("scalar"))
+            {
+                CryptoError::NonCanonicalScalar
+            } else {
+                CryptoError::SignatureMismatch
+            }
+        })
     }
+}
+
+/// True when the 255-bit little-endian Edwards y-coordinate is strictly less than `p = 2^255 - 19`.
+fn is_canonical_ed25519_y(bytes: &[u8; 32]) -> bool {
+    !((bytes[31] & 0x7f) == 0x7f && bytes[1..31].iter().all(|&b| b == 0xff) && bytes[0] >= 0xed)
 }
 
 impl fmt::Display for Ed25519PublicKey {
@@ -131,34 +154,28 @@ impl fmt::Debug for Ed25519Signature {
     }
 }
 
-/// Ed25519 signing seed (32-byte private key seed per RFC 8032 §5.1.5).
+/// Ed25519 signing seed (32-byte private key seed per RFC 8032 section 5.1.5).
 ///
-/// The secret seed is zeroized on drop and redacted in [`fmt::Debug`].
+/// The secret key is zeroized on drop via `ed25519-dalek` and redacted in [`fmt::Debug`].
 #[derive(Clone)]
 pub struct Ed25519SigningKey {
-    seed: [u8; 32],
-    public: Ed25519PublicKey,
-}
-
-impl Drop for Ed25519SigningKey {
-    fn drop(&mut self) {
-        zeroize_bytes(&mut self.seed);
-    }
+    inner: SigningKey,
 }
 
 impl fmt::Debug for Ed25519SigningKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ed25519SigningKey")
             .field("seed", &"<redacted>")
-            .field("public", &self.public)
+            .field("public", &self.public_key())
             .finish()
     }
 }
 
 impl Ed25519SigningKey {
-    pub fn from_seed(seed: [u8; 32]) -> Self {
-        let public = Ed25519PublicKey(ed25519_public_from_seed(&seed));
-        Self { seed, public }
+    pub fn from_seed(mut seed: [u8; 32]) -> Self {
+        let inner = SigningKey::from_bytes(&seed);
+        seed.zeroize();
+        Self { inner }
     }
 
     pub fn from_seed_hex(s: &str) -> Result<Self, CryptoError> {
@@ -167,11 +184,11 @@ impl Ed25519SigningKey {
     }
 
     pub fn public_key(&self) -> Ed25519PublicKey {
-        self.public
+        Ed25519PublicKey(self.inner.verifying_key().to_bytes())
     }
 
     pub fn sign(&self, message: &[u8]) -> Ed25519Signature {
-        Ed25519Signature(ed25519_sign(&self.seed, &self.public.0, message))
+        Ed25519Signature(self.inner.sign(message).to_bytes())
     }
 }
 
@@ -198,7 +215,7 @@ impl fmt::Display for CryptoError {
     }
 }
 
-impl std::error::Error for CryptoError {}
+impl StdError for CryptoError {}
 
 pub fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -238,12 +255,5 @@ fn hex_nibble(b: u8) -> Result<u8, CryptoError> {
 }
 
 pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    bool::from(a.ct_eq(b))
 }
