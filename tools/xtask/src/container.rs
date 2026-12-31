@@ -8,7 +8,7 @@ use crate::{
 };
 use std::env;
 use std::fs::{self, File, Permissions};
-use std::io;
+use std::io::{self, Cursor, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,6 +17,9 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
 
 const ARM_TARGET: &str = "armv7-unknown-linux-gnueabihf";
+const MAX_INITRAMFS_BYTES: u64 = 64 * 1024 * 1024;
+const CPRXD_BIN_REL: &str = "usr/bin/cprxd";
+const CPRXD_MANIFEST_REL: &str = "etc/mzd/services.d/cprxd.toml";
 
 struct PassCtx<'a> {
     args: &'a BuildUsbArgs,
@@ -229,12 +232,13 @@ fn pack_pass(ctx: &PassCtx<'_>, src: &Path, tgt: &Path, dist: &Path) -> DynResul
         fs::write(&diag, b"")?;
         set_mode(&diag, 0o644)?;
     }
-    run_ok(
-        Command::new(&ctx.tools.pack_bin)
-            .args(["verify", "--dir"])
-            .arg(&usb_dir),
-        "mzd-pack verify",
-    )?;
+    let mut verify = Command::new(&ctx.tools.pack_bin);
+    verify.args(["verify", "--dir"]).arg(&usb_dir);
+    if !Path::new("/local-base/base.tar.zst").is_file() {
+        verify.arg("--strict-consumer");
+    }
+    run_ok(&mut verify, "mzd-pack verify")?;
+    verify_live_usb_cprxd_manifest(&usb_dir)?;
 
     let fast = ctx.args.pack.fast && !ctx.args.mode.ci && !ctx.args.mode.repro;
     write_tar_zst(
@@ -410,8 +414,10 @@ fn stage_guest_toml(src: &Path, stage: &Path, ver: &str) -> DynResult<PathBuf> {
         return Ok(src.join("mzd-guest.toml"));
     }
     fs::create_dir_all(stage)?;
-    if src.join("assets").is_dir() {
-        copy_tree(&src.join("assets"), &stage.join("assets"))?;
+    for dir in ["assets", "rootfs"] {
+        if src.join(dir).is_dir() {
+            copy_tree(&src.join(dir), &stage.join(dir))?;
+        }
     }
     for f in ["Cargo.toml", "Cargo.lock"] {
         fs::copy(src.join(f), stage.join(f))?;
@@ -428,6 +434,198 @@ fn stage_guest_toml(src: &Path, stage: &Path, ver: &str) -> DynResult<PathBuf> {
     let dst = stage.join("mzd-guest.toml");
     fs::write(&dst, toml::to_string_pretty(&table)?)?;
     Ok(dst)
+}
+
+#[derive(Default)]
+struct CprxdPresence {
+    has_bin: bool,
+    has_manifest: bool,
+}
+
+fn verify_live_usb_cprxd_manifest(usb_dir: &Path) -> DynResult<()> {
+    let boot: toml::Table = toml::from_str(&fs::read_to_string(usb_dir.join("cmu-boot.toml"))?)?;
+    let rel = boot
+        .get("initramfs")
+        .and_then(toml::Value::as_str)
+        .ok_or("cmu-boot.toml missing initramfs entry")?;
+    let ir_path = usb_dir.join(rel);
+    if !verify_initramfs_cprxd_manifest(&ir_path)? {
+        return Err(format!(
+            "guest initramfs {rel} missing both {CPRXD_BIN_REL} and {CPRXD_MANIFEST_REL}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Inspect a single- or multi-frame guest initramfs (`.cpio.zst` or raw SVR4 `newc`/`crc` CPIO)
+/// and fail closed if `usr/bin/cprxd` and `etc/mzd/services.d/cprxd.toml` are not paired.
+/// Returns `Ok(true)` when both regular files are present, `Ok(false)` when neither is present.
+pub(crate) fn verify_initramfs_cprxd_manifest(path: &Path) -> DynResult<bool> {
+    let meta = fs::metadata(path)?;
+    if meta.len() == 0 || meta.len() > MAX_INITRAMFS_BYTES {
+        return Err(format!(
+            "initramfs {} size {} B outside 1..={MAX_INITRAMFS_BYTES}",
+            path.display(),
+            meta.len()
+        )
+        .into());
+    }
+    let raw = fs::read(path)?;
+    let mut state = CprxdPresence::default();
+    let mut pos = 0usize;
+    let mut frames = 0usize;
+    while pos < raw.len() {
+        while pos < raw.len() && raw[pos] == 0 {
+            pos += 1;
+        }
+        if pos >= raw.len() {
+            break;
+        }
+        let rem = &raw[pos..];
+        if rem.starts_with(b"070701") || rem.starts_with(b"070702") {
+            let mut cur = Cursor::new(rem);
+            let mut first = [0u8; 1];
+            cur.read_exact(&mut first)?;
+            scan_one_cpio_archive(&mut cur, first[0], &mut state)?;
+            pos += cur.position() as usize;
+        } else if rem.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+            let mut dec =
+                zstd::stream::read::Decoder::with_buffer(Cursor::new(rem))?.single_frame();
+            scan_cpio_stream(&mut dec, &mut state)?;
+            let consumed = dec.finish().position() as usize;
+            if consumed == 0 {
+                return Err("zero-length zstd frame in guest initramfs".into());
+            }
+            pos += consumed;
+        } else {
+            return Err(format!(
+                "unrecognized initramfs frame in {} at offset {pos}",
+                path.display()
+            )
+            .into());
+        }
+        frames += 1;
+    }
+    if frames == 0 {
+        return Err(format!("empty initramfs stream: {}", path.display()).into());
+    }
+    match (state.has_bin, state.has_manifest) {
+        (true, true) => Ok(true),
+        (false, false) => Ok(false),
+        (true, false) => Err(format!(
+            "guest initramfs {} contains {CPRXD_BIN_REL} without {CPRXD_MANIFEST_REL}",
+            path.display()
+        )
+        .into()),
+        (false, true) => Err(format!(
+            "guest initramfs {} contains {CPRXD_MANIFEST_REL} without {CPRXD_BIN_REL}",
+            path.display()
+        )
+        .into()),
+    }
+}
+
+fn scan_cpio_stream(r: &mut impl Read, state: &mut CprxdPresence) -> DynResult<()> {
+    let mut b = [0u8; 1];
+    let mut archives = 0usize;
+    loop {
+        match r.read(&mut b)? {
+            0 => break,
+            _ if b[0] == 0 => continue,
+            _ => {
+                scan_one_cpio_archive(r, b[0], state)?;
+                archives += 1;
+            }
+        }
+    }
+    if archives == 0 {
+        return Err("zstd frame contained no CPIO archive".into());
+    }
+    Ok(())
+}
+
+fn scan_one_cpio_archive(
+    r: &mut impl Read,
+    first_byte: u8,
+    state: &mut CprxdPresence,
+) -> DynResult<()> {
+    let mut hdr = [0u8; 110];
+    let mut pending_first = Some(first_byte);
+    loop {
+        if let Some(b0) = pending_first.take() {
+            hdr[0] = b0;
+            r.read_exact(&mut hdr[1..])?;
+        } else {
+            r.read_exact(&mut hdr)?;
+        }
+        if &hdr[..6] != b"070701" && &hdr[..6] != b"070702" {
+            return Err("invalid SVR4 newc/crc CPIO magic".into());
+        }
+        let mode = parse_cpio_hex(&hdr[14..22])?;
+        let filesize = u64::from(parse_cpio_hex(&hdr[54..62])?);
+        let namesize = parse_cpio_hex(&hdr[94..102])? as usize;
+        if namesize == 0 || namesize > 4096 {
+            return Err(format!("invalid CPIO namesize {namesize}").into());
+        }
+        let mut name_buf = vec![0u8; namesize];
+        r.read_exact(&mut name_buf)?;
+        let name_pad = align4_pad(110 + namesize);
+        skip_exact(r, name_pad as u64)?;
+        let trimmed = name_buf.strip_suffix(&[0]).unwrap_or(&name_buf);
+        let name = std::str::from_utf8(trimmed)?;
+        let data_skip = filesize + align4_pad_u64(filesize);
+        if name == "TRAILER!!!" {
+            skip_exact(r, data_skip)?;
+            return Ok(());
+        }
+        let norm = norm_cpio_path(name);
+        let is_reg = (mode & 0o170_000) == 0o100_000;
+        if norm == CPRXD_BIN_REL {
+            state.has_bin = is_reg;
+        } else if norm == CPRXD_MANIFEST_REL {
+            state.has_manifest = is_reg;
+        }
+        skip_exact(r, data_skip)?;
+    }
+}
+
+fn parse_cpio_hex(field: &[u8]) -> DynResult<u32> {
+    let s = std::str::from_utf8(field)?;
+    Ok(u32::from_str_radix(s, 16)?)
+}
+
+fn align4_pad(n: usize) -> usize {
+    (4 - (n % 4)) % 4
+}
+
+fn align4_pad_u64(n: u64) -> u64 {
+    (4 - (n % 4)) % 4
+}
+
+fn skip_exact(r: &mut impl Read, len: u64) -> DynResult<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let copied = io::copy(&mut r.take(len), &mut io::sink())?;
+    if copied != len {
+        return Err("truncated CPIO payload".into());
+    }
+    Ok(())
+}
+
+fn norm_cpio_path(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for seg in raw.trim_start_matches('/').split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
 }
 
 pub(crate) fn write_tar_zst(dir: &Path, out: &Path, epoch: u64, fast: bool) -> DynResult<()> {
@@ -571,5 +769,133 @@ fn set_mode(path: &Path, mode: u32) -> DynResult<()> {
 fn chown_opt(path: &Path, uid: Option<u32>, gid: Option<u32>) {
     if uid.is_some() || gid.is_some() {
         let _ = std::os::unix::fs::chown(path, uid, gid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = env::temp_dir().join(format!("gl-xtask-container-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).expect("mkdir tmp");
+        d
+    }
+
+    fn build_newc(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (idx, (name, mode, data)) in entries
+            .iter()
+            .copied()
+            .chain(std::iter::once(("TRAILER!!!", 0u32, &[][..])))
+            .enumerate()
+        {
+            let namesize = name.len() + 1;
+            let hdr = format!(
+                "070701{:08x}{:08x}00000000000000000000000100000000{:08x}00000000000000000000000000000000{:08x}00000000",
+                idx + 1,
+                mode,
+                data.len(),
+                namesize
+            );
+            out.extend_from_slice(hdr.as_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            out.resize(out.len() + align4_pad(out.len()), 0);
+            out.extend_from_slice(data);
+            out.resize(out.len() + align4_pad(out.len()), 0);
+        }
+        out
+    }
+
+    fn zstd_frame(payload: &[u8]) -> Vec<u8> {
+        let mut enc = zstd::Encoder::new(Vec::new(), 1).expect("zstd enc");
+        enc.write_all(payload).expect("write");
+        enc.finish().expect("finish")
+    }
+
+    #[test]
+    fn stage_guest_toml_copies_rootfs_and_assets_for_release_versions() {
+        let root = tmp_dir("stage");
+        let src = root.join("src");
+        let stage = root.join("stage");
+        fs::create_dir_all(src.join("assets/carplay-oem")).expect("mkdir assets");
+        fs::create_dir_all(src.join("rootfs/etc/mzd/services.d")).expect("mkdir rootfs");
+        fs::write(src.join("assets/carplay-oem/icon.png"), b"png").expect("icon");
+        fs::write(
+            src.join("rootfs/etc/mzd/services.d/cprxd.toml"),
+            b"[service]\nname = \"cprxd\"\n",
+        )
+        .expect("cprxd.toml");
+        fs::write(src.join("Cargo.toml"), b"[workspace]\n").expect("Cargo.toml");
+        fs::write(src.join("Cargo.lock"), b"version = 4\n").expect("Cargo.lock");
+        fs::write(
+            src.join("mzd-guest.toml"),
+            b"[guest]\nid = \"greenlight\"\nversion = \"2.0.0\"\nrootfs = \"rootfs\"\n",
+        )
+        .expect("mzd-guest.toml");
+
+        let local = stage_guest_toml(&src, &stage, "2.0.0-local").expect("local");
+        assert_eq!(local, src.join("mzd-guest.toml"));
+        assert!(!stage.exists());
+
+        let rel = stage_guest_toml(&src, &stage, "2.0.0-rc10").expect("release");
+        assert_eq!(rel, stage.join("mzd-guest.toml"));
+        assert!(stage.join("rootfs/etc/mzd/services.d/cprxd.toml").is_file());
+        assert!(stage.join("assets/carplay-oem/icon.png").is_file());
+        let parsed: toml::Table =
+            toml::from_str(&fs::read_to_string(&rel).expect("read staged")).expect("parse");
+        assert_eq!(parsed["guest"]["version"].as_str(), Some("2.0.0-rc10"));
+        assert_eq!(parsed["guest"]["rootfs"].as_str(), Some("rootfs"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_initramfs_cprxd_manifest_enforces_pairing_across_multiframe_zstd() {
+        let dir = tmp_dir("cprxd-check");
+
+        let f_base = zstd_frame(&build_newc(&[("init", 0o100_755, b"init")]));
+        let f_bin_only = zstd_frame(&build_newc(&[(CPRXD_BIN_REL, 0o100_755, b"elf")]));
+        let f_manifest_only = zstd_frame(&build_newc(&[(
+            CPRXD_MANIFEST_REL,
+            0o100_644,
+            b"[service]\n",
+        )]));
+        let f_sym_manifest = zstd_frame(&build_newc(&[(CPRXD_MANIFEST_REL, 0o120_777, b"/tmp/x")]));
+
+        let both = dir.join("both.cpio.zst");
+        fs::write(
+            &both,
+            [&f_base[..], &f_bin_only[..], &f_manifest_only[..]].concat(),
+        )
+        .expect("write both");
+        assert!(verify_initramfs_cprxd_manifest(&both).expect("both ok"));
+
+        let neither = dir.join("neither.cpio.zst");
+        fs::write(&neither, &f_base).expect("write neither");
+        assert!(!verify_initramfs_cprxd_manifest(&neither).expect("neither ok"));
+
+        let missing_manifest = dir.join("bin-only.cpio.zst");
+        fs::write(&missing_manifest, [&f_base[..], &f_bin_only[..]].concat())
+            .expect("write bin-only");
+        assert!(verify_initramfs_cprxd_manifest(&missing_manifest).is_err());
+
+        let missing_bin = dir.join("manifest-only.cpio.zst");
+        fs::write(&missing_bin, [&f_base[..], &f_manifest_only[..]].concat())
+            .expect("write manifest-only");
+        assert!(verify_initramfs_cprxd_manifest(&missing_bin).is_err());
+
+        let symlink_manifest = dir.join("sym-manifest.cpio.zst");
+        fs::write(
+            &symlink_manifest,
+            [&f_base[..], &f_bin_only[..], &f_sym_manifest[..]].concat(),
+        )
+        .expect("write sym-manifest");
+        assert!(verify_initramfs_cprxd_manifest(&symlink_manifest).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
