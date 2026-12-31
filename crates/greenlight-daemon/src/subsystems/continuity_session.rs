@@ -9,9 +9,9 @@ use super::focus::{FocusClock, FocusOutboxes, SessionConnectContext};
 use super::reconnect::is_valid_bt_mac;
 use super::{GuestSubsystems, push_bounded};
 use crate::clock_sync::{PhoneTimeObservation, PhoneTimeUpdate};
-use greenlight_carplay::{CallStatus, ContinuityCommand, ContinuityEvent};
+use greenlight_carplay::{CallStatus, ContinuityCommand, ContinuityEvent, Entity};
 use greenlight_kodo::state::{CarPlaySessionIdentity, KodoEngine, KodoInput, StackStr};
-use mzd_protocol::{AudioStream as MzdAudioStream, HalCommand};
+use mzd_protocol::HalCommand;
 
 struct SessionStateInput {
     connected: bool,
@@ -176,6 +176,16 @@ impl GuestSubsystems {
         }
     }
 
+    fn apply_call_focus_edge(&mut self, call_edge: Option<bool>) {
+        if let Some(edge_active) = call_edge {
+            self.push_directive(if edge_active {
+                DaemonDirective::PauseNativeUsbAudio
+            } else {
+                DaemonDirective::ResumeNativeUsbAudio
+            });
+        }
+    }
+
     pub fn on_continuity_event(
         &mut self,
         ev: ContinuityEvent,
@@ -206,9 +216,15 @@ impl GuestSubsystems {
                 now_s,
             ),
             ContinuityEvent::ModesChanged { snapshot } => {
-                if let Some(cmd) = self.audio_nav.on_speech_changed(snapshot.speech.is_some()) {
-                    self.push_hal(cmd);
-                }
+                let speech_now = snapshot.speech.is_some();
+                let phone_call_now = snapshot.phone_call == Some(Entity::Controller);
+                let out_hal = &mut self.outbox_hal;
+                let call_edge =
+                    self.audio_nav
+                        .on_modes_audio_changed(speech_now, phone_call_now, |cmd| {
+                            push_bounded(out_hal, cmd, "hal");
+                        });
+                self.apply_call_focus_edge(call_edge);
                 let bt_pairing = self.is_bt_pairing_active();
                 let mut out = FocusOutboxes {
                     continuity: &mut self.outbox_continuity,
@@ -231,17 +247,11 @@ impl GuestSubsystems {
                         | CallStatus::Incoming
                         | CallStatus::Holding
                 );
-                if let Some(edge_active) = self.audio_nav.on_call_active_changed(active) {
-                    self.push_hal(HalCommand::SetAudioFocus {
-                        stream: MzdAudioStream::Call,
-                        active: edge_active,
-                    });
-                    self.push_directive(if edge_active {
-                        DaemonDirective::PauseNativeUsbAudio
-                    } else {
-                        DaemonDirective::ResumeNativeUsbAudio
-                    });
-                }
+                let out_hal = &mut self.outbox_hal;
+                let call_edge = self
+                    .audio_nav
+                    .on_call_state_changed(active, |cmd| push_bounded(out_hal, cmd, "hal"));
+                self.apply_call_focus_edge(call_edge);
                 self.call_timer.update(&call, now_ms);
                 engine.handle_input(
                     KodoInput::CallTimerSync(self.call_timer.elapsed_secs(now_ms)),

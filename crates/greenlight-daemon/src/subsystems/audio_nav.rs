@@ -40,13 +40,34 @@ impl NavSplitHoldState {
     }
 }
 
-/// Active Layer-1 HAL audio focus edge state mirrored from CarPlay `CallState`, `ModesChanged`,
-/// and `AltAudioState`.
+/// Mutually exclusive `Voice` / `Call` HAL audio focus currently asserted to `mzdd`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum VoiceOrCallFocus {
+    #[default]
+    None,
+    Voice,
+    Call,
+}
+
+impl VoiceOrCallFocus {
+    const fn stream(self) -> Option<MzdAudioStream> {
+        match self {
+            Self::None => None,
+            Self::Voice => Some(MzdAudioStream::Voice),
+            Self::Call => Some(MzdAudioStream::Call),
+        }
+    }
+}
+
+/// Active Layer-1 HAL audio focus inputs and emitted edge states mirrored from CarPlay
+/// `CallState`, `ModesChanged`, and `AltAudioState`.
 #[derive(Debug, Default)]
 struct CarPlayAudioFocus {
-    call_active: bool,
-    speech_active: bool,
+    call_state_active: bool,
+    modes_phone_call_active: bool,
+    modes_speech_active: bool,
     alt_audio_active: bool,
+    emitted_voice_or_call: VoiceOrCallFocus,
 }
 
 /// Owned controller for CarPlay audio output readiness, Bose/non-Bose Nav gain & split,
@@ -91,7 +112,7 @@ impl AudioNavController {
     }
 
     pub(super) const fn is_call_active(&self) -> bool {
-        self.focus.call_active
+        matches!(self.focus.emitted_voice_or_call, VoiceOrCallFocus::Call)
     }
 
     fn emit_audio_output_ready_if_changed(
@@ -280,25 +301,63 @@ impl AudioNavController {
         self.last_sent_audio_output_ready = None;
     }
 
-    pub(super) fn on_speech_changed(&mut self, speech_now: bool) -> Option<HalCommand> {
-        if speech_now != self.focus.speech_active {
-            self.focus.speech_active = speech_now;
-            return Some(HalCommand::SetAudioFocus {
-                stream: MzdAudioStream::Voice,
-                active: speech_now,
+    fn reconcile_voice_and_call_focus(
+        &mut self,
+        mut push_hal: impl FnMut(HalCommand),
+    ) -> Option<bool> {
+        let want = if self.focus.call_state_active || self.focus.modes_phone_call_active {
+            VoiceOrCallFocus::Call
+        } else if self.focus.modes_speech_active {
+            VoiceOrCallFocus::Voice
+        } else {
+            VoiceOrCallFocus::None
+        };
+        let prev = self.focus.emitted_voice_or_call;
+        if want == prev {
+            return None;
+        }
+        // Raise the newly active focus before dropping the previous one so `mzdd` transitions
+        // directly between `Voice` and `Call` with zero intermediate dip to `Media`.
+        if let Some(stream) = want.stream() {
+            push_hal(HalCommand::SetAudioFocus {
+                stream,
+                active: true,
             });
         }
-        None
+        if let Some(stream) = prev.stream() {
+            push_hal(HalCommand::SetAudioFocus {
+                stream,
+                active: false,
+            });
+        }
+        self.focus.emitted_voice_or_call = want;
+        let prev_call = prev == VoiceOrCallFocus::Call;
+        let want_call = want == VoiceOrCallFocus::Call;
+        (want_call != prev_call).then_some(want_call)
     }
 
-    /// Update call audio focus; returns `Some(active)` strictly on edge transitions.
-    pub(super) fn on_call_active_changed(&mut self, active: bool) -> Option<bool> {
-        if active != self.focus.call_active {
-            self.focus.call_active = active;
-            Some(active)
-        } else {
-            None
-        }
+    /// Update CarPlay `ModesChanged` speech and phone-call audio focus inputs.
+    /// Returns `Some(active)` strictly on effective `Call` focus edge transitions.
+    pub(super) fn on_modes_audio_changed(
+        &mut self,
+        speech_active: bool,
+        phone_call_active: bool,
+        push_hal: impl FnMut(HalCommand),
+    ) -> Option<bool> {
+        self.focus.modes_speech_active = speech_active;
+        self.focus.modes_phone_call_active = phone_call_active;
+        self.reconcile_voice_and_call_focus(push_hal)
+    }
+
+    /// Update iAP2 `CallState` audio focus input.
+    /// Returns `Some(active)` strictly on effective `Call` focus edge transitions.
+    pub(super) fn on_call_state_changed(
+        &mut self,
+        active: bool,
+        push_hal: impl FnMut(HalCommand),
+    ) -> Option<bool> {
+        self.focus.call_state_active = active;
+        self.reconcile_voice_and_call_focus(push_hal)
     }
 
     pub(super) fn on_alt_audio_changed(&mut self, active: bool) -> Option<HalCommand> {
@@ -316,9 +375,11 @@ impl AudioNavController {
         &mut self,
         mut push_hal: impl FnMut(HalCommand),
     ) {
-        self.focus.call_active = false;
-        self.focus.speech_active = false;
+        self.focus.call_state_active = false;
+        self.focus.modes_phone_call_active = false;
+        self.focus.modes_speech_active = false;
         self.focus.alt_audio_active = false;
+        self.focus.emitted_voice_or_call = VoiceOrCallFocus::None;
         for stream in [
             MzdAudioStream::Call,
             MzdAudioStream::Voice,
