@@ -16,9 +16,6 @@ mod http;
 mod mdns;
 mod payload;
 mod routes;
-mod wifi_scan;
-mod wifi_scan_linux;
-mod wifi_scan_parse;
 
 pub use api::{CompanionEvent, CompanionStatusSnapshot, format_companion_sync_age};
 pub use api_update::ApplyStagedUpdateError;
@@ -28,14 +25,6 @@ pub use mdns::{
     MDNS_RECORD_TTL_SECS, MDNS_STARTUP_ANNOUNCE_COUNT, MDNS_STARTUP_ANNOUNCE_INTERVAL,
     MdnsQueryMatch, MdnsResponderHandle, build_mdns_a_response,
     build_mdns_legacy_unicast_a_response, choose_mdns_reply_target, parse_mdns_query,
-};
-pub use wifi_scan::{
-    DEDICATED_SCAN_TIMEOUT, IW_EXIT_EBUSY, IW_EXIT_ENOENT, SCAN_ABORT_TIMEOUT, ScannedWifiNetwork,
-    WifiScanBackend, WifiScanMode, WifiScanOutcome, WifiScanSecurity, build_iw_scan_abort_args,
-    build_iw_scan_args, classify_iw_scan_abort_exit, parse_iw_scan_networks,
-    parse_iw_scan_networks_excluding, parse_iw_scan_ssids, scan_nearby_networks,
-    scan_nearby_networks_with_backend, scan_nearby_ssids, scan_nearby_ssids_cancelable,
-    unescape_iw_ssid,
 };
 
 use crate::config::{CARPLAY_AP_IP, DevSyncConfig, UploadUrlPolicy};
@@ -60,9 +49,6 @@ const PER_REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_CONCURRENT_CLIENTS: usize = 8;
-
-/// Pluggable nearby Wi-Fi scanner callback (defaults to `iw dev <iface> scan` on Linux).
-pub type WifiScannerFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 /// Live gate evaluated before accepting or applying a `.zip` system update.
 pub type UpdateInstallGateFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
@@ -94,7 +80,7 @@ pub struct SetupServerConfig {
     /// cancelled by the dash, driving/Reverse interlock, or sleep/ACC-OFF.
     pub timeout: Option<Duration>,
     pub initial_config: DevSyncConfig,
-    /// Optional `<state_dir>` for atomic `0600` persistence of `dev-sync.json` and 802.1X certs.
+    /// Optional `<state_dir>` for atomic `0600` persistence of `dev-sync.json`.
     pub state_dir: Option<PathBuf>,
     /// Optional Layer-1 `p4` persist root (`/var/lib/mzd`) for `last-boot-error.txt` and `staged-update/`.
     pub mzd_persist_dir: Option<PathBuf>,
@@ -102,10 +88,6 @@ pub struct SetupServerConfig {
     pub log_sources: Option<LogBundleSources>,
     /// Live status summary displayed on the Companion `About` section.
     pub status: CompanionStatusSnapshot,
-    /// Optional custom nearby Wi-Fi SSID scanner for `GET /api/wifi/scan`.
-    pub wifi_scanner: Option<WifiScannerFn>,
-    /// Optional injectable backend for [`WifiScanMode`] (defaults to Linux `iw`).
-    pub wifi_scan_backend: Option<Arc<dyn WifiScanBackend>>,
     /// Optional live gate evaluated on `/api/state` and `/api/update` (e.g. HAL connectivity).
     pub update_install_gate: Option<UpdateInstallGateFn>,
     /// Synchronous supervisor handoff invoked after staging a `.zip` bundle to `p4`.
@@ -126,8 +108,6 @@ impl Default for SetupServerConfig {
             mzd_persist_dir: None,
             log_sources: None,
             status: CompanionStatusSnapshot::default(),
-            wifi_scanner: None,
-            wifi_scan_backend: None,
             update_install_gate: None,
             on_apply_staged_update: None,
             min_update_free_bytes: None,
@@ -208,13 +188,10 @@ impl SetupServerHandle {
             mzd_persist_dir: config.mzd_persist_dir,
             log_sources: config.log_sources,
             status: config.status,
-            wifi_scanner: config.wifi_scanner,
-            wifi_scan_backend: config.wifi_scan_backend,
             update_install_gate: config.update_install_gate,
             on_apply_staged_update: config.on_apply_staged_update,
             min_update_free_bytes: config.min_update_free_bytes,
             upload_url_policy: config.upload_url_policy,
-            scan_lock: Mutex::new(()),
             update_lock: Mutex::new(()),
             timeout: config.timeout,
             cancel: Arc::clone(&cancel),
@@ -343,13 +320,10 @@ struct ServerState {
     mzd_persist_dir: Option<PathBuf>,
     log_sources: Option<LogBundleSources>,
     status: CompanionStatusSnapshot,
-    wifi_scanner: Option<WifiScannerFn>,
-    wifi_scan_backend: Option<Arc<dyn WifiScanBackend>>,
     update_install_gate: Option<UpdateInstallGateFn>,
     on_apply_staged_update: Option<ApplyStagedUpdateFn>,
     min_update_free_bytes: Option<u64>,
     upload_url_policy: UploadUrlPolicy,
-    scan_lock: Mutex<()>,
     update_lock: Mutex<()>,
     timeout: Option<Duration>,
     cancel: Arc<AtomicBool>,
@@ -390,26 +364,6 @@ impl ServerState {
             gate()?;
         }
         Ok(dir)
-    }
-
-    pub(super) fn effective_scan_mode(&self) -> Option<WifiScanMode> {
-        if let Some(ref mode) = self.status.wifi_scan_mode {
-            return Some(mode.clone());
-        }
-        self.status
-            .wifi_scan_iface
-            .clone()
-            .map(WifiScanMode::DedicatedStaIface)
-    }
-
-    /// True only when a live nearby Wi-Fi scan can actually run (custom scanner, injected
-    /// backend + dedicated STA scan mode, or dedicated non-AP Linux STA interface such as `wlan1`).
-    pub(super) fn can_scan_wifi(&self) -> bool {
-        if self.wifi_scanner.is_some() {
-            return true;
-        }
-        let has_mode = self.effective_scan_mode().is_some();
-        has_mode && (cfg!(target_os = "linux") || self.wifi_scan_backend.is_some())
     }
 }
 

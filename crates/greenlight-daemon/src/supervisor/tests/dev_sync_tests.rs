@@ -377,8 +377,6 @@ impl TestHarness {
             assoc_timeout: Duration::from_secs(2),
             dhcp_timeout: Duration::from_secs(2),
             log_sources_override: Some(log_sources),
-            wifi_scanner: None,
-            wifi_scan_backend: None,
             sta_wifi_scanner: None,
             wifi_platform_factory: Arc::new(move |cancel| {
                 Box::new(SharedWifiPlatform::new(
@@ -609,14 +607,14 @@ fn qr_companion_end_to_end_setup_save_and_interlock_teardown() {
         KodoInput::DevWifiSetupUpdate(u) if u.phase == DevQrPhase::PageOpened
     )));
 
-    // Single-radio WL1285Q (`wl128x-fw-5-sr.bin` SR-only) leaves CarPlay SoftAP untouched
-    // and reports `can_scan_wifi: false` (manual SSID entry in Companion UI).
+    // Companion state exposes no Wi-Fi scanning or CSRF tokens (manual WPA2-PSK entry only).
     let st_resp = http_raw(
         addr,
         &format!("GET /api/state HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"),
     );
     let st_json = extract_json_body(&st_resp);
-    assert_eq!(st_json["can_scan_wifi"], false);
+    assert!(st_json.get("can_scan_wifi").is_none());
+    assert_eq!(st_json["has_dedicated_sta_wifi"], false);
     assert!(st_json.get("csrf_token").is_none());
 
     let net_body = serde_json::json!({
@@ -687,10 +685,9 @@ fn qr_companion_end_to_end_setup_save_and_interlock_teardown() {
     )));
     ctrl.shutdown_all();
 
-    // Dual-radio (wlan0 AP + USB wlan1 STA) sets `wifi_scan_iface = Some("wlan1")` so Linux
-    // exposes `can_scan_wifi: true`, while macOS truthfully reports `false` without a scanner.
+    // Dual-radio (wlan0 AP + USB wlan1 STA) exposes `has_dedicated_sta_wifi: true`.
     let h_dual = TestHarness::new(
-        "qr-dual-scan",
+        "qr-dual-sta",
         vec!["wlan0".into(), "wlan1".into()],
         false,
         false,
@@ -704,7 +701,7 @@ fn qr_companion_end_to_end_setup_save_and_interlock_teardown() {
         dual_addr,
         &format!("GET /api/state HTTP/1.1\r\nHost: {dual_hp}\r\nConnection: close\r\n\r\n"),
     ));
-    assert_eq!(dual_st["can_scan_wifi"], cfg!(target_os = "linux"));
+    assert_eq!(dual_st["has_dedicated_sta_wifi"], true);
     ctrl_dual.shutdown_all();
 }
 
@@ -977,7 +974,7 @@ fn post_drive_power_hold_home_upload_forces_wlan0_zero_queue_writes_and_rearms()
 #[test]
 fn post_drive_power_hold_away_from_home_enqueues_once_and_skips_on_demand_hotspot() {
     let mut h = TestHarness::new("hold-away", vec!["wlan0".into()], false, false);
-    h.env.wifi_scanner = Some(Arc::new(|| {
+    h.env.sta_wifi_scanner = Some(Arc::new(|_iface, _cancel| {
         vec!["iPhoneHotspot".to_string(), "CoffeeShop".to_string()]
     }));
     let mut cfg = DevSyncConfig::default();
@@ -3453,102 +3450,6 @@ fn authorize_ssh_window_failure_surfaces_on_row1_without_faking_home_wifi_failur
     assert!(err_upd.error.is_empty());
     assert_eq!(err_upd.auth_window_remaining_s, 0);
     ctrl.shutdown_all();
-}
-
-#[test]
-fn qr_companion_disables_scan_on_single_radio_wlan0_and_scans_dedicated_wlan1() {
-    struct RecordingScanBackend {
-        ops: Mutex<Vec<String>>,
-    }
-    impl greenlight_sync::WifiScanBackend for RecordingScanBackend {
-        fn run_iw_scan(
-            &self,
-            iface: &str,
-            freqs_mhz: &[u16],
-            flush: bool,
-            _timeout: Duration,
-            _cancel: &AtomicBool,
-        ) -> Result<String, String> {
-            self.ops
-                .lock()
-                .unwrap()
-                .push(format!("scan:{iface}:{}:{flush}", freqs_mhz.len()));
-            Ok(
-                "BSS aa:bb:cc:dd:ee:01(on wlan1)\n\tcapability: ESS Privacy\n\tsignal: -50.00 dBm\n\tSSID: HomeWiFi\n\tRSN:\t * Version: 1\n\t\t * Authentication suites: SAE PSK\nBSS aa:bb:cc:dd:ee:02(on wlan1)\n\tcapability: ESS Privacy\n\tsignal: -30.00 dBm\n\tSSID: Mazda3-Test-AP\n"
-                    .to_string(),
-            )
-        }
-    }
-
-    let vctx = parked_running();
-
-    // 1. Single-radio WL1285Q wlan0 (SR-only) disables live scanning (`can_scan_wifi=false`)
-    //    and never invokes the scan backend (Companion uses manual SSID entry).
-    let be_sr = Arc::new(RecordingScanBackend {
-        ops: Mutex::new(Vec::new()),
-    });
-    let mut h_sr = TestHarness::new("qr-sr-wlan0", vec!["wlan0".into()], false, false);
-    h_sr.env.wifi_scan_backend =
-        Some(Arc::clone(&be_sr) as Arc<dyn greenlight_sync::WifiScanBackend>);
-    let mut ctrl_sr = h_sr.build_controller();
-    let _ = ctrl_sr.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
-    let url = ctrl_sr.setup_url().expect("SR QR running");
-    let hp = url.strip_prefix("HTTP://").unwrap();
-    let addr: SocketAddr = hp.parse().unwrap();
-    let st = extract_json_body(&http_raw(
-        addr,
-        &format!("GET /api/state HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"),
-    ));
-    assert_eq!(st["can_scan_wifi"], false);
-    let scan = extract_json_body(&http_raw(
-        addr,
-        &format!("GET /api/wifi/scan HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"),
-    ));
-    assert_eq!(scan["supported"], false);
-    assert!(be_sr.ops.lock().unwrap().is_empty());
-    ctrl_sr.shutdown_all();
-
-    // 2. Dual-radio (wlan0 + USB wlan1) scans dedicated wlan1 directly (`can_scan_wifi=true`).
-    let be_dual = Arc::new(RecordingScanBackend {
-        ops: Mutex::new(Vec::new()),
-    });
-    let mut h_dual = TestHarness::new(
-        "qr-dual-pref",
-        vec!["wlan0".into(), "wlan1".into()],
-        false,
-        false,
-    );
-    h_dual.env.wifi_scan_backend =
-        Some(Arc::clone(&be_dual) as Arc<dyn greenlight_sync::WifiScanBackend>);
-    let mut ctrl_dual = h_dual.build_controller();
-    let _ = ctrl_dual.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
-    let url2 = ctrl_dual.setup_url().expect("dual QR running");
-    let hp2 = url2.strip_prefix("HTTP://").unwrap();
-    let addr2: SocketAddr = hp2.parse().unwrap();
-    let scan2 = extract_json_body(&http_raw(
-        addr2,
-        &format!("GET /api/wifi/scan HTTP/1.1\r\nHost: {hp2}\r\nConnection: close\r\n\r\n"),
-    ));
-    assert_eq!(scan2["supported"], true);
-    assert_eq!(scan2["ssids"], serde_json::json!(["HomeWiFi"]));
-    assert_eq!(scan2["networks"][0]["security_label"], "WPA3");
-    let ops_dual = be_dual.ops.lock().unwrap().clone();
-    assert_eq!(ops_dual, vec!["scan:wlan1:0:false".to_string()]);
-    ctrl_dual.shutdown_all();
-
-    // 3. No wireless interfaces at all (e.g. simulator/headless host) reports can_scan_wifi=false.
-    let h_none = TestHarness::new("qr-no-wlan", Vec::new(), false, false);
-    let mut ctrl_none = h_none.build_controller();
-    let _ = ctrl_none.handle_action(DevSyncAction::StartDevWifiSetup, vctx, Instant::now());
-    let url3 = ctrl_none.setup_url().expect("no-wlan QR running");
-    let hp3 = url3.strip_prefix("HTTP://").unwrap();
-    let addr3: SocketAddr = hp3.parse().unwrap();
-    let st3 = extract_json_body(&http_raw(
-        addr3,
-        &format!("GET /api/state HTTP/1.1\r\nHost: {hp3}\r\nConnection: close\r\n\r\n"),
-    ));
-    assert_eq!(st3["can_scan_wifi"], false);
-    ctrl_none.shutdown_all();
 }
 
 #[test]

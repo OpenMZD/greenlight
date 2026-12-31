@@ -17,8 +17,7 @@ use greenlight_sync::{
     DEFAULT_SSH_RUNTIME_DIR, DEFAULT_SSHD_BIN, DEFAULT_UPLOAD_CONNECT_TIMEOUT_SECS,
     DEFAULT_WPA_CONF_PATH, DevSyncConfig, DiagQueue, DiagQueueConfig, HttpLogUploader,
     HttpUploadConfig, LogBundleSources, LogUploader, SSH_AUTH_SOCK_ENV, UploadMethod,
-    UploadUrlPolicy, WifiPlatform, WifiScanBackend, WifiScannerFn, default_setup_bind_addr,
-    detect_wlan_ifaces_at,
+    UploadUrlPolicy, WifiPlatform, default_setup_bind_addr, detect_wlan_ifaces_at,
 };
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
@@ -93,8 +92,6 @@ pub(in crate::supervisor) struct DevSyncEnv {
     pub(in crate::supervisor) assoc_timeout: Duration,
     pub(in crate::supervisor) dhcp_timeout: Duration,
     pub(in crate::supervisor) log_sources_override: Option<LogBundleSources>,
-    pub(in crate::supervisor) wifi_scanner: Option<WifiScannerFn>,
-    pub(in crate::supervisor) wifi_scan_backend: Option<Arc<dyn WifiScanBackend>>,
     pub(in crate::supervisor) sta_wifi_scanner: Option<CancelableWifiScanner>,
     pub(in crate::supervisor) wifi_platform_factory: WifiPlatformFactory,
     pub(in crate::supervisor) uploader_factory: UploaderFactory,
@@ -139,11 +136,9 @@ impl DevSyncEnv {
             os_version,
             post_drive_budget: Duration::from_secs(DEFAULT_POST_DRIVE_HOLD_BUDGET_SECS),
             pre_pause_ap_delay: Duration::from_millis(DEFAULT_PRE_PAUSE_AP_DELAY_MS),
-            assoc_timeout: Duration::from_secs(12),
+            assoc_timeout: Duration::from_secs(15),
             dhcp_timeout: Duration::from_secs(10),
             log_sources_override: None,
-            wifi_scanner: None,
-            wifi_scan_backend: None,
             sta_wifi_scanner: default_sta_wifi_scanner(),
             wifi_platform_factory: default_wifi_platform_factory(),
             uploader_factory: default_uploader_factory(),
