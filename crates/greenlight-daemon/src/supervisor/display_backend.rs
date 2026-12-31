@@ -5,8 +5,8 @@
 use crate::kodo_host::linux_gles::KodoGlesHost;
 use greenlight_kodo::state::KodoEngine;
 use mzd_protocol::{
-    DrmYieldReason, GUEST_CAP_BOOT_UI, GUEST_CAP_BT_PAIRING_EVENTS, GUEST_CAP_EXTENDED_TELEMETRY,
-    GUEST_CAP_REVERSE_RENDER, StateSnapshot,
+    DrmYieldReason, GUEST_CAP_BOOT_UI, GUEST_CAP_BT_PAIRING_EVENTS, GUEST_CAP_CAMERA_MODE,
+    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, StateSnapshot,
 };
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ pub(super) const fn guest_ready_caps_for_display(has_display: bool) -> u32 {
             | GUEST_CAP_EXTENDED_TELEMETRY
             | GUEST_CAP_BT_PAIRING_EVENTS
             | mzd_protocol::GUEST_CAP_TUNER_STATE
+            | GUEST_CAP_CAMERA_MODE
     } else {
         0
     }

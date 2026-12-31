@@ -4,8 +4,8 @@ use mzd_protocol::VehicleSettingValue;
 
 use super::super::data::SettingRowId;
 use super::super::{
-    ConfirmKind, KodoAction, KodoEngine, KodoSettingValue, LifecycleOpKind, Screen, SettingKind,
-    SettingRow, SettingsRowAction, SettingsZone,
+    CameraModeUi, ConfirmKind, KodoAction, KodoEngine, KodoSettingValue, LifecycleOpKind, Screen,
+    SettingKind, SettingRow, SettingsRowAction, SettingsZone,
 };
 use super::SettingsRowTarget;
 
@@ -194,7 +194,13 @@ impl KodoEngine {
         }
     }
 
-    pub(crate) fn vehicle_setting_block_notice(badge: &'static str) -> &'static str {
+    pub(crate) fn vehicle_setting_block_notice(
+        row_id: SettingRowId,
+        badge: &'static str,
+    ) -> &'static str {
+        if row_id == SettingRowId::CameraMode && badge == "Park Required" {
+            return "Stop in Park or Neutral to change camera mode";
+        }
         match badge {
             "Ignition Required" => "Switch Ignition to ON to change vehicle settings",
             "Park Required" => "Shift to Park to change vehicle settings",
@@ -214,7 +220,7 @@ impl KodoEngine {
         if let Some(row) = self.rows_for_target(target).get(row_idx)
             && let Some(badge) = self.setting_row_disabled_badge(row.id)
         {
-            self.set_status_notice_for(Self::vehicle_setting_block_notice(badge), 3.0);
+            self.set_status_notice_for(Self::vehicle_setting_block_notice(row.id, badge), 3.0);
             return;
         }
         let mut changed_id: Option<SettingRowId> = None;
@@ -289,7 +295,7 @@ impl KodoEngine {
         if let Some(row) = self.rows_for_target(target).get(row_idx)
             && let Some(badge) = self.setting_row_disabled_badge(row.id)
         {
-            self.set_status_notice_for(Self::vehicle_setting_block_notice(badge), 3.0);
+            self.set_status_notice_for(Self::vehicle_setting_block_notice(row.id, badge), 3.0);
             return;
         }
         let mut changed_id: Option<SettingRowId> = None;
@@ -359,7 +365,7 @@ impl KodoEngine {
         if let Some(row) = self.rows_for_target(target).get(row_idx)
             && let Some(badge) = self.setting_row_disabled_badge(row.id)
         {
-            self.set_status_notice_for(Self::vehicle_setting_block_notice(badge), 3.0);
+            self.set_status_notice_for(Self::vehicle_setting_block_notice(row.id, badge), 3.0);
             return;
         }
         if let Some(SettingRow {
@@ -400,6 +406,9 @@ impl KodoEngine {
                 | SettingsRowTarget::Developer => self.set_cat_idx,
             };
             match row_id {
+                SettingRowId::CameraMode => {
+                    self.push_action(KodoAction::SetCameraMode(CameraModeUi::MODES[new_idx]));
+                }
                 SettingRowId::VehicleSetting(key) => {
                     if let Some(hal_val) = self.vehicle_state.cycle_index_to_value(key, new_idx) {
                         self.vehicle_state.set_bcm_value(key, &hal_val);

@@ -25,6 +25,22 @@ mzd-vm run --gui -- ./target/debug/greenlightd --cmu
 cargo run --locked -p greenlight-daemon --bin greenlightd -- --mzd-smoke /tmp/mzd-vm-run
 ```
 
+### Camera mode
+
+With the car parked and accessory power on, open **Settings → Display**. A manual gearbox can report Neutral or no gear at rest. The kit checks speed, gear, Reverse and power state before accepting a change. Use the Commander or tap **Camera Mode (Next Boot)**. Saving a preference leaves the current video stream and hardware Reverse priority unchanged.
+
+| Choice | Next boot |
+|---|---|
+| Standard 30i | Use the default interlaced capture path. |
+| Progressive 60p | Request hardware deinterlacing. The kit can fall back to Standard. |
+| Auto | Prefer hardware deinterlacing after the kit has recorded a prior camera lock. Otherwise use Standard. |
+
+**Active Camera Mode** shows the kit's negotiated path. It can differ from the saved preference during fallback. Check camera lock and frame delivery separately. Greenlight logs the boot preference, actual mode and next selection under `CAMERA_MODE`.
+
+Display sessions opt into `GUEST_CAP_CAMERA_MODE`. A compatible kit sends `EvtCameraMode` on connection and when status changes. Older kits omit both rows. Live USB and forced modes show only the active mode. Greenlight sends `SetCameraMode` and confirms the selection only after the kit acknowledges persistence. A rejection or timeout restores the last reported selection.
+
+To check persistence in a compatible `mzd-vm`, reuse the same data directory across launches. The active mode reads **Simulated** because the VM has no hardware capture path. Verify frame cadence, repeated Reverse entry and fallback on the target display before release.
+
 ---
 
 ## 2. ARMv7 Cross-Compile & Unified Live-USB / Two-Stage Packaging (`cargo xtask build-usb`)

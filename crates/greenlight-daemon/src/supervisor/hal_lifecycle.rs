@@ -203,6 +203,7 @@ impl SupervisorCtx {
                 self.handle_non_live_fm_nack(ack.status);
             }
         }
+        self.camera_mode_ack(id, ack);
         self.video.on_hal_ack(id, snap, clock.now);
         if let Some((key, status, state_changed)) =
             self.vehicle_echo_guard

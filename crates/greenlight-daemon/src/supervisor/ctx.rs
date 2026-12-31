@@ -5,6 +5,7 @@
 use super::FrameClock;
 use super::boot_waterfall::{BootWaterfall, flush_guest_storage_barrier};
 use super::bt_pairing::BtPairingSync;
+use super::camera::CameraControls;
 use super::dev_sync::{
     ApplyStagedUpdateRequest, DevSyncAction, DevSyncController, DevSyncOutputs, DevSyncVehicleCtx,
     StorageTarget, VehicleInterlock,
@@ -91,6 +92,7 @@ pub(super) struct SupervisorCtx {
     pub(super) input: InputPipeline,
     pub(super) storage: GuestStorage,
     pub(super) async_storage: Option<AsyncGuestStorageFlusher>,
+    pub(super) camera_controls: CameraControls,
     pub(super) engine: KodoEngine,
     pub(super) subsys: GuestSubsystems,
     pub(super) oem_icons_rx: Option<mpsc::Receiver<Option<OemIconSet>>>,
