@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! On-demand GLSL ES 1.00 shader program compilation and uniform location lookup.
 
 use std::time::Instant;
@@ -8,7 +9,8 @@ use crate::renderer::KodoRenderer;
 use crate::renderer::gl::GLuint;
 use crate::renderer::resources::{
     Blit2dProgram, CompositeProgram, CrestVeilProgram, KawaseProgram, MercuryProgram, MistProgram,
-    MsdfProgram, ReverseExtProgram, RibbonProgram, UnblurExtProgram, VolVeilProgram,
+    MsdfProgram, ReverseDeint2dProgram, ReverseExtProgram, RibbonProgram, UnblurExtProgram,
+    VolVeilProgram,
 };
 use crate::renderer::shaders;
 
@@ -195,7 +197,6 @@ impl KodoRenderer {
                             u_day_w: self.gl.uniform_loc(prog, "uDayW"),
                             u_rev_w: self.gl.uniform_loc(prog, "uRevW"),
                             u_transition: self.gl.uniform_loc(prog, "uTransition"),
-                            u_rev_deint: self.gl.uniform_loc(prog, "uRevDeint"),
                             prog,
                         };
                         self.log_lazy_ms("composite", t0);
@@ -310,7 +311,6 @@ impl KodoRenderer {
                         let p = ReverseExtProgram {
                             u_rev_tex: self.gl.uniform_loc(prog, "uReverseTex"),
                             u_rev_alpha: self.gl.uniform_loc(prog, "uRevAlpha"),
-                            u_deint: self.gl.uniform_loc(prog, "uDeint"),
                             prog,
                         };
                         self.log_lazy_ms("reverse_ext", t0);
@@ -320,6 +320,42 @@ impl KodoRenderer {
                     Err(e) => {
                         eprintln!("KODO_SHADER_ERR(reverse_ext): {e}");
                         self.programs.reverse_ext = LazySlot::Failed;
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    pub(in crate::renderer) fn ensure_reverse_deint_2d(&mut self) -> Option<ReverseDeint2dProgram> {
+        match self.programs.reverse_deint_2d {
+            LazySlot::Ready(p) => Some(p),
+            LazySlot::Failed => None,
+            LazySlot::Uninit => {
+                let Some(vs) = self.ensure_fullscreen_vs() else {
+                    self.programs.reverse_deint_2d = LazySlot::Failed;
+                    return None;
+                };
+                let t0 = Instant::now();
+                match self.gl.compile_program_with_vert(
+                    "reverse_deint_2d",
+                    vs,
+                    shaders::REVERSE_DEINT_2D_FRAG,
+                    &[(0, "aPos")],
+                ) {
+                    Ok(prog) => {
+                        let p = ReverseDeint2dProgram {
+                            u_rev_tex: self.gl.uniform_loc(prog, "uReverseTex"),
+                            u_deint: self.gl.uniform_loc(prog, "uDeint"),
+                            prog,
+                        };
+                        self.log_lazy_ms("reverse_deint_2d", t0);
+                        self.programs.reverse_deint_2d = LazySlot::Ready(p);
+                        Some(p)
+                    }
+                    Err(e) => {
+                        eprintln!("KODO_SHADER_ERR(reverse_deint_2d): {e}");
+                        self.programs.reverse_deint_2d = LazySlot::Failed;
                         None
                     }
                 }

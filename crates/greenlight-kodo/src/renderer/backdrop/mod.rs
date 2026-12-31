@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! PASS 3: Full-screen base composite (direct external-OES CarPlay, rack-focus un-blur, cached
 //! 160x96 pre-composited backdrop, and full-res 2D composite fallback).
 
@@ -5,8 +6,6 @@ mod kawase;
 mod reverse;
 
 pub use reverse::ReverseDeinterlaceState;
-#[cfg(test)]
-pub(in crate::renderer) use reverse::eval_reverse_deinterlace_rgb;
 
 use super::resources::{BackdropCacheKey, Blit2dProgram, CompositeProgram};
 use super::{BackdropDrawKind, KodoRenderer};
@@ -100,9 +99,6 @@ impl KodoRenderer {
                     spec.transition[3],
                 );
             }
-            if comp.u_rev_deint >= 0 {
-                (gl.uniform_4f)(comp.u_rev_deint, 0.0, 0.0, 0.0, 0.0);
-            }
 
             self.draw_static_2d_strip(self.vbo_fs_quad);
             (gl.active_texture)(GL_TEXTURE0);
@@ -124,9 +120,6 @@ impl KodoRenderer {
                 (gl.uniform_1i)(direct_ext.u_rev_tex, 0);
                 if direct_ext.u_rev_alpha >= 0 {
                     (gl.uniform_1f)(direct_ext.u_rev_alpha, 1.0);
-                }
-                if direct_ext.u_deint >= 0 {
-                    (gl.uniform_4f)(direct_ext.u_deint, 0.0, 0.0, 0.0, 0.0);
                 }
                 self.draw_static_2d_strip(self.vbo_fs_quad);
                 (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);

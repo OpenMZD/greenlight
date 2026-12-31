@@ -145,7 +145,20 @@ fn camera_mode_display_and_capture_log_labels_cover_fallback_sim_and_modes() {
         "unknown"
     );
 
-    // GLES2 60p deinterlacer activates only for interlaced live feeds (passthrough for vdic_60p & SimShm).
+    // GLES2 60p deinterlacer fails closed to passthrough unless Standard 30i is active or booted
+    // (passthrough on vdic_60p, boot=Progressive/Auto before actual, HAL disconnect None, & SimShm).
+    let prog_pending = status(
+        CameraMode::Progressive,
+        None,
+        CameraMode::Progressive,
+        CameraModeAccess::Persistent,
+    );
+    let auto_pending = status(
+        CameraMode::Auto,
+        None,
+        CameraMode::Auto,
+        CameraModeAccess::Persistent,
+    );
     assert!(camera_capture_is_interlaced(
         Some(DisplayBackendKind::DrmKms),
         Some(std_mode),
@@ -158,7 +171,15 @@ fn camera_mode_display_and_capture_log_labels_cover_fallback_sim_and_modes() {
         Some(DisplayBackendKind::DrmKms),
         Some(unknown),
     ));
-    assert!(camera_capture_is_interlaced(
+    assert!(!camera_capture_is_interlaced(
+        Some(DisplayBackendKind::DrmKms),
+        Some(prog_pending),
+    ));
+    assert!(!camera_capture_is_interlaced(
+        Some(DisplayBackendKind::DrmKms),
+        Some(auto_pending),
+    ));
+    assert!(!camera_capture_is_interlaced(
         Some(DisplayBackendKind::DrmKms),
         None,
     ));

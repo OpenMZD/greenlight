@@ -79,8 +79,9 @@ pub(super) fn capture_mode_log_label(
     }
 }
 
-/// True when the active Reverse camera capture pipeline emits interlaced-BT (`30i`) frames
-/// requiring single-pass GLES2 60p deinterlacing (passthrough on `vdic_60p` and `SimShm`).
+/// True only when the active Reverse camera capture pipeline is verified interlaced-BT (`30i`)
+/// or booted in `Standard` awaiting its first frame (fails closed to passthrough on `vdic_60p`,
+/// `boot == Progressive`/`Auto` before `actual`, `None` after HAL disconnect, and `SimShm`).
 pub(super) const fn camera_capture_is_interlaced(
     backend: Option<DisplayBackendKind>,
     status: Option<CameraModeStatus>,
@@ -88,10 +89,14 @@ pub(super) const fn camera_capture_is_interlaced(
     if matches!(backend, Some(DisplayBackendKind::SimShm)) {
         return false;
     }
-    !matches!(
+    matches!(
         status,
         Some(CameraModeStatus {
-            actual: Some(CameraMode::Progressive),
+            actual: Some(CameraMode::Standard),
+            ..
+        }) | Some(CameraModeStatus {
+            boot: CameraMode::Standard,
+            actual: None,
             ..
         })
     )

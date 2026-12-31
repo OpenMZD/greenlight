@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! On-demand lazy GLSL ES 1.00 shader compilation, FBO allocation, MSDF atlas upload,
 //! and incremental post-boot idle warmup (`<= 150 ms` cold TTFF).
 
@@ -82,10 +83,11 @@ impl KodoRenderer {
         }
     }
 
-    /// Pre-compile ONLY the single-pass `GL_TEXTURE_2D` Reverse camera blit shader (`vs_fullscreen`
-    /// + `composite`) when cold-booting or watchdog-respawning directly into hardware Reverse.
+    /// Pre-compile ONLY the single-pass `GL_TEXTURE_2D` Reverse camera shaders (`composite` +
+    /// minimal 1-sampler `reverse_deint_2d`) when cold-booting or watchdog-respawning into Reverse.
     pub fn warm_reverse_path(&mut self) {
         let _ = self.ensure_composite();
+        let _ = self.ensure_reverse_deint_2d();
     }
 
     /// Incrementally warm at most ONE deferred shader/FBO/atlas resource on settled post-boot
@@ -177,6 +179,10 @@ impl KodoRenderer {
         }
         if self.programs.vol_veil.is_uninit() {
             let _ = self.ensure_vol_veil();
+            return true;
+        }
+        if self.programs.reverse_deint_2d.is_uninit() {
+            let _ = self.ensure_reverse_deint_2d();
             return true;
         }
         false

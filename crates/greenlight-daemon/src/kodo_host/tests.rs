@@ -711,8 +711,19 @@ fn reverse_field_pacer_alternates_bottom_then_top_and_holds_across_cadence_slip(
         [0.0, 0.0, 0.0, 0.0]
     );
 
-    // Re-enabling and clearing stream resets phase cleanly to 0.
+    // Non-480p heights fail closed to passthrough (`source_height = 0` -> `[0,0,0,0]`).
     pacer.set_interlaced(true);
+    pacer.set_source_height(576);
+    assert_eq!(pacer.renderer_state().source_height, 0);
+    assert!(!pacer.renderer_state().is_active());
+    assert_eq!(
+        pacer.renderer_state().to_uniform_vec4(),
+        [0.0, 0.0, 0.0, 0.0]
+    );
+    pacer.set_source_height(480);
+    assert!(pacer.renderer_state().is_active());
+
+    // Re-enabling and clearing stream resets phase cleanly to 0.
     pacer.on_reverse_vsync_swapped();
     assert_eq!(pacer.renderer_state().field_phase, 1);
     pacer.reset();

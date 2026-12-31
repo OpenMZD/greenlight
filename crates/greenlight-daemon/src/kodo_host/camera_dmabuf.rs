@@ -37,8 +37,16 @@ impl ReverseFieldPacer {
     }
 
     pub(crate) fn set_source_height(&mut self, height: u32) {
-        if (4..=2048).contains(&height) {
+        if height == greenlight_kodo::SCREEN_H {
             self.source_height = height as u16;
+        } else {
+            if self.source_height != 0 {
+                gl_warn!(
+                    "CAMERA_DEINT_NON_480P_PASSTHROUGH: unsupported source height={height} (expected {}); disabling shader deinterlacing",
+                    greenlight_kodo::SCREEN_H
+                );
+            }
+            self.source_height = 0;
         }
     }
 

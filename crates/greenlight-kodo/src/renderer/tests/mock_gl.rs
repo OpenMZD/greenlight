@@ -711,13 +711,19 @@ pub static URIPPLE_4F_CALLS: AtomicUsize = AtomicUsize::new(0);
 const LOC_URIPPLE: GLint = 11;
 const LOC_UDEINT: GLint = 12;
 pub static LAST_DEINT_4F: std::sync::Mutex<[f32; 4]> = std::sync::Mutex::new([-1.0; 4]);
+pub static DEINT_4F_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 pub fn reset_last_deint_4f() {
     *LAST_DEINT_4F.lock().unwrap_or_else(|e| e.into_inner()) = [-1.0; 4];
+    DEINT_4F_CALLS.store(0, Ordering::SeqCst);
 }
 
 pub fn last_deint_4f() -> [f32; 4] {
     *LAST_DEINT_4F.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn deint_4f_calls() -> usize {
+    DEINT_4F_CALLS.load(Ordering::SeqCst)
 }
 
 unsafe extern "C" fn mock_get_uniform_location(_: GLuint, name: *const GLchar) -> GLint {
@@ -726,7 +732,7 @@ unsafe extern "C" fn mock_get_uniform_location(_: GLuint, name: *const GLchar) -
         if s == b"uRipple" {
             return LOC_URIPPLE;
         }
-        if s == b"uDeint" || s == b"uRevDeint" {
+        if s == b"uDeint" {
             return LOC_UDEINT;
         }
     }
@@ -846,6 +852,7 @@ unsafe extern "C" fn mock_uniform_4f(loc: GLint, x: GLfloat, y: GLfloat, z: GLfl
     if loc == LOC_URIPPLE {
         URIPPLE_4F_CALLS.fetch_add(1, Ordering::SeqCst);
     } else if loc == LOC_UDEINT {
+        DEINT_4F_CALLS.fetch_add(1, Ordering::SeqCst);
         *LAST_DEINT_4F.lock().unwrap_or_else(|e| e.into_inner()) = [x, y, z, w];
     }
 }

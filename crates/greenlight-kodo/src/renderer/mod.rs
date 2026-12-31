@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Kodo Obsidian Zero-Allocation GLES2 Renderer (`<= 8.0 ms` Vivante GC2000 budget).
 //!
 //! Architecture overview:
@@ -282,7 +283,7 @@ impl KodoRenderer {
         self.last_stats
     }
 
-    /// Configure single-pass motion-adaptive 60p deinterlacing for the Reverse camera pass.
+    /// Configure single-frame spatial comb-adaptive 60p deinterlacing for the Reverse camera pass.
     #[inline]
     pub fn set_reverse_deinterlace(&mut self, state: ReverseDeinterlaceState) {
         self.reverse_deint = state;
