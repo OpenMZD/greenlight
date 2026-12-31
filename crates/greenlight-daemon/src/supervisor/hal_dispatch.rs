@@ -286,7 +286,8 @@ impl SupervisorCtx {
             | HalEvent::KeylessAndDriver(_)
             | HalEvent::ParkingSensors(_)
             | HalEvent::HudStatus(_)
-            | HalEvent::VehicleClock(_) => {}
+            | HalEvent::VehicleClock(_)
+            | HalEvent::TunerState { .. } => {}
         }
     }
 

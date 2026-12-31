@@ -36,6 +36,7 @@ fn session_event(
         connected,
         device_name: device_name.map(str::to_string),
         wireless,
+        peer_ip: None,
         bt_mac: bt_mac.map(str::to_string),
         session_id,
     }

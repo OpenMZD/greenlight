@@ -1759,13 +1759,14 @@ fn typed_power_display_state_tracks_prewake_awake_crank_quiescing_and_screen_off
     assert!(!sync.is_screen_blanked());
 }
 
-fn bench_wireless_session(connected: bool, mac: Option<&str>) -> ContinuityEvent {
+fn bench_wireless_session(connected: bool, mac: Option<&str>, session_id: u64) -> ContinuityEvent {
     ContinuityEvent::SessionState {
         connected,
         device_name: connected.then(|| "Bench iPhone".into()),
         wireless: true,
         peer_ip: None,
         bt_mac: mac.map(String::from),
+        session_id,
     }
 }
 
@@ -1828,7 +1829,7 @@ fn bare_no_tau_bench_cancelled_quiesce_recovers_carplay_while_keeping_audio_unre
     let mac = "AA:BB:CC:DD:EE:FF";
     let paired = [make_bt_device(mac, "Bench iPhone", false, false)];
     subsys.on_continuity_event(
-        bench_wireless_session(true, Some(mac)),
+        bench_wireless_session(true, Some(mac), 1),
         1_000,
         &mut engine,
         1.0,
@@ -1838,7 +1839,7 @@ fn bare_no_tau_bench_cancelled_quiesce_recovers_carplay_while_keeping_audio_unre
     engine.handle_input(KodoInput::WakeSleep { awake: false }, 2.0);
     subsys.on_shutdown_carplay_disconnect_sent(true);
     subsys.on_continuity_event(
-        bench_wireless_session(false, None),
+        bench_wireless_session(false, None, 1),
         2_050,
         &mut engine,
         2.05,
@@ -1892,12 +1893,17 @@ fn bare_no_tau_bench_cancelled_quiesce_recovers_carplay_while_keeping_audio_unre
     subsys.set_power_awake(true);
     assert!(!subsys.is_audio_output_ready());
     subsys.on_continuity_event(
-        bench_wireless_session(true, Some(mac)),
+        bench_wireless_session(true, Some(mac), 2),
         5_000,
         &mut engine,
         5.0,
     );
-    subsys.on_continuity_event(bench_wireless_session(false, None), 5_100, &mut engine, 5.1);
+    subsys.on_continuity_event(
+        bench_wireless_session(false, None, 2),
+        5_100,
+        &mut engine,
+        5.1,
+    );
     subsys.outbox_continuity.clear();
     assert!(!subsys.tick_cancelled_quiesce_recovery(
         7_000,

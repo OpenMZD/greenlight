@@ -228,7 +228,7 @@ impl SupervisorCtx {
             ))));
             return;
         }
-        match self.hal.request_apply_staged_update(None, req) {
+        match self.hal.request_apply_staged_update(req) {
             Ok(id) => gl_log!("DEV_SYNC_APPLY_STAGED_DISPATCHED: id={id}"),
             Err(notice) => {
                 gl_warn!("DEV_SYNC_APPLY_STAGED_UNAVAILABLE: {notice}");

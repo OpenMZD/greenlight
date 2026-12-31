@@ -13,16 +13,6 @@ use greenlight_kodo::state::{
 };
 use mzd_protocol::{CarKey, HalCommand};
 
-fn wireless_driver_session() -> ContinuityEvent {
-    ContinuityEvent::SessionState {
-        connected: true,
-        device_name: Some("Driver iPhone".into()),
-        wireless: true,
-        peer_ip: None,
-        bt_mac: None,
-    }
-}
-
 #[test]
 fn v1_silicon_p1_pairing_mode_blocks_bouncing_carplay_session_video_modes_and_wifi_coex() {
     let mut engine = KodoEngine::new_live();

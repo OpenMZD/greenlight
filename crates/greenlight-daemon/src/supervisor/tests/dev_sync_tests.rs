@@ -359,7 +359,7 @@ impl TestHarness {
             ap_iface: "wlan0".to_string(),
             hostapd_conf_path: hostapd_conf,
             mzd_persist_dir,
-            staged_update_supported: false,
+            staged_update_supported: true,
             dev_diag_ram_marker: sys_dir.join("dev-diag-ram"),
             diag_queue_dir,
             ssh_runtime_dir,
@@ -3867,7 +3867,9 @@ fn hal_bridge_apply_staged_resolves_only_on_deferred_ack_and_fails_on_disconnect
     use crate::supervisor::dev_sync::ApplyStagedUpdateRequest;
     use crate::supervisor::hal_bridge::HalBridge;
     use greenlight_sync::ApplyStagedUpdateError;
-    use mzd_protocol::{AckStatus, HAL_SOCK_FILE, HalAck, HalServer, UsbUpdateMode};
+    use mzd_protocol::{
+        AckStatus, HAL_SOCK_FILE, HalAck, HalCommand, HalFrame, HalServer, UsbUpdateMode,
+    };
     use std::sync::mpsc;
 
     let td = TempDirGuard::new("hal-staged-ack");
@@ -3875,7 +3877,7 @@ fn hal_bridge_apply_staged_resolves_only_on_deferred_ack_and_fails_on_disconnect
     let mut client = MzdGuestClient::new(td.path());
     assert!(client.connect_with_wait(Duration::from_secs(1)));
     let dl = Instant::now() + Duration::from_secs(2);
-    let _srv_conn = loop {
+    let mut srv_conn = loop {
         if let Ok(Some(c)) = hal_srv.accept_nonblocking() {
             break c;
         }
@@ -3885,26 +3887,33 @@ fn hal_bridge_apply_staged_resolves_only_on_deferred_ack_and_fails_on_disconnect
     let mut bridge = HalBridge::from_client_for_test(client);
     let mut engine = KodoEngine::new();
 
-    // 1. `mode = None` fails closed immediately without queuing any ACK.
-    let (tx0, rx0) = mpsc::sync_channel(1);
-    assert!(
-        bridge
-            .request_apply_staged_update(None, ApplyStagedUpdateRequest::new(Some(tx0)))
-            .is_err()
-    );
-    assert!(matches!(
-        rx0.try_recv(),
-        Ok(Err(ApplyStagedUpdateError::Unavailable(_)))
-    ));
-
-    // 2. Live dispatch defers resolution strictly until matching HalFrame::Ack(Ok).
+    // 1. Live dispatch sends UsbUpdateMode::ApplyStaged over hal.sock and defers resolution
+    //    strictly until matching HalFrame::Ack(Ok).
     let (tx1, rx1) = mpsc::sync_channel(1);
     let cmd_id = bridge
-        .request_apply_staged_update(
-            Some(UsbUpdateMode::Install),
-            ApplyStagedUpdateRequest::new(Some(tx1)),
-        )
+        .request_apply_staged_update(ApplyStagedUpdateRequest::new(Some(tx1)))
         .unwrap();
+    let dl_wire = Instant::now() + Duration::from_secs(2);
+    let wire_frame = loop {
+        if let Ok(Some(f)) = srv_conn.try_recv() {
+            break f;
+        }
+        assert!(
+            Instant::now() < dl_wire,
+            "timed out receiving ApplyStaged command"
+        );
+        thread::sleep(Duration::from_millis(2));
+    };
+    assert!(matches!(
+        wire_frame,
+        HalFrame::Command {
+            id,
+            want_ack: true,
+            cmd: HalCommand::UsbUpdate {
+                mode: UsbUpdateMode::ApplyStaged
+            },
+        } if id == cmd_id
+    ));
     assert!(
         rx1.try_recv().is_err(),
         "must not resolve before HalFrame::Ack arrives"
@@ -3914,10 +3923,7 @@ fn hal_bridge_apply_staged_resolves_only_on_deferred_ack_and_fails_on_disconnect
     let (tx_dup, rx_dup) = mpsc::sync_channel(1);
     assert!(
         bridge
-            .request_apply_staged_update(
-                Some(UsbUpdateMode::Install),
-                ApplyStagedUpdateRequest::new(Some(tx_dup)),
-            )
+            .request_apply_staged_update(ApplyStagedUpdateRequest::new(Some(tx_dup)))
             .is_err()
     );
     assert!(matches!(
@@ -3951,13 +3957,10 @@ fn hal_bridge_apply_staged_resolves_only_on_deferred_ack_and_fails_on_disconnect
     );
     assert_eq!(rx1.try_recv().unwrap(), Ok(()));
 
-    // 3. Matching BlockedByInterlock ACK fails closed with Unavailable.
+    // 2. Matching BlockedByInterlock ACK fails closed with Unavailable.
     let (tx2, rx2) = mpsc::sync_channel(1);
     let cmd_id2 = bridge
-        .request_apply_staged_update(
-            Some(UsbUpdateMode::Install),
-            ApplyStagedUpdateRequest::new(Some(tx2)),
-        )
+        .request_apply_staged_update(ApplyStagedUpdateRequest::new(Some(tx2)))
         .unwrap();
     bridge.handle_lifecycle_ack(
         cmd_id2,
@@ -3976,13 +3979,10 @@ fn hal_bridge_apply_staged_resolves_only_on_deferred_ack_and_fails_on_disconnect
         ))
     );
 
-    // 4. HAL disconnect (`fail_pending_apply_staged`) fails closed immediately.
+    // 3. HAL disconnect (`fail_pending_apply_staged`) fails closed immediately.
     let (tx3, rx3) = mpsc::sync_channel(1);
     let _cmd_id3 = bridge
-        .request_apply_staged_update(
-            Some(UsbUpdateMode::Install),
-            ApplyStagedUpdateRequest::new(Some(tx3)),
-        )
+        .request_apply_staged_update(ApplyStagedUpdateRequest::new(Some(tx3)))
         .unwrap();
     bridge.fail_pending_apply_staged("Mazda HAL disconnected");
     assert_eq!(

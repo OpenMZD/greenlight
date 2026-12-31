@@ -40,6 +40,7 @@ struct SessionEvt<'a> {
     wireless: bool,
     peer_ip: Option<&'a str>,
     bt_mac: Option<&'a str>,
+    session_id: u64,
     ts_ms: u64,
 }
 
@@ -51,11 +52,24 @@ fn send_session(subsys: &mut GuestSubsystems, eng: &mut KodoEngine, ev: SessionE
             wireless: ev.wireless,
             peer_ip: ev.peer_ip.map(str::to_string),
             bt_mac: ev.bt_mac.map(str::to_string),
+            session_id: ev.session_id,
         },
         ev.ts_ms,
         eng,
         ev.ts_ms as f64 / 1000.0,
     );
+}
+
+fn next_session_id(subsys: &GuestSubsystems) -> u64 {
+    subsys.latest_seen_session_id().unwrap_or(0) + 1
+}
+
+fn current_session_id(subsys: &GuestSubsystems) -> u64 {
+    subsys
+        .active_session_id()
+        .or_else(|| subsys.tearing_down_session_id())
+        .or_else(|| subsys.latest_seen_session_id())
+        .unwrap_or(1)
 }
 
 fn connect_wireless(
@@ -66,6 +80,7 @@ fn connect_wireless(
     bt_mac: Option<&str>,
     ts_ms: u64,
 ) {
+    let session_id = next_session_id(subsys);
     send_session(
         subsys,
         eng,
@@ -75,6 +90,31 @@ fn connect_wireless(
             wireless: true,
             peer_ip: Some(peer_ip),
             bt_mac,
+            session_id,
+            ts_ms,
+        },
+    );
+}
+
+fn refresh_wireless(
+    subsys: &mut GuestSubsystems,
+    eng: &mut KodoEngine,
+    name: &str,
+    peer_ip: &str,
+    bt_mac: Option<&str>,
+    ts_ms: u64,
+) {
+    let session_id = current_session_id(subsys);
+    send_session(
+        subsys,
+        eng,
+        SessionEvt {
+            connected: true,
+            name: Some(name),
+            wireless: true,
+            peer_ip: Some(peer_ip),
+            bt_mac,
+            session_id,
             ts_ms,
         },
     );
@@ -86,6 +126,7 @@ fn disconnect_session(
     wireless: bool,
     ts_ms: u64,
 ) {
+    let session_id = current_session_id(subsys);
     send_session(
         subsys,
         eng,
@@ -95,6 +136,7 @@ fn disconnect_session(
             wireless,
             peer_ip: None,
             bt_mac: None,
+            session_id,
             ts_ms,
         },
     );
@@ -151,7 +193,7 @@ fn wifi_sta_evict_arms_on_disconnect_switch_and_forget_flushes_on_session_end() 
     );
     assert_eq!(subsys.known_peer_ip_for_mac(mac_a), None);
 
-    connect_wireless(
+    refresh_wireless(
         &mut subsys,
         &mut eng,
         "Phone A",
@@ -316,6 +358,7 @@ fn wifi_sta_evict_never_fires_on_involuntary_drop_wired_usb_or_shutdown_quiesce(
     // 3. Wired USB session never records a wlan0 peer IP and never emits EvictWifiSta on
     //    disconnect, even if the caller passes a bt_mac cached from an earlier wireless session.
     subsys.set_power_awake(true);
+    let usb_sid = next_session_id(&subsys);
     send_session(
         &mut subsys,
         &mut eng,
@@ -325,6 +368,7 @@ fn wifi_sta_evict_never_fires_on_involuntary_drop_wired_usb_or_shutdown_quiesce(
             wireless: false,
             peer_ip: Some("192.168.100.109"),
             bt_mac: None,
+            session_id: usb_sid,
             ts_ms: 3_000,
         },
     );
@@ -394,7 +438,7 @@ fn wifi_sta_evict_recycled_dhcp_ip_and_dying_session_refresh_isolation() {
     //    SessionState(false) MUST keep armed eviction intact and flush on SessionState(false)!
     subsys.on_disconnect_carplay_session(Some(mac_b.into()), false, false, 2_000, &mut eng, 2.0);
     assert!(evict_cmds(&mut subsys).is_empty());
-    connect_wireless(
+    refresh_wireless(
         &mut subsys,
         &mut eng,
         "Phone B",
@@ -457,7 +501,7 @@ fn wifi_sta_evict_survives_inflight_refresh_after_force_local_teardown() {
     );
     subsys.on_disconnect_carplay_session(Some(mac_a.into()), false, true, 1_050, &mut eng, 1.05);
     assert!(evict_cmds(&mut subsys).is_empty());
-    connect_wireless(
+    refresh_wireless(
         &mut subsys,
         &mut eng,
         "Phone A",
@@ -489,7 +533,7 @@ fn wifi_sta_evict_survives_inflight_refresh_after_force_local_teardown() {
     );
     assert_eq!(subsys.known_peer_ip_for_mac(mac_a), None);
     assert!(evict_cmds(&mut subsys).is_empty());
-    connect_wireless(
+    refresh_wireless(
         &mut subsys,
         &mut eng,
         "Phone A",
@@ -518,7 +562,7 @@ fn wifi_sta_evict_survives_inflight_refresh_after_force_local_teardown() {
     );
     subsys.on_clear_carplay_pairings(true, 3_050, &mut eng, 3.05);
     assert!(evict_cmds(&mut subsys).is_empty());
-    connect_wireless(
+    refresh_wireless(
         &mut subsys,
         &mut eng,
         "Phone A",
@@ -557,7 +601,7 @@ fn wifi_sta_evict_survives_inflight_refresh_after_force_local_teardown() {
         4.05,
     );
     assert!(evict_cmds(&mut subsys).is_empty());
-    connect_wireless(
+    refresh_wireless(
         &mut subsys,
         &mut eng,
         "iPhone",
@@ -658,7 +702,7 @@ fn wifi_sta_evict_cancels_on_rapid_reconnect_without_bt_mac_and_preserves_clear_
     );
     subsys.on_set_pairing_mode(false);
     // Also simulate an in-flight SessionState(true) followed by a single-IP Disconnect arm.
-    connect_wireless(
+    refresh_wireless(
         &mut subsys,
         &mut eng,
         "Phone A",
