@@ -128,7 +128,22 @@ impl GuestSubsystems {
         if connected && self.is_bt_pairing_active() {
             return;
         }
-        let will_be_fresh = connected && (!self.modes.carplay_connected() || distinct_device);
+        let was_connected = self.modes.carplay_connected();
+        let replaced_distinct_device = connected && was_connected && distinct_device;
+        if replaced_distinct_device {
+            // Drop the displaced phone's Controller-owned app states before reconciling focus
+            // for the replacement phone so stale PhoneCall/Speech borrows do not leak across peers.
+            if self.modes.phone_call_owner() == Some(Entity::Controller) {
+                let _ = self.modes.set_phone_call(None);
+            }
+            if self.modes.speech_state().map(|s| s.entity) == Some(Entity::Controller) {
+                let _ = self.modes.set_speech(None);
+            }
+            if self.modes.turn_by_turn_owner() == Some(Entity::Controller) {
+                let _ = self.modes.set_turn_by_turn(None);
+            }
+        }
+        let will_be_fresh = connected && (!was_connected || distinct_device);
         let night_cmd_slot = will_be_fresh.then(|| self.night_sync.on_carplay_connected());
         let icon_cmd = will_be_fresh
             .then(|| self.oem_icons.command_if_present())
@@ -167,17 +182,35 @@ impl GuestSubsystems {
             self.call_timer.clear();
             engine.handle_input(KodoInput::CallTimerSync(None), now_s);
             let out_hal = &mut self.outbox_hal;
-            self.audio_nav.reset_focus_on_carplay_disconnect(|cmd| {
+            let was_voice_or_call = self.audio_nav.reset_focus_on_carplay_disconnect(|cmd| {
                 push_bounded(out_hal, cmd, "hal");
             });
+            if was_voice_or_call {
+                self.push_directive(DaemonDirective::ResumeNativeUsbAudio);
+            }
             if let Some(cmd) = self.hud_nav.clear_if_active("session_disconnect") {
+                self.push_hal(cmd);
+            }
+        } else if replaced_distinct_device {
+            // Disconnect-free 2-phone takeover: drop the previous phone's call/speech/nav focus,
+            // call timer, and HUD turn so stale state never leaks into the replacement session.
+            self.call_timer.clear();
+            engine.handle_input(KodoInput::CallTimerSync(None), now_s);
+            let out_hal = &mut self.outbox_hal;
+            let was_voice_or_call = self.audio_nav.reset_focus_on_carplay_disconnect(|cmd| {
+                push_bounded(out_hal, cmd, "hal");
+            });
+            if was_voice_or_call {
+                self.push_directive(DaemonDirective::ResumeNativeUsbAudio);
+            }
+            if let Some(cmd) = self.hud_nav.clear_if_active("distinct_device_takeover") {
                 self.push_hal(cmd);
             }
         }
     }
 
-    fn apply_call_focus_edge(&mut self, call_edge: Option<bool>) {
-        if let Some(edge_active) = call_edge {
+    fn apply_transient_audio_interruption_edge(&mut self, interruption_edge: Option<bool>) {
+        if let Some(edge_active) = interruption_edge {
             self.push_directive(if edge_active {
                 DaemonDirective::PauseNativeUsbAudio
             } else {
@@ -216,15 +249,17 @@ impl GuestSubsystems {
                 now_s,
             ),
             ContinuityEvent::ModesChanged { snapshot } => {
-                let speech_now = snapshot.speech.is_some();
+                let speech_now = snapshot
+                    .speech
+                    .is_some_and(|s| s.entity == Entity::Controller);
                 let phone_call_now = snapshot.phone_call == Some(Entity::Controller);
                 let out_hal = &mut self.outbox_hal;
-                let call_edge =
+                let interruption_edge =
                     self.audio_nav
                         .on_modes_audio_changed(speech_now, phone_call_now, |cmd| {
                             push_bounded(out_hal, cmd, "hal");
                         });
-                self.apply_call_focus_edge(call_edge);
+                self.apply_transient_audio_interruption_edge(interruption_edge);
                 let bt_pairing = self.is_bt_pairing_active();
                 let mut out = FocusOutboxes {
                     continuity: &mut self.outbox_continuity,
@@ -248,10 +283,10 @@ impl GuestSubsystems {
                         | CallStatus::Holding
                 );
                 let out_hal = &mut self.outbox_hal;
-                let call_edge = self
+                let interruption_edge = self
                     .audio_nav
                     .on_call_state_changed(active, |cmd| push_bounded(out_hal, cmd, "hal"));
-                self.apply_call_focus_edge(call_edge);
+                self.apply_transient_audio_interruption_edge(interruption_edge);
                 self.call_timer.update(&call, now_ms);
                 engine.handle_input(
                     KodoInput::CallTimerSync(self.call_timer.elapsed_secs(now_ms)),

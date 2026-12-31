@@ -331,13 +331,13 @@ impl AudioNavController {
             });
         }
         self.focus.emitted_voice_or_call = want;
-        let prev_call = prev == VoiceOrCallFocus::Call;
-        let want_call = want == VoiceOrCallFocus::Call;
-        (want_call != prev_call).then_some(want_call)
+        let prev_busy = prev != VoiceOrCallFocus::None;
+        let want_busy = want != VoiceOrCallFocus::None;
+        (want_busy != prev_busy).then_some(want_busy)
     }
 
     /// Update CarPlay `ModesChanged` speech and phone-call audio focus inputs.
-    /// Returns `Some(active)` strictly on effective `Call` focus edge transitions.
+    /// Returns `Some(active)` strictly on transient `Voice`/`Call` interruption edge transitions.
     pub(super) fn on_modes_audio_changed(
         &mut self,
         speech_active: bool,
@@ -350,7 +350,7 @@ impl AudioNavController {
     }
 
     /// Update iAP2 `CallState` audio focus input.
-    /// Returns `Some(active)` strictly on effective `Call` focus edge transitions.
+    /// Returns `Some(active)` strictly on transient `Voice`/`Call` interruption edge transitions.
     pub(super) fn on_call_state_changed(
         &mut self,
         active: bool,
@@ -371,10 +371,14 @@ impl AudioNavController {
         None
     }
 
+    /// Clear all CarPlay audio focus inputs/emitted state on disconnect or distinct-device takeover.
+    /// Returns `true` iff a transient `Voice` or `Call` focus interruption was active (so the caller
+    /// can emit `ResumeNativeUsbAudio`).
     pub(super) fn reset_focus_on_carplay_disconnect(
         &mut self,
         mut push_hal: impl FnMut(HalCommand),
-    ) {
+    ) -> bool {
+        let was_voice_or_call = self.focus.emitted_voice_or_call != VoiceOrCallFocus::None;
         self.focus.call_state_active = false;
         self.focus.modes_phone_call_active = false;
         self.focus.modes_speech_active = false;
@@ -390,6 +394,7 @@ impl AudioNavController {
                 active: false,
             });
         }
+        was_voice_or_call
     }
 
     pub(super) fn tick_nav_split_tail(
