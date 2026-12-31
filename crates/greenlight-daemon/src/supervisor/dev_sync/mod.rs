@@ -304,7 +304,7 @@ impl DevSyncController {
             self.enforce_unparked_or_sleep_interlock(vctx, &mut out);
         }
 
-        self.poll_qr_setup(vctx, &mut out);
+        self.poll_qr_setup(vctx, now, &mut out);
         self.poll_live_ssh(vctx, now, &mut out);
         self.poll_standing_ssh(vctx, now, &mut out);
         self.poll_upload(vctx, now, &mut out);
@@ -322,7 +322,6 @@ impl DevSyncController {
         match &self.wlan0 {
             Wlan0RadioState::ApCompanion(_) => self.stop_qr_setup(true, out),
             Wlan0RadioState::StaLiveSsh(_) => self.stop_live_ssh_async(restore_ap, out),
-            Wlan0RadioState::StaManualUpload(_) => self.cancel_active_upload(restore_ap, out),
             Wlan0RadioState::ApIdle
             | Wlan0RadioState::StaPowerHoldUpload(_)
             | Wlan0RadioState::Draining(_)
@@ -341,7 +340,7 @@ impl DevSyncController {
     pub(super) fn preempt_radios_for_sleep(&mut self, out: &mut DevSyncOutputs) {
         match &self.wlan0 {
             Wlan0RadioState::ApCompanion(_) => self.stop_qr_setup(true, out),
-            Wlan0RadioState::StaManualUpload(_) | Wlan0RadioState::StaPowerHoldUpload(_) => {
+            Wlan0RadioState::StaPowerHoldUpload(_) => {
                 self.cancel_active_upload(false, out);
             }
             Wlan0RadioState::StaLiveSsh(_) => self.stop_live_ssh_async(false, out),
@@ -416,10 +415,8 @@ impl DevSyncController {
 
     #[cfg(test)]
     pub(super) fn is_upload_running(&self) -> bool {
-        matches!(
-            self.wlan0,
-            Wlan0RadioState::StaManualUpload(_) | Wlan0RadioState::StaPowerHoldUpload(_)
-        ) || matches!(self.aux_wlan1, AuxWlan1Job::ManualUpload(_))
+        matches!(self.wlan0, Wlan0RadioState::StaPowerHoldUpload(_))
+            || matches!(self.aux_wlan1, AuxWlan1Job::ManualUpload(_))
     }
 
     #[cfg(test)]

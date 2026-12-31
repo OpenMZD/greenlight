@@ -129,6 +129,14 @@ impl ParsedUploadUrl {
             UploadScheme::HttpLan => format!("http://{}:{}{}", self.host, self.port, self.path),
         }
     }
+
+    /// Render the Fetch / CSP origin string (`https://<host>` or `http://<ip>:<port>`).
+    pub fn origin_string(&self) -> String {
+        match self.scheme {
+            UploadScheme::Https => format!("https://{}", self.host),
+            UploadScheme::HttpLan => format!("http://{}:{}", self.host, self.port),
+        }
+    }
 }
 
 /// Policy controlling whether loopback HTTP endpoints are accepted (strict `false` in production).

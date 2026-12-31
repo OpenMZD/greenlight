@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Same-origin JSON & binary API handlers for the quiet Kodo Obsidian Mobile Companion server
-//! (`/api/state`, `/api/wifi/scan`, `/api/settings`, `/api/upload-now`, `/api/logs/latest`).
+//! (`/api/state`, `/api/wifi/scan`, `/api/settings`, `/api/logs/latest`,
+//! `/api/logs/relay-meta`, `/api/logs/relay-complete`).
 
 use super::ServerState;
 use super::http::{HttpRequest, json_quote, write_binary_download_response, write_response};
@@ -10,14 +11,19 @@ use super::wifi_scan::{
 };
 use crate::config::{
     DEFAULT_TELEMETRY_UPLOAD_URL, DevSyncConfig, MAX_SAVED_WIFI_NETWORKS, SavedWifiNetwork,
-    WifiAuth, WifiConnectMode,
+    WifiAuth, WifiConnectMode, validate_bearer_token, validate_upload_url_with_policy,
 };
 use crate::crypto::zeroize_string;
-use crate::logs::{LogBundleError, LogBundleSources, build_ram_log_bundle_cancelable};
+use crate::logs::{
+    LogBundleError, LogBundleSources, build_ram_log_bundle_cancelable, build_s3_object_url,
+    format_s3_bundle_filename,
+};
 use crate::ota::read_last_boot_error;
 use serde::{Deserialize, Serialize};
 use std::net::TcpStream;
 use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Live status metadata surfaced on the Companion page `About` section.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,8 +68,8 @@ pub enum CompanionEvent {
     ClientConnected,
     /// User added/edited/removed a Wi-Fi slot or toggled updates/diagnostics/custom server.
     ConfigUpdated(DevSyncConfig),
-    /// User tapped `Send Diagnostics` on the parked Companion page.
-    UploadNowRequested,
+    /// Phone browser completed direct cellular/internet relay upload of a diagnostics bundle.
+    DiagnosticsRelayed,
 }
 
 #[derive(Serialize)]
@@ -354,25 +360,139 @@ pub(super) fn handle_api_post_settings(
     send_state_json(stream, &next_cfg, state);
 }
 
-pub(super) fn handle_api_upload_now(stream: &mut TcpStream, state: &ServerState) {
-    state.emit_event(CompanionEvent::UploadNowRequested);
+#[derive(Serialize)]
+struct RelayMetaResponse {
+    target_url: String,
+    filename: String,
+    device_id: String,
+    os_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bearer_token: Option<String>,
+}
+
+impl Drop for RelayMetaResponse {
+    fn drop(&mut self) {
+        if let Some(ref mut tok) = self.bearer_token {
+            zeroize_string(tok);
+        }
+    }
+}
+
+fn sanitize_relay_version(raw: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        .take(32)
+        .collect();
+    if clean.is_empty() {
+        "0.0.0".to_string()
+    } else {
+        clean
+    }
+}
+
+pub(super) fn handle_api_logs_relay_meta(stream: &mut TcpStream, state: &ServerState) {
+    let mut guard = state.config.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next_cfg = guard.clone();
+    refresh_non_companion_fields_from_disk(state.state_dir.as_deref(), &mut next_cfg);
+
+    let parsed_url = match validate_upload_url_with_policy(
+        next_cfg.effective_upload_url(),
+        state.upload_url_policy,
+    ) {
+        Ok(u) => u,
+        Err(e) => {
+            send_json_error(stream, 400, &e.to_string());
+            return;
+        }
+    };
+    if let Some(ref tok) = next_cfg.upload_bearer_token
+        && let Err(e) = validate_bearer_token(tok)
+    {
+        send_json_error(stream, 400, &e.to_string());
+        return;
+    }
+
+    let mut device_id_created = false;
+    if next_cfg.device_id.is_none() {
+        if let Err(e) = next_cfg.ensure_device_id() {
+            send_json_error(stream, 500, &format!("failed assigning device_id: {e}"));
+            return;
+        }
+        if let Some(ref dir) = state.state_dir
+            && let Err(e) = next_cfg.save_to_dir(dir)
+        {
+            send_json_error(stream, 500, &format!("failed saving device_id: {e}"));
+            return;
+        }
+        *guard = next_cfg.clone();
+        device_id_created = true;
+    }
+    drop(guard);
+
+    if device_id_created {
+        state.emit_event(CompanionEvent::ConfigUpdated(next_cfg.clone()));
+    }
+
+    let Some(device_id) = next_cfg.device_id.clone() else {
+        send_json_error(stream, 500, "device_id unavailable");
+        return;
+    };
+
+    let os_version = sanitize_relay_version(&state.status.os_version);
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let filename = format_s3_bundle_filename(now_epoch, &os_version);
+    let target_url = match build_s3_object_url(&parsed_url.to_url_string(), &device_id, &filename) {
+        Ok(url) => url,
+        Err(e) => {
+            send_json_error(stream, 500, &e.to_string());
+            return;
+        }
+    };
+
+    let payload = RelayMetaResponse {
+        target_url,
+        filename,
+        device_id,
+        os_version,
+        bearer_token: next_cfg.upload_bearer_token.clone(),
+    };
+    match serde_json::to_string(&payload) {
+        Ok(mut json) => {
+            let _ = write_response(stream, 200, "application/json; charset=utf-8", &json);
+            zeroize_string(&mut json);
+        }
+        Err(_) => send_json_error(stream, 500, "Failed serializing relay metadata"),
+    }
+}
+
+pub(super) fn handle_api_logs_relay_complete(stream: &mut TcpStream, state: &ServerState) {
+    state.relayed_this_session.store(true, Ordering::Release);
+    state.emit_event(CompanionEvent::DiagnosticsRelayed);
     let _ = write_response(
         stream,
         200,
         "application/json; charset=utf-8",
-        "{\"ok\":true,\"status\":\"requested\"}\n",
+        "{\"ok\":true}\n",
     );
 }
 
 pub(super) fn handle_api_logs_latest(stream: &mut TcpStream, state: &ServerState) {
+    let cfg = state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let sources = if let Some(ref custom) = state.log_sources {
-        custom.clone()
+        let mut src = custom.clone();
+        if src.device_id.is_none() {
+            src.device_id = cfg.device_id.clone();
+        }
+        src
     } else {
-        let cfg = state
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         let mut src = LogBundleSources::from_dev_sync_config(&cfg, true);
         src.os_version = state.status.os_version.clone();
         src
@@ -410,6 +530,11 @@ pub(super) fn send_state_json(stream: &mut TcpStream, cfg: &DevSyncConfig, state
         .mzd_persist_dir
         .as_deref()
         .and_then(|dir| read_last_boot_error(dir).ok().flatten());
+    let last_sync_label = if state.relayed_this_session.load(Ordering::Acquire) {
+        "Just now"
+    } else {
+        status.last_sync_label.as_str()
+    };
     let payload = StateResponse {
         can_scan_wifi: state.can_scan_wifi(),
         max_networks: MAX_SAVED_WIFI_NETWORKS,
@@ -433,7 +558,7 @@ pub(super) fn send_state_json(stream: &mut TcpStream, cfg: &DevSyncConfig, state
         device_id: cfg.device_id.clone(),
         queued_logs_count: status.queued_logs_count,
         queued_logs_bytes: status.queued_logs_bytes,
-        last_sync_label: &status.last_sync_label,
+        last_sync_label,
         os_version: &status.os_version,
         vip_link_label: &status.vip_link_label,
     };

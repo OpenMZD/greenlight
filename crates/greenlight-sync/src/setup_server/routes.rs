@@ -7,14 +7,14 @@
 
 use super::ServerState;
 use super::api::{
-    handle_api_get_state, handle_api_logs_latest, handle_api_post_settings, handle_api_upload_now,
-    handle_api_wifi_scan, send_json_error,
+    handle_api_get_state, handle_api_logs_latest, handle_api_logs_relay_complete,
+    handle_api_logs_relay_meta, handle_api_post_settings, handle_api_wifi_scan, send_json_error,
 };
 use super::api_networks::{handle_api_delete_network, handle_api_post_network};
 use super::api_update::{handle_api_clear_boot_error, handle_api_post_update};
 use super::http::{
-    HttpRequestHead, ReadReqError, accepts_gzip, read_buffered_body, read_http_head,
-    write_companion_html_response, write_response,
+    HttpRequestHead, ReadReqError, accepts_gzip, build_companion_csp, read_buffered_body,
+    read_http_head, write_companion_html_response, write_response,
 };
 use super::payload::handle_legacy_save_post;
 use std::collections::BTreeMap;
@@ -88,9 +88,14 @@ pub(super) fn handle_client(stream: &mut TcpStream, state: &ServerState, req_dea
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
             state.mark_client_connected();
+            let csp = {
+                let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+                build_companion_csp(&cfg, state.upload_url_policy)
+            };
             let _ = write_companion_html_response(
                 stream,
                 COMPANION_UI_HTML,
+                &csp,
                 accepts_gzip(&req.headers),
                 &state.cancel,
                 &state.saved,
@@ -122,12 +127,19 @@ pub(super) fn handle_client(stream: &mut TcpStream, state: &ServerState, req_dea
             state.mark_client_connected();
             handle_api_post_settings(stream, &req, state);
         }
-        ("POST", "/api/upload-now") => {
+        ("POST", "/api/logs/relay-meta") => {
             if !require_json_content_type(stream, &req.headers) {
                 return;
             }
             state.mark_client_connected();
-            handle_api_upload_now(stream, state);
+            handle_api_logs_relay_meta(stream, state);
+        }
+        ("POST", "/api/logs/relay-complete") => {
+            if !require_json_content_type(stream, &req.headers) {
+                return;
+            }
+            state.mark_client_connected();
+            handle_api_logs_relay_complete(stream, state);
         }
         ("POST", "/api/clear-boot-error") => {
             if !require_json_content_type(stream, &req.headers) {

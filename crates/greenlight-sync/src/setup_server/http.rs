@@ -2,7 +2,11 @@
 //! Bounded HTTP/1.x request parsing (`httparse`), `http::StatusCode` response framing, gzip HTML
 //! delivery, and cancelable streaming uploads/downloads for the parked Kodo Companion server.
 
-use crate::crypto::zeroize_bytes;
+use crate::config::{
+    DEFAULT_TELEMETRY_UPLOAD_URL, DevSyncConfig, UploadUrlPolicy, validate_upload_url,
+    validate_upload_url_with_policy,
+};
+use crate::crypto::{zeroize_bytes, zeroize_string};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http::StatusCode;
@@ -41,7 +45,31 @@ const DOWNLOAD_WRITE_DEADLINE: Duration = Duration::from_secs(10);
 const DOWNLOAD_CHUNK_BYTES: usize = 16 * 1024;
 
 const DEFAULT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'";
-const COMPANION_HTML_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:";
+
+/// Build the strict Companion HTML Content-Security-Policy, pinning `connect-src` strictly to
+/// `'self'`, the default Greenlight telemetry origin, and (when configured) the single validated
+/// custom upload endpoint origin.
+pub(super) fn build_companion_csp(cfg: &DevSyncConfig, policy: UploadUrlPolicy) -> String {
+    let default_origin = validate_upload_url(DEFAULT_TELEMETRY_UPLOAD_URL)
+        .map(|u| u.origin_string())
+        .unwrap_or_else(|_| "https://telemetry.greenlight.harding.dev".to_string());
+    let custom_origin = cfg
+        .upload_url
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| validate_upload_url_with_policy(raw, policy).ok())
+        .map(|u| u.origin_string())
+        .filter(|o| o != &default_origin);
+
+    match custom_origin {
+        Some(extra) => format!(
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' {default_origin} {extra}; img-src 'self' data:"
+        ),
+        None => format!(
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' {default_origin}; img-src 'self' data:"
+        ),
+    }
+}
 
 pub(super) enum ReadReqError {
     Cancelled,
@@ -351,7 +379,7 @@ pub(super) fn write_response(
     body: &str,
 ) -> io::Result<()> {
     let reason = status_reason(status);
-    let resp = format!(
+    let mut resp = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
@@ -361,13 +389,17 @@ pub(super) fn write_response(
          Connection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(resp.as_bytes())?;
-    stream.flush()
+    let res = stream
+        .write_all(resp.as_bytes())
+        .and_then(|()| stream.flush());
+    zeroize_string(&mut resp);
+    res
 }
 
 pub(super) fn write_companion_html_response(
     stream: &mut TcpStream,
     html: &str,
+    csp: &str,
     use_gzip: bool,
     cancel: &AtomicBool,
     saved: &AtomicBool,
@@ -391,7 +423,7 @@ pub(super) fn write_companion_html_response(
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n\
-         Content-Security-Policy: {COMPANION_HTML_CSP}\r\n\
+         Content-Security-Policy: {csp}\r\n\
          Connection: close\r\n\r\n",
         body_bytes.len()
     );

@@ -464,7 +464,7 @@ fn p2_2_same_origin_host_origin_content_type_and_header_cap_hardening() {
         let (st, _, _) = raw_http(
             addr,
             format!(
-                "POST /api/upload-now HTTP/1.1\r\nHost: {addr}\r\nOrigin: {bad_origin}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+                "POST /api/logs/relay-meta HTTP/1.1\r\nHost: {addr}\r\nOrigin: {bad_origin}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
             )
             .as_bytes(),
         );
@@ -473,7 +473,7 @@ fn p2_2_same_origin_host_origin_content_type_and_header_cap_hardening() {
     let (st_sfs, _, _) = raw_http(
         addr,
         format!(
-            "POST /api/upload-now HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /api/logs/relay-meta HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
         )
         .as_bytes(),
     );
@@ -490,7 +490,10 @@ fn p2_2_same_origin_host_origin_content_type_and_header_cap_hardening() {
         format!(
             "POST /api/settings HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\na=1"
         ),
-        format!("POST /api/upload-now HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\n\r\n"),
+        format!("POST /api/logs/relay-meta HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\n\r\n"),
+        format!(
+            "POST /api/logs/relay-complete HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\n\r\n"
+        ),
         format!("DELETE /api/networks/slot-1 HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
     ] {
         let (st, _, _) = raw_http(addr, bad_ct_req.as_bytes());

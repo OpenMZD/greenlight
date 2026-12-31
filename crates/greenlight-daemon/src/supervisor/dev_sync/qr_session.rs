@@ -8,7 +8,9 @@ use super::env::{
 };
 use super::radio_fsm::{PostDriveHoldState, QrSetupTrack, Wlan0RadioState};
 use super::{DevSyncController, DevSyncOutputs, DevSyncVehicleCtx};
-use greenlight_kodo::state::{DevQrPhase, DevWifiSetupUi, KodoInput, StackStr};
+use greenlight_kodo::state::{
+    DevQrPhase, DevUploadState, DevUploadStatusUi, DevWifiSetupUi, KodoInput, StackStr,
+};
 use greenlight_sync::{
     ApplyStagedUpdateError, ApplyStagedUpdateFn, CompanionEvent, CompanionStatusSnapshot,
     DEFAULT_CONCURRENT_SCAN_VIF, SetupServerConfig, SetupServerHandle, StagedBundleReceipt,
@@ -89,7 +91,7 @@ impl DevSyncController {
                     done.handle.shutdown();
                 }
             }
-            Wlan0RadioState::StaManualUpload(_) | Wlan0RadioState::StaPowerHoldUpload(_) => {
+            Wlan0RadioState::StaPowerHoldUpload(_) => {
                 push_qr_failed(out, &ap_ssid, "Diagnostics upload in progress");
                 return;
             }
@@ -190,6 +192,7 @@ impl DevSyncController {
             update_install_gate,
             on_apply_staged_update,
             min_update_free_bytes: None,
+            upload_url_policy: self.env.upload_url_policy,
         };
 
         match SetupServerHandle::start(srv_cfg, Some(qr_cancel)) {
@@ -284,7 +287,12 @@ impl DevSyncController {
         }
     }
 
-    pub(super) fn poll_qr_setup(&mut self, vctx: DevSyncVehicleCtx, out: &mut DevSyncOutputs) {
+    pub(super) fn poll_qr_setup(
+        &mut self,
+        vctx: DevSyncVehicleCtx,
+        now: Instant,
+        out: &mut DevSyncOutputs,
+    ) {
         let mut events = Vec::new();
         let mut apply_replies = Vec::new();
         let mut legacy_saved = None;
@@ -307,7 +315,6 @@ impl DevSyncController {
             meta = Some((qr.ap_ssid.clone(), qr.host_port.clone()));
         }
 
-        let mut upload_requested = false;
         for ev in events {
             match ev {
                 CompanionEvent::ClientConnected => {
@@ -347,8 +354,17 @@ impl DevSyncController {
                     out.kodo_inputs
                         .push(KodoInput::DevSyncConfigSnapshot(self.config_snapshot()));
                 }
-                CompanionEvent::UploadNowRequested => {
-                    upload_requested = true;
+                CompanionEvent::DiagnosticsRelayed => {
+                    self.last_upload_at = Some(now);
+                    let age = format_upload_age(self.last_upload_at, now);
+                    gl_log!("DEV_SYNC_COMPANION_DIAG_RELAYED");
+                    out.kodo_inputs
+                        .push(KodoInput::DevUploadStatusUpdate(DevUploadStatusUi {
+                            state: DevUploadState::Uploaded,
+                            queued_drives: self.queued_drives_count(),
+                            last_upload_age: StackStr::from_str_trunc(&age),
+                            detail: StackStr::from_str_trunc("Sent via Companion"),
+                        }));
                 }
             }
         }
@@ -373,13 +389,6 @@ impl DevSyncController {
 
         for reply_tx in apply_replies {
             self.enqueue_apply_staged_request(reply_tx, vctx, out);
-        }
-
-        if upload_requested && vctx.is_parked_awake() {
-            // Reap any immediately-finished QR server before handing off to `start_manual_upload`,
-            // which drains `ApCompanion` off-thread on `wlan0` while leaving it up on `wlan1`.
-            self.reap_draining();
-            self.start_manual_upload(vctx, out);
         }
     }
 
