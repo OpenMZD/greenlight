@@ -41,12 +41,14 @@ Read [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/architect
    - Bound all IPC/file/parser reads explicitly on the 1 GiB CMU (no unbounded `read_line()`/`fs::read()`; reject symlinks via `O_NOFOLLOW` on runtime writes; reject non-finite `NaN`/`Inf` floats before wire serialization).
    - **TN-LVDS Backlit Min-Contrast & ISO 15008 Floor:** Keep primary/secondary readable copy at `>= 22 px` (`FONT_MICRO`) with at least `>= 0.62` night / `>= 0.72` day alpha/luminance and zero `valley_dim` double-dimming.
 6. **Licensing Hygiene:** Never vendor or commit proprietary/unlicensed CarPlay stacks or proprietary runtime blobs (NXP VPU / TI WL1285 firmware) into git.
-7. **Greenfield Dependencies, Modularity Ratchet & Single-Path Deletion:**
-   - Choose modern, minimal, actively maintained crates and protocols, and **delete superseded legacy paths and dead modules with prejudice** in the same PR.
+7. **100% Rust Codebase, Standard Crates & Single-Path Deletion:**
+   - **No Shell Scripting & No Python:** Do not write or maintain `.sh` shell scripts or `.py` Python scripts for build/pack/verify/CI, on-CMU runtime, or repo tooling. Write real, typed, compiler-checked Rust (`cargo xtask build-usb`, workspace crates, `tools/kodo-car-baker`).
+   - **Use Standard Crates, Never Hand-Roll Standard Formats:** Always use well-maintained standard crates (`serde`, `serde_json`, `toml`, `tar`, `zip`, `flate2`, `zstd`, `clap`, `sha2`, `crc32fast`, etc.) instead of hand-rolling JSON, TOML, tar, ZIP, compression, or CLI parsers.
+   - **Delete Complexity, Never Port Legacy Glue 1:1:** Delete superseded legacy paths, dead modules, bespoke lint ratchets, and redundant test wrappers outright in the same PR. Standard `cargo fmt`, `cargo clippy --workspace --all-features --all-targets -- -D warnings`, and `cargo test` handle linting and testing directly.
    - **Latest-Only Lockstep ABI (No Backward-Compatibility Shims):** `cprxd` and `greenlight` ship strictly in lockstep inside the same OS image. Never add `#[serde(default)]` shims, optional legacy wire fields, dual parsers, or fallback heuristics to support older `cprxd` or `greenlight` builds; keep wire contracts strict and latest-only, and delete superseded legacy paths in the same change.
    - Desktop preview/simulator tooling targets modern native platforms only: **Linux Wayland-only (zero X11 / XWayland deps or backends)**, native macOS (Cocoa), and native Windows (Win32).
    - Never duplicate Layer-1/SDK plumbing already published by `OpenMZD/mzd-kit` (`mzd-protocol`, `mzd-dmabuf-egl`, `mzd-display`) or `OpenMZD/cprxd`.
-   - Enforce `./scripts/check-structure.sh` cleanly: every production Rust file `<= 600` LOC (`0` ratcheted legacy monoliths), inline `#[cfg(test)]` blocks `<= 150` LOC (larger suites live in sibling `tests/`), `0/0` tracked Clippy suppressions, and `0` `.hypot()` calls in production Rust. Verify every safety interlock against live Layer-1 `mzd-protocol` fields (`StateSnapshot` / `EvtVehicle` / `EvtLifecycle`), never mock-only events.
+   - Keep zero `.hypot()` calls in production Rust (prevents `hypotf@GLIBC_2.35`), keep Clippy clean under `[workspace.lints.clippy]` with zero warnings, and verify every safety interlock against live Layer-1 `mzd-protocol` fields (`StateSnapshot` / `EvtVehicle` / `EvtLifecycle`), never mock-only events.
 8. **Empirical Silicon & Log Discipline:**
    - UI, shader, input, and CarPlay continuity changes require real 7" TN-LVDS glass verification and deterministic regression tests covering cross-interrupts (Reverse `0 ms`, sleep, Confirm, multi-detent Commander spins, `mzd-vm` loopback).
    - **WL1285Q Built-In Wi-Fi Is 2.4 GHz-Only (`dual_mode_select=0x00`):** The Mazda Connect Gen-1 CMU PCB wires only a 2.4 GHz RF front-end to the TI WL1285Q (`dual_mode_select=0x00`), with no 5 GHz RF path even though `iw phy` still advertises Band 2 from the silicon's generic capability table. Never assume 5 GHz scanning or STA joins on internal `wlan0` / `scan0` (use 2.4 GHz channels 1..=11 on `scan0`, or an external dual-band USB adapter on `wlan1`).
@@ -79,31 +81,23 @@ Greenlight is a Layer-2 Guest running on `OpenMZD/mzd-kit` and follows its share
 ## Build, Verification & Preview Quickstart
 
 ```bash
-# 1. Guest safety & public-hygiene invariants (10/10 strict), modularity ratchet, docs site & HIL harness
-./scripts/check-safety-invariants.sh --strict
-./scripts/check-structure.sh
-./scripts/check-docs-site.sh
-./scripts/test-hil-harness.sh
-
-# 2. Host Rust toolchain (macOS / Linux)
+# 1. Host Rust toolchain (macOS / Linux): format, zero-warning Clippy & full tests
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 cargo test --locked --workspace --all-features
+cargo test --locked --manifest-path tools/kodo-car-baker/Cargo.toml
 
-# 3. Live mzd-vm + real cprxd --sim 3-process loopback integration suite (fail-closed)
+# 2. Live mzd-vm + real cprxd --sim 3-process loopback integration suite (fail-closed)
 MZD_REQUIRE_REAL_3PROC_TEST=1 \
   MZD_VM_BIN=../mzd-kit/target/debug/mzd-vm \
   CPRXD_SIM_BIN=../cprxd/target/debug/cprxd \
   cargo test --locked -p greenlight-daemon --test mzd_v1_loopback
 
-# 4. Pinned Bookworm ARMv7 hard-float Clippy, release ELF & mzd-check 4/4 verification (Docker SSOT)
-./scripts/build-live-usb.sh --elf-only
+# 3. Pinned Bookworm ARMv7 hard-float Clippy, release ELF & mzd-check 4/4 verification (Docker SSOT)
+cargo xtask build-usb --elf-only
 
-# 5. Rapid bench iteration (~4 s tmpfs swap over standing Dev Mode SSH, zero eMMC p4 writes; --build compiles incrementally in Docker first)
-./scripts/bench-push-ssh.sh --host <cmu-ip> --build
-
-# 6. Full unified Live-USB + Two-Stage bundle (fast local zstd -3 -T0; --ci/--repro/--strict-zstd uses zstd -19 -T1)
-./scripts/build-live-usb.sh --zip
+# 4. Full unified Live-USB + Two-Stage bundle (fast local zstd -3; --ci --repro uses strict zstd -19)
+cargo xtask build-usb --zip
 ```
 
 - **ARMv7 binary contract:** Release `greenlightd` must stay `ELF32 ARMv7-A` (`VFPv3-D16`), `max_glibc <= 2.34`, `0 libatomic`, `0 __atomic_*_8`, `0 X11`, `<= 6.0 MiB` soft ceiling (`MAX_BINARY_BYTES`), and pass `mzd-check manifest` / `mzd-check elf --max-glibc 2.34` / `mzd-check glsl` / `mzd-check package`.

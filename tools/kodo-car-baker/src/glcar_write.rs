@@ -428,31 +428,6 @@ fn write_vec3(out: &mut Vec<u8>, v: [f32; 3]) {
     out.extend_from_slice(&v[2].to_le_bytes());
 }
 
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut b = 0usize;
-        while b < 8 {
-            c = if (c & 1) != 0 {
-                0xEDB8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            b += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-};
-
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
-        crc = CRC32_TABLE[idx] ^ (crc >> 8);
-    }
-    !crc
+    crc32fast::hash(data)
 }

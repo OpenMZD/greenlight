@@ -6,11 +6,19 @@ use crate::glcar_write::{
     BakedMesh, MAT_BODY, MAT_FEATURE_LINE, RawVertex, VERT_FLAG_FEATURE_EDGE_NEG,
     VERT_FLAG_FEATURE_EDGE_POS, VERT_FLAG_FEATURE_LINE, detect_wheel_id, map_semantic_material,
 };
-use crate::json::{JsonValue, parse_json};
 use crate::math::{
     MAT4_IDENTITY, mat3_det_from_mat4, mat3_mul_vec, mat3_normal_from_mat4, mat4_mul,
     mat4_transform_point, normalize3, tri_normal, trs_to_mat4,
 };
+use serde_json::Value;
+
+fn json_usize(v: &Value) -> Option<usize> {
+    v.as_u64().and_then(|n| usize::try_from(n).ok())
+}
+
+fn json_u32(v: &Value) -> Option<u32> {
+    v.as_u64().and_then(|n| u32::try_from(n).ok())
+}
 
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
 const GLB_VERSION: u32 = 2;
@@ -73,39 +81,42 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<GlbLoadResult, String> {
     let bin_bytes = bin_slice.unwrap_or(&[]);
     let json_str = std::str::from_utf8(json_bytes)
         .map_err(|_| "GLB JSON chunk is invalid UTF-8".to_owned())?;
-    let root = parse_json(json_str.trim_end_matches(['\0', ' ']))?;
+    let root: Value = serde_json::from_str(json_str.trim_end_matches(['\0', ' ']))
+        .map_err(|e| format!("invalid glTF JSON chunk: {e}"))?;
     extract_scene(&root, bin_bytes)
 }
 
 struct GltfContext<'a> {
-    nodes: &'a [JsonValue],
-    meshes: &'a [JsonValue],
-    materials: &'a [JsonValue],
-    accessors: &'a [JsonValue],
-    buffer_views: &'a [JsonValue],
+    nodes: &'a [Value],
+    meshes: &'a [Value],
+    materials: &'a [Value],
+    accessors: &'a [Value],
+    buffer_views: &'a [Value],
     bin: &'a [u8],
 }
 
-fn extract_scene(root: &JsonValue, bin: &[u8]) -> Result<GlbLoadResult, String> {
+fn extract_scene(root: &Value, bin: &[u8]) -> Result<GlbLoadResult, String> {
     let nodes = root
         .get("nodes")
-        .and_then(JsonValue::as_array)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
         .unwrap_or(&[]);
     let meshes = root
         .get("meshes")
-        .and_then(JsonValue::as_array)
+        .and_then(Value::as_array)
         .ok_or_else(|| "glTF missing 'meshes' array".to_owned())?;
     let materials = root
         .get("materials")
-        .and_then(JsonValue::as_array)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
         .unwrap_or(&[]);
     let accessors = root
         .get("accessors")
-        .and_then(JsonValue::as_array)
+        .and_then(Value::as_array)
         .ok_or_else(|| "glTF missing 'accessors' array".to_owned())?;
     let buffer_views = root
         .get("bufferViews")
-        .and_then(JsonValue::as_array)
+        .and_then(Value::as_array)
         .ok_or_else(|| "glTF missing 'bufferViews' array".to_owned())?;
 
     let ctx = GltfContext {
@@ -122,10 +133,7 @@ fn extract_scene(root: &JsonValue, bin: &[u8]) -> Result<GlbLoadResult, String> 
     let roots = resolve_scene_roots(root, nodes);
     if roots.is_empty() {
         for (mi, mesh_val) in meshes.iter().enumerate() {
-            let mesh_name = mesh_val
-                .get("name")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("");
+            let mesh_name = mesh_val.get("name").and_then(Value::as_str).unwrap_or("");
             let wheel_id = detect_wheel_id(mesh_name).unwrap_or(0);
             append_mesh(&ctx, mi, MAT4_IDENTITY, wheel_id, &mut out, &mut warnings)?;
         }
@@ -141,13 +149,13 @@ fn extract_scene(root: &JsonValue, bin: &[u8]) -> Result<GlbLoadResult, String> 
     })
 }
 
-fn resolve_scene_roots(root: &JsonValue, nodes: &[JsonValue]) -> Vec<usize> {
-    if let Some(scenes) = root.get("scenes").and_then(JsonValue::as_array) {
-        let scene_idx = root.get("scene").and_then(JsonValue::as_usize).unwrap_or(0);
+fn resolve_scene_roots(root: &Value, nodes: &[Value]) -> Vec<usize> {
+    if let Some(scenes) = root.get("scenes").and_then(Value::as_array) {
+        let scene_idx = root.get("scene").and_then(json_usize).unwrap_or(0);
         if let Some(scene) = scenes.get(scene_idx)
-            && let Some(arr) = scene.get("nodes").and_then(JsonValue::as_array)
+            && let Some(arr) = scene.get("nodes").and_then(Value::as_array)
         {
-            return arr.iter().filter_map(JsonValue::as_usize).collect();
+            return arr.iter().filter_map(json_usize).collect();
         }
     }
     if nodes.is_empty() {
@@ -155,9 +163,9 @@ fn resolve_scene_roots(root: &JsonValue, nodes: &[JsonValue]) -> Vec<usize> {
     }
     let mut is_child = vec![false; nodes.len()];
     for node in nodes {
-        if let Some(children) = node.get("children").and_then(JsonValue::as_array) {
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
             for ch in children {
-                if let Some(ci) = ch.as_usize()
+                if let Some(ci) = json_usize(ch)
                     && ci < is_child.len()
                 {
                     is_child[ci] = true;
@@ -186,15 +194,15 @@ fn visit_node(
         .ok_or_else(|| format!("glTF node index {node_idx} out of bounds"))?;
     let local_mat = node_local_matrix(node)?;
     let world_mat = mat4_mul(parent_mat, local_mat);
-    let node_name = node.get("name").and_then(JsonValue::as_str).unwrap_or("");
+    let node_name = node.get("name").and_then(Value::as_str).unwrap_or("");
     let wheel_id = detect_wheel_id(node_name).unwrap_or(inherited_wheel);
 
-    if let Some(mesh_idx) = node.get("mesh").and_then(JsonValue::as_usize) {
+    if let Some(mesh_idx) = node.get("mesh").and_then(json_usize) {
         append_mesh(ctx, mesh_idx, world_mat, wheel_id, out, warnings)?;
     }
-    if let Some(children) = node.get("children").and_then(JsonValue::as_array) {
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
         for ch in children {
-            if let Some(ci) = ch.as_usize() {
+            if let Some(ci) = json_usize(ch) {
                 visit_node(ctx, ci, world_mat, wheel_id, depth + 1, out, warnings)?;
             }
         }
@@ -214,7 +222,7 @@ fn append_mesh(
         .meshes
         .get(mesh_idx)
         .ok_or_else(|| format!("glTF mesh index {mesh_idx} out of bounds"))?;
-    let mesh_name = mesh.get("name").and_then(JsonValue::as_str).unwrap_or("");
+    let mesh_name = mesh.get("name").and_then(Value::as_str).unwrap_or("");
     let wheel_id = if inherited_wheel != 0 {
         inherited_wheel
     } else {
@@ -222,14 +230,14 @@ fn append_mesh(
     };
     let prims = mesh
         .get("primitives")
-        .and_then(JsonValue::as_array)
+        .and_then(Value::as_array)
         .ok_or_else(|| format!("glTF mesh {mesh_idx} missing 'primitives'"))?;
 
     let normal_mat = mat3_normal_from_mat4(world_mat);
     let flip_winding = mat3_det_from_mat4(world_mat) < 0.0;
 
     for prim in prims {
-        let mode = prim.get("mode").and_then(JsonValue::as_u32).unwrap_or(4);
+        let mode = prim.get("mode").and_then(json_u32).unwrap_or(4);
         if mode != 4 {
             warnings.push(format!(
                 "skipping non-TRIANGLES primitive (mode={mode}) in mesh '{mesh_name}'"
@@ -242,15 +250,15 @@ fn append_mesh(
             .ok_or_else(|| "glTF primitive missing 'attributes'".to_owned())?;
         let pos_acc = attrs
             .get("POSITION")
-            .and_then(JsonValue::as_usize)
+            .and_then(json_usize)
             .ok_or_else(|| "glTF primitive missing POSITION attribute".to_owned())?;
         let positions = read_f32_vec_accessor::<3>(ctx, pos_acc, "VEC3")?;
-        let normals = match attrs.get("NORMAL").and_then(JsonValue::as_usize) {
+        let normals = match attrs.get("NORMAL").and_then(json_usize) {
             Some(n_acc) => Some(read_f32_vec_accessor::<3>(ctx, n_acc, "VEC3")?),
             None => None,
         };
         let texcoords = if mat_id == MAT_FEATURE_LINE {
-            match attrs.get("TEXCOORD_0").and_then(JsonValue::as_usize) {
+            match attrs.get("TEXCOORD_0").and_then(json_usize) {
                 Some(uv_acc) => Some(read_f32_vec_accessor::<2>(ctx, uv_acc, "VEC2")?),
                 None => None,
             }
@@ -262,7 +270,7 @@ fn append_mesh(
         {
             return Err("glTF TEXCOORD_0 count does not match POSITION count".to_owned());
         }
-        let indices = match prim.get("indices").and_then(JsonValue::as_usize) {
+        let indices = match prim.get("indices").and_then(json_usize) {
             Some(i_acc) => read_index_accessor(ctx, i_acc)?,
             None => (0..positions.len() as u32).collect(),
         };
@@ -354,17 +362,17 @@ fn append_mesh(
 
 fn resolve_primitive_material(
     ctx: &GltfContext<'_>,
-    prim: &JsonValue,
+    prim: &Value,
     warnings: &mut Vec<String>,
 ) -> u8 {
-    let Some(mat_idx) = prim.get("material").and_then(JsonValue::as_usize) else {
+    let Some(mat_idx) = prim.get("material").and_then(json_usize) else {
         return MAT_BODY;
     };
     let name = ctx
         .materials
         .get(mat_idx)
         .and_then(|m| m.get("name"))
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .unwrap_or("");
     if let Some(id) = map_semantic_material(name) {
         id
@@ -392,11 +400,11 @@ fn read_f32_vec_accessor<const N: usize>(
     }
     let comp_type = acc
         .get("componentType")
-        .and_then(JsonValue::as_u32)
+        .and_then(json_u32)
         .ok_or_else(|| "accessor missing componentType".to_owned())?;
     let acc_type = acc
         .get("type")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .ok_or_else(|| "accessor missing type".to_owned())?;
     if comp_type != COMP_F32 || acc_type != expected_type {
         return Err(format!(
@@ -405,7 +413,7 @@ fn read_f32_vec_accessor<const N: usize>(
     }
     let count = acc
         .get("count")
-        .and_then(JsonValue::as_usize)
+        .and_then(json_usize)
         .ok_or_else(|| "accessor missing count".to_owned())?;
     let (base, stride) = accessor_checked_bounds(ctx, acc, count, N * 4)?;
     let mut out = Vec::with_capacity(count);
@@ -432,7 +440,7 @@ fn read_index_accessor(ctx: &GltfContext<'_>, acc_idx: usize) -> Result<Vec<u32>
     }
     let acc_type = acc
         .get("type")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .ok_or_else(|| "index accessor missing type".to_owned())?;
     if acc_type != "SCALAR" {
         return Err(format!(
@@ -441,11 +449,11 @@ fn read_index_accessor(ctx: &GltfContext<'_>, acc_idx: usize) -> Result<Vec<u32>
     }
     let comp_type = acc
         .get("componentType")
-        .and_then(JsonValue::as_u32)
+        .and_then(json_u32)
         .ok_or_else(|| "index accessor missing componentType".to_owned())?;
     let count = acc
         .get("count")
-        .and_then(JsonValue::as_usize)
+        .and_then(json_usize)
         .ok_or_else(|| "index accessor missing count".to_owned())?;
     let elem_size = match comp_type {
         COMP_U8 => 1usize,
@@ -470,13 +478,13 @@ fn read_index_accessor(ctx: &GltfContext<'_>, acc_idx: usize) -> Result<Vec<u32>
 
 fn accessor_checked_bounds(
     ctx: &GltfContext<'_>,
-    acc: &JsonValue,
+    acc: &Value,
     count: usize,
     elem_bytes: usize,
 ) -> Result<(usize, usize), String> {
     let bv_idx = acc
         .get("bufferView")
-        .and_then(JsonValue::as_usize)
+        .and_then(json_usize)
         .ok_or_else(|| "accessor missing bufferView".to_owned())?;
     let bv = ctx
         .buffer_views
@@ -484,20 +492,17 @@ fn accessor_checked_bounds(
         .ok_or_else(|| format!("bufferView {bv_idx} out of bounds"))?;
     let buffer_idx = bv
         .get("buffer")
-        .and_then(JsonValue::as_usize)
+        .and_then(json_usize)
         .ok_or_else(|| "bufferView missing buffer index".to_owned())?;
     if buffer_idx != 0 {
         return Err(format!(
             "unsupported external or non-zero glTF buffer {buffer_idx} in .glb"
         ));
     }
-    let bv_off = bv
-        .get("byteOffset")
-        .and_then(JsonValue::as_usize)
-        .unwrap_or(0);
+    let bv_off = bv.get("byteOffset").and_then(json_usize).unwrap_or(0);
     let bv_len = bv
         .get("byteLength")
-        .and_then(JsonValue::as_usize)
+        .and_then(json_usize)
         .ok_or_else(|| "bufferView missing byteLength".to_owned())?;
     let bv_end = bv_off
         .checked_add(bv_len)
@@ -505,13 +510,10 @@ fn accessor_checked_bounds(
     if bv_end > ctx.bin.len() {
         return Err("bufferView exceeds BIN chunk".to_owned());
     }
-    let acc_off = acc
-        .get("byteOffset")
-        .and_then(JsonValue::as_usize)
-        .unwrap_or(0);
+    let acc_off = acc.get("byteOffset").and_then(json_usize).unwrap_or(0);
     let stride = bv
         .get("byteStride")
-        .and_then(JsonValue::as_usize)
+        .and_then(json_usize)
         .unwrap_or(elem_bytes);
     if stride < elem_bytes {
         return Err("bufferView byteStride smaller than element size".to_owned());
@@ -534,8 +536,8 @@ fn accessor_checked_bounds(
     Ok((base, stride))
 }
 
-fn node_local_matrix(node: &JsonValue) -> Result<[f32; 16], String> {
-    if let Some(arr) = node.get("matrix").and_then(JsonValue::as_array) {
+fn node_local_matrix(node: &Value) -> Result<[f32; 16], String> {
+    if let Some(arr) = node.get("matrix").and_then(Value::as_array) {
         if arr.len() != 16 {
             return Err("glTF node matrix must have 16 elements".to_owned());
         }
@@ -551,7 +553,7 @@ fn node_local_matrix(node: &JsonValue) -> Result<[f32; 16], String> {
     Ok(trs_to_mat4(t, r, s))
 }
 
-fn json_finite_f32(val: &JsonValue, label: &str) -> Result<f32, String> {
+fn json_finite_f32(val: &Value, label: &str) -> Result<f32, String> {
     let raw = val
         .as_f64()
         .ok_or_else(|| format!("non-numeric entry in {label}"))?;
@@ -563,10 +565,10 @@ fn json_finite_f32(val: &JsonValue, label: &str) -> Result<f32, String> {
 }
 
 fn read_json_vec<const N: usize>(
-    val: Option<&JsonValue>,
+    val: Option<&Value>,
     default: [f32; N],
 ) -> Result<[f32; N], String> {
-    let Some(arr) = val.and_then(JsonValue::as_array) else {
+    let Some(arr) = val.and_then(Value::as_array) else {
         return Ok(default);
     };
     if arr.len() != N {
