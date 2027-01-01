@@ -1609,3 +1609,104 @@ fn vehicle_3d_holds_steady_during_carplay_idr_wait_for_ieloop_maint_and_home_sto
         eng.frame().vehicle_3d.car_alpha
     );
 }
+
+#[test]
+fn vehicle_3d_carplay_idr_hold_preserves_hidden_subpages_and_scheduled_scan_wave() {
+    // 1. Vehicle -> Maintenance -> WarningsList (car hidden) -> CarPlay IDR wait must NEVER
+    //    materialize a spurious 3D car after nav_stack resets to NavRoute::CarPlay.
+    let (mut eng, mut t) = setup_parked_maint_engine();
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(false), t);
+    // Enter Maintenance pane and scroll to Row 3 (Warnings), then open WarningsList.
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    for _ in 0..3 {
+        eng.handle_input(KodoInput::CommanderRotate(1), t);
+        t += 0.05;
+    }
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(eng.nav_route(), NavRoute::VehicleWarningsList);
+    t = step_frames(&mut eng, 90, 1.0 / 60.0, t);
+    assert!(eng.frame().vehicle_3d.car_alpha < 0.02);
+
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    assert!(
+        eng.frame().vehicle_3d.car_alpha < 0.02,
+        "WarningsList -> CarPlay Frame 0 must keep 3D car hidden"
+    );
+    let _ = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert!(
+        eng.frame().vehicle_3d.car_alpha < 0.02,
+        "WarningsList -> CarPlay IDR wait must not materialize 3D car: car_alpha={:.3}",
+        eng.frame().vehicle_3d.car_alpha
+    );
+
+    // 2. Home with Device Horizon open mid-scroll (bg_w3 > 0, car exhaled to 0) -> CarPlay IDR wait
+    //    must keep 3D car hidden even after prepare_screen_departure closes Horizon.
+    let mut eng = wake_engine();
+    let mut t = 2.0;
+    eng.set_paired_devices(&[
+        crate::state::PairedDeviceUi::new("Driver iPhone", false, true),
+        crate::state::PairedDeviceUi::new("Passenger iPhone", false, false),
+    ]);
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(false), t);
+    for _ in 0..HOME_STOP_VEHICLE {
+        eng.handle_input(KodoInput::CommanderRotate(1), t);
+    }
+    t = step_frames(&mut eng, 90, 1.0 / 60.0, t);
+    assert!(eng.frame().vehicle_3d.car_alpha > 0.95);
+    for _ in 0..HOME_STOP_VEHICLE {
+        eng.handle_input(KodoInput::CommanderRotate(-1), t);
+    }
+    t += 1.0 / 60.0;
+    eng.step(1.0 / 60.0, t);
+    assert!(eng.frame().bg_weights[HOME_STOP_VEHICLE] > 0.50);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t);
+    assert!(eng.frame().pairing.horizon.is_device_horizon_open());
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert!(eng.frame().vehicle_3d.car_alpha < 0.02);
+
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    let _ = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert!(
+        eng.frame().vehicle_3d.car_alpha < 0.02,
+        "Home Horizon -> CarPlay IDR wait must not materialize 3D car: car_alpha={:.3}",
+        eng.frame().vehicle_3d.car_alpha
+    );
+
+    // 3. Maintenance -> Row 2 (Scheduled) -> CarPlay IDR wait must keep scan_z active on Frame 0
+    //    and throughout the wait (no hard snap to VEHICLE_3D_SCAN_INACTIVE_Z).
+    let (mut eng, mut t) = setup_parked_maint_engine();
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(false), t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    for _ in 0..2 {
+        eng.handle_input(KodoInput::CommanderRotate(1), t);
+        t += 0.05;
+    }
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().vehicle.maint_focus_row, 2);
+    assert!(
+        eng.frame().vehicle_3d.scan_z > -50.0,
+        "expected active Scheduled scan wave before CarPlay entry, got {}",
+        eng.frame().vehicle_3d.scan_z
+    );
+
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    assert!(
+        eng.frame().vehicle_3d.scan_z > -50.0,
+        "Scheduled scan wave snapped off on Frame 0 of CarPlay IDR wait: scan_z={}",
+        eng.frame().vehicle_3d.scan_z
+    );
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert!(
+        eng.frame().vehicle_3d.scan_z > -50.0,
+        "Scheduled scan wave snapped off during 1s CarPlay IDR wait: scan_z={}",
+        eng.frame().vehicle_3d.scan_z
+    );
+
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    let _ = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert!(eng.frame().vehicle_3d.scan_z < -50.0);
+    assert!(eng.frame().vehicle_3d.car_alpha < 0.02);
+}

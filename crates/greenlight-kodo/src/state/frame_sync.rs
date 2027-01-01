@@ -457,20 +457,19 @@ impl KodoEngine {
         self.frame.vehicle.maint_reset_wave = self.vehicle_app.maint_reset_wave;
         self.frame.vehicle.tel = self.vehicle_app.tel;
         self.frame.vehicle.imperial = self.vehicle_app.tel.is_imperial_units(&self.vehicle_state);
-        let effective_tab =
-            if !self.vehicle_has_ieloop() && self.vehicle_app.tab == super::VehicleTab::IEloop {
-                super::VehicleTab::Maintenance
-            } else {
-                self.vehicle_app.tab
-            };
-        let on_maint_scene = !is_rev
-            && self.screen == Screen::Vehicle
-            && effective_tab == super::VehicleTab::Maintenance
-            && !matches!(
-                self.nav_stack.top(),
-                super::NavRoute::VehicleWarningsList | super::NavRoute::VehicleWarningDetail(_)
-            );
-        let on_scheduled = on_maint_scene && self.frame.vehicle.maint_focus_row == 2;
+        let keep_outgoing = self.carplay_keep_outgoing();
+        let scene = self.effective_vehicle_3d_scene(self.screen, keep_outgoing, is_rev);
+        let on_maint_scene = matches!(
+            scene,
+            super::vehicle_3d::Vehicle3dTargetScene::MaintOil
+                | super::vehicle_3d::Vehicle3dTargetScene::MaintTires
+                | super::vehicle_3d::Vehicle3dTargetScene::MaintScheduled
+                | super::vehicle_3d::Vehicle3dTargetScene::MaintWarnings { .. }
+        );
+        let on_scheduled = matches!(
+            scene,
+            super::vehicle_3d::Vehicle3dTargetScene::MaintScheduled
+        );
         self.frame.vehicle_3d = self.vehicle_3d.snapshot(
             is_rev,
             on_maint_scene,

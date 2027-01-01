@@ -193,6 +193,13 @@ impl KodoEngine {
         let was_standby = prev_screen == Screen::CarPlayStandby;
         self.cp_launch.pending_foreground = false;
 
+        if scr == Screen::CarPlay && !was_carplay {
+            self.cp_launch.enter_vehicle_3d_scene = (prev_screen != Screen::Reverse)
+                .then(|| self.resolve_native_vehicle_3d_scene(prev_screen));
+        } else if scr != Screen::CarPlay && scr != Screen::Reverse {
+            self.cp_launch.enter_vehicle_3d_scene = None;
+        }
+
         if scr != prev_screen {
             self.prepare_screen_departure(prev_screen, scr);
         }

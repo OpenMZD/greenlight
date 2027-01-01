@@ -7,6 +7,8 @@
 //! visible 3D draw (`car_alpha > 0.005`), keeping cold-boot First Breath latency at 0.00 ms.
 
 mod draw;
+#[cfg(test)]
+pub(in crate::renderer) use draw::effective_vehicle_3d_screen;
 mod math;
 mod overlays;
 mod prewarm;
