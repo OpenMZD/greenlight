@@ -196,35 +196,37 @@ fn pack_pass(ctx: &PassCtx<'_>, src: &Path, tgt: &Path, dist: &Path) -> DynResul
     )?;
 
     let usb_dir = dist.join("live-usb");
-    let pack = run_capture(
-        Command::new(&ctx.tools.pack_bin)
-            .args(["pack", "--format", "live-usb", "--guest"])
-            .arg(&guest)
-            .arg("--lock")
-            .arg(ctx.lock)
-            .arg("--base")
-            .arg(ctx.base)
-            .arg("--layer")
-            .arg(format!("cprxd={}", ctx.cprxd.display()))
-            .arg("--binary")
-            .arg(&bin)
-            .arg("--out")
-            .arg(&usb_dir),
-        "mzd-pack pack",
-    )?;
+    let guest_root = guest.parent().unwrap_or(src);
+    verify_cprxd_service_manifest_staged(guest_root)?;
+    let mut pack_cmd = Command::new(&ctx.tools.pack_bin);
+    pack_cmd
+        .args(["pack", "--format", "live-usb", "--guest"])
+        .arg(&guest)
+        .arg("--lock")
+        .arg(ctx.lock)
+        .arg("--base")
+        .arg(ctx.base)
+        .arg("--layer")
+        .arg(format!("cprxd={}", ctx.cprxd.display()))
+        .arg("--binary")
+        .arg(&bin)
+        .arg("--out")
+        .arg(&usb_dir);
+    if ctx.args.pack.diag {
+        pack_cmd.arg("--diag");
+    }
+    let pack = run_capture(&mut pack_cmd, "mzd-pack pack")?;
     let _ = fs::remove_dir_all(&stage);
     print!("{pack}");
     if local_mzd_kit.is_none() && pack.contains("MZD_COMPAT_WARN") {
         return Err("unexpected MZD_COMPAT_WARN from mzd-pack pack".into());
     }
-    if ctx.args.pack.diag {
-        let diag = usb_dir.join("MZD_DRIVE_DIAG");
-        fs::write(&diag, b"")?;
-        set_mode(&diag, 0o644)?;
-    }
     let mut verify = Command::new(&ctx.tools.pack_bin);
     verify.args(["verify", "--dir"]).arg(&usb_dir);
-    if !Path::new("/local-base/base.tar.zst").is_file() {
+    if use_strict_consumer_verify(
+        ctx.args.pack.diag,
+        Path::new("/local-base/base.tar.zst").is_file(),
+    ) {
         verify.arg("--strict-consumer");
     }
     run_ok(&mut verify, "mzd-pack verify")?;
@@ -478,6 +480,28 @@ fn sorted_files(root: &Path) -> DynResult<Vec<(String, PathBuf, u32)>> {
     walk(root, root, &mut out)?;
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
+}
+
+pub(crate) fn use_strict_consumer_verify(diag: bool, local_base: bool) -> bool {
+    !diag && !local_base
+}
+
+pub(crate) fn verify_cprxd_service_manifest_staged(guest_root: &Path) -> DynResult<()> {
+    let path = guest_root.join("rootfs/etc/mzd/services.d/cprxd.toml");
+    let meta = fs::symlink_metadata(&path).map_err(|e| {
+        format!(
+            "missing required staged sidecar manifest '{}': {e}",
+            path.display()
+        )
+    })?;
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return Err(format!(
+            "staged sidecar manifest '{}' must be a non-empty regular file",
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
 }
 
 pub(crate) fn release_artifact_names(ver: &str) -> [String; 2] {

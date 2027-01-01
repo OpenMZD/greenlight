@@ -537,7 +537,8 @@ pub fn run_capture(cmd: &mut Command, label: &str) -> DynResult<String> {
 mod tests {
     use super::*;
     use crate::container::{
-        release_artifact_names, repro_check_names, write_zip, zip_compression_for,
+        release_artifact_names, repro_check_names, use_strict_consumer_verify,
+        verify_cprxd_service_manifest_staged, write_zip, zip_compression_for,
     };
     use std::os::unix::fs::symlink;
     use zip::{CompressionMethod, ZipArchive};
@@ -602,6 +603,14 @@ mod tests {
             ]
         );
         assert_eq!(SHA256SUMS_FILE, "SHA256SUMS");
+        assert!(use_strict_consumer_verify(false, false));
+        assert!(!use_strict_consumer_verify(true, false));
+        assert!(!use_strict_consumer_verify(false, true));
+        let root = repo_root().expect("repo root");
+        verify_cprxd_service_manifest_staged(&root).expect("repo rootfs cprxd.toml");
+        let empty = tmp_dir("missing-cprxd-toml");
+        assert!(verify_cprxd_service_manifest_staged(&empty).is_err());
+        let _ = fs::remove_dir_all(&empty);
     }
 
     #[test]
