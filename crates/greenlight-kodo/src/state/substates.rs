@@ -11,6 +11,7 @@ use super::data::StackStr;
 use super::horizon::BtPairingSession;
 use super::transitions::CarPlayTransition;
 use super::vehicle::{EconomyChartView, KodoVehicleTelemetry};
+use super::vehicle_3d::Vehicle3dTargetScene;
 use super::warnings::{
     ActiveWarningsSnapshot, WarningId, build_active_warnings_snapshot, compute_active_warning_mask,
 };
@@ -192,6 +193,9 @@ pub(crate) struct CarPlayLaunchState {
     pub(crate) video_ready: bool,
     pub(crate) transition: CarPlayTransition,
     pub(crate) return_target: CarPlayReturnTarget,
+    /// Pre-departure native 3D vehicle scene latched before `prepare_screen_departure` /
+    /// `sync_nav_stack_for_screen` mutate `horizon` or `nav_stack` on entry to `Screen::CarPlay`.
+    pub(crate) enter_vehicle_3d_scene: Option<Vehicle3dTargetScene>,
 }
 
 impl Default for CarPlayLaunchState {
@@ -203,6 +207,7 @@ impl Default for CarPlayLaunchState {
             video_ready: true,
             transition: CarPlayTransition::Idle,
             return_target: CarPlayReturnTarget::default(),
+            enter_vehicle_3d_scene: None,
         }
     }
 }

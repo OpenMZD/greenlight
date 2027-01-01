@@ -73,10 +73,24 @@ pub(super) struct CarDrawUniforms {
     pub(super) oil_glow: f32,
 }
 
+/// Resolve the effective screen owning the 3D vehicle layer, preserving the outgoing native
+/// screen while entering `Screen::CarPlay` before its optical dissolve completes.
+pub(in crate::renderer) fn effective_vehicle_3d_screen(f: &KodoFrameState) -> Screen {
+    if f.screen == Screen::CarPlay
+        && !f.carplay.enter_from_boot_veil
+        && f.carplay.enter_plane_alpha > 0.001
+        && let Some(from) = f.carplay.enter_from
+    {
+        from
+    } else {
+        f.screen
+    }
+}
+
 /// Compute effective 3D car alpha accounting for `plane_gate` and Home First Breath / dive gates.
 fn effective_car_alpha(f: &KodoFrameState, plane_gate: f32) -> f32 {
     let mut alpha = (f.vehicle_3d.car_alpha * plane_gate).clamp(0.0, 1.0);
-    if f.screen == Screen::Home && f.vehicle_3d.ghost > 0.5 {
+    if effective_vehicle_3d_screen(f) == Screen::Home && f.vehicle_3d.ghost > 0.5 {
         let stage2 = if f.awake {
             ease_out_cubic_01((f.wake_reveal_u.clamp(0.0, 1.0) - 0.17) / 0.46)
         } else {
@@ -175,7 +189,8 @@ impl KodoRenderer {
             return;
         };
 
-        let on_ieloop = f.screen == Screen::Vehicle
+        let disp_screen = effective_vehicle_3d_screen(f);
+        let on_ieloop = disp_screen == Screen::Vehicle
             && f.vehicle.ieloop_equipped
             && f.vehicle.tab == VehicleTab::IEloop;
         let fit_w = if on_ieloop { 1.0 - ghost } else { 0.0 };
@@ -183,7 +198,7 @@ impl KodoRenderer {
             mesh.header.ieloop_overlay_fit[0] * fit_w,
             mesh.header.ieloop_overlay_fit[1] * fit_w,
         ];
-        let idle_breath = if f.screen == Screen::Home && ghost > 0.5 {
+        let idle_breath = if disp_screen == Screen::Home && ghost > 0.5 {
             (f.time_s * 0.58).sin() * 0.025 * ghost
         } else {
             0.0

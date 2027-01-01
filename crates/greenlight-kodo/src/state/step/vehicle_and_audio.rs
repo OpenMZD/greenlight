@@ -174,70 +174,104 @@ impl KodoEngine {
         self.springs.vehicle_supply_glow.target = if supply_active { 1.0 } else { 0.0 };
     }
 
+    pub(in crate::state) fn resolve_native_vehicle_3d_scene(
+        &self,
+        screen: Screen,
+    ) -> Vehicle3dTargetScene {
+        match screen {
+            Screen::Home => {
+                let horizon_open =
+                    self.horizon.is_device_horizon_open() || self.horizon.is_pairing_open();
+                if horizon_open {
+                    Vehicle3dTargetScene::Hidden
+                } else {
+                    Vehicle3dTargetScene::Home {
+                        vehicle_bg_w: self.springs.bg_w3.v,
+                    }
+                }
+            }
+            Screen::Vehicle => {
+                let in_warnings_subpage = matches!(
+                    self.nav_stack.top(),
+                    NavRoute::VehicleWarningsList | NavRoute::VehicleWarningDetail(_)
+                );
+                if in_warnings_subpage {
+                    Vehicle3dTargetScene::Economy
+                } else {
+                    let active_tab = if !self.vehicle_has_ieloop()
+                        && self.vehicle_app.tab == VehicleTab::IEloop
+                    {
+                        VehicleTab::Maintenance
+                    } else {
+                        self.vehicle_app.tab
+                    };
+                    match active_tab {
+                        VehicleTab::IEloop => Vehicle3dTargetScene::IEloop {
+                            regen_active: self.springs.vehicle_regen_glow.target > 0.5,
+                        },
+                        VehicleTab::Maintenance => match self.vehicle_app.maint_focus_row.min(3) {
+                            0 => Vehicle3dTargetScene::MaintOil,
+                            1 => Vehicle3dTargetScene::MaintTires,
+                            2 => Vehicle3dTargetScene::MaintScheduled,
+                            _ => Vehicle3dTargetScene::MaintWarnings {
+                                active_warning_count: self.warnings.active_mask.count_ones()
+                                    as usize,
+                            },
+                        },
+                        VehicleTab::Economy => Vehicle3dTargetScene::Economy,
+                    }
+                }
+            }
+            Screen::CarPlay
+            | Screen::Fm
+            | Screen::Maps
+            | Screen::Settings
+            | Screen::CarPlayStandby
+            | Screen::Reverse => Vehicle3dTargetScene::Hidden,
+        }
+    }
+
+    pub(in crate::state) fn effective_vehicle_3d_scene(
+        &self,
+        base_screen: Screen,
+        keep_outgoing: Option<Screen>,
+        is_rev: bool,
+    ) -> Vehicle3dTargetScene {
+        if is_rev {
+            return Vehicle3dTargetScene::Reverse;
+        }
+        if base_screen != Screen::CarPlay {
+            return self.resolve_native_vehicle_3d_scene(base_screen);
+        }
+        if keep_outgoing.is_none() {
+            return Vehicle3dTargetScene::Hidden;
+        }
+        match self.cp_launch.enter_vehicle_3d_scene {
+            Some(Vehicle3dTargetScene::Home { .. }) => Vehicle3dTargetScene::Home {
+                vehicle_bg_w: self.springs.bg_w3.v,
+            },
+            Some(Vehicle3dTargetScene::IEloop { .. }) => Vehicle3dTargetScene::IEloop {
+                regen_active: self.springs.vehicle_regen_glow.target > 0.5,
+            },
+            Some(Vehicle3dTargetScene::MaintWarnings { .. }) => {
+                Vehicle3dTargetScene::MaintWarnings {
+                    active_warning_count: self.warnings.active_mask.count_ones() as usize,
+                }
+            }
+            Some(other) => other,
+            None => Vehicle3dTargetScene::Hidden,
+        }
+    }
+
     pub(super) fn step_vehicle_3d_rig(
         &mut self,
         dt: f32,
         t_sec: f32,
         base_screen: Screen,
+        keep_outgoing: Option<Screen>,
         is_rev: bool,
     ) {
-        let scene = if is_rev {
-            Vehicle3dTargetScene::Reverse
-        } else {
-            match base_screen {
-                Screen::Home => {
-                    let horizon_open =
-                        self.horizon.is_device_horizon_open() || self.horizon.is_pairing_open();
-                    if horizon_open {
-                        Vehicle3dTargetScene::Hidden
-                    } else {
-                        Vehicle3dTargetScene::Home {
-                            vehicle_bg_w: self.springs.bg_w3.v,
-                        }
-                    }
-                }
-                Screen::Vehicle => {
-                    let in_warnings_subpage = matches!(
-                        self.nav_stack.top(),
-                        NavRoute::VehicleWarningsList | NavRoute::VehicleWarningDetail(_)
-                    );
-                    if in_warnings_subpage {
-                        Vehicle3dTargetScene::Economy
-                    } else {
-                        let active_tab = if !self.vehicle_has_ieloop()
-                            && self.vehicle_app.tab == VehicleTab::IEloop
-                        {
-                            VehicleTab::Maintenance
-                        } else {
-                            self.vehicle_app.tab
-                        };
-                        match active_tab {
-                            VehicleTab::IEloop => Vehicle3dTargetScene::IEloop {
-                                regen_active: self.springs.vehicle_regen_glow.target > 0.5,
-                            },
-                            VehicleTab::Maintenance => {
-                                match self.vehicle_app.maint_focus_row.min(3) {
-                                    0 => Vehicle3dTargetScene::MaintOil,
-                                    1 => Vehicle3dTargetScene::MaintTires,
-                                    2 => Vehicle3dTargetScene::MaintScheduled,
-                                    _ => Vehicle3dTargetScene::MaintWarnings {
-                                        active_warning_count: self.warnings.active_mask.count_ones()
-                                            as usize,
-                                    },
-                                }
-                            }
-                            VehicleTab::Economy => Vehicle3dTargetScene::Economy,
-                        }
-                    }
-                }
-                Screen::CarPlay
-                | Screen::Fm
-                | Screen::Maps
-                | Screen::Settings
-                | Screen::CarPlayStandby
-                | Screen::Reverse => Vehicle3dTargetScene::Hidden,
-            }
-        };
+        let scene = self.effective_vehicle_3d_scene(base_screen, keep_outgoing, is_rev);
 
         let maint_orbit_ctx = if matches!(
             scene,

@@ -174,20 +174,31 @@ impl KodoEngine {
         } else {
             0.0
         };
-        let keep_outgoing = if unified_cp_entry
-            && !self.cp_launch.transition.from_boot_veil()
-            && unified_cp_p < CARPLAY_ENTER_DISSOLVE_END
-        {
-            self.cp_launch.transition.enter_from()
-        } else {
-            None
-        };
+        let keep_outgoing = self.carplay_keep_outgoing();
 
         CarPlayStepTimeline {
             unified_cp_entry,
             unified_cp_p,
             keep_outgoing,
             active_cp_exit,
+        }
+    }
+
+    pub(in crate::state) fn carplay_keep_outgoing(&self) -> Option<Screen> {
+        let unified_cp_entry = self.screen == Screen::CarPlay
+            && self.reverse.exit_phase == ReverseExitPhase::Idle
+            && self.cp_launch.transition.enter_from().is_some();
+        if !unified_cp_entry || self.cp_launch.transition.from_boot_veil() {
+            return None;
+        }
+        let unified_cp_p = self
+            .cp_launch
+            .transition
+            .unblur_progress(self.cp_launch.video_ready);
+        if unified_cp_p < CARPLAY_ENTER_DISSOLVE_END {
+            self.cp_launch.transition.enter_from()
+        } else {
+            None
         }
     }
 

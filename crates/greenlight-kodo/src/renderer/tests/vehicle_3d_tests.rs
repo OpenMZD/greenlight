@@ -2432,3 +2432,98 @@ fn ieloop_stage1_calm_amber_silver_and_stage2_cyan_green_routing() {
         "steady-state i-ELOOP Stage 1 <-> Stage 2 transitions must cause 0 VBO reallocations"
     );
 }
+
+#[test]
+fn vehicle_3d_renderer_keeps_effective_screen_and_draws_steadily_during_carplay_idr_wait() {
+    use crate::renderer::vehicle_3d::effective_vehicle_3d_screen;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. Home Stop 3 -> CarPlay (video_ready=false): effective_vehicle_3d_screen stays Screen::Home
+    //    (no Frame-0 idle_breath yaw snap or alpha-gate drop) and 3D pass keeps drawing steadily.
+    let mut h = Gc2000TestHarness::new();
+    h.engine.set_has_depth_buffer(true);
+    h.engine
+        .handle_input(KodoInput::CarPlayConnected(true), h.now);
+    h.engine
+        .handle_input(KodoInput::CarPlayVideoReady(false), h.now);
+    for _ in 0..3 {
+        h.engine.handle_input(KodoInput::CommanderRotate(1), h.now);
+        h.step_only(3);
+    }
+    h.step_only(120);
+    assert_eq!(effective_vehicle_3d_screen(h.engine.frame()), Screen::Home);
+    mock_gl::reset_counters();
+    h.renderer.render_frame(&h.engine, 0);
+    assert!(mock_gl::DRAW_ELEMENTS_CALLS.load(Ordering::SeqCst) >= 1);
+
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::CarPlay), h.now);
+    assert_eq!(h.engine.frame().screen, Screen::CarPlay);
+    assert_eq!(
+        effective_vehicle_3d_screen(h.engine.frame()),
+        Screen::Home,
+        "Frame 0 of Home -> CarPlay IDR wait must preserve Screen::Home for idle_breath/alpha"
+    );
+    h.step_only(60);
+    assert_eq!(effective_vehicle_3d_screen(h.engine.frame()), Screen::Home);
+    mock_gl::reset_counters();
+    h.renderer.render_frame(&h.engine, 0);
+    assert!(
+        mock_gl::DRAW_ELEMENTS_CALLS.load(Ordering::SeqCst) >= 1,
+        "Home Stop 3 3D ghost must continue rendering across 1s CarPlay IDR wait"
+    );
+    assert_gc2000_frame_budget("home-stop3->carplay idr hold", h.renderer.last_stats());
+
+    h.engine
+        .handle_input(KodoInput::CarPlayVideoReady(true), h.now);
+    h.step_only(60);
+    assert_eq!(
+        effective_vehicle_3d_screen(h.engine.frame()),
+        Screen::CarPlay
+    );
+    mock_gl::reset_counters();
+    h.renderer.render_frame(&h.engine, 0);
+    assert_eq!(
+        mock_gl::DRAW_ELEMENTS_CALLS.load(Ordering::SeqCst),
+        0,
+        "3D car must stop drawing after CarPlay IDR dissolve completes"
+    );
+
+    // 2. Vehicle -> i-ELOOP -> CarPlay (video_ready=false): effective_vehicle_3d_screen stays
+    //    Screen::Vehicle (no Frame-0 ieloop_overlay_fit jump) and 3D pass keeps drawing steadily.
+    let mut h = Gc2000TestHarness::new();
+    seed_ieloop_3d_engine(&mut h, Some(620));
+    h.engine
+        .handle_input(KodoInput::CarPlayConnected(true), h.now);
+    h.engine
+        .handle_input(KodoInput::CarPlayVideoReady(false), h.now);
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::Vehicle), h.now);
+    h.step_only(90);
+    assert_eq!(
+        effective_vehicle_3d_screen(h.engine.frame()),
+        Screen::Vehicle
+    );
+
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::CarPlay), h.now);
+    assert_eq!(
+        effective_vehicle_3d_screen(h.engine.frame()),
+        Screen::Vehicle,
+        "Frame 0 of i-ELOOP -> CarPlay IDR wait must preserve Screen::Vehicle for overlay fit"
+    );
+    h.step_only(60);
+    assert_eq!(
+        effective_vehicle_3d_screen(h.engine.frame()),
+        Screen::Vehicle
+    );
+    mock_gl::reset_counters();
+    h.renderer.render_frame(&h.engine, 0);
+    assert_eq!(
+        mock_gl::DRAW_ELEMENTS_CALLS.load(Ordering::SeqCst),
+        1,
+        "i-ELOOP 3D car must continue rendering steadily across 1s CarPlay IDR wait"
+    );
+    assert_gc2000_frame_budget("ieloop->carplay idr hold", h.renderer.last_stats());
+}
