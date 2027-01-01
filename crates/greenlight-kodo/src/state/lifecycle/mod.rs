@@ -197,10 +197,6 @@ impl KodoEngine {
             SettingRowId::SystemUsbKey => self
                 .effective_interlock_block(LifecycleOpKind::UsbUpdate)
                 .map(InterlockBlockReason::row_badge),
-            SettingRowId::CameraMode => (self.reverse.hw_engaged
-                || self.screen == Screen::Reverse
-                || self.is_vehicle_unparked_for_interlock())
-            .then_some("Park Required"),
             SettingRowId::VehicleSetting(key) => {
                 if self.reverse.hw_engaged || self.screen == Screen::Reverse {
                     Some("Park Required")

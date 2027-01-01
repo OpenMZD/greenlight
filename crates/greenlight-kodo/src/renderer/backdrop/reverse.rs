@@ -1,60 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! Single-pass non-blended FMVSS 111 Reverse camera video renderer (direct 1-sampler 2D spatial
-//! comb-adaptive 60p deinterlacer, direct external-OES, optical blur mix, and 2D composite).
+//! Single-pass non-blended FMVSS 111 Reverse camera video renderer (direct external-OES,
+//! external-OES optical blur mix, and 2D composite fallback).
 
 use crate::renderer::KodoRenderer;
 use crate::renderer::gl::*;
 use crate::{SCREEN_H, SCREEN_W};
-
-/// Single-frame spatial comb-adaptive 60p deinterlacing state for `800x480` interlaced-BT Reverse
-/// camera feeds (`V4L2_FIELD_INTERLACED_BT`: odd rows = Bottom Field `t=0`, even rows = Top Field
-/// `t=16.67 ms`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReverseDeinterlaceState {
-    /// Enable shader deinterlacing (`false` = passthrough for progressive `vdic_60p` / simulator).
-    pub enabled: bool,
-    /// Active chronological field phase (`0` = Bottom Field / odd rows, `1` = Top Field / even rows).
-    pub field_phase: u8,
-    /// Source camera texture height in scanlines (must match `SCREEN_H = 480` to activate).
-    pub source_height: u16,
-}
-
-impl Default for ReverseDeinterlaceState {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            field_phase: 0,
-            source_height: SCREEN_H as u16,
-        }
-    }
-}
-
-impl ReverseDeinterlaceState {
-    /// True only when deinterlacing is enabled AND source height matches native `480p` scanlines
-    /// (1:1 row mapping prevents `GL_LINEAR` vertical bleed across temporal fields).
-    #[inline]
-    pub const fn is_active(self) -> bool {
-        self.enabled && self.source_height == SCREEN_H as u16
-    }
-
-    /// Encode as GLSL `uDeint` `vec4(enable, activeRowParity, dy, height)`.
-    ///
-    /// Bottom Field (`field_phase == 0`) maps to odd rows (`1.0`); Top Field (`field_phase == 1`)
-    /// maps to even rows (`0.0`). Disabled or non-480p height returns all zeros (passthrough).
-    #[inline]
-    pub fn to_uniform_vec4(self) -> [f32; 4] {
-        if !self.is_active() {
-            return [0.0, 0.0, 0.0, 0.0];
-        }
-        let h = f32::from(self.source_height);
-        let active_parity = if (self.field_phase & 1) == 0 {
-            1.0
-        } else {
-            0.0
-        };
-        [1.0, active_parity, 1.0 / h, h]
-    }
-}
 
 impl KodoRenderer {
     /// Render Reverse camera video (settled live, 200 ms entry crossfade, 160 ms exit blur, or
@@ -71,7 +20,7 @@ impl KodoRenderer {
         {
             self.last_stats.probe.reverse_single_pass_bm = Some(bm);
         }
-        // FMVSS 111 external-OES direct blit when settled crisp
+        // FMVSS 111 external zero-copy ADV7180 CSI Reverse camera direct blit when settled crisp
         if bm <= 0.001
             && let Some((rev_tex, true)) = self.textures.external_reverse
             && let Some(rev_ext) = self.ensure_reverse_ext()
@@ -90,37 +39,6 @@ impl KodoRenderer {
                 }
                 self.draw_static_2d_strip(self.vbo_fs_quad);
                 (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
-            }
-            self.last_stats.draw_calls += 1;
-            self.last_stats.fullscreen_passes += 1;
-            return;
-        }
-        // Dedicated minimal 1-sampler `GL_TEXTURE_2D` spatial comb-adaptive 60p deinterlace fast
-        // path for settled `800x480` `RGB565` interlaced-BT Reverse camera feeds (avoids the
-        // 4-sampler `COMPOSITE_FRAG` uber-shader on Vivante GC2000).
-        if bm <= 0.001
-            && !matches!(self.textures.external_reverse, Some((_, true)))
-            && self.reverse_deint.is_active()
-            && let Some(deint2d) = self.ensure_reverse_deint_2d()
-        {
-            let rev_tex_2d = match self.textures.external_reverse {
-                Some((tex, false)) => tex,
-                _ => self.textures.active_reverse(),
-            };
-            let d = self.reverse_deint.to_uniform_vec4();
-            let gl = &self.gl;
-            unsafe {
-                (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
-                (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
-                (gl.disable)(GL_BLEND);
-                (gl.use_program)(deint2d.prog);
-                (gl.active_texture)(GL_TEXTURE0);
-                (gl.bind_texture)(GL_TEXTURE_2D, rev_tex_2d);
-                (gl.uniform_1i)(deint2d.u_rev_tex, 0);
-                if deint2d.u_deint >= 0 {
-                    (gl.uniform_4f)(deint2d.u_deint, d[0], d[1], d[2], d[3]);
-                }
-                self.draw_static_2d_strip(self.vbo_fs_quad);
             }
             self.last_stats.draw_calls += 1;
             self.last_stats.fullscreen_passes += 1;

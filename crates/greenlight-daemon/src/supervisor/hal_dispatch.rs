@@ -120,14 +120,7 @@ impl SupervisorCtx {
         let disconnected_edge = self.hal.drain_hal(hal_batch);
         for frame in hal_batch.drain(..) {
             match frame {
-                HalFrame::Hello(hello) => {
-                    // Hardware discovery can rebroadcast Hello on a live session.
-                    // Only a new GuestReady subscription replays camera state.
-                    if !self.hal.is_guest_ready_sent() || !hello.has_backup_camera {
-                        self.reset_camera_mode();
-                    }
-                    self.handle_hal_hello(*hello, clock);
-                }
+                HalFrame::Hello(hello) => self.handle_hal_hello(*hello, clock),
                 HalFrame::Event(ev) => self.handle_hal_event(ev, snap, clock),
                 HalFrame::Ack { id, ack } => self.handle_hal_ack(id, &ack, snap, clock),
                 HalFrame::Command { .. } => {}
@@ -136,7 +129,6 @@ impl SupervisorCtx {
         if disconnected_edge {
             self.native_fm.reset_hal();
             self.sync_fm_tuner_availability();
-            self.reset_camera_mode();
             self.bt.live_devices_authoritative = false;
             self.bt
                 .pairing
@@ -163,7 +155,6 @@ impl SupervisorCtx {
 
     fn handle_hal_event(&mut self, ev: HalEvent, snap: &StateSnapshot, clock: FrameClock) {
         match ev {
-            HalEvent::CameraMode(status) => self.camera_mode_observed(status),
             HalEvent::VolumeUi(ui) => self.handle_hal_volume_ui(ui, clock.elapsed_s),
             HalEvent::Audio {
                 bose_amp,
@@ -303,6 +294,7 @@ impl SupervisorCtx {
             // Variants consumed via `< 50 ns` `state.shm` seqlock or intentionally unused by Guest UI.
             HalEvent::Reverse { .. }
             | HalEvent::Camera { .. }
+            | HalEvent::CameraMode(_)
             | HalEvent::DoorUnlockWake
             | HalEvent::WatchdogHeartbeat { .. }
             | HalEvent::FlightRecorder { .. }
