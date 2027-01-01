@@ -1517,3 +1517,95 @@ fn maintenance_3d_presets_center_bundled_car_silhouette_at_172px_without_clippin
         );
     }
 }
+
+#[test]
+fn vehicle_3d_holds_steady_during_carplay_idr_wait_for_ieloop_maint_and_home_stop3() {
+    // 1. Vehicle -> i-ELOOP -> CarPlay (video_ready=false): 3D car must stay at 1.0 opacity
+    //    for a full 1.0 s IDR wait instead of fading out in ~400 ms, then hide once dissolved.
+    let mut eng = wake_engine();
+    let mut t = 2.0;
+    enable_ieloop(&mut eng, 0, t);
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(false), t);
+    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().screen, Screen::Vehicle);
+    assert_eq!(eng.frame().vehicle.tab, VehicleTab::IEloop);
+    assert!(eng.frame().vehicle_3d.car_alpha > 0.99);
+
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(
+        eng.frame().vehicle_3d.car_alpha > 0.99,
+        "i-ELOOP 3D car prematurely faded during 1s CarPlay IDR wait: car_alpha={:.3}",
+        eng.frame().vehicle_3d.car_alpha
+    );
+    assert!(eng.frame().vehicle_w > 0.99);
+
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    let _ = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert!(
+        eng.frame().vehicle_3d.car_alpha < 0.02,
+        "i-ELOOP 3D car must hide after CarPlay IDR dissolve completes: car_alpha={:.3}",
+        eng.frame().vehicle_3d.car_alpha
+    );
+
+    // 2. Vehicle -> Maintenance -> CarPlay (video_ready=false): same hold guarantee.
+    let (mut eng, mut t) = setup_parked_maint_engine();
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(false), t);
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert!(eng.frame().vehicle_3d.car_alpha > 0.99);
+
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(
+        eng.frame().vehicle_3d.car_alpha > 0.99,
+        "Maintenance 3D car prematurely faded during 1s CarPlay IDR wait: car_alpha={:.3}",
+        eng.frame().vehicle_3d.car_alpha
+    );
+
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    let _ = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert!(
+        eng.frame().vehicle_3d.car_alpha < 0.02,
+        "Maintenance 3D car must hide after CarPlay IDR dissolve completes: car_alpha={:.3}",
+        eng.frame().vehicle_3d.car_alpha
+    );
+
+    // 3. Home Stop 3 (Vehicle ghost) -> CarPlay (video_ready=false): ghost must stay steady.
+    let mut eng = wake_engine();
+    let mut t = 2.0;
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(false), t);
+    for _ in 0..3 {
+        eng.handle_input(KodoInput::CommanderRotate(1), t);
+        t += 0.05;
+    }
+    t = step_frames(&mut eng, 120, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    let baseline_alpha = eng.frame().vehicle_3d.car_alpha;
+    assert!(
+        baseline_alpha > 0.15,
+        "expected visible Home Stop 3 3D ghost before CarPlay entry, got {baseline_alpha:.3}"
+    );
+
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(
+        (eng.frame().vehicle_3d.car_alpha - baseline_alpha).abs() < 0.02,
+        "Home Stop 3 3D ghost faded during 1s CarPlay IDR wait: before={baseline_alpha:.3} after={:.3}",
+        eng.frame().vehicle_3d.car_alpha
+    );
+
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    let _ = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    assert!(
+        eng.frame().vehicle_3d.car_alpha < 0.02,
+        "Home Stop 3 3D ghost must hide after CarPlay IDR dissolve completes: car_alpha={:.3}",
+        eng.frame().vehicle_3d.car_alpha
+    );
+}

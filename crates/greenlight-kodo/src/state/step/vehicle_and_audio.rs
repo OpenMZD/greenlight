@@ -179,12 +179,18 @@ impl KodoEngine {
         dt: f32,
         t_sec: f32,
         base_screen: Screen,
+        keep_outgoing: Option<Screen>,
         is_rev: bool,
     ) {
+        let rig_screen = if base_screen == Screen::CarPlay {
+            keep_outgoing.unwrap_or(base_screen)
+        } else {
+            base_screen
+        };
         let scene = if is_rev {
             Vehicle3dTargetScene::Reverse
         } else {
-            match base_screen {
+            match rig_screen {
                 Screen::Home => {
                     let horizon_open =
                         self.horizon.is_device_horizon_open() || self.horizon.is_pairing_open();
