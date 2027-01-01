@@ -17,6 +17,23 @@ use std::time::{Duration, Instant};
 
 pub(super) const CAM_SHM_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Keep the last bound Reverse camera texture pinned strictly long enough to capture the 1-shot
+/// exit blur (`!exit_blur_captured`) and complete the `120 ms` soft-defocus ramp during
+/// `ReverseExitPhase::HoldingCarPlay`, releasing immediately once `exit_progress >= 0.999` or
+/// `exit_phase` transitions to `UnblurringCarPlay` / `Idle`.
+#[inline]
+pub(in crate::supervisor) fn should_keep_camera_surface_for_reverse_exit(
+    cam_visible: bool,
+    exit_phase: ReverseExitPhase,
+    exit_progress: f32,
+    exit_blur_captured: bool,
+) -> bool {
+    !cam_visible
+        && exit_phase != ReverseExitPhase::Idle
+        && (!exit_blur_captured
+            || (exit_phase == ReverseExitPhase::HoldingCarPlay && exit_progress < 0.999))
+}
+
 /// Resolve `(locked, warming_up)` for Reverse camera presentation across DMABUF and SHM paths.
 pub(in crate::supervisor) const fn resolve_reverse_camera_signal(
     last_cam_ipc_sig: Option<u8>,
@@ -269,9 +286,13 @@ impl VideoPresentationPipeline {
             .host
             .as_ref()
             .is_some_and(|h| h.has_captured_reverse_exit_blur());
-        let keep_cam_for_exit_blur = !cam_visible
-            && engine.frame().reverse.exit_phase != ReverseExitPhase::Idle
-            && !exit_blur_captured;
+        let rev_frame = engine.frame().reverse;
+        let keep_cam_for_exit_blur = should_keep_camera_surface_for_reverse_exit(
+            cam_visible,
+            rev_frame.exit_phase,
+            rev_frame.exit_progress,
+            exit_blur_captured,
+        );
         if !cam_visible && !keep_cam_for_exit_blur {
             if let Some(ref mut host) = self.host {
                 host.release_active_camera_dmabufs(self.camera_ipc.as_ref());

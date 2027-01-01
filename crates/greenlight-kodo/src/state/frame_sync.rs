@@ -8,9 +8,9 @@ use super::horizon::HorizonState;
 use super::pose::ComputedPoses;
 use super::{
     CARPLAY_ENTER_DISSOLVE_END, KodoEngine, LifecycleOpState, MAP_ZOOM_MAX, MAP_ZOOM_MIN,
-    MapFrameState, MapOrientation, REVERSE_EXIT_CARPLAY_UNBLUR_SECS,
-    REVERSE_EXIT_NATIVE_DISSOLVE_SECS, ReverseExitPhase, Screen, ease_out_cubic, ease_out_cubic_01,
-    reverse_fade_ease_out, smoothstep,
+    MapFrameState, MapOrientation, REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_HOLD_BLUR_SECS,
+    REVERSE_EXIT_NATIVE_DISSOLVE_SECS, ReverseExitPhase, Screen, ease_in_out_cubic_01,
+    ease_out_cubic, ease_out_cubic_01, reverse_fade_ease_out, smoothstep,
 };
 
 impl KodoEngine {
@@ -161,7 +161,9 @@ impl KodoEngine {
         self.frame.reverse.exit_phase = self.reverse.exit_phase;
         self.frame.reverse.exit_progress = match self.reverse.exit_phase {
             ReverseExitPhase::Idle => 0.0,
-            ReverseExitPhase::HoldingCarPlay => 1.0,
+            ReverseExitPhase::HoldingCarPlay => {
+                ease_in_out_cubic_01(self.reverse.exit_elapsed_s / REVERSE_EXIT_HOLD_BLUR_SECS)
+            }
             ReverseExitPhase::UnblurringCarPlay => ease_out_cubic(
                 self.reverse.exit_elapsed_s,
                 REVERSE_EXIT_CARPLAY_UNBLUR_SECS,

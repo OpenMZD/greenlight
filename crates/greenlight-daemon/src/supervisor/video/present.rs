@@ -283,8 +283,10 @@ impl VideoPresentationPipeline {
                 }
             }
         } else if !host.has_pending_dmabuf() {
-            let _ =
-                host.step_idle_vehicle_3d_prewarm(ext.engine, self.telemetry.guest_warmed_emitted);
+            if self.demand_flip.is_parked_idle() {
+                let _ = host
+                    .step_idle_vehicle_3d_prewarm(ext.engine, self.telemetry.guest_warmed_emitted);
+            }
             self.demand_flip.mark_parked_idle();
             self.telemetry.fps_tracker.note_demand_idle();
             PresentOutcome::WaitForEvents { drm_fd: None }

@@ -775,3 +775,124 @@ fn wave25_cold_reverse_warms_when_settled_stale_blur_gates_dpfg_and_dark_idr_zer
     assert_eq!(renderer.last_stats().active_ui_planes, 0);
     assert!(!renderer.last_stats().probe.boot_veil_drawn);
 }
+
+#[test]
+fn issue_117_holding_carplay_defocuses_smoothly_uses_blit2d_and_falls_back_on_detach() {
+    use crate::state::{KodoInput, ReverseExitPhase, Screen};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = Gc2000TestHarness::new();
+    h.step_only(40);
+    h.renderer.render_frame(&h.engine, 0);
+    h.warm_all();
+    h.renderer.render_frame(&h.engine, 0);
+
+    // Enter settled CarPlay -> Reverse -> CarPlay (`video_ready = false` -> `HoldingCarPlay`).
+    h.renderer.set_external_carplay_texture(Some((92, true)));
+    h.engine
+        .handle_input(KodoInput::CarPlayConnected(true), h.now);
+    h.engine
+        .handle_input(KodoInput::CarPlayVideoReady(true), h.now);
+    h.engine
+        .handle_input(KodoInput::GoScreen(Screen::CarPlay), h.now);
+    h.step_render(25);
+
+    h.renderer.set_external_reverse_texture(Some((88, true)));
+    h.engine.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        h.now,
+    );
+    h.engine
+        .handle_input(KodoInput::ReverseChanged { engaged: true }, h.now);
+    h.step_render(16);
+    assert!(h.engine.frame().reverse.video_alpha >= 0.999);
+
+    h.renderer.set_external_carplay_texture(None);
+    h.engine
+        .handle_input(KodoInput::CarPlayVideoReady(false), h.now);
+    h.engine
+        .handle_input(KodoInput::ReverseChanged { engaged: false }, h.now);
+    assert_eq!(
+        h.engine.frame().reverse.exit_phase,
+        ReverseExitPhase::HoldingCarPlay
+    );
+
+    let mut kawase_runs = 0u32;
+    let mut bms = Vec::new();
+    for i in 0..10 {
+        h.step_render(1);
+        let st = h.renderer.last_stats();
+        kawase_runs += u32::from(st.kawase_ran);
+        assert_eq!(st.fullscreen_passes, 1);
+        assert_eq!(st.fullscreen_blended_passes, 0);
+        assert_eq!(st.probe.reverse_exit_zoom, Some(1.0));
+        let bm = st
+            .probe
+            .reverse_single_pass_bm
+            .expect("HoldingCarPlay must render through draw_reverse_single_pass");
+        bms.push(bm);
+        if i >= 8 {
+            assert!(
+                bm >= 0.999,
+                "expected settled blur hold at frame {i}, got {bm}"
+            );
+            assert_eq!(
+                st.backdrop_kind,
+                BackdropDrawKind::Blit2d,
+                "settled blurred hold must use 1-sampler Blit2d once warmed"
+            );
+        }
+    }
+    assert_eq!(
+        kawase_runs, 1,
+        "HoldingCarPlay must run Kawase strictly once"
+    );
+    assert!(
+        bms[0] > 0.0 && bms[0] < 0.05,
+        "Frame 1 must ease softly from sharp live camera (got {})",
+        bms[0]
+    );
+    assert!(
+        bms.windows(2).all(|w| w[1] >= w[0]),
+        "HoldingCarPlay blur mix must be monotonic: {bms:?}"
+    );
+    assert!(
+        bms.iter().any(|&b| b > 0.15 && b < 0.90),
+        "HoldingCarPlay must render intermediate defocus frames: {bms:?}"
+    );
+
+    // Mid-ramp camera detach MUST fall back immediately to `bm == 1.0` (`fbo_blur_b`), zero black flash!
+    h.renderer.set_external_carplay_texture(Some((93, true)));
+    h.engine
+        .handle_input(KodoInput::CarPlayVideoReady(true), h.now);
+    h.step_render(20);
+    assert_eq!(h.engine.frame().reverse.exit_phase, ReverseExitPhase::Idle);
+
+    h.renderer.set_external_reverse_texture(Some((89, true)));
+    h.engine
+        .handle_input(KodoInput::ReverseChanged { engaged: true }, h.now);
+    h.step_render(16);
+    h.renderer.set_external_carplay_texture(None);
+    h.engine
+        .handle_input(KodoInput::CarPlayVideoReady(false), h.now);
+    h.engine
+        .handle_input(KodoInput::ReverseChanged { engaged: false }, h.now);
+    h.step_render(1);
+    assert!(h.renderer.has_captured_reverse_exit_blur());
+    assert!(
+        h.renderer
+            .last_stats()
+            .probe
+            .reverse_single_pass_bm
+            .unwrap()
+            < 0.1
+    );
+    h.renderer.reset_reverse_to_black();
+    h.step_render(1);
+    let after_detach = h.renderer.last_stats();
+    assert_eq!(after_detach.probe.reverse_single_pass_bm, Some(1.0));
+    assert_eq!(after_detach.backdrop_kind, BackdropDrawKind::Blit2d);
+}

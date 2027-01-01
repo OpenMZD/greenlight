@@ -101,13 +101,20 @@ impl KodoRenderer {
             self.last_stats.kawase_ran = true;
         }
 
-        // Reverse Exit `HoldingCarPlay`: hold calm `1.00x` Reverse snapshot until first IDR binds.
+        // Reverse Exit `HoldingCarPlay`: smoothly soften Reverse (120 ms cubic S-curve, 1.00x)
+        // while awaiting iOS's fresh CarPlay IDR, falling back to `1.0` (`fbo_blur_b`) once the
+        // live camera texture is released or detached.
         if !in_reverse_screen && f.reverse.exit_phase == ReverseExitPhase::HoldingCarPlay {
             #[cfg(test)]
             {
                 self.last_stats.probe.reverse_exit_zoom = Some(1.0);
             }
-            self.draw_reverse_single_pass(target_fbo, 1.0, 1.0, 0.0);
+            let bm = if self.textures.has_live_reverse() {
+                f.reverse.exit_progress.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            self.draw_reverse_single_pass(target_fbo, bm, 1.0, 0.0);
             if f.volume.phase != crate::state::VolHudPhase::Hidden || f.volume.alpha > 0.015 {
                 self.draw_volume_layer(f, true);
             }

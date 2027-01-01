@@ -295,11 +295,7 @@ impl KodoGlesHost {
             self.post_warm_frames = self.post_warm_frames.saturating_add(1);
         }
         let frame = engine.frame();
-        if !self.carplay.deferred_evicts_empty()
-            && frame.carplay.w <= 0.001
-            && frame.carplay.unblur <= 0.001
-            && frame.carplay.enter_from.is_none()
-        {
+        if !self.carplay.deferred_evicts_empty() && should_flush_carplay_deferred_evicts(frame) {
             self.carplay.flush_deferred_evicts();
         }
 
@@ -329,7 +325,7 @@ impl KodoGlesHost {
             } else if !self.renderer.are_external_nv12_variants_warmed()
                 && self.renderer.is_deferred_warm_allowed()
             {
-                if settled_direct_cp {
+                if settled_direct_cp || (settled_reverse_idle && self.carplay.has_bound_frame()) {
                     warmed_step = self.carplay.warm_next_live_nv12_variant(&mut self.renderer);
                 } else if settled_home_idle || settled_stealth_dark || settled_reverse_idle {
                     warmed_step = self
@@ -340,14 +336,15 @@ impl KodoGlesHost {
             // Wait until `post_warm_frames >= 2` so `host.is_post_warm_ready()` (`>= 1`) returns
             // to the supervisor, emits `BOOT_STAGE stage=kodo_warmed`, and stamps
             // `/run/mzd/guest-warmed` with strictly 0 ms delay from 3D shader/mesh prewarm.
-            // On active DirectOverlay CarPlay flips (`!did_gles_render`), pace to every 2nd VSync
-            // so CPU shader compilation never causes back-to-back flip jitter.
+            // On Linux DRM/KMS CarPlay (`settled_direct_cp`), defer 3D prewarm strictly to
+            // `step_idle_vehicle_3d_prewarm()` during parked demand-idle gaps so active flips
+            // right after Reverse -> CarPlay exit never drop VSyncs.
             if post_warm_frames_allow_vehicle_3d_prewarm(
                 self.post_warm_frames,
                 warmed_step,
                 rev_hw,
-                timing.did_gles_render,
-                self.frames_swapped,
+                self.is_drm_kms(),
+                frame.screen,
             ) && self.renderer.is_all_warmed()
                 && !self.renderer.is_vehicle_3d_warmed()
                 && self.renderer.is_vehicle_3d_warm_allowed()
@@ -359,6 +356,22 @@ impl KodoGlesHost {
     }
 }
 
+/// Flush deferred CarPlay `EGLImageKHR` evictions once CarPlay is no longer referenced on glass:
+/// either settled off CarPlay or settled inside live/unavailable Reverse (so `screen=borrow:acc`
+/// teardown evictions complete calmly during Reverse instead of mid-Reverse-exit `register_dmabufs`).
+#[inline]
+fn should_flush_carplay_deferred_evicts(frame: &KodoFrameState) -> bool {
+    let off_carplay = frame.carplay.w <= 0.001
+        && frame.carplay.unblur <= 0.001
+        && frame.carplay.enter_from.is_none();
+    let settled_reverse = frame.screen == Screen::Reverse
+        && frame.reverse.w >= 0.999
+        && frame.reverse.exit_phase == ReverseExitPhase::Idle
+        && ((frame.reverse.camera.is_live() && frame.reverse.video_alpha >= 0.999)
+            || frame.reverse.camera.is_unavailable());
+    off_carplay || settled_reverse
+}
+
 #[inline]
 fn is_settled_direct_carplay(
     frame: &KodoFrameState,
@@ -367,6 +380,7 @@ fn is_settled_direct_carplay(
 ) -> bool {
     frame.screen == Screen::CarPlay
         && frame.boot_veil.phase == BootVeilPhase::Inactive
+        && frame.reverse.exit_phase == ReverseExitPhase::Idle
         && frame.carplay.w >= 0.995
         && frame.carplay.unblur >= 0.999
         && frame.carplay.enter_from.is_none()
@@ -376,19 +390,21 @@ fn is_settled_direct_carplay(
 
 /// Strictly require `post_warm_frames >= 2` so `KodoGlesHost::is_post_warm_ready()` (`>= 1`)
 /// always emits `BOOT_STAGE stage=kodo_warmed` and stamps `/run/mzd/guest-warmed` before any
-/// deferred 3D vehicle shader/mesh prewarm runs. DirectOverlay flips pace to every 2nd swap.
+/// deferred 3D vehicle shader/mesh prewarm runs. On DRM/KMS CarPlay (`is_drm_kms &&
+/// screen == Screen::CarPlay`), `step_idle_vehicle_3d_prewarm()` owns 3D prewarm strictly during
+/// parked demand-idle gaps so active CarPlay video flips never drop VSyncs.
 #[inline]
 const fn post_warm_frames_allow_vehicle_3d_prewarm(
     post_warm_frames: u8,
     warmed_step: bool,
     rev_hw: bool,
-    did_gles_render: bool,
-    frames_swapped: u32,
+    is_drm_kms: bool,
+    screen: Screen,
 ) -> bool {
     post_warm_frames >= 2
         && !warmed_step
         && !rev_hw
-        && (did_gles_render || frames_swapped.is_multiple_of(2))
+        && !(is_drm_kms && matches!(screen, Screen::CarPlay))
 }
 
 /// Host display / CarPlay queue activity checked before stepping idle background 3D prewarm.
@@ -428,33 +444,66 @@ const fn idle_vehicle_3d_prewarm_allowed(
 mod tests {
     use super::{
         IdlePrewarmHostActivity, idle_vehicle_3d_prewarm_allowed, is_settled_direct_carplay,
-        post_warm_frames_allow_vehicle_3d_prewarm,
+        post_warm_frames_allow_vehicle_3d_prewarm, should_flush_carplay_deferred_evicts,
     };
-    use greenlight_kodo::state::{BootVeilPhase, KodoFrameState, Screen};
+    use greenlight_kodo::state::{
+        BootVeilPhase, KodoFrameState, ReverseCameraReadiness, ReverseExitPhase, Screen,
+    };
 
     #[test]
     fn vehicle_3d_prewarm_waits_until_after_guest_warmed_frame() {
         assert!(!post_warm_frames_allow_vehicle_3d_prewarm(
-            0, false, false, true, 5
+            0,
+            false,
+            false,
+            true,
+            Screen::Home
         ));
         assert!(!post_warm_frames_allow_vehicle_3d_prewarm(
-            1, false, false, true, 5
+            1,
+            false,
+            false,
+            true,
+            Screen::Home
         ));
+        // Native screens (Home / StealthDark) allow sync-swap 3D prewarm once post-warmed
         assert!(post_warm_frames_allow_vehicle_3d_prewarm(
-            2, false, false, true, 5
+            2,
+            false,
+            false,
+            true,
+            Screen::Home
         ));
         assert!(!post_warm_frames_allow_vehicle_3d_prewarm(
-            2, true, false, true, 5
+            2,
+            true,
+            false,
+            true,
+            Screen::Home
         ));
         assert!(!post_warm_frames_allow_vehicle_3d_prewarm(
-            2, false, true, true, 5
+            2,
+            false,
+            true,
+            true,
+            Screen::Home
         ));
-        // DirectOverlay CarPlay flips (`did_gles_render = false`) pace to every 2nd swap
+        // Linux DRM/KMS CarPlay defers 3D prewarm strictly to `step_idle_vehicle_3d_prewarm()`
+        // during parked demand-idle gaps so active CarPlay flips never drop VSyncs.
         assert!(!post_warm_frames_allow_vehicle_3d_prewarm(
-            2, false, false, false, 5
+            2,
+            false,
+            false,
+            true,
+            Screen::CarPlay
         ));
+        // Non-DRM hosts (desktop sim / headless SHM) still allow 3D prewarm on CarPlay.
         assert!(post_warm_frames_allow_vehicle_3d_prewarm(
-            2, false, false, false, 6
+            2,
+            false,
+            false,
+            false,
+            Screen::CarPlay
         ));
     }
 
@@ -472,12 +521,19 @@ mod tests {
         assert!(!is_settled_direct_carplay(&f, false, 4));
         assert!(!is_settled_direct_carplay(&f, true, 3));
 
-        // Boot Veil visible or CarPlay transition strictly blocks settled DirectOverlay
+        // Boot Veil visible, CarPlay entry, or Reverse exit strictly blocks settled DirectOverlay
         f.boot_veil.phase = BootVeilPhase::ExitingToCarPlay;
         assert!(!is_settled_direct_carplay(&f, true, 8));
         f.boot_veil.phase = BootVeilPhase::Inactive;
         f.carplay.enter_from = Some(Screen::Home);
         assert!(!is_settled_direct_carplay(&f, true, 8));
+        f.carplay.enter_from = None;
+        f.reverse.exit_phase = ReverseExitPhase::HoldingCarPlay;
+        assert!(!is_settled_direct_carplay(&f, true, 8));
+        f.reverse.exit_phase = ReverseExitPhase::UnblurringCarPlay;
+        assert!(!is_settled_direct_carplay(&f, true, 8));
+        f.reverse.exit_phase = ReverseExitPhase::Idle;
+        assert!(is_settled_direct_carplay(&f, true, 8));
 
         // Idle prewarm requires guest-warmed, post-warm ready, settled CarPlay, and quiet host
         let quiet = IdlePrewarmHostActivity::from_host(false, false, false);
@@ -505,5 +561,44 @@ mod tests {
             true,
             IdlePrewarmHostActivity::Busy
         ));
+    }
+
+    #[test]
+    fn should_flush_carplay_deferred_evicts_flushes_in_settled_reverse_and_off_carplay() {
+        let mut f = KodoFrameState::default();
+        assert!(should_flush_carplay_deferred_evicts(&f));
+
+        // Active CarPlay must NOT flush deferred evictions mid-use
+        f.screen = Screen::CarPlay;
+        f.carplay.w = 1.0;
+        f.carplay.unblur = 1.0;
+        assert!(!should_flush_carplay_deferred_evicts(&f));
+
+        // Entering Reverse from CarPlay (`carplay.w == 1.0` preserved behind Reverse):
+        // WarmingUp / mid-fade Reverse still references CarPlay -> do NOT flush yet
+        f.screen = Screen::Reverse;
+        f.reverse.w = 1.0;
+        f.reverse.camera = ReverseCameraReadiness::WarmingUp { hold_black: false };
+        f.reverse.video_alpha = 0.0;
+        assert!(!should_flush_carplay_deferred_evicts(&f));
+
+        f.reverse.camera = ReverseCameraReadiness::Live;
+        f.reverse.video_alpha = 0.5;
+        assert!(!should_flush_carplay_deferred_evicts(&f));
+
+        // Settled live Reverse (`video_alpha >= 0.999`) -> safe to flush `screen=borrow:acc` evicts
+        f.reverse.video_alpha = 1.0;
+        assert!(should_flush_carplay_deferred_evicts(&f));
+
+        // Settled unavailable Reverse -> also safe to flush
+        f.reverse.camera = ReverseCameraReadiness::Unavailable;
+        f.reverse.video_alpha = 0.0;
+        assert!(should_flush_carplay_deferred_evicts(&f));
+
+        // Exiting Reverse -> CarPlay must NOT flush while Reverse exit is active
+        f.reverse.camera = ReverseCameraReadiness::Live;
+        f.reverse.video_alpha = 1.0;
+        f.reverse.exit_phase = ReverseExitPhase::HoldingCarPlay;
+        assert!(!should_flush_carplay_deferred_evicts(&f));
     }
 }

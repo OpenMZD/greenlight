@@ -30,10 +30,11 @@ pub(super) fn frame_in_transition(ef: &KodoFrameState, prev_set_scroll: (f32, f3
             ef.boot_veil.phase,
             BootVeilPhase::ExitingToCarPlay | BootVeilPhase::ExitingToHome
         );
-    let native_screen = ef.cam_vel.abs() > 0.01
-        || ef.screen_w.iter().any(|&w| w > 0.005 && w < 0.995)
-        || (ef.maps_w > 0.005 && ef.maps_w < 0.995)
-        || (ef.standby_w > 0.005 && ef.standby_w < 0.995);
+    let native_screen = ef.screen != Screen::CarPlay
+        && (ef.cam_vel.abs() > 0.01
+            || ef.screen_w.iter().any(|&w| w > 0.005 && w < 0.995)
+            || (ef.maps_w > 0.005 && ef.maps_w < 0.995)
+            || (ef.standby_w > 0.005 && ef.standby_w < 0.995));
     let home_scroll = ef.screen == Screen::Home
         && ((ef.home_scroll - ef.home_scroll.round()).abs() > 0.005
             || ef.home_scroll_vel.abs() > 0.05);
@@ -298,6 +299,11 @@ impl DemandFlipState {
     #[inline]
     pub(super) fn is_settled_rendered(&self) -> bool {
         self.settled_rendered
+    }
+
+    #[inline]
+    pub(super) fn is_parked_idle(&self) -> bool {
+        self.settled_rendered && self.parked_since_last_flip
     }
 
     #[inline]

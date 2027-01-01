@@ -22,7 +22,9 @@ use crate::supervisor::drm_flip::{
 };
 use crate::supervisor::hal_dispatch::apply_gnss_maps_action;
 use crate::supervisor::shm_sync::resolve_tick_snapshot_after_reclaim;
-use crate::supervisor::video::camera::resolve_reverse_camera_signal;
+use crate::supervisor::video::camera::{
+    resolve_reverse_camera_signal, should_keep_camera_surface_for_reverse_exit,
+};
 use greenlight_kodo::state::{
     KodoEngine, KodoFrameState, KodoInput, LifecycleOpKind, LifecycleOpState, PairedDeviceUi,
     ReverseExitPhase, Screen, VolHudPhase,
@@ -1389,4 +1391,121 @@ fn gl_config_depth16_initializes_cleanly_and_falls_back_to_depth0_when_rejected(
         Err(err) => panic!("GlDisplay::open_sim_shm(depth_bits=16) must initialize cleanly: {err}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue_117_settled_carplay_ignores_native_cam_vel_idle_park_and_reverse_exit_camera_pin() {
+    // 1. Settled Screen::CarPlay must ignore residual native `cam_vel` (so Reverse -> CarPlay
+    //    cannot stay stuck in `frame_in_transition()` for ~950 ms blocking DP-FG DirectOverlay),
+    //    while native screens and active Reverse exit phases still report `in_transition == true`.
+    let mut cp = KodoFrameState {
+        screen: Screen::CarPlay,
+        awake: true,
+        wake: 1.0,
+        cam_vel: 4.5,
+        carplay: greenlight_kodo::state::CarPlayFrameState {
+            w: 1.0,
+            unblur: 1.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(
+        !frame_in_transition(&cp, (0.0, 0.0, 0.0)),
+        "settled CarPlay must not report in_transition on residual native cam_vel"
+    );
+    assert!(settled_demand_eligible(&cp));
+
+    cp.reverse.exit_phase = ReverseExitPhase::HoldingCarPlay;
+    assert!(frame_in_transition(&cp, (0.0, 0.0, 0.0)));
+    cp.reverse.exit_phase = ReverseExitPhase::UnblurringCarPlay;
+    assert!(frame_in_transition(&cp, (0.0, 0.0, 0.0)));
+    cp.reverse.exit_phase = ReverseExitPhase::Idle;
+    cp.screen = Screen::Home;
+    assert!(
+        frame_in_transition(&cp, (0.0, 0.0, 0.0)),
+        "native Home with cam_vel != 0 must still report in_transition"
+    );
+
+    // 2. DemandFlipState::is_parked_idle() requires settled demand rendering AND an explicit
+    //    idle poll gap (`mark_parked_idle`), clearing immediately on flip completion, video
+    //    reset, or leaving demand mode.
+    let mut df = DemandFlipState::new(0.0);
+    assert!(!df.is_parked_idle());
+    df.mark_parked_idle();
+    assert!(
+        !df.is_parked_idle(),
+        "must not report parked idle before a settled demand flip has rendered"
+    );
+    assert!(df.on_demand_flip_completed(0.0));
+    assert!(!df.is_parked_idle());
+    df.mark_parked_idle();
+    assert!(df.is_parked_idle());
+    assert!(df.on_demand_flip_completed(0.0));
+    assert!(!df.is_parked_idle());
+    df.mark_parked_idle();
+    assert!(df.is_parked_idle());
+    df.on_video_reset();
+    assert!(!df.is_parked_idle());
+    assert!(df.on_sync_swap_completed(0.0));
+    assert!(!df.on_demand_flip_completed(0.0));
+    df.mark_parked_idle();
+    assert!(df.is_parked_idle());
+    df.on_leave_demand_mode();
+    assert!(!df.is_parked_idle());
+
+    // 3. Reverse exit camera DMABUF pinning:
+    //    - Active Reverse (`cam_visible == true`) returns false (normal live Reverse owns it).
+    //    - Frame 0 of any exit phase (`!exit_blur_captured`) pins the texture for Kawase capture.
+    //    - HoldingCarPlay keeps pinning while `exit_progress < 0.999` (<= 120 ms soft-defocus),
+    //      then releases immediately once `exit_progress >= 0.999`.
+    //    - UnblurringCarPlay / DissolvingToNative release immediately once captured; Idle never pins.
+    assert!(!should_keep_camera_surface_for_reverse_exit(
+        true,
+        ReverseExitPhase::HoldingCarPlay,
+        0.0,
+        false
+    ));
+    assert!(should_keep_camera_surface_for_reverse_exit(
+        false,
+        ReverseExitPhase::UnblurringCarPlay,
+        0.0,
+        false
+    ));
+    assert!(!should_keep_camera_surface_for_reverse_exit(
+        false,
+        ReverseExitPhase::UnblurringCarPlay,
+        0.2,
+        true
+    ));
+    assert!(!should_keep_camera_surface_for_reverse_exit(
+        false,
+        ReverseExitPhase::DissolvingToNative,
+        0.2,
+        true
+    ));
+    assert!(should_keep_camera_surface_for_reverse_exit(
+        false,
+        ReverseExitPhase::HoldingCarPlay,
+        0.0,
+        false
+    ));
+    assert!(should_keep_camera_surface_for_reverse_exit(
+        false,
+        ReverseExitPhase::HoldingCarPlay,
+        0.5,
+        true
+    ));
+    assert!(!should_keep_camera_surface_for_reverse_exit(
+        false,
+        ReverseExitPhase::HoldingCarPlay,
+        0.999,
+        true
+    ));
+    assert!(!should_keep_camera_surface_for_reverse_exit(
+        false,
+        ReverseExitPhase::Idle,
+        0.0,
+        false
+    ));
 }
