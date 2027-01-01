@@ -17,6 +17,10 @@ pub(super) const DEMAND_FLIP_WATCHDOG_TIMEOUT: Duration = Duration::from_millis(
 pub(super) const DEMAND_IDLE_GPU_WAIT_MISS_US: u64 = 35_000;
 /// Single 60 Hz VSync period budget for CPU render submission on a demand-driven flip.
 pub(super) const DEMAND_RENDER_MISS_US: u64 = 16_667;
+/// Minimum `CLOCK_MONOTONIC` video quiescence (`250 ms` > 30 fps `33.3 ms` + 2.4 GHz Wi-Fi
+/// jitter) before stepping synchronous 3D vehicle prewarm on settled CarPlay, and minimum
+/// inter-step cooldown after each executed prewarm step.
+pub(super) const DEMAND_IDLE_PREWARM_QUIESCE: Duration = Duration::from_millis(250);
 
 /// True when `ef` is actively animating ANY screen transition (`CarPlay <-> Native`,
 /// `Home <-> Settings / FM / Maps / Standby`, Reverse exit) or Home/Settings scroll.
@@ -30,10 +34,11 @@ pub(super) fn frame_in_transition(ef: &KodoFrameState, prev_set_scroll: (f32, f3
             ef.boot_veil.phase,
             BootVeilPhase::ExitingToCarPlay | BootVeilPhase::ExitingToHome
         );
-    let native_screen = ef.cam_vel.abs() > 0.01
-        || ef.screen_w.iter().any(|&w| w > 0.005 && w < 0.995)
-        || (ef.maps_w > 0.005 && ef.maps_w < 0.995)
-        || (ef.standby_w > 0.005 && ef.standby_w < 0.995);
+    let native_screen = ef.screen != Screen::CarPlay
+        && (ef.cam_vel.abs() > 0.01
+            || ef.screen_w.iter().any(|&w| w > 0.005 && w < 0.995)
+            || (ef.maps_w > 0.005 && ef.maps_w < 0.995)
+            || (ef.standby_w > 0.005 && ef.standby_w < 0.995));
     let home_scroll = ef.screen == Screen::Home
         && ((ef.home_scroll - ef.home_scroll.round()).abs() > 0.005
             || ef.home_scroll_vel.abs() > 0.05);
@@ -275,6 +280,7 @@ pub(super) struct DemandFlipState {
     pub(super) in_flight: Option<InFlightDemandFlip>,
     settled_rendered: bool,
     parked_since_last_flip: bool,
+    idle_prewarm_since: Option<Instant>,
     last_rendered_night_scrim_alpha: f32,
     present_rx_by_slot: [Option<u64>; PRESENT_RX_SLOT_CAP],
 }
@@ -285,6 +291,7 @@ impl DemandFlipState {
             in_flight: None,
             settled_rendered: false,
             parked_since_last_flip: false,
+            idle_prewarm_since: None,
             last_rendered_night_scrim_alpha: initial_night_scrim_alpha,
             present_rx_by_slot: [None; PRESENT_RX_SLOT_CAP],
         }
@@ -300,6 +307,35 @@ impl DemandFlipState {
         self.settled_rendered
     }
 
+    /// Gate synchronous 3D vehicle prewarm on genuine `CLOCK_MONOTONIC` video quiescence
+    /// (`>= DEMAND_IDLE_PREWARM_QUIESCE`), completely decoupled from the 1-VBlank
+    /// `parked_since_last_flip` VSync-miss flag.
+    ///
+    /// First quiescent tick arms `idle_prewarm_since = Some(now)` and returns `false`; repeated
+    /// non-video wakeups (HAL telemetry, touch) before the threshold elapses return `false`.
+    /// Callers MUST call [`Self::on_idle_prewarm_stepped`] whenever a step actually executes.
+    #[inline]
+    pub(super) fn poll_idle_prewarm_ready(&mut self, now: Instant) -> bool {
+        if !self.settled_rendered || self.in_flight.is_some() {
+            self.idle_prewarm_since = None;
+            return false;
+        }
+        match self.idle_prewarm_since {
+            Some(since) => now.saturating_duration_since(since) >= DEMAND_IDLE_PREWARM_QUIESCE,
+            None => {
+                self.idle_prewarm_since = Some(now);
+                false
+            }
+        }
+    }
+
+    /// Re-arm the monotonic cooldown after a 3D prewarm step executes (`== true`) so repeated
+    /// non-video wakeups cannot burst multiple steps back-to-back.
+    #[inline]
+    pub(super) fn on_idle_prewarm_stepped(&mut self, now: Instant) {
+        self.idle_prewarm_since = Some(now);
+    }
+
     #[inline]
     pub(super) fn scrim_dirty(&self, night_scrim_alpha: f32) -> bool {
         (night_scrim_alpha - self.last_rendered_night_scrim_alpha).abs() > 0.001
@@ -307,6 +343,7 @@ impl DemandFlipState {
 
     #[inline]
     pub(super) fn note_present_rx(&mut self, slot_index: u32, rx_us: u64) {
+        self.idle_prewarm_since = None;
         if let Some(slot) = self.present_rx_by_slot.get_mut(slot_index as usize) {
             *slot = Some(rx_us);
         }
@@ -332,6 +369,7 @@ impl DemandFlipState {
     #[inline]
     pub(super) fn on_in_flight_completed(&mut self) {
         self.parked_since_last_flip = false;
+        self.idle_prewarm_since = None;
     }
 
     #[inline]
@@ -340,6 +378,7 @@ impl DemandFlipState {
         self.last_rendered_night_scrim_alpha = rendered_scrim;
         self.settled_rendered = true;
         self.parked_since_last_flip = false;
+        self.idle_prewarm_since = None;
         was_idle_parked
     }
 
@@ -353,6 +392,7 @@ impl DemandFlipState {
         self.last_rendered_night_scrim_alpha = rendered_scrim;
         self.settled_rendered = true;
         self.parked_since_last_flip = false;
+        self.idle_prewarm_since = None;
         self.in_flight = Some(build(was_idle_parked));
     }
 
@@ -361,6 +401,7 @@ impl DemandFlipState {
         let was_idle_parked = self.parked_since_last_flip;
         self.settled_rendered = false;
         self.parked_since_last_flip = false;
+        self.idle_prewarm_since = None;
         self.last_rendered_night_scrim_alpha = rendered_scrim;
         was_idle_parked
     }
@@ -368,11 +409,13 @@ impl DemandFlipState {
     #[inline]
     pub(super) fn on_leave_demand_mode(&mut self) {
         self.settled_rendered = false;
+        self.idle_prewarm_since = None;
     }
 
     #[inline]
     pub(super) fn on_video_reset(&mut self) {
         self.settled_rendered = false;
+        self.idle_prewarm_since = None;
         self.clear_pending_present_rx();
     }
 
@@ -380,5 +423,6 @@ impl DemandFlipState {
     pub(super) fn on_drm_yield(&mut self) {
         self.settled_rendered = false;
         self.parked_since_last_flip = false;
+        self.idle_prewarm_since = None;
     }
 }

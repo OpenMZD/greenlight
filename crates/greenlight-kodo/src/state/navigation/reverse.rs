@@ -192,17 +192,25 @@ impl KodoEngine {
                     screen: Screen::Home,
                     home_idx: HOME_STOP_CARPLAY,
                 };
-                // Zero all native plane weights immediately so Home never peeks behind Reverse -> CarPlay!
+                // Zero all native plane weights and snap camera depth/pose to settled CarPlay so
+                // Home never peeks behind Reverse -> CarPlay and an invisible `cam_z: 1 -> 0`
+                // spring decay never holds settled CarPlay in transition for ~950 ms.
                 self.springs.home_w.snap(0.0);
                 self.springs.set_w.snap(0.0);
                 self.springs.fm_w.snap(0.0);
                 self.springs.maps_w.snap(0.0);
                 self.springs.vehicle_w.snap(0.0);
                 self.springs.standby_w.snap(0.0);
+                self.springs.cam_z.snap(0.0);
+                self.springs.cam_roll.snap(0.0);
+                self.springs.cam_yaw.snap(0.0);
+                self.springs.cam_pitch.snap(-0.06);
                 self.frame.screen_w = [0.0, 0.0, 0.0];
                 self.frame.maps_w = 0.0;
                 self.frame.vehicle_w = 0.0;
                 self.frame.standby_w = 0.0;
+                self.frame.cam_z = 0.0;
+                self.frame.cam_vel = 0.0;
             }
             if had_live_camera {
                 // Single seamless 240 ms easeOutCubic cross-dissolve: Reverse (1.00x) -> CarPlay (1.00x).

@@ -351,6 +351,12 @@ impl SurfaceTextures {
     pub(super) fn has_sharp_carplay(&self) -> bool {
         self.external_carplay.is_some() || self.carplay_storage != TextureStorage::Black1x1
     }
+
+    #[inline]
+    pub(super) fn has_live_reverse(&self) -> bool {
+        self.external_reverse.is_some()
+            || self.reverse_storage[self.reverse_active] != TextureStorage::Black1x1
+    }
 }
 
 pub(super) fn create_fbo(gl: &Gl, w: GLsizei, h: GLsizei) -> Result<FboTarget, String> {

@@ -1792,3 +1792,108 @@ fn boot_veil_grace_respects_immediate_user_input_and_reverse_exit_contract() {
     assert_eq!(rev_drop.frame().screen, Screen::Home);
     assert_eq!(rev_drop.boot_veil_phase(), BootVeilPhase::Inactive);
 }
+
+#[test]
+fn issue_117_reverse_exit_snaps_cam_z_for_carplay_and_smoothly_defocuses_holding_carplay() {
+    let dt = 1.0 / 60.0;
+
+    // 1. BootVeil/Home -> Reverse -> CarPlay (`prev_screen != Screen::CarPlay`):
+    //    `cam_z` and `cam_vel` MUST snap to 0.0 immediately so settled CarPlay never spends
+    //    ~950 ms trapped in `frame_in_transition()` waiting for an invisible native spring.
+    let mut eng = live_engine_with_cached_phone();
+    assert!(eng.try_arm_boot_veil());
+    let mut t = step_frames(&mut eng, 60, dt, 0.0);
+    assert!(
+        eng.frame().cam_z > 0.5,
+        "precondition: Home/BootVeil cam_z should start near 1.0, got {}",
+        eng.frame().cam_z
+    );
+    eng.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        t,
+    );
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    t = step_frames(&mut eng, 16, dt, t);
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(eng.frame().cam_z, 0.0);
+    assert_eq!(eng.frame().cam_vel, 0.0);
+    assert_eq!(
+        eng.frame().reverse.exit_phase,
+        ReverseExitPhase::UnblurringCarPlay
+    );
+    for _ in 0..20 {
+        t += dt as f64;
+        eng.step(dt, t);
+        assert!(
+            eng.frame().cam_vel.abs() < 1e-4,
+            "Reverse -> CarPlay exit must keep cam_vel settled at 0.0, got {}",
+            eng.frame().cam_vel
+        );
+    }
+    assert_eq!(eng.frame().reverse.exit_phase, ReverseExitPhase::Idle);
+
+    // 2. CarPlay -> Reverse -> CarPlay (`video_ready = false` -> `HoldingCarPlay`):
+    //    `exit_progress` starts at 0.0, ramps smoothly across `REVERSE_EXIT_HOLD_BLUR_SECS`
+    //    (120 ms cubic S-curve, no 1-frame snap to 1.0), holds 1.0, then transitions cleanly
+    //    into `UnblurringCarPlay` when iOS's fresh IDR binds.
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    t = step_frames(&mut eng, 16, dt, t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(false), t);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+    assert_eq!(
+        eng.frame().reverse.exit_phase,
+        ReverseExitPhase::HoldingCarPlay
+    );
+    assert_eq!(eng.frame().reverse.exit_progress, 0.0);
+
+    let mut prev = 0.0f32;
+    let mut saw_mid = false;
+    for i in 1..=8 {
+        t += dt as f64;
+        eng.step(dt, t);
+        assert_eq!(
+            eng.frame().reverse.exit_phase,
+            ReverseExitPhase::HoldingCarPlay
+        );
+        let p = eng.frame().reverse.exit_progress;
+        if i == 1 {
+            assert!(
+                p > 0.0 && p < 0.05,
+                "Frame 1 of HoldingCarPlay must ease softly out of sharp camera, got {p}"
+            );
+        }
+        assert!(
+            p >= prev,
+            "HoldingCarPlay defocus progress must be monotonic: prev={prev} cur={p}"
+        );
+        if p > 0.15 && p < 0.90 {
+            saw_mid = true;
+        }
+        prev = p;
+    }
+    assert!(
+        saw_mid,
+        "HoldingCarPlay must pass smoothly through mid-defocus"
+    );
+    assert!(
+        (eng.frame().reverse.exit_progress - 1.0).abs() < 1e-4,
+        "HoldingCarPlay must reach full blur (1.0) by 133 ms (> 120 ms), got {}",
+        eng.frame().reverse.exit_progress
+    );
+
+    // Fresh IDR arrives -> single seamless 240 ms UnblurringCarPlay -> Idle.
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    assert_eq!(
+        eng.frame().reverse.exit_phase,
+        ReverseExitPhase::UnblurringCarPlay
+    );
+    let _ = step_frames(&mut eng, 18, dt, t);
+    assert_eq!(eng.frame().reverse.exit_phase, ReverseExitPhase::Idle);
+    assert!(eng.frame().carplay.unblur >= 0.999);
+}

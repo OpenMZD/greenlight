@@ -6,7 +6,7 @@ use crate::renderer::gl::*;
 use crate::{SCREEN_H, SCREEN_W};
 
 impl KodoRenderer {
-    /// Render Reverse camera video (settled live, 200 ms entry crossfade, 160 ms exit blur, or
+    /// Render Reverse camera video (settled live, 200 ms entry crossfade, 120 ms exit defocus, or
     /// serene blurred hold) in one single non-blended (`GL_BLEND` OFF) full-screen pass.
     pub(in crate::renderer) fn draw_reverse_single_pass(
         &mut self,
@@ -82,6 +82,23 @@ impl KodoRenderer {
             }
             self.last_stats.draw_calls += 1;
             self.last_stats.fullscreen_passes += 1;
+            return;
+        }
+
+        // Lightweight 1-sampler blit when holding 100% blurred Reverse at 1.00x / 0 smoke
+        // (only when `blit_2d` is already warmed so cold Reverse never compiles extra shaders).
+        if bm >= 0.999
+            && rev_zoom <= 1.001
+            && rev_smoke <= 0.001
+            && let Some(blit) = self.programs.blit_2d.get()
+        {
+            let blur_tex_2d = self
+                .fbos
+                .blur_abc
+                .get()
+                .map(|(_, b, _)| b.tex)
+                .unwrap_or(self.textures.carplay);
+            self.draw_blit_2d(target_fbo, blur_tex_2d, blit);
             return;
         }
 

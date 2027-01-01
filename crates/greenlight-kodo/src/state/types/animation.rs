@@ -4,6 +4,9 @@ use super::super::pose::{pose_to_mvp_800x480, project_plane_point_800x480};
 
 /// Smooth single-pass Reverse entry optical crossfade (`200 ms easeOutCubic`) once CVBS locks.
 pub const REVERSE_ENTRY_TRANSITION_SECS: f32 = 0.200;
+/// Smooth Reverse -> CarPlay optical defocus duration (`120 ms` cubic S-curve) while waiting for
+/// iOS `unborrow:acc` -> first IDR (`HoldingCarPlay`), eliminating the 1-frame snap to blurred hold.
+pub const REVERSE_EXIT_HOLD_BLUR_SECS: f32 = 0.120;
 /// Single seamless Reverse -> CarPlay exit cross-dissolve (`240 ms easeOutCubic`, zero zoom-out).
 pub const REVERSE_EXIT_CARPLAY_UNBLUR_SECS: f32 = 0.240;
 /// Single seamless Reverse -> native (Home/Settings/FM/Maps) exit cross-dissolve (`240 ms easeOutCubic`, zero zoom-out).
@@ -203,7 +206,7 @@ pub enum BootVeilPhase {
 pub enum ReverseExitPhase {
     #[default]
     Idle,
-    /// Brief calm hold on 1.00x Reverse snapshot only if CarPlay video needs a fresh IDR to bind.
+    /// Brief `120 ms` soft-defocus into a calm 1.00x Reverse blur hold while awaiting a fresh CarPlay IDR.
     HoldingCarPlay,
     /// Single seamless `240 ms easeOutCubic` cross-dissolve: Reverse (1.00x) -> crisp CarPlay (1.00x).
     UnblurringCarPlay,
