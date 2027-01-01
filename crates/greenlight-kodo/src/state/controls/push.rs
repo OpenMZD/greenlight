@@ -269,7 +269,7 @@ impl KodoEngine {
                     SettingKind::Slider { .. } | SettingKind::Cycle { .. } => {
                         if let Some(badge) = self.setting_row_disabled_badge(row.id) {
                             self.set_status_notice_for(
-                                Self::vehicle_setting_block_notice(row.id, badge),
+                                Self::vehicle_setting_block_notice(badge),
                                 3.0,
                             );
                         } else {

@@ -131,7 +131,6 @@ pub(in crate::supervisor) struct TickCameraVideo {
     pub(super) cam_locked: bool,
     pub(super) cam_dmabuf_live: bool,
     pub(super) cam_hdr: Option<CameraShmHeader>,
-    pub(super) capture_mode: &'static str,
 }
 
 impl VideoPresentationPipeline {
@@ -198,9 +197,6 @@ impl VideoPresentationPipeline {
             self.cam_video.last_shm_retry = Some(Instant::now());
             self.cam_reader = CameraShmReader::open_readonly(&self.cam_video.shm_path).ok();
         }
-        if let Some(ref mut host) = self.host {
-            host.set_camera_interlaced(refs.camera_interlaced);
-        }
         if cam_visible_pre
             && !self.demand_flip.is_in_flight()
             && let Some(ref mut host) = self.host
@@ -235,13 +231,11 @@ impl VideoPresentationPipeline {
         if Some(cam_signal) != self.cam_video.last_cam_signal {
             self.cam_video.last_cam_signal = Some(cam_signal);
             gl_log!(
-                "CAMERA_SIGNAL: locked={} warming_up={} dmabuf={} rev_hw={} display={} capture={}",
+                "CAMERA_SIGNAL: locked={} warming_up={} dmabuf={} rev_hw={}",
                 cam_signal.0,
                 cam_signal.1,
                 cam_dmabuf_live,
-                rev_hw,
-                self.display_mode_log(),
-                refs.camera_capture_mode,
+                rev_hw
             );
             refs.engine.handle_input(
                 KodoInput::ReverseCameraSignal {
@@ -255,7 +249,6 @@ impl VideoPresentationPipeline {
             cam_locked: cam_signal.0,
             cam_dmabuf_live,
             cam_hdr,
-            capture_mode: refs.camera_capture_mode,
         }
     }
 
@@ -287,13 +280,7 @@ impl VideoPresentationPipeline {
         }
         self.update_camera_surface(cam, cam_visible, keep_cam_for_exit_blur);
         self.sync_right_edge_luma(screen_now, cam.cam_locked, clock.elapsed_s, engine);
-        self.record_screen_transition(
-            screen_now,
-            rev_hw,
-            in_live_carplay,
-            cam.capture_mode,
-            ui_rec,
-        );
+        self.record_screen_transition(screen_now, rev_hw, in_live_carplay, ui_rec);
     }
 
     fn update_camera_surface(
@@ -392,31 +379,18 @@ impl VideoPresentationPipeline {
         screen_now: Screen,
         rev_hw: bool,
         in_live_carplay: bool,
-        camera_capture_mode: &'static str,
         ui_rec: &FlightEmitter,
     ) {
         if self.edge_luma.last_presented_screen == Some(screen_now) {
             return;
         }
-        if screen_now == Screen::Reverse {
-            gl_log!(
-                "UI_SCREEN: {:?} -> {:?} (carplay_live={} rev_hw={} display={} capture={})",
-                self.edge_luma.last_presented_screen,
-                screen_now,
-                self.cp_video.last_carplay_live,
-                rev_hw,
-                self.display_mode_log(),
-                camera_capture_mode,
-            );
-        } else {
-            gl_log!(
-                "UI_SCREEN: {:?} -> {:?} (carplay_live={} rev_hw={})",
-                self.edge_luma.last_presented_screen,
-                screen_now,
-                self.cp_video.last_carplay_live,
-                rev_hw
-            );
-        }
+        gl_log!(
+            "UI_SCREEN: {:?} -> {:?} (carplay_live={} rev_hw={})",
+            self.edge_luma.last_presented_screen,
+            screen_now,
+            self.cp_video.last_carplay_live,
+            rev_hw
+        );
         ui_rec.emit(FlightEvent::UiState {
             view: screen_label(screen_now).into(),
             reason: if rev_hw {

@@ -212,32 +212,6 @@ pub enum KodoInput {
     },
 }
 
-pub use mzd_protocol::CameraMode;
-
-/// Separate reported capture from the next-boot preference. Read-only sessions have no selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CameraModeUi {
-    pub current: &'static str,
-    pub next: Option<CameraMode>,
-}
-
-impl CameraModeUi {
-    pub const MODES: [CameraMode; 3] = [
-        CameraMode::Standard,
-        CameraMode::Progressive,
-        CameraMode::Auto,
-    ];
-    pub const LABELS: [&'static str; 3] = ["Standard 30i", "Progressive 60p", "Auto"];
-
-    pub const fn index(mode: CameraMode) -> usize {
-        match mode {
-            CameraMode::Standard => 0,
-            CameraMode::Progressive => 1,
-            CameraMode::Auto => 2,
-        }
-    }
-}
-
 /// Semantic actions emitted to `greenlight-daemon` / `greenlight-hal` / CarPlay provider.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum KodoAction {
@@ -256,7 +230,6 @@ pub enum KodoAction {
     },
     SetDayMode(bool),
     SetNightTrim(i8),
-    SetCameraMode(CameraMode),
     SettingChanged {
         cat_idx: usize,
         row_idx: usize,

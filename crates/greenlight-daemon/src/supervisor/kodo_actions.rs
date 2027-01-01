@@ -227,7 +227,6 @@ impl SupervisorCtx {
                     .hal
                     .send_hal(HalCommand::SetNightTrimStep { step: clamped });
             }
-            KodoAction::SetCameraMode(mode) => self.select_camera_mode(mode, clock.now),
             KodoAction::SettingChanged {
                 cat_idx,
                 row_idx,
@@ -539,7 +538,6 @@ impl SupervisorCtx {
         let sec = clock.elapsed_s as u64;
         if sec != self.last_1hz_sec {
             self.last_1hz_sec = sec;
-            self.expire_camera_request(clock.now);
             self.clock_sync.sync_if_needed(clock.now_ms);
             let unix_s = self
                 .clock_sync

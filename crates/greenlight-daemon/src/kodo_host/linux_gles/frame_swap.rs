@@ -290,10 +290,6 @@ impl KodoGlesHost {
 
         self.carplay.on_post_vsync_swap(ipc);
         self.camera.on_post_vsync_swap(cam_ipc);
-        if timing.did_gles_render && (rev_hw || engine.frame().screen == Screen::Reverse) {
-            self.camera_field.on_reverse_vsync_swapped();
-            self.sync_camera_deinterlace();
-        }
         self.frames_swapped = self.frames_swapped.saturating_add(1);
         if self.renderer.is_all_warmed() {
             self.post_warm_frames = self.post_warm_frames.saturating_add(1);

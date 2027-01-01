@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 //! Strict GLSL ES 1.00 Shaders for Kodo Obsidian v1.3 (Vivante GC2000 60.0 FPS Budget).
 //!
 //! Architecture (Rule 06 — NEVER a monolithic full-screen fragment SDF):
@@ -388,8 +387,8 @@ void main() {
 }
 "#;
 
-/// Pass 3c (ARMv7 Etnaviv zero-copy external-OES CarPlay & optional OES camera): Direct 0ms
-/// single-sampler blit via `GL_OES_EGL_image_external` (zero deinterlace bloat on CarPlay hot path).
+/// Pass 3c (ARMv7 Etnaviv zero-copy ADV7180 CSI EGLImage): Direct 0ms FMVSS 111 Reverse cut
+/// sampling live camera feed via `GL_OES_EGL_image_external` (`samplerExternalOES`).
 pub const REVERSE_EXT_FRAG: &str = r#"
 #extension GL_OES_EGL_image_external : require
 #ifdef GL_ES
@@ -407,63 +406,7 @@ uniform float uRevAlpha;
 void main() {
     vec2 uvTop = vec2(vUv.x, 1.0 - vUv.y);
     float a = clamp(uRevAlpha, 0.0, 1.0);
-    vec3 col = texture2D(uReverseTex, uvTop).rgb;
-    gl_FragColor = vec4(col * a, a);
-}
-"#;
-
-/// Pass 3e (FMVSS 111 2D Reverse camera 60p spatial comb-adaptive deinterlacer): Dedicated
-/// minimal 1-sampler `GL_TEXTURE_2D` shader for `800x480` `RGB565` `V4L2_FIELD_INTERLACED_BT`
-/// camera feeds (odd rows = Bottom Field `t=0`, even rows = Top Field `t=16.67 ms`).
-/// Snaps every tap to exact `(row + 0.5) * dy` texel centers (preventing `GL_LINEAR` cross-field
-/// bleed) and computes luma (`Y`) comb energy cleanly above 1-LSB `RGB565` noise (`0.055..0.16`)
-/// without cross-channel cancellation or NTSC chroma dot-crawl false positives.
-/// `uDeint`: `x = enable (1.0)`, `y = activeRowParity (1.0=Bottom/odd, 0.0=Top/even)`,
-/// `z = dy (1.0/480.0)`, `w = 480.0`.
-pub const REVERSE_DEINT_2D_FRAG: &str = r#"
-#ifdef GL_ES
-#ifdef GL_FRAGMENT_PRECISION_HIGH
-precision highp float;
-#else
-precision mediump float;
-#endif
-#endif
-
-varying vec2 vUv;
-uniform sampler2D uReverseTex;
-uniform vec4 uDeint;
-
-float luma(vec3 c) {
-    return dot(c, vec3(0.299, 0.587, 0.114));
-}
-
-void main() {
-    float dy = uDeint.z;
-    float row = clamp(floor((1.0 - vUv.y) * uDeint.w), 0.0, uDeint.w - 1.0);
-    float yCurr = (row + 0.5) * dy;
-    vec3 curr = texture2D(uReverseTex, vec2(vUv.x, yCurr)).rgb;
-    if (abs(mod(row, 2.0) - uDeint.y) > 0.5) {
-        float yAbove = (row < 1.0) ? (yCurr + dy) : (yCurr - dy);
-        float yBelow = (row > uDeint.w - 2.0) ? (yCurr - dy) : (yCurr + dy);
-        vec3 above = texture2D(uReverseTex, vec2(vUv.x, yAbove)).rgb;
-        vec3 below = texture2D(uReverseTex, vec2(vUv.x, yBelow)).rgb;
-        float yC = luma(curr);
-        float yA = luma(above);
-        float yB = luma(below);
-        float combPeak = max(max(yC - max(yA, yB), min(yA, yB) - yC), 0.0);
-        if (combPeak > 0.055) {
-            float dy2 = dy + dy;
-            float yAbove2 = (row < 2.0) ? (yCurr + dy2) : (yCurr - dy2);
-            float yBelow2 = (row > uDeint.w - 3.0) ? (yCurr - dy2) : (yCurr + dy2);
-            float yA2 = luma(texture2D(uReverseTex, vec2(vUv.x, yAbove2)).rgb);
-            float yB2 = luma(texture2D(uReverseTex, vec2(vUv.x, yBelow2)).rgb);
-            float sameDiff = min(abs(yC - yA2), abs(yC - yB2));
-            float comb = max(combPeak - sameDiff, 0.0);
-            float w = smoothstep(0.055, 0.16, comb);
-            curr = mix(curr, 0.5 * (above + below), w);
-        }
-    }
-    gl_FragColor = vec4(curr, 1.0);
+    gl_FragColor = vec4(texture2D(uReverseTex, uvTop).rgb * a, a);
 }
 "#;
 

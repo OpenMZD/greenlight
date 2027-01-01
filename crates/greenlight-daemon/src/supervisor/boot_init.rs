@@ -160,7 +160,6 @@ impl SupervisorCtx {
             input,
             storage,
             async_storage: None,
-            camera_controls: Default::default(),
             engine,
             subsys,
             oem_icons_rx: None,
