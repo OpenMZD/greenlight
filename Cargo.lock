@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "greenlight-carplay"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "crc32fast",
  "greenlight-maps",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "greenlight-daemon"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "greenlight-carplay",
  "greenlight-kodo",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "greenlight-kodo"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "crc32fast",
  "greenlight-maps",
@@ -526,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "greenlight-maps"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "crc32fast",
  "libc",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "greenlight-media"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "libc",
  "mzd-protocol",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "greenlight-recorder"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "crc32fast",
  "libc",
@@ -556,7 +556,7 @@ dependencies = [
 
 [[package]]
 name = "greenlight-sync"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -716,9 +716,9 @@ dependencies = [
 
 [[package]]
 name = "mzd-display"
-version = "0.5.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c977e31fb8fe0a27028674a4cc9f9699899643ca9c68a78cf909cb399f87b031"
+checksum = "250659b32aef7cdee787addc654c5736328684954acd803703d549e8322ba97d"
 dependencies = [
  "libc",
  "mzd-protocol",
@@ -727,9 +727,9 @@ dependencies = [
 
 [[package]]
 name = "mzd-dmabuf-egl"
-version = "0.5.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63af73340c653e2b2211bd849258ce283c44b35f65a6b83cc0897c0c0cc5931e"
+checksum = "1d14efb420eaaa8803a1223a046622e0c1a7a8d52dc0adf3613bd787d0ca2043"
 dependencies = [
  "libc",
  "mzd-protocol",
@@ -738,9 +738,9 @@ dependencies = [
 
 [[package]]
 name = "mzd-protocol"
-version = "0.5.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64857d00113db9c2f5c1d549fad500a4a9c2dc6ef777a9379618bd2927c64423"
+checksum = "7d6c38cc7ed6975ebda5f744159e07cc65972c74c4a895ddd87bc6602c98fff0"
 dependencies = [
  "libc",
  "thiserror",

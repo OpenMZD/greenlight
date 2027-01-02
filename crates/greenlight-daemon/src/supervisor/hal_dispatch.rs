@@ -294,7 +294,6 @@ impl SupervisorCtx {
             // Variants consumed via `< 50 ns` `state.shm` seqlock or intentionally unused by Guest UI.
             HalEvent::Reverse { .. }
             | HalEvent::Camera { .. }
-            | HalEvent::CameraMode(_)
             | HalEvent::DoorUnlockWake
             | HalEvent::WatchdogHeartbeat { .. }
             | HalEvent::FlightRecorder { .. }
