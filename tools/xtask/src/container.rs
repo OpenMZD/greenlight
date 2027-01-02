@@ -5,21 +5,16 @@
 use crate::local_kit::{MzdTools, cargo_patch_args, prepare_build_src, resolve_mzd_tools};
 use crate::{
     BuildUsbArgs, DEFAULT_MAX_BINARY_BYTES, DynResult, KitLayer, KitLock, SHA256SUMS_FILE,
-    find_cprxd_layer, load_lock, run_capture, run_ok, sha256_bytes, sha256_file,
+    find_cprxd_layer, load_lock, run_capture, run_ok, sha256_file,
 };
 use std::env;
 use std::fs::{self, Permissions};
-use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use tar::{Archive, EntryType};
+use std::process::Command;
 
 const ARM_TARGET: &str = "armv7-unknown-linux-gnueabihf";
 const CPRXD_SERVICE_MANIFEST_REL: &str = "etc/mzd/services.d/cprxd.toml";
-const BOOTSTRAP_TAR_REL: &str = "bootstrap/mzd-bootstrap";
-const MAX_BOOTSTRAP_BIN_BYTES: usize = 8 * 1024 * 1024;
-const MAX_SHA256SUMS_BYTES: usize = 64 * 1024;
 
 struct PassCtx<'a> {
     args: &'a BuildUsbArgs,
@@ -229,11 +224,13 @@ fn pack_pass(ctx: &PassCtx<'_>, src: &Path, tgt: &Path, dist: &Path) -> DynResul
     run_ok(&mut verify, "mzd-pack verify")?;
 
     let bootstrap_arm_path = dist.join("mzd-bootstrap-armhf");
-    resolve_bootstrap_arm_bin(
-        ctx.base,
-        local_mzd_kit,
-        ctx.args.mode.ci,
-        &bootstrap_arm_path,
+    run_ok(
+        Command::new(&ctx.tools.pack_bin)
+            .args(["extract-bootstrap", "--base"])
+            .arg(ctx.base)
+            .arg("--out")
+            .arg(&bootstrap_arm_path),
+        "mzd-pack extract-bootstrap",
     )?;
 
     let usb_zip_path = dist.join(&usb_zip_name);
@@ -297,208 +294,6 @@ fn resolve_inputs(
         src.join("mzd-kit.lock")
     };
     Ok((base, layer, lock_path))
-}
-
-fn resolve_bootstrap_arm_bin(
-    base_tar_zst: &Path,
-    local_mzd_kit: Option<&Path>,
-    ci: bool,
-    out_path: &Path,
-) -> DynResult<PathBuf> {
-    if let Some(extracted) = extract_bootstrap_bin_from_base(base_tar_zst, out_path)? {
-        return Ok(extracted);
-    }
-    if !ci
-        && let Some(kit_dir) = local_mzd_kit
-        && let Some(local_bin) = copy_local_bootstrap_bin(kit_dir, out_path)?
-    {
-        return Ok(local_bin);
-    }
-    Err(format!(
-        "base bundle {} does not contain `{BOOTSTRAP_TAR_REL}` (requires mzd-kit >= 0.6.0 base tarball, or built `build/out/mzd-bootstrap` under --local-mzd-kit)",
-        base_tar_zst.display()
-    )
-    .into())
-}
-
-fn copy_local_bootstrap_bin(kit_dir: &Path, out_path: &Path) -> DynResult<Option<PathBuf>> {
-    let cand = kit_dir.join("build/out/mzd-bootstrap");
-    let Ok(meta) = fs::symlink_metadata(&cand) else {
-        return Ok(None);
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(format!(
-            "refusing symlink or non-regular local mzd-bootstrap: {}",
-            cand.display()
-        )
-        .into());
-    }
-    let bytes = fs::read(&cand)?;
-    validate_bootstrap_elf_bytes(&bytes, &cand.display().to_string())?;
-    fs::write(out_path, &bytes)?;
-    set_mode(out_path, 0o755)?;
-    Ok(Some(out_path.to_path_buf()))
-}
-
-fn extract_bootstrap_bin_from_base(
-    base_tar_zst: &Path,
-    out_path: &Path,
-) -> DynResult<Option<PathBuf>> {
-    let mut child = Command::new("zstd")
-        .args(["-dc", "--"])
-        .arg(base_tar_zst)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or("failed capturing zstd stdout for base bundle")?;
-    let extract_res = extract_bootstrap_bin_from_tar(stdout, out_path);
-    if extract_res.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return extract_res;
-    }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "zstd -dc {} failed ({}): {}",
-            base_tar_zst.display(),
-            output.status,
-            stderr.trim()
-        )
-        .into());
-    }
-    extract_res
-}
-
-/// Extract `bootstrap/mzd-bootstrap` from an `mzd-kit-base` tar stream, refusing symlinks/non-ELF
-/// payloads, duplicate entries, and `SHA256SUMS` mismatches.
-pub(crate) fn extract_bootstrap_bin_from_tar<R: Read>(
-    reader: R,
-    out_path: &Path,
-) -> DynResult<Option<PathBuf>> {
-    let mut archive = Archive::new(reader);
-    let mut bootstrap_bytes: Option<Vec<u8>> = None;
-    let mut sha256sums_text: Option<String> = None;
-
-    for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
-        let raw_path = entry.path()?.to_string_lossy().replace('\\', "/");
-        let norm = normalize_base_tar_entry(&raw_path);
-        match norm.as_deref() {
-            Some(BOOTSTRAP_TAR_REL) => {
-                if bootstrap_bytes.is_some() {
-                    return Err(
-                        format!("duplicate `{BOOTSTRAP_TAR_REL}` entry in base bundle").into(),
-                    );
-                }
-                if entry.header().entry_type() != EntryType::Regular {
-                    return Err(format!(
-                        "refusing non-regular tar entry `{raw_path}` for {BOOTSTRAP_TAR_REL}"
-                    )
-                    .into());
-                }
-                let mut buf = Vec::new();
-                entry
-                    .by_ref()
-                    .take((MAX_BOOTSTRAP_BIN_BYTES + 1) as u64)
-                    .read_to_end(&mut buf)?;
-                validate_bootstrap_elf_bytes(&buf, &raw_path)?;
-                bootstrap_bytes = Some(buf);
-            }
-            Some("SHA256SUMS") => {
-                if sha256sums_text.is_some() {
-                    return Err("duplicate `SHA256SUMS` entry in base bundle".into());
-                }
-                if entry.header().entry_type() != EntryType::Regular {
-                    return Err("refusing non-regular SHA256SUMS entry in base bundle".into());
-                }
-                let mut buf = Vec::new();
-                entry
-                    .by_ref()
-                    .take((MAX_SHA256SUMS_BYTES + 1) as u64)
-                    .read_to_end(&mut buf)?;
-                if buf.len() > MAX_SHA256SUMS_BYTES {
-                    return Err("base bundle SHA256SUMS exceeds 64 KiB cap".into());
-                }
-                sha256sums_text = Some(String::from_utf8(buf)?);
-            }
-            _ => {}
-        }
-    }
-
-    let Some(bytes) = bootstrap_bytes else {
-        return Ok(None);
-    };
-    let sums = sha256sums_text
-        .as_deref()
-        .ok_or("base bundle missing SHA256SUMS")?;
-    let expected = parse_sha256sum_for(sums, BOOTSTRAP_TAR_REL)?;
-    let actual = sha256_bytes(&bytes);
-    if actual != expected {
-        return Err(format!(
-            "base bundle `{BOOTSTRAP_TAR_REL}` SHA-256 mismatch: expected {expected}, got {actual}"
-        )
-        .into());
-    }
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(out_path, &bytes)?;
-    set_mode(out_path, 0o755)?;
-    Ok(Some(out_path.to_path_buf()))
-}
-
-fn normalize_base_tar_entry(raw: &str) -> Option<String> {
-    let trimmed = raw.strip_prefix("./").unwrap_or(raw);
-    if trimmed.is_empty()
-        || trimmed.starts_with('/')
-        || trimmed
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return None;
-    }
-    if trimmed == BOOTSTRAP_TAR_REL || trimmed == "SHA256SUMS" {
-        return Some(trimmed.to_owned());
-    }
-    match trimmed.split_once('/') {
-        Some((_root, rest)) if !rest.is_empty() => Some(rest.to_owned()),
-        _ => Some(trimmed.to_owned()),
-    }
-}
-
-fn parse_sha256sum_for<'a>(sums: &'a str, target_rel: &str) -> DynResult<&'a str> {
-    for raw in sums.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let (hex, rel) = line
-            .split_once("  ")
-            .ok_or_else(|| format!("malformed base bundle SHA256SUMS line `{line}`"))?;
-        if rel == target_rel {
-            return Ok(hex);
-        }
-    }
-    Err(format!("base bundle SHA256SUMS missing `{target_rel}` entry").into())
-}
-
-fn validate_bootstrap_elf_bytes(bytes: &[u8], label: &str) -> DynResult<()> {
-    if bytes.is_empty() || bytes.len() > MAX_BOOTSTRAP_BIN_BYTES {
-        return Err(format!(
-            "{label} size {} outside 1..={MAX_BOOTSTRAP_BIN_BYTES} bytes",
-            bytes.len()
-        )
-        .into());
-    }
-    if !bytes.starts_with(b"\x7fELF") {
-        return Err(format!("{label} is not an ELF binary").into());
-    }
-    Ok(())
 }
 
 fn build_arm_bin(

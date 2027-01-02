@@ -252,6 +252,52 @@ fn last_boot_error_read_clear_and_symlink_guards() {
 }
 
 #[test]
+fn companion_http_update_rejects_bad_magic_on_first_4_bytes_without_draining_body() {
+    let td = TempDir::new("http-bad-magic-stream");
+    let persist = td.path().join("persist");
+    fs::create_dir_all(&persist).unwrap();
+
+    let cfg = SetupServerConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        mzd_persist_dir: Some(persist.clone()),
+        min_update_free_bytes: Some(0),
+        status: CompanionStatusSnapshot {
+            can_install_update: true,
+            ..CompanionStatusSnapshot::default()
+        },
+        on_apply_staged_update: Some(Arc::new(|_| Ok(()))),
+        ..SetupServerConfig::default()
+    };
+    let srv = SetupServerHandle::start(cfg, None).unwrap();
+    let addr = srv.bind_addr();
+
+    // Send a 1 MiB declared upload whose first 4 bytes are not `PK\x03\x04` (even split across
+    // writes) without ever sending the remaining ~1 MiB; server must abort immediately with 400
+    // and leave zero temp or staged files on p4.
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let head = format!(
+        "POST /api/update HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/octet-stream\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\nPK"
+    );
+    s.write_all(head.as_bytes()).unwrap();
+    s.flush().unwrap();
+    s.write_all(b"\x03\x99rest").unwrap();
+    s.flush().unwrap();
+
+    let mut resp = Vec::new();
+    let _ = s.read_to_end(&mut resp);
+    let text = String::from_utf8_lossy(&resp);
+    assert!(
+        text.starts_with("HTTP/1.1 400 "),
+        "expected immediate 400 on bad streamed magic, got: {text}"
+    );
+    assert!(!persist.join(STAGED_UPDATE_FILENAME).exists());
+    assert_eq!(fs::read_dir(&persist).unwrap().count(), 0);
+
+    srv.shutdown();
+}
+
+#[test]
 fn companion_http_update_stages_single_mzd_reclaims_temps_enforces_sync_trigger_and_space() {
     let td = TempDir::new("http-upd");
     let persist = td.path().join("persist");
@@ -510,7 +556,7 @@ fn companion_http_update_stalled_body_shuts_down_promptly() {
             .as_bytes(),
         )
         .unwrap();
-    stalled.write_all(&[0x50u8; 64]).unwrap();
+    stalled.write_all(&build_mzd_stub(&[0x50u8; 60])).unwrap();
     stalled.flush().unwrap();
 
     let wait_start = Instant::now();

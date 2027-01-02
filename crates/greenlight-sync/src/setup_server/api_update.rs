@@ -13,9 +13,9 @@ use crate::ota::{
 };
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Overall streaming deadline for up to 64 MiB `.mzd` uploads over 2.4 GHz CarPlay SoftAP.
@@ -41,6 +41,46 @@ impl Drop for UploadTempGuard {
         if self.armed {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+/// Streaming writer that rejects non-`PK\x03\x04` uploads on the first 4 bytes before writing
+/// bogus multi-megabyte payloads to `p4` eMMC.
+struct MzdMagicWriter<'a> {
+    inner: &'a mut fs::File,
+    verified: usize,
+    bad_magic: bool,
+}
+
+impl<'a> MzdMagicWriter<'a> {
+    fn new(inner: &'a mut fs::File) -> Self {
+        Self {
+            inner,
+            verified: 0,
+            bad_magic: false,
+        }
+    }
+}
+
+impl Write for MzdMagicWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.verified < MZD_ZIP_MAGIC.len() {
+            for &b in buf.iter().take(MZD_ZIP_MAGIC.len() - self.verified) {
+                if b != MZD_ZIP_MAGIC[self.verified] {
+                    self.bad_magic = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "file is not a valid .mzd bundle (bad header magic)",
+                    ));
+                }
+                self.verified += 1;
+            }
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -146,15 +186,27 @@ pub(super) fn handle_api_post_update(
     }
 
     let upload_deadline = Instant::now() + UPDATE_UPLOAD_DEADLINE;
+    let mut magic_writer = MzdMagicWriter::new(&mut tmp_file);
     if let Err(err) = stream_body_to_writer(
         stream,
         &head,
-        &mut tmp_file,
+        &mut magic_writer,
         &state.cancel,
         &state.saved,
         upload_deadline,
     ) {
-        respond_upload_stream_error(stream, err);
+        if magic_writer.bad_magic {
+            send_json_error(
+                stream,
+                400,
+                &OtaError::InvalidBundle(
+                    "file is not a valid .mzd bundle (bad header magic)".to_string(),
+                )
+                .to_string(),
+            );
+        } else {
+            respond_upload_stream_error(stream, err);
+        }
         return;
     }
     let receipt = match commit_staged_mzd_temp_file(
@@ -174,12 +226,12 @@ pub(super) fn handle_api_post_update(
     tmp_guard.armed = false;
 
     if let Err(reason) = state.check_can_install_update() {
-        let _ = remove_staged_update_file(&persist_root);
+        cleanup_staged_update(&persist_root);
         send_json_error(stream, 409, &reason);
         return;
     }
     let Some(ref trigger) = state.on_apply_staged_update else {
-        let _ = remove_staged_update_file(&persist_root);
+        cleanup_staged_update(&persist_root);
         send_json_error(stream, 409, "System update trigger is unavailable");
         return;
     };
@@ -187,7 +239,7 @@ pub(super) fn handle_api_post_update(
     // after the supervisor receives an honest `HalFrame::Ack(Ok)` from `mzdd`. On any rejection
     // or failure, unlink `<persist_root>/staged-update.mzd` so failed bundles never strand space.
     if let Err(err) = trigger(&receipt) {
-        let _ = remove_staged_update_file(&persist_root);
+        cleanup_staged_update(&persist_root);
         match err {
             ApplyStagedUpdateError::Unavailable(msg) => send_json_error(stream, 409, &msg),
             ApplyStagedUpdateError::Internal(msg) => send_json_error(stream, 500, &msg),
@@ -201,6 +253,12 @@ pub(super) fn handle_api_post_update(
         "application/json; charset=utf-8",
         "{\"ok\":true,\"rebooting\":true}\n",
     );
+}
+
+fn cleanup_staged_update(persist_root: &Path) {
+    if let Err(e) = remove_staged_update_file(persist_root) {
+        eprintln!("GREENLIGHT_SYNC_OTA_WARN: failed removing staged update: {e}");
+    }
 }
 
 fn respond_upload_stream_error(stream: &mut TcpStream, err: ReadReqError) {

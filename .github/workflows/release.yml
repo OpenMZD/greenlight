@@ -219,7 +219,7 @@ jobs:
           Reproducible, GPL-3.0-or-later **Greenlight OS ${RELEASE_TAG}** release for **Gen-1 Mazda Connect** (i.MX6Q, Vivante GC2000).
 
           ### Verified Release Assets
-          - \`${USB_ZIP}\` (${USB_ZIP_BYTES} bytes: universal first-time install & existing \`v0.5.2 -> v0.6.0\` 30-second upgrade USB archive built via \`mzd-bootstrap stage-usb\` on \`mzd-kit v${KIT_VERSION}\` and \`cprxd v${CPRXD_VERSION}\`; unzip directly to the root of a FAT32 USB drive and plug into Mazda Connect — includes 4-step \`INSTALL.txt\` and embedded \`${MZD_PKG}\`)
+          - \`${USB_ZIP}\` (${USB_ZIP_BYTES} bytes: universal first-time install & existing installed-car 30-second upgrade USB archive built via \`mzd-bootstrap stage-usb\` on \`mzd-kit v${KIT_VERSION}\` and \`cprxd v${CPRXD_VERSION}\`; unzip directly to the root of a FAT32 USB drive and plug into Mazda Connect — includes 4-step \`INSTALL.txt\` and embedded \`${MZD_PKG}\`)
           - \`${MZD_PKG}\` (${MZD_PKG_BYTES} bytes: canonical single-file \`.mzd\` OS bundle for returning users — upload via the phone Companion app at \`Settings -> System -> Wi-Fi & Updates\` for parked Wi-Fi OTA, or copy directly onto a FAT32 USB drive without unzipping for Stage 2 Boot Menu updates)
           - \`SHA256SUMS\`
 

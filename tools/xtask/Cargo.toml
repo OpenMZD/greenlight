@@ -9,7 +9,6 @@ publish = false
 clap = { version = "4", features = ["derive"] }
 serde = { workspace = true }
 sha2 = "0.10"
-tar = { workspace = true }
 toml = "0.8"
 
 [lints]

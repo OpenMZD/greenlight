@@ -459,13 +459,6 @@ fn bundle_cache_dir() -> DynResult<PathBuf> {
     Ok(PathBuf::from(env::var("HOME")?).join(".cache/mzd-build"))
 }
 
-pub fn sha256_bytes(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
 pub fn sha256_file(path: &Path) -> DynResult<String> {
     let mut f = File::open(path)?;
     let mut h = Sha256::new();
@@ -518,47 +511,15 @@ pub fn run_capture(cmd: &mut Command, label: &str) -> DynResult<String> {
 mod tests {
     use super::*;
     use crate::container::{
-        extract_bootstrap_bin_from_tar, release_artifact_names, repro_check_names,
-        use_strict_consumer_verify, verify_cprxd_service_manifest_staged,
+        release_artifact_names, repro_check_names, use_strict_consumer_verify,
+        verify_cprxd_service_manifest_staged,
     };
-    use std::io::Cursor;
-    use tar::{Builder, EntryType, Header};
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let d = env::temp_dir().join(format!("gl-xtask-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).expect("mkdir tmp");
         d
-    }
-
-    fn build_tar_bytes(entries: &[(&str, EntryType, &[u8])]) -> Vec<u8> {
-        let mut tar_buf = Vec::new();
-        {
-            let mut tb = Builder::new(&mut tar_buf);
-            for (path, kind, data) in entries {
-                let mut hdr = Header::new_gnu();
-                hdr.set_entry_type(*kind);
-                hdr.set_mode(if *kind == EntryType::Symlink {
-                    0o777
-                } else {
-                    0o755
-                });
-                hdr.set_size(if *kind == EntryType::Regular {
-                    data.len() as u64
-                } else {
-                    0
-                });
-                hdr.set_cksum();
-                if *kind == EntryType::Symlink {
-                    tb.append_link(&mut hdr, *path, "/etc/passwd")
-                        .expect("append symlink");
-                } else {
-                    tb.append_data(&mut hdr, *path, *data).expect("append data");
-                }
-            }
-            tb.finish().expect("finish tar");
-        }
-        tar_buf
     }
 
     #[test]
@@ -653,82 +614,5 @@ mod tests {
                 "expected err for {bad}"
             );
         }
-    }
-
-    #[test]
-    fn extract_bootstrap_bin_from_tar_verifies_sha256_elf_and_rejects_symlinks() {
-        let dir = tmp_dir("bootstrap-tar");
-        let out_bin = dir.join("mzd-bootstrap-armhf");
-        let elf = b"\x7fELFfake-armhf-musl-mzd-bootstrap";
-        let sha = sha256_bytes(elf);
-        let sums = format!("{sha}  bootstrap/mzd-bootstrap\n");
-
-        // 1. Valid base tarball with SHA256SUMS extracts cleanly.
-        let ok_tar = build_tar_bytes(&[
-            (
-                "mzd-kit-base-0.6.0/SHA256SUMS",
-                EntryType::Regular,
-                sums.as_bytes(),
-            ),
-            (
-                "mzd-kit-base-0.6.0/bootstrap/mzd-bootstrap",
-                EntryType::Regular,
-                elf,
-            ),
-        ]);
-        let extracted = extract_bootstrap_bin_from_tar(Cursor::new(ok_tar), &out_bin)
-            .expect("valid tar")
-            .expect("present");
-        assert_eq!(extracted, out_bin);
-        assert_eq!(fs::read(&out_bin).expect("read extracted"), elf);
-
-        // 2. SHA-256 mismatch fails closed.
-        let bad_sums = format!("{}  bootstrap/mzd-bootstrap\n", "0".repeat(64));
-        let bad_sha_tar = build_tar_bytes(&[
-            (
-                "mzd-kit-base-0.6.0/SHA256SUMS",
-                EntryType::Regular,
-                bad_sums.as_bytes(),
-            ),
-            (
-                "mzd-kit-base-0.6.0/bootstrap/mzd-bootstrap",
-                EntryType::Regular,
-                elf,
-            ),
-        ]);
-        assert!(extract_bootstrap_bin_from_tar(Cursor::new(bad_sha_tar), &out_bin).is_err());
-
-        // 3. Symlink entry fails closed.
-        let sym_tar = build_tar_bytes(&[(
-            "mzd-kit-base-0.6.0/bootstrap/mzd-bootstrap",
-            EntryType::Symlink,
-            b"",
-        )]);
-        assert!(extract_bootstrap_bin_from_tar(Cursor::new(sym_tar), &out_bin).is_err());
-
-        // 4. Non-ELF payload fails closed.
-        let bad_elf_tar = build_tar_bytes(&[(
-            "mzd-kit-base-0.6.0/bootstrap/mzd-bootstrap",
-            EntryType::Regular,
-            b"NOT_AN_ELF",
-        )]);
-        assert!(extract_bootstrap_bin_from_tar(Cursor::new(bad_elf_tar), &out_bin).is_err());
-
-        // 5. Missing SHA256SUMS when bootstrap/mzd-bootstrap is present fails closed.
-        let no_sums_tar = build_tar_bytes(&[(
-            "mzd-kit-base-0.6.0/bootstrap/mzd-bootstrap",
-            EntryType::Regular,
-            elf,
-        )]);
-        assert!(extract_bootstrap_bin_from_tar(Cursor::new(no_sums_tar), &out_bin).is_err());
-
-        // 6. Missing bootstrap/mzd-bootstrap returns Ok(None).
-        let empty_tar = build_tar_bytes(&[("mzd-kit-base-0.5.2/zImage", EntryType::Regular, b"z")]);
-        assert_eq!(
-            extract_bootstrap_bin_from_tar(Cursor::new(empty_tar), &out_bin).expect("no entry"),
-            None
-        );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }
