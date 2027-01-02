@@ -46,14 +46,14 @@ impl Drop for UploadTempGuard {
 
 /// Streaming writer that rejects non-`PK\x03\x04` uploads on the first 4 bytes before writing
 /// bogus multi-megabyte payloads to `p4` eMMC.
-struct MzdMagicWriter<'a> {
-    inner: &'a mut fs::File,
+struct MzdMagicWriter<W> {
+    inner: W,
     verified: usize,
     bad_magic: bool,
 }
 
-impl<'a> MzdMagicWriter<'a> {
-    fn new(inner: &'a mut fs::File) -> Self {
+impl<W> MzdMagicWriter<W> {
+    fn new(inner: W) -> Self {
         Self {
             inner,
             verified: 0,
@@ -62,21 +62,26 @@ impl<'a> MzdMagicWriter<'a> {
     }
 }
 
-impl Write for MzdMagicWriter<'_> {
+impl<W: Write> Write for MzdMagicWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.verified < MZD_ZIP_MAGIC.len() {
-            for &b in buf.iter().take(MZD_ZIP_MAGIC.len() - self.verified) {
-                if b != MZD_ZIP_MAGIC[self.verified] {
+            for (offset, &b) in buf
+                .iter()
+                .take(MZD_ZIP_MAGIC.len() - self.verified)
+                .enumerate()
+            {
+                if b != MZD_ZIP_MAGIC[self.verified + offset] {
                     self.bad_magic = true;
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "file is not a valid .mzd bundle (bad header magic)",
                     ));
                 }
-                self.verified += 1;
             }
         }
-        self.inner.write(buf)
+        let n = self.inner.write(buf)?;
+        self.verified = self.verified.saturating_add(n).min(MZD_ZIP_MAGIC.len());
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -299,5 +304,76 @@ fn map_ota_error_to_http(err: &OtaError) -> (u16, String) {
         OtaError::Cancelled => (409, err.to_string()),
         OtaError::InvalidBundle(_) => (400, err.to_string()),
         OtaError::UnsafePath(_) | OtaError::Io(_) => (500, err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FlakyShortWriter {
+        out: Vec<u8>,
+        step: usize,
+    }
+
+    impl FlakyShortWriter {
+        fn new() -> Self {
+            Self {
+                out: Vec::new(),
+                step: 0,
+            }
+        }
+    }
+
+    impl Write for FlakyShortWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.step += 1;
+            // Alternate EINTR and 1-byte short writes to exercise write_all retries.
+            if self.step % 2 == 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "simulated eintr",
+                ));
+            }
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            self.out.push(buf[0]);
+            Ok(1)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mzd_magic_writer_survives_eintr_and_short_writes_and_rejects_bad_magic() {
+        let mut sink = FlakyShortWriter::new();
+        let mut writer = MzdMagicWriter::new(&mut sink);
+        let payload = b"PK\x03\x04valid-mzd-body";
+        writer.write_all(payload).unwrap();
+        writer.flush().unwrap();
+        assert!(!writer.bad_magic);
+        assert_eq!(writer.verified, MZD_ZIP_MAGIC.len());
+        assert_eq!(sink.out, payload);
+
+        // Bad byte at offset 0 rejects immediately before writing a single byte.
+        let mut bad0_sink = FlakyShortWriter::new();
+        let mut bad0 = MzdMagicWriter::new(&mut bad0_sink);
+        let err0 = bad0.write_all(b"NOPE-payload").unwrap_err();
+        assert_eq!(err0.kind(), io::ErrorKind::InvalidData);
+        assert!(bad0.bad_magic);
+        assert!(bad0_sink.out.is_empty());
+
+        // Bad byte at offset 3 (delivered in separate chunks under short writes + EINTR) fails
+        // before writing the bad chunk or remaining payload.
+        let mut bad3_sink = FlakyShortWriter::new();
+        let mut bad3 = MzdMagicWriter::new(&mut bad3_sink);
+        bad3.write_all(b"PK").unwrap();
+        let err3 = bad3.write_all(b"\x03\x99rest").unwrap_err();
+        assert_eq!(err3.kind(), io::ErrorKind::InvalidData);
+        assert!(bad3.bad_magic);
+        assert_eq!(bad3_sink.out, b"PK");
     }
 }
