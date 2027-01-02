@@ -35,8 +35,8 @@ pub const DEFAULT_SSH_RUNTIME_DIR: &str = "/run/greenlight/ssh";
 /// Default OpenSSH server binary path on Mazda Gen-1 Linux.
 pub const DEFAULT_SSHD_BIN: &str = "/usr/sbin/sshd";
 
-/// Default `AuthorizedKeysCommand` helper binary (`greenlight-sync ssh-auth %u %t %k %f`).
-pub const DEFAULT_SSH_AUTH_CMD_BIN: &str = "/usr/bin/greenlight-sync";
+/// Default `AuthorizedKeysCommand` helper binary (`greenlightd ssh-auth %u %t %k %f`).
+pub const DEFAULT_SSH_AUTH_CMD_BIN: &str = "/usr/bin/greenlightd";
 
 /// Default SSH listen port.
 pub const DEFAULT_SSH_PORT: u16 = 22;
@@ -76,7 +76,7 @@ pub struct SshDebugConfig {
     ///   (preserved across restarts; never overwritten or deleted on stop).
     pub authorized_keys_path: Option<PathBuf>,
     pub sshd_bin: PathBuf,
-    /// Absolute path to `greenlight-sync` / `greenlightd` invoked via OpenSSH `AuthorizedKeysCommand`.
+    /// Absolute path to `greenlightd` invoked via OpenSSH `AuthorizedKeysCommand`.
     pub auth_command_bin: PathBuf,
     /// Optional explicit `--sock <path>` passed to `AuthorizedKeysCommand`.
     pub auth_sock_path: Option<PathBuf>,

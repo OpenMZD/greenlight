@@ -3753,22 +3753,14 @@ fn companion_update_policy_gates_live_usb_and_routes_synchronous_apply_trigger()
     assert!(resp_inst.starts_with("HTTP/1.1 200 OK"));
     assert!(resp_inst.contains("\"can_install_update\":true"));
 
-    // Build a valid minimal update .zip using the standard `zip` crate.
-    let mut cur = std::io::Cursor::new(Vec::new());
-    {
-        let mut zw = zip::ZipWriter::new(&mut cur);
-        zw.start_file("cmu-boot.toml", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        zw.write_all(b"schema = 1\nversion = \"2.0.1\"\n").unwrap();
-        zw.finish().unwrap();
-    }
-    let zip_bytes = cur.into_inner();
+    // Build a valid minimal single-file .mzd update payload (`PK\x03\x04` header).
+    let mzd_bytes = b"PK\x03\x04GREENLIGHT-TEST-MZD".to_vec();
     let mut raw_post = format!(
-        "POST /api/update HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        zip_bytes.len()
+        "POST /api/update HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        mzd_bytes.len()
     )
     .into_bytes();
-    raw_post.extend_from_slice(&zip_bytes);
+    raw_post.extend_from_slice(&mzd_bytes);
 
     // 1. Synchronous trigger blocks HTTP until supervisor resolves with Ok -> 200 OK, even when
     //    a concurrent Reboot shutdown cancels the QR server immediately afterward (no lost Ack(Ok)).
@@ -3815,11 +3807,11 @@ fn companion_update_policy_gates_live_usb_and_routes_synchronous_apply_trigger()
         .parse()
         .unwrap();
     let mut raw_post2 = format!(
-        "POST /api/update HTTP/1.1\r\nHost: {addr2}\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        zip_bytes.len()
+        "POST /api/update HTTP/1.1\r\nHost: {addr2}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        mzd_bytes.len()
     )
     .into_bytes();
-    raw_post2.extend_from_slice(&zip_bytes);
+    raw_post2.extend_from_slice(&mzd_bytes);
     let t2 = thread::spawn(move || {
         let mut s = std::net::TcpStream::connect(addr2).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -3862,21 +3854,13 @@ fn companion_update_parked_stop_defers_until_apply_staged_settles() {
         .parse()
         .unwrap();
 
-    let mut cur = std::io::Cursor::new(Vec::new());
-    {
-        let mut zw = zip::ZipWriter::new(&mut cur);
-        zw.start_file("cmu-boot.toml", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        zw.write_all(b"schema = 1\nversion = \"2.0.1\"\n").unwrap();
-        zw.finish().unwrap();
-    }
-    let zip_bytes = cur.into_inner();
+    let mzd_bytes = b"PK\x03\x04GREENLIGHT-TEST-MZD".to_vec();
     let mut raw_post = format!(
         "POST /api/update HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        zip_bytes.len()
+        mzd_bytes.len()
     )
     .into_bytes();
-    raw_post.extend_from_slice(&zip_bytes);
+    raw_post.extend_from_slice(&mzd_bytes);
 
     let t = thread::spawn(move || {
         let mut s = std::net::TcpStream::connect(addr).unwrap();

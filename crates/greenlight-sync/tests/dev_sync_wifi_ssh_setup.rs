@@ -263,7 +263,7 @@ fn openssh_ed25519_keygen_sshd_config_and_manager_lifecycle() {
         Path::new("/run/greenlight/ssh/host"),
         Path::new("/var/lib/mzd/guest/greenlight/authorized_keys"),
         Path::new("/run/greenlight/ssh/sshd.pid"),
-        Some(Path::new("/usr/bin/greenlight-sync")),
+        Some(Path::new("/usr/bin/greenlightd")),
     )
     .unwrap();
     assert!(all_if_conf.contains("ListenAddress 0.0.0.0:22\n"));
@@ -273,7 +273,7 @@ fn openssh_ed25519_keygen_sshd_config_and_manager_lifecycle() {
         Path::new("/run/greenlight/ssh/host"),
         Path::new("/var/lib/mzd/guest/greenlight/authorized_keys"),
         Path::new("/run/greenlight/ssh/sshd.pid"),
-        Some(Path::new("/usr/bin/greenlight-sync")),
+        Some(Path::new("/usr/bin/greenlightd")),
     )
     .unwrap();
     assert!(ap_conf.contains("ListenAddress 192.168.100.1:22\n"));
@@ -285,7 +285,7 @@ fn openssh_ed25519_keygen_sshd_config_and_manager_lifecycle() {
                 Path::new("/run/greenlight/ssh/host"),
                 Path::new("/var/lib/mzd/guest/greenlight/authorized_keys"),
                 Path::new("/run/greenlight/ssh/sshd.pid"),
-                Some(Path::new("/usr/bin/greenlight-sync")),
+                Some(Path::new("/usr/bin/greenlightd")),
             )
             .is_err()
         );
@@ -298,7 +298,7 @@ fn openssh_ed25519_keygen_sshd_config_and_manager_lifecycle() {
         Path::new("/run/greenlight/ssh/ssh_host_ed25519_key"),
         Path::new("/var/lib/mzd/guest/greenlight/authorized_keys"),
         Path::new("/run/greenlight/ssh/sshd.pid"),
-        Some(Path::new("/usr/bin/greenlight-sync")),
+        Some(Path::new("/usr/bin/greenlightd")),
     )
     .unwrap();
     assert!(conf.contains("ListenAddress 192.168.1.42:22\n"));
@@ -309,7 +309,7 @@ fn openssh_ed25519_keygen_sshd_config_and_manager_lifecycle() {
     assert!(conf.contains("PubkeyAuthentication yes\n"));
     assert!(conf.contains("AuthorizedKeysFile /var/lib/mzd/guest/greenlight/authorized_keys\n"));
     assert!(!conf.contains("TrustedUserCAKeys"));
-    assert!(conf.contains("AuthorizedKeysCommand /usr/bin/greenlight-sync ssh-auth %u %t %k %f\n"));
+    assert!(conf.contains("AuthorizedKeysCommand /usr/bin/greenlightd ssh-auth %u %t %k %f\n"));
     assert!(conf.contains("AuthorizedKeysCommandUser root\n"));
     assert!(!conf.contains("UsePAM"));
     assert!(conf.contains("AllowAgentForwarding no\n"));
@@ -334,7 +334,7 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
         runtime_dir: runtime_dir.clone(),
         host_key_path: runtime_dir.join("ssh_host_ed25519_key"),
         sshd_bin: fake_sshd.clone(),
-        auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
+        auth_command_bin: PathBuf::from("/usr/bin/greenlightd"),
         allow_interactive_auth: false,
         port: 22,
         ..SshDebugConfig::default()
@@ -350,7 +350,7 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
         runtime_dir: runtime_dir.clone(),
         host_key_path: runtime_dir.join("ssh_host_ed25519_key"),
         sshd_bin: fake_sshd.clone(),
-        auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
+        auth_command_bin: PathBuf::from("/usr/bin/greenlightd"),
         allow_interactive_auth: true,
         port: 2222,
         ..SshDebugConfig::default()
@@ -412,7 +412,7 @@ fn ssh_debug_manager_lifecycle_enforces_0600_files_firewall_and_teardown() {
         runtime_dir: runtime_dir.clone(),
         host_key_path: runtime_dir.join("ssh_host_ed25519_key"),
         sshd_bin: fake_sshd,
-        auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
+        auth_command_bin: PathBuf::from("/usr/bin/greenlightd"),
         allow_interactive_auth: true,
         port: 2222,
         ..SshDebugConfig::default()
@@ -456,7 +456,7 @@ fn ssh_debug_manager_standing_preserves_persistent_authorized_keys_and_rejects_s
         host_key_path: persisted_host_key.clone(),
         authorized_keys_path: Some(persisted_auth_keys.clone()),
         sshd_bin: fake_sshd.clone(),
-        auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
+        auth_command_bin: PathBuf::from("/usr/bin/greenlightd"),
         allow_interactive_auth: true,
         port: 2222,
         ..SshDebugConfig::default()
@@ -502,7 +502,7 @@ fn ssh_debug_manager_standing_preserves_persistent_authorized_keys_and_rejects_s
         host_key_path: persisted_host_key,
         authorized_keys_path: Some(sym_auth),
         sshd_bin: fake_sshd,
-        auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
+        auth_command_bin: PathBuf::from("/usr/bin/greenlightd"),
         allow_interactive_auth: true,
         port: 2222,
         ..SshDebugConfig::default()
@@ -614,7 +614,7 @@ fn ssh_debug_manager_optional_host_certificate_validation_and_live_usb_isolation
         host_key_path: persisted_host_key.clone(),
         authorized_keys_path: Some(state_dir.join("authorized_keys")),
         sshd_bin: fake_sshd.clone(),
-        auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
+        auth_command_bin: PathBuf::from("/usr/bin/greenlightd"),
         allow_interactive_auth: true,
         port: 2222,
         ..SshDebugConfig::default()
@@ -674,7 +674,7 @@ fn ssh_debug_manager_optional_host_certificate_validation_and_live_usb_isolation
         host_key_path: eph_host_key,
         authorized_keys_path: None,
         sshd_bin: fake_sshd,
-        auth_command_bin: PathBuf::from("/usr/bin/greenlight-sync"),
+        auth_command_bin: PathBuf::from("/usr/bin/greenlightd"),
         allow_interactive_auth: true,
         port: 2222,
         ..SshDebugConfig::default()

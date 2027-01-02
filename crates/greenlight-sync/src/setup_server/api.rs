@@ -31,7 +31,7 @@ pub struct CompanionStatusSnapshot {
     pub vip_link_label: String,
     /// Whether a dedicated secondary Wi-Fi STA interface (e.g. USB `wlan1`) is attached.
     pub has_dedicated_sta_wifi: bool,
-    /// Whether this boot supports staging & installing `.zip` system updates.
+    /// Whether this boot supports staging & installing `.mzd` system updates.
     pub can_install_update: bool,
     /// Optional human-readable reason when `can_install_update` is false.
     pub install_update_reason: Option<String>,

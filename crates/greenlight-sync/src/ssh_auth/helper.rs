@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! OpenSSH `AuthorizedKeysCommand` helper (`greenlight-sync ssh-auth [--sock <PATH>] %u %t %k %f`).
+//! OpenSSH `AuthorizedKeysCommand` helper (`greenlightd ssh-auth [--sock <PATH>] %u %t %k %f`).
 //!
 //! Already-approved keys and `cert-authority` User CAs are evaluated natively by OpenSSH via
 //! `AuthorizedKeysFile` before `sshd` ever spawns this helper. This command validates incoming
@@ -22,7 +22,7 @@ pub const SSH_AUTH_SOCK_ENV: &str = "GREENLIGHT_SSH_AUTH_SOCK";
 /// Default read timeout waiting for an on-screen ADB-style driver decision (25 s).
 pub const DEFAULT_HELPER_READ_TIMEOUT_SECS: u64 = 25;
 
-/// Parsed CLI invocation for `greenlight-sync ssh-auth [--sock <PATH>] <user> <key_type> <base64_blob> <fingerprint>`.
+/// Parsed CLI invocation for `greenlightd ssh-auth [--sock <PATH>] <user> <key_type> <base64_blob> <fingerprint>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshAuthCliInvocation {
     pub sock_path: PathBuf,
@@ -73,7 +73,7 @@ pub fn parse_ssh_auth_cli_args(args: &[String]) -> Option<SshAuthCliInvocation> 
     })
 }
 
-/// CLI entrypoint for `greenlight-sync ssh-auth [--sock <PATH>] <user> <key_type> <base64_blob> <fingerprint>`.
+/// CLI entrypoint for `greenlightd ssh-auth [--sock <PATH>] <user> <key_type> <base64_blob> <fingerprint>`.
 ///
 /// Prints a single validated `authorized_keys` / `cert-authority` line on allow, or prints
 /// nothing on deny, always returning `0` so OpenSSH handles denial cleanly without noisy errors.

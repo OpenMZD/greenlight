@@ -1,31 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Safe Two-Stage `p4` `.zip` update extraction (using the standard `zip` crate) and Stage 2
-//! `last-boot-error.txt` reader/clearer.
+//! Atomic single-file `.mzd` Two-Stage update staging onto `p4` (`/var/lib/mzd/staged-update.mzd`,
+//! i.e. `p4:/mzd-boot/persist/mzd/staged-update.mzd`) and Stage 2 `last-boot-error.txt` helpers.
 //!
-//! Single-verifier architecture: this module enforces archive safety (no symlinks, no path
-//! traversal, zip-bomb caps, `O_NOFOLLOW` staging, cancelability, and atomic swap into
-//! `<persist_root>/staged-update/`). Authoritative `cmu-boot.toml` and SHA-256 verification
-//! lives exclusively in Layer-1 `mzdd` -> `/bin/mzd-boot verify-bundle`.
+//! Single-verifier architecture: this module enforces `O_NOFOLLOW` hygiene, upfront `p4`
+//! free-space math for tight EU `512 MiB` partitions, bounded size (`<= 64 MiB`), ZIP local-file
+//! magic (`PK\x03\x04`), durable `fsync`, and single-`rename(2)` atomic placement. Authoritative
+//! `manifest.toml` schema v2 and SHA-256 verification live exclusively in Layer-1 `mzdd` ->
+//! `/bin/mzd-boot verify-bundle --bundle <file.mzd> --json`.
 
-use super::manifest::{OtaError, validate_safe_rel_path};
-use super::staging::{
-    STREAM_CHUNK_BYTES, StageDirGuard, create_secure_stage_dir, fsync_dir, fsync_file,
-};
-use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use zip::ZipArchive;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// Canonical Layer-1 `p4` persistent mount root inside Greenlight OS.
+/// Canonical Layer-1 `p4:/mzd-boot/persist/mzd` bind-mount root inside Greenlight OS.
 pub const DEFAULT_MZD_PERSIST_DIR: &str = "/var/lib/mzd";
 
-/// Subdirectory under `<persist_root>` where Two-Stage update bundles are staged for `mzdd`.
-pub const STAGED_UPDATE_DIRNAME: &str = "staged-update";
+/// Single-file `.mzd` bundle filename staged under `<persist_root>` for Layer-1 `mzdd`
+/// (`p4:/mzd-boot/persist/mzd/staged-update.mzd`).
+pub const STAGED_UPDATE_FILENAME: &str = "staged-update.mzd";
+
+/// Prefix for in-flight temporary `.mzd` staging files on `<persist_root>`.
+pub const STAGED_UPDATE_TMP_PREFIX: &str = ".staged-update.mzd.tmp.";
 
 /// Stage 2 boot/update failure report written by `mzd-boot` on `p4`.
 pub const LAST_BOOT_ERROR_FILENAME: &str = "last-boot-error.txt";
@@ -33,121 +33,274 @@ pub const LAST_BOOT_ERROR_FILENAME: &str = "last-boot-error.txt";
 /// Hard read cap matching Stage 2 `mzd-boot`'s 4 KiB report ceiling.
 pub const MAX_LAST_BOOT_ERROR_BYTES: usize = 4096;
 
-/// Maximum accepted compressed `.zip` upload size (64 MiB).
-pub const MAX_STAGED_UPDATE_ZIP_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum accepted single-file `.mzd` update upload size (64 MiB).
+pub const MAX_STAGED_UPDATE_MZD_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Maximum total decompressed bytes across all entries in an update `.zip` (128 MiB zip-bomb cap).
-pub const MAX_STAGED_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+/// ZIP local file header magic (`PK\x03\x04`) required at offset 0 of every `.mzd` bundle.
+pub const MZD_ZIP_MAGIC: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
 
-/// Maximum total entries allowed in a staged update `.zip`.
-pub const MAX_STAGED_ZIP_ENTRIES: usize = 64;
+/// Conservative expansion ratio from a Zstd-19 compressed `.mzd` bundle to its uncompressed
+/// `p4:/mzd-boot/os.next/` tree (rootfs + kernel + DTB + early-init).
+pub const ESTIMATED_UNCOMPRESSED_OS_RATIO: u64 = 3;
 
-/// Minimum required free space on `persist_root` before staging an update (64 MiB).
-pub const MIN_STAGED_UPDATE_FREE_BYTES: u64 = 64 * 1024 * 1024;
+/// Extra `p4` ext4/journal headroom required above `staged.mzd + estimated_uncompressed_os` (32 MiB).
+pub const STAGED_UPDATE_SPACE_MARGIN_BYTES: u64 = 32 * 1024 * 1024;
 
-const STAGED_TMP_DIRNAME: &str = "staged-update.tmp";
-const STAGED_PREV_DIRNAME: &str = "staged-update.prev";
-const UNIX_S_IFMT: u32 = 0o170_000;
-const UNIX_S_IFREG: u32 = 0o100_000;
-const UNIX_S_IFDIR: u32 = 0o040_000;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const MIB: u64 = 1024 * 1024;
 
-/// Receipt returned after safely extracting and atomically swapping a `.zip` update into
-/// `<persist_root>/staged-update/`.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Errors produced while staging a single-file `.mzd` update or reading/clearing `last-boot-error.txt`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OtaError {
+    #[error("unsafe update path: {0}")]
+    UnsafePath(String),
+    #[error("update bundle ({total_bytes} bytes) exceeds {limit} byte limit")]
+    BudgetExceeded { total_bytes: u64, limit: u64 },
+    #[error("invalid .mzd update bundle: {0}")]
+    InvalidBundle(String),
+    #[error(
+        "Not enough free space on car storage ({} MB available, {} MB needed for update and safe rollback). Free space by uploading or clearing diagnostics, or install via a USB drive instead.",
+        available_bytes / MIB,
+        required_bytes.div_ceil(MIB)
+    )]
+    InsufficientSpace {
+        available_bytes: u64,
+        required_bytes: u64,
+    },
+    #[error("update operation cancelled")]
+    Cancelled,
+    #[error("update I/O error: {0}")]
+    Io(String),
+}
+
+/// Receipt returned after atomically staging a single-file `.mzd` update at
+/// `<persist_root>/staged-update.mzd`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedBundleReceipt {
-    pub staged_dir: PathBuf,
-    pub file_count: usize,
+    pub staged_path: PathBuf,
     pub total_bytes: u64,
 }
 
-/// Extract and atomically swap a `.zip` update archive into `<persist_root>/staged-update/`,
-/// enforcing `>= 64 MiB` free space on `persist_root`.
-pub fn stage_zip_update_to_p4(
-    zip_path: &Path,
-    persist_root: &Path,
-) -> Result<StagedBundleReceipt, OtaError> {
-    stage_zip_update_to_p4_with_min_free_cancelable(
-        zip_path,
-        persist_root,
-        MIN_STAGED_UPDATE_FREE_BYTES,
-        None,
-    )
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
 }
 
-/// Cancel-aware variant of [`stage_zip_update_to_p4`].
-pub fn stage_zip_update_to_p4_cancelable(
-    zip_path: &Path,
-    persist_root: &Path,
-    cancel: &AtomicBool,
-) -> Result<StagedBundleReceipt, OtaError> {
-    stage_zip_update_to_p4_with_min_free_cancelable(
-        zip_path,
-        persist_root,
-        MIN_STAGED_UPDATE_FREE_BYTES,
-        Some(cancel),
-    )
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
-/// Configurable free-space floor variant of [`stage_zip_update_to_p4`] for tests.
-pub fn stage_zip_update_to_p4_with_min_free(
-    zip_path: &Path,
-    persist_root: &Path,
-    min_free_bytes: u64,
-) -> Result<StagedBundleReceipt, OtaError> {
-    stage_zip_update_to_p4_with_min_free_cancelable(zip_path, persist_root, min_free_bytes, None)
+/// Compute the free bytes required on `p4` BEFORE accepting an `.mzd` upload of `mzd_bytes`:
+/// `staged.mzd + estimated uncompressed OS (3x) + 32 MiB` margin.
+///
+/// Because `statvfs(persist_root)` already accounts for live `p4:/mzd-boot/os/` and
+/// `p4:/mzd-boot/persist/`, enforcing this floor upfront ensures `os/` + `os.next/` +
+/// `staged-update.mzd` + `persist/` fit simultaneously on tight EU `512 MiB` `p4` partitions
+/// instead of failing mid-Stage-2 with `ENOSPC`.
+pub const fn required_p4_free_bytes_for_mzd(mzd_bytes: u64) -> u64 {
+    mzd_bytes
+        .saturating_add(mzd_bytes.saturating_mul(ESTIMATED_UNCOMPRESSED_OS_RATIO))
+        .saturating_add(STAGED_UPDATE_SPACE_MARGIN_BYTES)
 }
 
-/// Configurable free-space floor + cooperative `cancel` variant of [`stage_zip_update_to_p4`].
-pub fn stage_zip_update_to_p4_with_min_free_cancelable(
-    zip_path: &Path,
+/// Atomically copy and stage a downloaded single-file `.mzd` bundle into
+/// `<persist_root>/staged-update.mzd`, enforcing the full upfront `p4` free-space budget.
+pub fn stage_mzd_update_to_p4(
+    mzd_path: &Path,
     persist_root: &Path,
-    min_free_bytes: u64,
+) -> Result<StagedBundleReceipt, OtaError> {
+    stage_mzd_update_to_p4_with_options(mzd_path, persist_root, None, None)
+}
+
+/// Configurable free-space floor + cooperative `cancel` variant of [`stage_mzd_update_to_p4`].
+pub fn stage_mzd_update_to_p4_with_options(
+    mzd_path: &Path,
+    persist_root: &Path,
+    min_free_override: Option<u64>,
     cancel: Option<&AtomicBool>,
 ) -> Result<StagedBundleReceipt, OtaError> {
     check_not_cancelled(cancel)?;
-    cleanup_stale_staged_dirs(persist_root)?;
-    check_staged_update_free_space(persist_root, min_free_bytes)?;
+    reclaim_stale_staged_updates(persist_root)?;
 
-    let mut archive = open_bounded_zip(zip_path)?;
-    let plan = plan_zip_extraction(&archive)?;
+    let mut src_file = open_regular_ro_nofollow(mzd_path)?;
+    let src_len = validate_mzd_len_and_magic(&mut src_file, mzd_path)?;
+    let required_free =
+        min_free_override.unwrap_or_else(|| required_p4_free_bytes_for_mzd(src_len));
+    check_staged_update_free_space(persist_root, required_free)?;
 
-    let tmp_dir = persist_root.join(STAGED_TMP_DIRNAME);
-    create_secure_stage_dir(&tmp_dir)?;
-    let mut tmp_guard = StageDirGuard {
-        dir: &tmp_dir,
+    let (tmp_path, mut tmp_file) = create_staged_mzd_temp_file(persist_root)?;
+    let mut tmp_guard = TempFileGuard {
+        path: tmp_path.clone(),
         armed: true,
     };
 
-    let total_bytes = extract_planned_files(&mut archive, &plan, &tmp_dir, cancel)?;
-    check_not_cancelled(cancel)?;
-    fsync_dir(&tmp_dir).map_err(|e| OtaError::Io(format!("fsync {}: {e}", tmp_dir.display())))?;
-    check_not_cancelled(cancel)?;
+    src_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| OtaError::Io(format!("seek {}: {e}", mzd_path.display())))?;
+    let mut written = 0u64;
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    loop {
+        check_not_cancelled(cancel)?;
+        let n = src_file
+            .read(&mut buf)
+            .map_err(|e| OtaError::Io(format!("read {}: {e}", mzd_path.display())))?;
+        if n == 0 {
+            break;
+        }
+        written = written.saturating_add(n as u64);
+        if written > MAX_STAGED_UPDATE_MZD_BYTES {
+            return Err(OtaError::BudgetExceeded {
+                total_bytes: written,
+                limit: MAX_STAGED_UPDATE_MZD_BYTES,
+            });
+        }
+        tmp_file
+            .write_all(&buf[..n])
+            .map_err(|e| map_write_err(persist_root, "write", required_free, e))?;
+    }
 
-    let staged_dir = swap_staged_update_dir(persist_root, &tmp_dir)?;
+    let receipt = commit_staged_mzd_temp_file(&tmp_path, tmp_file, persist_root, cancel)?;
     tmp_guard.armed = false;
+    Ok(receipt)
+}
+
+/// Create a fresh `0600` `O_NOFOLLOW | O_EXCL` read+write temporary `.mzd` staging file inside
+/// `persist_root`.
+pub(crate) fn create_staged_mzd_temp_file(
+    persist_root: &Path,
+) -> Result<(PathBuf, File), OtaError> {
+    check_real_dir_nofollow(persist_root, false)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = persist_root.join(format!(
+        "{STAGED_UPDATE_TMP_PREFIX}{}.{seq}",
+        std::process::id()
+    ));
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .map_err(|e| OtaError::Io(format!("create temporary update file: {e}")))?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| OtaError::Io(format!("fchmod temporary update file: {e}")))?;
+    Ok((path, file))
+}
+
+/// Validate a completed open temporary `.mzd` file (`4..=64 MiB`, `PK\x03\x04` magic), flush and
+/// `fsync` the writable descriptor, and atomically `rename(2)` it into
+/// `<persist_root>/staged-update.mzd` + `fsync_dir`.
+pub(crate) fn commit_staged_mzd_temp_file(
+    tmp_path: &Path,
+    mut tmp_file: File,
+    persist_root: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<StagedBundleReceipt, OtaError> {
+    check_not_cancelled(cancel)?;
+    check_real_dir_nofollow(persist_root, false)?;
+
+    tmp_file
+        .flush()
+        .map_err(|e| map_write_err(persist_root, "flush", STAGED_UPDATE_SPACE_MARGIN_BYTES, e))?;
+    let total_bytes = validate_mzd_len_and_magic(&mut tmp_file, tmp_path)?;
+    fsync_file(&tmp_file).map_err(|e| {
+        map_write_err(
+            persist_root,
+            "fsync",
+            required_p4_free_bytes_for_mzd(total_bytes),
+            e,
+        )
+    })?;
+    drop(tmp_file);
+
+    check_not_cancelled(cancel)?;
+    let dst_path = persist_root.join(STAGED_UPDATE_FILENAME);
+    if let Ok(dst_meta) = fs::symlink_metadata(&dst_path)
+        && (dst_meta.file_type().is_symlink() || !dst_meta.file_type().is_file())
+    {
+        return Err(OtaError::UnsafePath(format!(
+            "refusing symlink or non-regular staged target {}",
+            dst_path.display()
+        )));
+    }
+
+    fs::rename(tmp_path, &dst_path).map_err(|e| {
+        OtaError::Io(format!(
+            "atomic rename {} -> {}: {e}",
+            tmp_path.display(),
+            dst_path.display()
+        ))
+    })?;
+    fsync_dir(persist_root)
+        .map_err(|e| OtaError::Io(format!("fsync {}: {e}", persist_root.display())))?;
 
     Ok(StagedBundleReceipt {
-        staged_dir,
-        file_count: plan.len(),
+        staged_path: dst_path,
         total_bytes,
     })
 }
 
-/// Validate `persist_root` is a real non-symlink directory and reclaim any stale non-symlink
-/// `staged-update.tmp` or `staged-update.prev` directories left by an interrupted power cut.
-pub(crate) fn cleanup_stale_staged_dirs(persist_root: &Path) -> Result<(), OtaError> {
+/// Validate `persist_root` is a real non-symlink directory and reclaim any stale in-flight
+/// `.staged-update.mzd.tmp.*` files and any leftover `staged-update.mzd` strictly before
+/// measuring `statvfs` free space.
+pub(crate) fn reclaim_stale_staged_updates(persist_root: &Path) -> Result<(), OtaError> {
     check_real_dir_nofollow(persist_root, false)?;
-    remove_dir_if_real_nofollow(&persist_root.join(STAGED_TMP_DIRNAME))?;
-    remove_dir_if_real_nofollow(&persist_root.join(STAGED_PREV_DIRNAME))?;
+    remove_staged_update_file(persist_root)?;
+
+    let rd = fs::read_dir(persist_root)
+        .map_err(|e| OtaError::Io(format!("read_dir {}: {e}", persist_root.display())))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| OtaError::Io(format!("scan persist dir: {e}")))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(STAGED_UPDATE_TMP_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| OtaError::Io(format!("lstat {}: {e}", path.display())))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(OtaError::UnsafePath(format!(
+                "refusing symlink or non-regular temp file {}",
+                path.display()
+            )));
+        }
+        fs::remove_file(&path)
+            .map_err(|e| OtaError::Io(format!("remove {}: {e}", path.display())))?;
+    }
     Ok(())
 }
 
-/// Validate `persist_root` is a real non-symlink directory and safely remove any non-symlink
-/// `<persist_root>/staged-update` directory (refusing symlinks fail-closed).
-pub(crate) fn remove_staged_update_dir(persist_root: &Path) -> Result<(), OtaError> {
+/// Safely remove `<persist_root>/staged-update.mzd` (refusing symlinks or directories fail-closed).
+pub(crate) fn remove_staged_update_file(persist_root: &Path) -> Result<(), OtaError> {
     check_real_dir_nofollow(persist_root, false)?;
-    remove_dir_if_real_nofollow(&persist_root.join(STAGED_UPDATE_DIRNAME))?;
-    Ok(())
+    let path = persist_root.join(STAGED_UPDATE_FILENAME);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(OtaError::UnsafePath(format!(
+                    "refusing symlink or non-regular staged update {}",
+                    path.display()
+                )));
+            }
+            fs::remove_file(&path)
+                .map_err(|e| OtaError::Io(format!("remove {}: {e}", path.display())))?;
+            fsync_dir(persist_root)
+                .map_err(|e| OtaError::Io(format!("fsync {}: {e}", persist_root.display())))?;
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(OtaError::Io(format!("lstat {}: {e}", path.display()))),
+    }
 }
 
 /// Verify that `dir` (a real non-symlink directory) has at least `required_bytes` available.
@@ -176,31 +329,17 @@ pub fn read_last_boot_error(persist_root: &Path) -> Result<Option<String>, OtaEr
     }
 
     let path = persist_root.join(LAST_BOOT_ERROR_FILENAME);
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&path)
-    {
+    let file = match open_regular_ro_nofollow(&path) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(OtaError::UnsafePath(format!(
-                "refusing symlink {}",
-                path.display()
-            )));
+        Err(OtaError::Io(_)) if matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
         }
-        Err(e) => return Err(OtaError::Io(format!("open {}: {e}", path.display()))),
+        Err(e) => return Err(e),
     };
     let meta = file
         .metadata()
         .map_err(|e| OtaError::Io(format!("stat {}: {e}", path.display())))?;
-    if !meta.file_type().is_file() {
-        return Err(OtaError::UnsafePath(format!(
-            "refusing non-regular file {}",
-            path.display()
-        )));
-    }
-
     let mut buf = Vec::with_capacity(MAX_LAST_BOOT_ERROR_BYTES.min(meta.len() as usize));
     file.take(MAX_LAST_BOOT_ERROR_BYTES as u64)
         .read_to_end(&mut buf)
@@ -243,278 +382,74 @@ fn check_not_cancelled(cancel: Option<&AtomicBool>) -> Result<(), OtaError> {
     Ok(())
 }
 
-fn open_bounded_zip(zip_path: &Path) -> Result<ZipArchive<File>, OtaError> {
+fn open_regular_ro_nofollow(path: &Path) -> Result<File, OtaError> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(zip_path)
+        .open(path)
         .map_err(|e| {
             if e.raw_os_error() == Some(libc::ELOOP) {
-                OtaError::UnsafePath(format!("refusing symlink {}", zip_path.display()))
+                OtaError::UnsafePath(format!("refusing symlink {}", path.display()))
             } else {
-                OtaError::Io(format!("open {}: {e}", zip_path.display()))
+                OtaError::Io(format!("open {}: {e}", path.display()))
             }
         })?;
     let meta = file
         .metadata()
-        .map_err(|e| OtaError::Io(format!("stat {}: {e}", zip_path.display())))?;
+        .map_err(|e| OtaError::Io(format!("stat {}: {e}", path.display())))?;
     if !meta.file_type().is_file() {
         return Err(OtaError::UnsafePath(format!(
             "refusing non-regular file {}",
-            zip_path.display()
+            path.display()
         )));
     }
-    if meta.len() > MAX_STAGED_UPDATE_ZIP_BYTES {
+    Ok(file)
+}
+
+fn validate_mzd_len_and_magic(file: &mut File, path: &Path) -> Result<u64, OtaError> {
+    let meta = file
+        .metadata()
+        .map_err(|e| OtaError::Io(format!("stat {}: {e}", path.display())))?;
+    if !meta.file_type().is_file() {
+        return Err(OtaError::UnsafePath(format!(
+            "refusing non-regular file {}",
+            path.display()
+        )));
+    }
+    let len = meta.len();
+    if len > MAX_STAGED_UPDATE_MZD_BYTES {
         return Err(OtaError::BudgetExceeded {
-            total_bytes: meta.len(),
-            limit: MAX_STAGED_UPDATE_ZIP_BYTES,
+            total_bytes: len,
+            limit: MAX_STAGED_UPDATE_MZD_BYTES,
         });
     }
-    ZipArchive::new(file).map_err(|e| OtaError::InvalidZip(e.to_string()))
-}
-
-fn plan_zip_extraction(archive: &ZipArchive<File>) -> Result<Vec<(usize, String)>, OtaError> {
-    let count = archive.len();
-    if count == 0 {
-        return Err(OtaError::InvalidZip("ZIP archive is empty".to_string()));
-    }
-    if count > MAX_STAGED_ZIP_ENTRIES {
-        return Err(OtaError::InvalidZip(format!(
-            "ZIP archive has {count} entries (max {MAX_STAGED_ZIP_ENTRIES})"
-        )));
-    }
-
-    let mut raw_entries: Vec<(usize, String, bool)> = Vec::with_capacity(count);
-    let mut declared_total = 0u64;
-
-    for idx in 0..count {
-        let entry = archive
-            .by_index_data(idx)
-            .map_err(|e| OtaError::InvalidZip(e.to_string()))?;
-        if entry.encrypted() {
-            return Err(OtaError::InvalidZip(
-                "encrypted ZIP entries are unsupported".to_string(),
-            ));
-        }
-        if entry.is_symlink() {
-            return Err(OtaError::UnsafePath(
-                "refusing symlink entry in update ZIP".to_string(),
-            ));
-        }
-        let is_dir = entry.is_dir();
-        if let Some(mode) = entry.unix_mode() {
-            let ft = mode & UNIX_S_IFMT;
-            let allowed =
-                ft == 0 || (is_dir && ft == UNIX_S_IFDIR) || (!is_dir && ft == UNIX_S_IFREG);
-            if !allowed {
-                return Err(OtaError::UnsafePath(format!(
-                    "refusing non-regular ZIP entry mode 0{mode:o}"
-                )));
-            }
-        }
-        let name = entry
-            .name()
-            .map_err(|e| OtaError::InvalidZip(format!("invalid entry filename: {e}")))?
-            .into_owned();
-        let trimmed = if is_dir {
-            name.trim_end_matches('/')
-        } else {
-            name.as_str()
-        };
-        validate_safe_rel_path(trimmed)?;
-        if !is_dir {
-            declared_total = declared_total.saturating_add(entry.size());
-            if declared_total > MAX_STAGED_UNCOMPRESSED_BYTES {
-                return Err(OtaError::BudgetExceeded {
-                    total_bytes: declared_total,
-                    limit: MAX_STAGED_UNCOMPRESSED_BYTES,
-                });
-            }
-        }
-        raw_entries.push((idx, trimmed.to_string(), is_dir));
-    }
-
-    let wrapper = detect_single_wrapper_dir(&raw_entries);
-    let mut planned = Vec::with_capacity(raw_entries.len());
-    let mut seen_paths = BTreeSet::new();
-    let mut has_manifest = false;
-
-    for (idx, path, is_dir) in raw_entries {
-        if is_dir {
-            continue;
-        }
-        let rel = match wrapper.as_deref() {
-            Some(prefix) => path
-                .strip_prefix(prefix)
-                .and_then(|s| s.strip_prefix('/'))
-                .ok_or_else(|| OtaError::UnsafePath(path.clone()))?
-                .to_string(),
-            None => path,
-        };
-        validate_safe_rel_path(&rel)?;
-        if !seen_paths.insert(rel.clone()) {
-            return Err(OtaError::DuplicateAsset(format!(
-                "duplicate ZIP entry {rel:?}"
-            )));
-        }
-        if rel == "cmu-boot.toml" || rel == "boot/cmu-boot.toml" {
-            has_manifest = true;
-        }
-        planned.push((idx, rel));
-    }
-
-    if planned.is_empty() {
-        return Err(OtaError::InvalidZip(
-            "ZIP archive contains zero files".to_string(),
+    if len < MZD_ZIP_MAGIC.len() as u64 {
+        return Err(OtaError::InvalidBundle(
+            "file is too small to be a valid .mzd bundle".to_string(),
         ));
     }
-    if !has_manifest {
-        return Err(OtaError::IncompleteBootBundle(
-            "missing cmu-boot.toml (or boot/cmu-boot.toml) in archive".to_string(),
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| OtaError::Io(format!("seek {}: {e}", path.display())))?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)
+        .map_err(|e| OtaError::Io(format!("read header {}: {e}", path.display())))?;
+    if magic != MZD_ZIP_MAGIC {
+        return Err(OtaError::InvalidBundle(
+            "file is not a valid .mzd bundle (bad header magic)".to_string(),
         ));
     }
-    Ok(planned)
+    Ok(len)
 }
 
-fn detect_single_wrapper_dir(entries: &[(usize, String, bool)]) -> Option<String> {
-    let mut common_top: Option<&str> = None;
-    let mut any_nested_file = false;
-    for (_, path, is_dir) in entries {
-        let (top, rest) = match path.split_once('/') {
-            Some((t, r)) => (t, Some(r)),
-            None => (path.as_str(), None),
-        };
-        if !*is_dir && rest.is_none() {
-            // A file lives directly at the archive root: no wrapper directory to strip.
-            return None;
-        }
-        if !*is_dir && rest.is_some() {
-            any_nested_file = true;
-        }
-        match common_top {
-            None => common_top = Some(top),
-            Some(prev) if prev != top => return None,
-            Some(_) => {}
-        }
-    }
-    // Never strip a top-level `boot/` directory so flat `boot/cmu-boot.toml` archives stay intact.
-    if any_nested_file && common_top != Some("boot") {
-        common_top.map(str::to_string)
-    } else {
-        None
-    }
-}
-
-fn extract_planned_files(
-    archive: &mut ZipArchive<File>,
-    plan: &[(usize, String)],
-    tmp_dir: &Path,
-    cancel: Option<&AtomicBool>,
-) -> Result<u64, OtaError> {
-    let mut total_written = 0u64;
-    let mut touched_dirs = BTreeSet::new();
-    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-
-    for (idx, rel_path) in plan {
-        check_not_cancelled(cancel)?;
-        let dst = tmp_dir.join(rel_path);
-        ensure_parent_dirs_nofollow(tmp_dir, rel_path, &mut touched_dirs)?;
-
-        let mut out_file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&dst)
-            .map_err(|e| OtaError::Io(format!("create `{rel_path}`: {e}")))?;
-        out_file
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|e| OtaError::Io(format!("fchmod 0600 `{rel_path}`: {e}")))?;
-
-        let mut entry = archive
-            .by_index(*idx)
-            .map_err(|e| OtaError::InvalidZip(format!("read `{rel_path}`: {e}")))?;
-        loop {
-            check_not_cancelled(cancel)?;
-            let n = entry.read(&mut buf).map_err(|e| {
-                if e.kind() == io::ErrorKind::InvalidData {
-                    OtaError::InvalidZip(format!("corrupt ZIP entry `{rel_path}`: {e}"))
-                } else {
-                    OtaError::Io(format!("decompress `{rel_path}`: {e}"))
-                }
-            })?;
-            if n == 0 {
-                break;
-            }
-            total_written = total_written.saturating_add(n as u64);
-            if total_written > MAX_STAGED_UNCOMPRESSED_BYTES {
-                return Err(OtaError::BudgetExceeded {
-                    total_bytes: total_written,
-                    limit: MAX_STAGED_UNCOMPRESSED_BYTES,
-                });
-            }
-            out_file
-                .write_all(&buf[..n])
-                .map_err(|e| map_extract_write_err(tmp_dir, rel_path, "write", total_written, e))?;
-        }
-        check_not_cancelled(cancel)?;
-        out_file
-            .flush()
-            .map_err(|e| map_extract_write_err(tmp_dir, rel_path, "flush", total_written, e))?;
-        fsync_file(&out_file)
-            .map_err(|e| map_extract_write_err(tmp_dir, rel_path, "fsync", total_written, e))?;
-    }
-
-    for dir in touched_dirs {
-        check_not_cancelled(cancel)?;
-        fsync_dir(&dir).map_err(|e| OtaError::Io(format!("fsync {}: {e}", dir.display())))?;
-    }
-    Ok(total_written)
-}
-
-fn map_extract_write_err(
-    tmp_dir: &Path,
-    rel_path: &str,
-    op: &str,
-    required_bytes: u64,
-    err: io::Error,
-) -> OtaError {
+fn map_write_err(dir: &Path, op: &str, required_bytes: u64, err: io::Error) -> OtaError {
     if err.raw_os_error() == Some(libc::ENOSPC) {
         OtaError::InsufficientSpace {
-            available_bytes: available_fs_bytes(tmp_dir).unwrap_or(0),
+            available_bytes: available_fs_bytes(dir).unwrap_or(0),
             required_bytes,
         }
     } else {
-        OtaError::Io(format!("{op} `{rel_path}`: {err}"))
+        OtaError::Io(format!("{op} staged update: {err}"))
     }
-}
-
-fn ensure_parent_dirs_nofollow(
-    root: &Path,
-    rel_path: &str,
-    touched: &mut BTreeSet<PathBuf>,
-) -> Result<(), OtaError> {
-    let parts: Vec<&str> = rel_path.split('/').collect();
-    let mut cur = root.to_path_buf();
-    for seg in &parts[..parts.len().saturating_sub(1)] {
-        cur.push(seg);
-        match fs::symlink_metadata(&cur) {
-            Ok(m) => {
-                if m.file_type().is_symlink() || !m.file_type().is_dir() {
-                    return Err(OtaError::UnsafePath(format!(
-                        "refusing symlink or non-directory {}",
-                        cur.display()
-                    )));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                create_secure_stage_dir(&cur)?;
-            }
-            Err(e) => return Err(OtaError::Io(format!("lstat {}: {e}", cur.display()))),
-        }
-        touched.insert(cur.clone());
-    }
-    Ok(())
 }
 
 fn check_real_dir_nofollow(dir: &Path, allow_missing: bool) -> Result<bool, OtaError> {
@@ -550,49 +485,40 @@ fn available_fs_bytes(dir: &Path) -> Result<u64, OtaError> {
     Ok((stat.f_bavail as u64).saturating_mul(frsize))
 }
 
-fn remove_dir_if_real_nofollow(path: &Path) -> Result<(), OtaError> {
-    if check_real_dir_nofollow(path, true)? {
-        fs::remove_dir_all(path)
-            .map_err(|e| OtaError::Io(format!("remove {}: {e}", path.display())))?;
+fn fsync_file(file: &File) -> io::Result<()> {
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e) if is_fullfsync_unsupported(&e) => {
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
+            let rc = unsafe { libc::fsync(file.as_raw_fd()) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+        Err(e) => Err(e),
     }
-    Ok(())
 }
 
-fn swap_staged_update_dir(persist_root: &Path, tmp_dir: &Path) -> Result<PathBuf, OtaError> {
-    let dst_dir = persist_root.join(STAGED_UPDATE_DIRNAME);
-    let prev_dir = persist_root.join(STAGED_PREV_DIRNAME);
-
-    remove_dir_if_real_nofollow(&prev_dir)?;
-
-    let moved_prev = if check_real_dir_nofollow(&dst_dir, true)? {
-        fs::rename(&dst_dir, &prev_dir).map_err(|e| {
-            OtaError::Io(format!(
-                "backup rename {} -> {}: {e}",
-                dst_dir.display(),
-                prev_dir.display()
-            ))
-        })?;
-        true
+fn fsync_dir(dir: &Path) -> io::Result<()> {
+    let d = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)?;
+    // SAFETY: `d.as_raw_fd()` is a valid open directory fd opened with `O_NOFOLLOW | O_DIRECTORY`.
+    let rc = unsafe { libc::fsync(d.as_raw_fd()) };
+    if rc == 0 {
+        Ok(())
     } else {
-        false
-    };
-
-    if let Err(e) = fs::rename(tmp_dir, &dst_dir) {
-        if moved_prev {
-            let _ = fs::rename(&prev_dir, &dst_dir);
-        }
-        return Err(OtaError::Io(format!(
-            "atomic swap {} -> {}: {e}",
-            tmp_dir.display(),
-            dst_dir.display()
-        )));
+        Err(io::Error::last_os_error())
     }
+}
 
-    fsync_dir(persist_root)
-        .map_err(|e| OtaError::Io(format!("fsync {}: {e}", persist_root.display())))?;
-    if moved_prev {
-        let _ = fs::remove_dir_all(&prev_dir);
-        let _ = fsync_dir(persist_root);
-    }
-    Ok(dst_dir)
+#[allow(unreachable_patterns)]
+fn is_fullfsync_unsupported(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EINVAL) | Some(libc::ENOTSUP) | Some(libc::EOPNOTSUPP)
+    )
 }

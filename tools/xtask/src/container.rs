@@ -1,27 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! In-container ARMv7 cross-build, mzd-check 4/4, unified mzd-pack Live-USB, and --repro runner.
+//! In-container ARMv7 cross-build, `mzd-check` 4/4, single-file `.mzd` packing (`mzd-pack`),
+//! universal FAT32 `-usb.zip` staging (`mzd-bootstrap stage-usb`), and `--repro` runner.
 
 use crate::local_kit::{MzdTools, cargo_patch_args, prepare_build_src, resolve_mzd_tools};
 use crate::{
-    BuildUsbArgs, DEFAULT_MAX_BINARY_BYTES, DynResult, KitLayer, KitLock, MIN_EPOCH,
-    SHA256SUMS_FILE, find_cprxd_layer, load_lock, run_capture, run_ok, sha256_file,
+    BuildUsbArgs, DEFAULT_MAX_BINARY_BYTES, DynResult, KitLayer, KitLock, SHA256SUMS_FILE,
+    find_cprxd_layer, load_lock, run_capture, run_ok, sha256_bytes, sha256_file,
 };
 use std::env;
-use std::fs::{self, File, Permissions};
-use std::io;
+use std::fs::{self, Permissions};
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use time::{OffsetDateTime, PrimitiveDateTime};
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, DateTime, ZipWriter};
+use std::process::{Command, Stdio};
+use tar::{Archive, EntryType};
 
 const ARM_TARGET: &str = "armv7-unknown-linux-gnueabihf";
+const CPRXD_SERVICE_MANIFEST_REL: &str = "etc/mzd/services.d/cprxd.toml";
+const BOOTSTRAP_TAR_REL: &str = "bootstrap/mzd-bootstrap";
+const MAX_BOOTSTRAP_BIN_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SHA256SUMS_BYTES: usize = 64 * 1024;
 
 struct PassCtx<'a> {
     args: &'a BuildUsbArgs,
     ver: &'a str,
-    epoch: u64,
     max_bytes: u64,
     base: &'a Path,
     cprxd: &'a Path,
@@ -34,7 +36,6 @@ pub fn run_in_container(args: &BuildUsbArgs) -> DynResult<()> {
     let src = Path::new("/src");
     let out = Path::new("/out");
     let ver = args.version.as_deref().ok_or("missing --version")?;
-    let epoch = args.local.source_date_epoch.unwrap_or(MIN_EPOCH);
     let max_bytes = env::var("MAX_BINARY_BYTES")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
@@ -59,7 +60,6 @@ pub fn run_in_container(args: &BuildUsbArgs) -> DynResult<()> {
     let mut ctx = PassCtx {
         args,
         ver,
-        epoch,
         max_bytes,
         base: &base,
         cprxd: &layer,
@@ -157,8 +157,7 @@ fn run_elf_only(
     let out_bin = out.join("greenlightd-armhf");
     fs::copy(tgt.join(ARM_TARGET).join("release/greenlightd"), &out_bin)?;
     set_mode(&out_bin, 0o755)?;
-    let stage = Path::new("/tmp/elf-stage");
-    let guest = stage_guest_toml(src, stage, ver)?;
+    let guest = src.join("mzd-guest.toml");
     check_arm_gates(
         src,
         &guest,
@@ -168,7 +167,6 @@ fn run_elf_only(
         tools,
         local_mzd_kit.is_some(),
     )?;
-    let _ = fs::remove_dir_all(stage);
     write_sums(out, &["greenlightd-armhf".to_owned()], args)
 }
 
@@ -183,8 +181,7 @@ fn pack_pass(ctx: &PassCtx<'_>, src: &Path, tgt: &Path, dist: &Path) -> DynResul
     fs::copy(tgt.join(ARM_TARGET).join("release/greenlightd"), &bin)?;
     set_mode(&bin, 0o755)?;
 
-    let stage = dist.join("guest-stage");
-    let guest = stage_guest_toml(src, &stage, ctx.ver)?;
+    let guest = src.join("mzd-guest.toml");
     check_arm_gates(
         src,
         &guest,
@@ -195,12 +192,14 @@ fn pack_pass(ctx: &PassCtx<'_>, src: &Path, tgt: &Path, dist: &Path) -> DynResul
         local_mzd_kit.is_some(),
     )?;
 
-    let usb_dir = dist.join("live-usb");
-    let guest_root = guest.parent().unwrap_or(src);
-    verify_cprxd_service_manifest_staged(guest_root)?;
+    verify_cprxd_service_manifest_staged(src)?;
+
+    let [usb_zip_name, mzd_pkg_name] = release_artifact_names(ctx.ver);
+    let mzd_path = dist.join(&mzd_pkg_name);
+    let clean_ver = ctx.ver.strip_prefix('v').unwrap_or(ctx.ver);
     let mut pack_cmd = Command::new(&ctx.tools.pack_bin);
     pack_cmd
-        .args(["pack", "--format", "live-usb", "--guest"])
+        .args(["pack", "--guest"])
         .arg(&guest)
         .arg("--lock")
         .arg(ctx.lock)
@@ -210,32 +209,47 @@ fn pack_pass(ctx: &PassCtx<'_>, src: &Path, tgt: &Path, dist: &Path) -> DynResul
         .arg(format!("cprxd={}", ctx.cprxd.display()))
         .arg("--binary")
         .arg(&bin)
+        .args(["--version", clean_ver])
         .arg("--out")
-        .arg(&usb_dir);
-    if ctx.args.pack.diag {
-        pack_cmd.arg("--diag");
-    }
+        .arg(&mzd_path);
     let pack = run_capture(&mut pack_cmd, "mzd-pack pack")?;
-    let _ = fs::remove_dir_all(&stage);
     print!("{pack}");
     if local_mzd_kit.is_none() && pack.contains("MZD_COMPAT_WARN") {
         return Err("unexpected MZD_COMPAT_WARN from mzd-pack pack".into());
     }
+
     let mut verify = Command::new(&ctx.tools.pack_bin);
-    verify.args(["verify", "--dir"]).arg(&usb_dir);
-    if use_strict_consumer_verify(
-        ctx.args.pack.diag,
-        Path::new("/local-base/base.tar.zst").is_file(),
-    ) {
+    verify
+        .args(["verify", "--bundle"])
+        .arg(&mzd_path)
+        .args(["--require-initramfs-file", CPRXD_SERVICE_MANIFEST_REL]);
+    if use_strict_consumer_verify(Path::new("/local-base/base.tar.zst").is_file()) {
         verify.arg("--strict-consumer");
     }
     run_ok(&mut verify, "mzd-pack verify")?;
 
-    let [usb_zip_name, mzd_pkg_name] = release_artifact_names(ctx.ver);
+    let bootstrap_arm_path = dist.join("mzd-bootstrap-armhf");
+    resolve_bootstrap_arm_bin(
+        ctx.base,
+        local_mzd_kit,
+        ctx.args.mode.ci,
+        &bootstrap_arm_path,
+    )?;
+
     let usb_zip_path = dist.join(&usb_zip_name);
-    write_zip(&usb_dir, &usb_zip_path, ctx.epoch)?;
-    fs::copy(&usb_zip_path, dist.join(&mzd_pkg_name))?;
-    let _ = fs::remove_dir_all(&usb_dir);
+    let mut stage_cmd = Command::new(&ctx.tools.bootstrap_bin);
+    stage_cmd
+        .args(["stage-usb", "--bin"])
+        .arg(&bootstrap_arm_path)
+        .arg("--bundle")
+        .arg(&mzd_path)
+        .arg("--out")
+        .arg(&usb_zip_path);
+    if ctx.args.pack.diag {
+        stage_cmd.arg("--diag");
+    }
+    run_ok(&mut stage_cmd, "mzd-bootstrap stage-usb")?;
+    let _ = fs::remove_file(&bootstrap_arm_path);
     Ok(())
 }
 
@@ -283,6 +297,208 @@ fn resolve_inputs(
         src.join("mzd-kit.lock")
     };
     Ok((base, layer, lock_path))
+}
+
+fn resolve_bootstrap_arm_bin(
+    base_tar_zst: &Path,
+    local_mzd_kit: Option<&Path>,
+    ci: bool,
+    out_path: &Path,
+) -> DynResult<PathBuf> {
+    if let Some(extracted) = extract_bootstrap_bin_from_base(base_tar_zst, out_path)? {
+        return Ok(extracted);
+    }
+    if !ci
+        && let Some(kit_dir) = local_mzd_kit
+        && let Some(local_bin) = copy_local_bootstrap_bin(kit_dir, out_path)?
+    {
+        return Ok(local_bin);
+    }
+    Err(format!(
+        "base bundle {} does not contain `{BOOTSTRAP_TAR_REL}` (requires mzd-kit >= 0.6.0 base tarball, or built `build/out/mzd-bootstrap` under --local-mzd-kit)",
+        base_tar_zst.display()
+    )
+    .into())
+}
+
+fn copy_local_bootstrap_bin(kit_dir: &Path, out_path: &Path) -> DynResult<Option<PathBuf>> {
+    let cand = kit_dir.join("build/out/mzd-bootstrap");
+    let Ok(meta) = fs::symlink_metadata(&cand) else {
+        return Ok(None);
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing symlink or non-regular local mzd-bootstrap: {}",
+            cand.display()
+        )
+        .into());
+    }
+    let bytes = fs::read(&cand)?;
+    validate_bootstrap_elf_bytes(&bytes, &cand.display().to_string())?;
+    fs::write(out_path, &bytes)?;
+    set_mode(out_path, 0o755)?;
+    Ok(Some(out_path.to_path_buf()))
+}
+
+fn extract_bootstrap_bin_from_base(
+    base_tar_zst: &Path,
+    out_path: &Path,
+) -> DynResult<Option<PathBuf>> {
+    let mut child = Command::new("zstd")
+        .args(["-dc", "--"])
+        .arg(base_tar_zst)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("failed capturing zstd stdout for base bundle")?;
+    let extract_res = extract_bootstrap_bin_from_tar(stdout, out_path);
+    if extract_res.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return extract_res;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "zstd -dc {} failed ({}): {}",
+            base_tar_zst.display(),
+            output.status,
+            stderr.trim()
+        )
+        .into());
+    }
+    extract_res
+}
+
+/// Extract `bootstrap/mzd-bootstrap` from an `mzd-kit-base` tar stream, refusing symlinks/non-ELF
+/// payloads, duplicate entries, and `SHA256SUMS` mismatches.
+pub(crate) fn extract_bootstrap_bin_from_tar<R: Read>(
+    reader: R,
+    out_path: &Path,
+) -> DynResult<Option<PathBuf>> {
+    let mut archive = Archive::new(reader);
+    let mut bootstrap_bytes: Option<Vec<u8>> = None;
+    let mut sha256sums_text: Option<String> = None;
+
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        let raw_path = entry.path()?.to_string_lossy().replace('\\', "/");
+        let norm = normalize_base_tar_entry(&raw_path);
+        match norm.as_deref() {
+            Some(BOOTSTRAP_TAR_REL) => {
+                if bootstrap_bytes.is_some() {
+                    return Err(
+                        format!("duplicate `{BOOTSTRAP_TAR_REL}` entry in base bundle").into(),
+                    );
+                }
+                if entry.header().entry_type() != EntryType::Regular {
+                    return Err(format!(
+                        "refusing non-regular tar entry `{raw_path}` for {BOOTSTRAP_TAR_REL}"
+                    )
+                    .into());
+                }
+                let mut buf = Vec::new();
+                entry
+                    .by_ref()
+                    .take((MAX_BOOTSTRAP_BIN_BYTES + 1) as u64)
+                    .read_to_end(&mut buf)?;
+                validate_bootstrap_elf_bytes(&buf, &raw_path)?;
+                bootstrap_bytes = Some(buf);
+            }
+            Some("SHA256SUMS") => {
+                if sha256sums_text.is_some() {
+                    return Err("duplicate `SHA256SUMS` entry in base bundle".into());
+                }
+                if entry.header().entry_type() != EntryType::Regular {
+                    return Err("refusing non-regular SHA256SUMS entry in base bundle".into());
+                }
+                let mut buf = Vec::new();
+                entry
+                    .by_ref()
+                    .take((MAX_SHA256SUMS_BYTES + 1) as u64)
+                    .read_to_end(&mut buf)?;
+                if buf.len() > MAX_SHA256SUMS_BYTES {
+                    return Err("base bundle SHA256SUMS exceeds 64 KiB cap".into());
+                }
+                sha256sums_text = Some(String::from_utf8(buf)?);
+            }
+            _ => {}
+        }
+    }
+
+    let Some(bytes) = bootstrap_bytes else {
+        return Ok(None);
+    };
+    let sums = sha256sums_text
+        .as_deref()
+        .ok_or("base bundle missing SHA256SUMS")?;
+    let expected = parse_sha256sum_for(sums, BOOTSTRAP_TAR_REL)?;
+    let actual = sha256_bytes(&bytes);
+    if actual != expected {
+        return Err(format!(
+            "base bundle `{BOOTSTRAP_TAR_REL}` SHA-256 mismatch: expected {expected}, got {actual}"
+        )
+        .into());
+    }
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(out_path, &bytes)?;
+    set_mode(out_path, 0o755)?;
+    Ok(Some(out_path.to_path_buf()))
+}
+
+fn normalize_base_tar_entry(raw: &str) -> Option<String> {
+    let trimmed = raw.strip_prefix("./").unwrap_or(raw);
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    if trimmed == BOOTSTRAP_TAR_REL || trimmed == "SHA256SUMS" {
+        return Some(trimmed.to_owned());
+    }
+    match trimmed.split_once('/') {
+        Some((_root, rest)) if !rest.is_empty() => Some(rest.to_owned()),
+        _ => Some(trimmed.to_owned()),
+    }
+}
+
+fn parse_sha256sum_for<'a>(sums: &'a str, target_rel: &str) -> DynResult<&'a str> {
+    for raw in sums.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (hex, rel) = line
+            .split_once("  ")
+            .ok_or_else(|| format!("malformed base bundle SHA256SUMS line `{line}`"))?;
+        if rel == target_rel {
+            return Ok(hex);
+        }
+    }
+    Err(format!("base bundle SHA256SUMS missing `{target_rel}` entry").into())
+}
+
+fn validate_bootstrap_elf_bytes(bytes: &[u8], label: &str) -> DynResult<()> {
+    if bytes.is_empty() || bytes.len() > MAX_BOOTSTRAP_BIN_BYTES {
+        return Err(format!(
+            "{label} size {} outside 1..={MAX_BOOTSTRAP_BIN_BYTES} bytes",
+            bytes.len()
+        )
+        .into());
+    }
+    if !bytes.starts_with(b"\x7fELF") {
+        return Err(format!("{label} is not an ELF binary").into());
+    }
+    Ok(())
 }
 
 fn build_arm_bin(
@@ -389,105 +605,12 @@ fn check_arm_gates(
     Ok(())
 }
 
-fn stage_guest_toml(src: &Path, stage: &Path, ver: &str) -> DynResult<PathBuf> {
-    let _ = fs::remove_dir_all(stage);
-    if ver.is_empty() || ver.ends_with("-local") {
-        return Ok(src.join("mzd-guest.toml"));
-    }
-    fs::create_dir_all(stage)?;
-    for dir in ["assets", "rootfs"] {
-        if src.join(dir).is_dir() {
-            copy_tree(&src.join(dir), &stage.join(dir))?;
-        }
-    }
-    for f in ["Cargo.toml", "Cargo.lock"] {
-        fs::copy(src.join(f), stage.join(f))?;
-    }
-    let mut table: toml::Table = toml::from_str(&fs::read_to_string(src.join("mzd-guest.toml"))?)?;
-    let guest = table
-        .get_mut("guest")
-        .and_then(toml::Value::as_table_mut)
-        .ok_or("mzd-guest.toml missing [guest] table")?;
-    guest.insert(
-        "version".to_owned(),
-        toml::Value::String(ver.strip_prefix('v').unwrap_or(ver).to_owned()),
-    );
-    let dst = stage.join("mzd-guest.toml");
-    fs::write(&dst, toml::to_string_pretty(&table)?)?;
-    Ok(dst)
-}
-
-pub(crate) fn zip_compression_for(name: &str) -> CompressionMethod {
-    let lower = name.to_ascii_lowercase();
-    if [".zst", ".gz", ".lz4", ".xz", ".zip"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
-    {
-        CompressionMethod::Stored
-    } else {
-        CompressionMethod::Deflated
-    }
-}
-
-pub(crate) fn write_zip(dir: &Path, out: &Path, epoch: u64) -> DynResult<()> {
-    let odt = OffsetDateTime::from_unix_timestamp(epoch as i64)?;
-    let dt = DateTime::try_from(PrimitiveDateTime::new(odt.date(), odt.time()))?;
-    let mut zw = ZipWriter::new(File::create(out)?);
-    for (name, path, mode) in sorted_files(dir)? {
-        let opts = SimpleFileOptions::default()
-            .compression_method(zip_compression_for(&name))
-            .last_modified_time(dt)
-            .unix_permissions(mode);
-        zw.start_file(&name, opts)?;
-        let mut file = File::open(&path)?;
-        io::copy(&mut file, &mut zw)?;
-    }
-    zw.finish()?;
-    Ok(())
-}
-
-fn sorted_files(root: &Path) -> DynResult<Vec<(String, PathBuf, u32)>> {
-    fn walk(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf, u32)>) -> DynResult<()> {
-        for entry in fs::read_dir(cur)? {
-            let entry = entry?;
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path)?;
-            if meta.file_type().is_symlink() {
-                return Err(format!("refusing symlink in bundle: {}", path.display()).into());
-            }
-            if meta.is_dir() {
-                walk(root, &path, out)?;
-            } else if meta.is_file() {
-                let rel = path
-                    .strip_prefix(root)?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let mode = if (meta.permissions().mode() & 0o111) != 0 {
-                    0o755
-                } else {
-                    0o644
-                };
-                out.push((rel, path, mode));
-            } else {
-                return Err(
-                    format!("unsupported special file in bundle: {}", path.display()).into(),
-                );
-            }
-        }
-        Ok(())
-    }
-    let mut out = Vec::new();
-    walk(root, root, &mut out)?;
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
-}
-
-pub(crate) fn use_strict_consumer_verify(diag: bool, local_base: bool) -> bool {
-    !diag && !local_base
+pub(crate) fn use_strict_consumer_verify(local_base: bool) -> bool {
+    !local_base
 }
 
 pub(crate) fn verify_cprxd_service_manifest_staged(guest_root: &Path) -> DynResult<()> {
-    let path = guest_root.join("rootfs/etc/mzd/services.d/cprxd.toml");
+    let path = guest_root.join("rootfs").join(CPRXD_SERVICE_MANIFEST_REL);
     let meta = fs::symlink_metadata(&path).map_err(|e| {
         format!(
             "missing required staged sidecar manifest '{}': {e}",

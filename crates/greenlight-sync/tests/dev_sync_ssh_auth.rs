@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Integration tests for pure-Rust OpenSSH certificate parsing (`PROTOCOL.certkeys`),
 //! ADB-style `SshAuthBroker` (`0600` Unix socket + 60 s Authorize Window + max 1 in-flight +
-//! native `authorized_keys` persistence), and `greenlight-sync ssh-auth` `AuthorizedKeysCommand` CLI.
+//! native `authorized_keys` persistence), and `greenlightd ssh-auth` `AuthorizedKeysCommand` CLI.
 
 use greenlight_sync::{
-    Ed25519SigningKey, SSH_AUTH_SOCK_ENV, SshAuthBroker, SshAuthBrokerConfig, SshAuthDecision,
-    authorized_keys_path, base64_decode_strict, base64_encode, config_path,
-    count_authorized_keys_file, detect_optional_host_certificate, evaluate_ssh_auth,
-    format_openssh_ed25519_public, format_ssh_sha256_fingerprint, generate_openssh_ed25519_keypair,
-    parse_openssh_host_cert, parse_openssh_user_cert,
+    Ed25519SigningKey, SshAuthBroker, SshAuthBrokerConfig, SshAuthDecision, authorized_keys_path,
+    base64_decode_strict, base64_encode, config_path, count_authorized_keys_file,
+    detect_optional_host_certificate, evaluate_ssh_auth, format_openssh_ed25519_public,
+    format_ssh_sha256_fingerprint, generate_openssh_ed25519_keypair, parse_openssh_host_cert,
+    parse_openssh_user_cert, parse_ssh_auth_cli_args,
 };
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -339,14 +339,27 @@ fn ssh_auth_broker_enforces_closed_window_allow_once_and_native_authorized_keys(
     assert!(persisted1.is_none());
     let line1 = helper_once.join().unwrap().unwrap();
     assert_eq!(line1, format!("ssh-ed25519 {key_b64}"));
-    // Immediate 2nd signed-auth call from the same ssh login consumes the 1-shot grace via CLI
-    let cli_grace = Command::new(env!("CARGO_BIN_EXE_greenlight-sync"))
-        .args(["ssh-auth", "root", "ssh-ed25519", &key_b64, &fp])
-        .env(SSH_AUTH_SOCK_ENV, &sock)
-        .output()
-        .unwrap();
-    assert!(cli_grace.status.success());
-    assert_eq!(String::from_utf8(cli_grace.stdout).unwrap().trim(), line1);
+    // Immediate 2nd signed-auth call from the same ssh login consumes the 1-shot grace via CLI parser
+    let grace_inv = parse_ssh_auth_cli_args(&[
+        "--sock".to_string(),
+        sock.to_string_lossy().into_owned(),
+        "root".to_string(),
+        "ssh-ed25519".to_string(),
+        key_b64.clone(),
+        fp.clone(),
+    ])
+    .unwrap();
+    assert_eq!(
+        evaluate_ssh_auth(
+            &grace_inv.user,
+            &grace_inv.key_type,
+            &grace_inv.key_blob_b64,
+            &grace_inv.fingerprint,
+            &grace_inv.sock_path,
+            Duration::from_secs(5),
+        ),
+        Some(line1)
+    );
     assert!(broker.try_recv_prompt().is_err());
     assert!(!auth_keys.exists());
     assert!(!config_path(&state_dir).exists());
@@ -374,21 +387,29 @@ fn ssh_auth_broker_enforces_closed_window_allow_once_and_native_authorized_keys(
     assert_eq!(count_authorized_keys_file(&auth_keys), 1);
     assert!(!config_path(&state_dir).exists());
 
-    // 5. With Authorize Window closed, AuthorizedKeysCommand returns empty stdout (exit 0) because
-    //    OpenSSH matches `<state_dir>/authorized_keys` natively before spawning the command!
-    let cli_closed = Command::new(env!("CARGO_BIN_EXE_greenlight-sync"))
-        .args(["ssh-auth", "--sock"])
-        .arg(&sock)
-        .args(["root", "ssh-ed25519", &key_b64, &fp])
-        .output()
-        .unwrap();
-    assert!(cli_closed.status.success());
-    assert!(
-        String::from_utf8(cli_closed.stdout)
-            .unwrap()
-            .trim()
-            .is_empty()
+    // 5. With Authorize Window closed, AuthorizedKeysCommand returns None (and run_ssh_auth_cli
+    //    exits 0 with empty stdout) because OpenSSH matches `<state_dir>/authorized_keys` natively!
+    let closed_args = vec![
+        "--sock".to_string(),
+        sock.to_string_lossy().into_owned(),
+        "root".to_string(),
+        "ssh-ed25519".to_string(),
+        key_b64.clone(),
+        fp.clone(),
+    ];
+    let closed_inv = parse_ssh_auth_cli_args(&closed_args).unwrap();
+    assert_eq!(
+        evaluate_ssh_auth(
+            &closed_inv.user,
+            &closed_inv.key_type,
+            &closed_inv.key_blob_b64,
+            &closed_inv.fingerprint,
+            &closed_inv.sock_path,
+            Duration::from_secs(2),
+        ),
+        None
     );
+    assert_eq!(greenlight_sync::run_ssh_auth_cli(&closed_args), 0);
 }
 
 #[test]

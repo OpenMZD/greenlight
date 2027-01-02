@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `greenlight-sync`: Layer-2 Developer Sync, Pure-Rust Log Uploader, Per-Interface STA +
-//! OpenSSH CA Manager, Parked iPhone QR Setup Server, and Ed25519-Signed OTA Staging.
+//! OpenSSH CA Manager, Parked iPhone QR Setup Server, and Single-File `.mzd` OTA Staging.
 //!
 //! Post-drive power-hold and 12 V battery voltage protection live canonically in Layer 1
 //! (`mzdd-core::power` in `OpenMZD/mzd-kit`); this crate owns Guest-level developer sync,
@@ -9,7 +9,8 @@
 //! - [`crypto`]: Pure-Rust FIPS 180-4 SHA-256/SHA-512, RFC 8032 Ed25519, Base64, OpenSSH keygen
 //! - [`logs`]: Sanitized RAM-to-`.tar.gz` drive log bundler, bounded away-from-home `p4` queue,
 //!   and pure-Rust `ureq 3` + `rustls` HTTP/HTTPS uploader
-//! - [`ota`]: Ed25519-signed OTA manifest verifier, Two-Stage `p4` `.zip` staging, and `last-boot-error.txt` helpers
+//! - [`ota`]: Atomic single-file `.mzd` `p4` staging (`staged-update.mzd`), upfront `p4` space checks,
+//!   and `last-boot-error.txt` helpers
 //! - [`setup_server`]: Parked-only Quiet Kodo Companion micro-HTTP server (`192.168.100.1:80`)
 //! - [`ssh`]: Standard OpenSSH `sshd` debug manager (all-interface `0.0.0.0:22` or single-IP bind)
 //! - [`wifi`]: Per-interface AP/STA controller with dual-radio USB STA support, EROFS DNS,
@@ -62,18 +63,11 @@ pub use logs::{
     validate_bundle_filename,
 };
 pub use ota::{
-    CurlOtaConfig, CurlOtaTransport, DEFAULT_CURL_BIN, DEFAULT_CURL_CONNECT_TIMEOUT_SECS,
-    DEFAULT_CURL_MAX_REDIRS, DEFAULT_CURL_MAX_TIME_SECS, DEFAULT_MAX_RAM_STAGE_BYTES,
-    DEFAULT_MZD_PERSIST_DIR, LAST_BOOT_ERROR_FILENAME, MAX_CURL_CONNECT_TIMEOUT_SECS,
-    MAX_CURL_MAX_REDIRS, MAX_CURL_MAX_TIME_SECS, MAX_LAST_BOOT_ERROR_BYTES,
-    MAX_MANIFEST_ENVELOPE_BYTES, MAX_STAGED_UNCOMPRESSED_BYTES, MAX_STAGED_UPDATE_ZIP_BYTES,
-    MAX_STAGED_ZIP_ENTRIES, MAZDA_GEN1_BOARD_ID, MIN_STAGED_UPDATE_FREE_BYTES, MockOtaTransport,
-    OTA_SCHEMA_V1, OtaAsset, OtaAssetKind, OtaError, OtaManifest, OtaTransport, OtaVerifyPolicy,
-    STAGED_UPDATE_DIRNAME, SignedOtaEnvelope, StagedAsset, StagedBundleReceipt, StagedRelease,
-    TrustedKeyring, atomic_write_sync, clear_last_boot_error, read_last_boot_error,
-    stage_verified_release_in_ram, stage_zip_update_to_p4, stage_zip_update_to_p4_cancelable,
-    stage_zip_update_to_p4_with_min_free, stage_zip_update_to_p4_with_min_free_cancelable,
-    validate_https_url, validate_safe_rel_path, verify_signed_envelope,
+    DEFAULT_MZD_PERSIST_DIR, ESTIMATED_UNCOMPRESSED_OS_RATIO, LAST_BOOT_ERROR_FILENAME,
+    MAX_LAST_BOOT_ERROR_BYTES, MAX_STAGED_UPDATE_MZD_BYTES, MZD_ZIP_MAGIC, OtaError,
+    STAGED_UPDATE_FILENAME, STAGED_UPDATE_SPACE_MARGIN_BYTES, STAGED_UPDATE_TMP_PREFIX,
+    StagedBundleReceipt, clear_last_boot_error, read_last_boot_error,
+    required_p4_free_bytes_for_mzd, stage_mzd_update_to_p4, stage_mzd_update_to_p4_with_options,
 };
 pub use setup_server::{
     ApplyStagedUpdateError, ApplyStagedUpdateFn, COMPANION_MDNS_HOSTNAME, COMPANION_MDNS_URL,

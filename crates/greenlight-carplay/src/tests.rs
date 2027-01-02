@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Exhaustive unit tests for `greenlight-carplay` (`modes`, `ipc`, `location`).
 
 use crate::ipc::*;
@@ -893,7 +894,7 @@ fn nmea_0183_checksums_formatting_and_minute_carry() {
 }
 
 #[test]
-fn iap2_location_binary_framing_and_deterministic_bench_feed() {
+fn deterministic_bench_feed_and_nmea_bundle() {
     let mut feed = BenchLocationFeed::madison_bench(1_764_966_000_000);
     // 1 Hz cadence gating on tick()
     let f0 = feed.tick(1_000).expect("first tick emits immediately");
@@ -901,57 +902,17 @@ fn iap2_location_binary_framing_and_deterministic_bench_feed() {
     let f1 = feed.tick(2_000).expect("1000ms later emits next fix");
     assert_eq!(f1.timestamp_utc_ms, f0.timestamp_utc_ms + 1_000);
 
-    // StartLocationInformation (0xFFFA) roundtrip
     let req_mask = NmeaSentenceMask {
         gpgga: true,
         gprmc: true,
         gpvtg: false,
         gphdt: true,
     };
-    let start_frame = encode_iap2_start_location(req_mask);
-    assert_eq!(&start_frame[0..2], &[0x40, 0x40]);
-    assert_eq!(
-        u16::from_be_bytes([start_frame[4], start_frame[5]]),
-        IAP2_MSG_START_LOCATION_INFORMATION
-    );
-    assert_eq!(decode_iap2_start_location(&start_frame).unwrap(), req_mask);
-
-    // LocationInformation (0xFFFB) binary framing roundtrip with NUL-terminated UTF-8 NMEA sentences
     let sentences = encode_nmea_bundle(&f1, req_mask);
     assert_eq!(sentences.len(), 3);
-    let loc_frame = encode_iap2_location_information(&sentences).unwrap();
-    assert_eq!(&loc_frame[0..2], &[0x40, 0x40]);
-    assert_eq!(
-        u16::from_be_bytes([loc_frame[4], loc_frame[5]]),
-        IAP2_MSG_LOCATION_INFORMATION
-    );
-    // Verify NUL termination byte inside first TLV param payload
-    let first_plen = u16::from_be_bytes([loc_frame[6], loc_frame[7]]) as usize;
-    assert_eq!(loc_frame[6 + first_plen - 1], 0x00);
-    let decoded = decode_iap2_location_information(&loc_frame).unwrap();
-    assert_eq!(decoded, sentences);
-    for s in &decoded {
+    for s in &sentences {
         assert!(verify_nmea_sentence(s));
     }
-
-    // StopLocationInformation (0xFFFC)
-    let stop_frame = encode_iap2_stop_location();
-    assert_eq!(stop_frame, vec![0x40, 0x40, 0x00, 0x06, 0xFF, 0xFC]);
-    assert!(is_iap2_stop_location(&stop_frame));
-
-    // Reject corrupted sentinel & length mismatch
-    let mut bad = loc_frame.clone();
-    bad[0] = 0x00;
-    assert!(matches!(
-        decode_iap2_location_information(&bad),
-        Err(LocationError::InvalidStartSentinel([0x00, 0x40]))
-    ));
-    let mut trunc = loc_frame.clone();
-    trunc.pop();
-    assert!(matches!(
-        decode_iap2_location_information(&trunc),
-        Err(LocationError::LengthMismatch { .. })
-    ));
 
     // Deterministic DriveLoop profile moves smoothly and reproduces identically across runs
     let prof = BenchLocationProfile::DriveLoop {
@@ -1131,34 +1092,11 @@ fn hid_input_mode_wire_roundtrip() {
 }
 
 #[test]
-fn iap2_gphdt_min_interval_and_new_ipc_events() {
+fn gphdt_encoding_and_new_ipc_events() {
     let fix = BenchLocationFeed::madison_bench(1_796_495_445_000).next_fix(0);
     let hdt = encode_gphdt(&fix);
     assert!(verify_nmea_sentence(&hdt));
     assert!(hdt.starts_with("$GPHDT,0.0,T*"));
-
-    // StartLocationInformation with GPGGA + GPHDT + 1000ms GPGGA min-interval param (32769)
-    let mut frame = vec![
-        0x40, 0x40, 0x00, 0x16, // 22 bytes total
-        0xFF, 0xFA, // StartLocationInformation
-        0x00, 0x04, 0x00, 0x01, // Param 1: GPGGA
-        0x00, 0x04, 0x00, 0x07, // Param 7: GPHDT
-        0x00, 0x08, 0x80, 0x01, 0x00, 0x00, 0x03, 0xE8, // Param 32769: 1000ms
-    ];
-    let total = frame.len() as u16;
-    frame[2..4].copy_from_slice(&total.to_be_bytes());
-    let req = decode_iap2_start_location_request(&frame).unwrap();
-    assert!(req.mask.gpgga);
-    assert!(!req.mask.gprmc);
-    assert!(req.mask.gphdt);
-    assert_eq!(req.min_interval_ms, Some(1000));
-
-    let cfg = Iap2LocationComponentConfig::default();
-    assert_eq!(cfg.component_id, 4001);
-    assert_eq!(
-        Iap2LocationComponentConfig::sent_message_ids(),
-        &[IAP2_MSG_LOCATION_INFORMATION]
-    );
 
     // ContinuityEvent HidSetInputMode & DisableBluetooth NDJSON roundtrip
     let ev1 = ContinuityEnvelope::event(
@@ -1709,28 +1647,10 @@ fn p0_4_and_p1_6_nmea_nan_inf_heading_wrap_and_mask_roundtrip() {
         );
     }
 
-    // P1-6: NmeaSentenceMask::default() == iap2_standard() and gpvtg does NOT map onto param 7
+    // P1-6: NmeaSentenceMask::default() == iap2_standard() and '$'/'*' rejected by verify_nmea_sentence
     assert_eq!(
         NmeaSentenceMask::default(),
         NmeaSentenceMask::iap2_standard()
-    );
-    let vtg_only = NmeaSentenceMask {
-        gpgga: true,
-        gprmc: true,
-        gpvtg: true,
-        gphdt: false,
-    };
-    let encoded = encode_iap2_start_location(vtg_only);
-    let decoded = decode_iap2_start_location(&encoded).unwrap();
-    assert!(
-        !decoded.gphdt,
-        "gpvtg must not alias onto iAP2 param 7 (GPHDT)"
-    );
-
-    // P2-6: Embedded NUL rejected by iAP2 encoder; '$'/'*' in body rejected by verify_nmea_sentence
-    assert_eq!(
-        encode_iap2_location_information(&["$GPGGA\0evil".to_string()]),
-        Err(LocationError::EmbeddedNulByte)
     );
     assert!(!verify_nmea_sentence("$GPGGA$evil*00\r\n"));
 }

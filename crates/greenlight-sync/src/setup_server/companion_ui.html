@@ -701,10 +701,10 @@ button.row:disabled .row-label {
       <div id="update-bar-track" class="update-bar-track hidden">
         <div id="update-bar-fill" class="update-bar-fill"></div>
       </div>
-      <input id="f-update" class="file-hidden" type="file" accept=".mzd,.zip,application/zip,application/octet-stream">
+      <input id="f-update" class="file-hidden" type="file" accept=".mzd,application/octet-stream">
     </div>
     <div id="update-err" class="form-err hidden"></div>
-    <div class="sec-ft" id="update-footer">Select a Greenlight update (.mzd or .zip) from your phone. Your car verifies and installs it while parked.</div>
+    <div class="sec-ft" id="update-footer">Select a Greenlight update (.mzd) from your phone. Your car verifies and installs it while parked.</div>
 
     <div class="sec-hd"><span class="sec-hd-left">Settings</span></div>
     <div class="group">
@@ -848,7 +848,7 @@ button.row:disabled .row-label {
   const DIAG_FETCH_TIMEOUT_MS = 30000;
   const DIAG_UPLOAD_TIMEOUT_MS = 60000;
   const DIAG_DEFAULT_FOOTER = "Sends flight logs through your phone's internet connection without interrupting CarPlay. Home Wi-Fi is only used automatically after you turn the car off.";
-  const MAX_UPDATE_ZIP_BYTES = 64 * 1024 * 1024;
+  const MAX_UPDATE_MZD_BYTES = 64 * 1024 * 1024;
   const UPDATE_UPLOAD_TIMEOUT_MS = 240000;
 
   const CHEV_SVG = '<svg class="chev" viewBox="0 0 8 14" fill="none" aria-hidden="true"><path d="M1.5 1.5L6.5 7L1.5 12.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -1003,7 +1003,7 @@ button.row:disabled .row-label {
       $('update-val').textContent = '';
     }
     $('update-footer').textContent = canInstall
-      ? 'Select a Greenlight update (.mzd or .zip) from your phone. Your car verifies and installs it while parked.'
+      ? 'Select a Greenlight update (.mzd) from your phone. Your car verifies and installs it while parked.'
       : ((S && S.install_update_reason) || 'System update installation is unavailable on this boot.');
   }
 
@@ -1038,14 +1038,14 @@ button.row:disabled .row-label {
       setErr('update-err', 'Selected update file is empty.');
       return;
     }
-    if (file.size > MAX_UPDATE_ZIP_BYTES) {
+    if (file.size > MAX_UPDATE_MZD_BYTES) {
       setErr('update-err', 'Update file exceeds the 64 MB limit.');
       return;
     }
     try {
       const hdr = new Uint8Array(await file.slice(0, 4).arrayBuffer());
       if (hdr.length < 4 || hdr[0] !== 0x50 || hdr[1] !== 0x4b || hdr[2] !== 0x03 || hdr[3] !== 0x04) {
-        setErr('update-err', 'Select a valid Greenlight .mzd or .zip update file.');
+        setErr('update-err', 'Select a valid Greenlight .mzd update file.');
         return;
       }
     } catch (_e) {
