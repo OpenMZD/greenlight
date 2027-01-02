@@ -22,15 +22,13 @@ use std::time::Instant;
 
 pub type DynResult<T> = Result<T, Box<dyn Error>>;
 
-pub const MIN_EPOCH: u64 = 315_532_800; // 1980-01-01T00:00:00Z (ZIP DOS floor)
-pub const MAX_EPOCH: u64 = 4_354_819_198; // 2107-12-31T23:59:58Z (ZIP DOS cap)
 pub const DEFAULT_MAX_BINARY_BYTES: u64 = 6_291_456; // 6 MiB soft cap
 pub const SHA256SUMS_FILE: &str = "SHA256SUMS";
 
 #[derive(Parser)]
 #[command(
     name = "xtask",
-    about = "Greenlight OS ARMv7 cross-build and Live-USB packager"
+    about = "Greenlight OS ARMv7 cross-build and .mzd / USB packager"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -39,7 +37,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Cross-compile ARMv7 greenlightd, run mzd-check 4/4, and pack Live-USB via Docker.
+    /// Cross-compile ARMv7 greenlightd, run mzd-check 4/4, and pack .mzd + universal -usb.zip via Docker.
     BuildUsb(BuildUsbArgs),
     /// Print KEY=VALUE tool/layer pins derived from mzd-kit.lock (for CI and release workflows).
     LockEnv,
@@ -60,7 +58,7 @@ pub struct ModeFlags {
 
 #[derive(Args, Default)]
 pub struct PackFlags {
-    /// Arm an empty MZD_DRIVE_DIAG sentinel at the Live-USB root.
+    /// Plant an empty MZD_DRIVE_DIAG sentinel at the -usb.zip root.
     #[arg(long)]
     pub diag: bool,
 }
@@ -70,7 +68,7 @@ pub struct LocalFlags {
     /// Clean the warm Cargo target cache before building.
     #[arg(long)]
     pub clean: bool,
-    /// Use a local mzd-kit checkout via Cargo patch.crates-io + local mzd-check/mzd-pack tools.
+    /// Use a local mzd-kit checkout via Cargo patch.crates-io + local mzd-check/mzd-pack/mzd-bootstrap tools.
     #[arg(long)]
     pub local_mzd_kit: Option<PathBuf>,
     /// Use a prebuilt local mzd-kit-base-*.tar.zst instead of downloading.
@@ -81,8 +79,6 @@ pub struct LocalFlags {
     pub local_cprxd_layer: Option<PathBuf>,
     #[arg(long, hide = true)]
     pub in_container: bool,
-    #[arg(long, hide = true)]
-    pub source_date_epoch: Option<u64>,
     #[arg(long, hide = true)]
     pub host_uid: Option<u32>,
     #[arg(long, hide = true)]
@@ -138,7 +134,6 @@ fn run_on_host(args: &BuildUsbArgs) -> DynResult<()> {
 
     let root = repo_root()?;
     let version = resolve_version(&root, args)?;
-    let epoch = resolve_epoch(&root);
     let out_dir = prepare_host_dir(
         args.out_dir.as_deref().unwrap_or(&root.join("dist")),
         "--out-dir",
@@ -206,8 +201,6 @@ fn run_on_host(args: &BuildUsbArgs) -> DynResult<()> {
             "--in-container",
             "--version",
             &version,
-            "--source-date-epoch",
-            &epoch.to_string(),
         ]);
     if local_kit.is_some() {
         cmd.args(["--local-mzd-kit", "/mzd-kit"]);
@@ -324,25 +317,6 @@ fn resolve_version(root: &Path, args: &BuildUsbArgs) -> DynResult<String> {
     };
     validate_semver(&ver, "--version")?;
     Ok(ver)
-}
-
-fn resolve_epoch(root: &Path) -> u64 {
-    let raw = env::var("SOURCE_DATE_EPOCH")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            Command::new("git")
-                .arg("-C")
-                .arg(root)
-                .args(["log", "-1", "--format=%ct"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-        });
-    raw.and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(MIN_EPOCH)
-        .clamp(MIN_EPOCH, MAX_EPOCH)
 }
 
 fn ensure_docker_image(root: &Path, kit_version: &str) -> DynResult<String> {
@@ -538,10 +512,8 @@ mod tests {
     use super::*;
     use crate::container::{
         release_artifact_names, repro_check_names, use_strict_consumer_verify,
-        verify_cprxd_service_manifest_staged, write_zip, zip_compression_for,
+        verify_cprxd_service_manifest_staged,
     };
-    use std::os::unix::fs::symlink;
-    use zip::{CompressionMethod, ZipArchive};
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let d = env::temp_dir().join(format!("gl-xtask-{tag}-{}", std::process::id()));
@@ -591,21 +563,20 @@ mod tests {
     #[test]
     fn release_artifacts_are_trimmed_to_usb_zip_and_mzd_while_repro_checks_elf() {
         assert_eq!(
-            release_artifact_names("2.0.0-rc10"),
-            ["greenlight-2.0.0-rc10-usb.zip", "greenlight-2.0.0-rc10.mzd"]
+            release_artifact_names("2.0.0-rc12"),
+            ["greenlight-2.0.0-rc12-usb.zip", "greenlight-2.0.0-rc12.mzd"]
         );
         assert_eq!(
-            repro_check_names("2.0.0-rc10"),
+            repro_check_names("2.0.0-rc12"),
             [
                 "greenlightd-armhf",
-                "greenlight-2.0.0-rc10-usb.zip",
-                "greenlight-2.0.0-rc10.mzd",
+                "greenlight-2.0.0-rc12-usb.zip",
+                "greenlight-2.0.0-rc12.mzd",
             ]
         );
         assert_eq!(SHA256SUMS_FILE, "SHA256SUMS");
-        assert!(use_strict_consumer_verify(false, false));
-        assert!(!use_strict_consumer_verify(true, false));
-        assert!(!use_strict_consumer_verify(false, true));
+        assert!(use_strict_consumer_verify(false));
+        assert!(!use_strict_consumer_verify(true));
         let root = repo_root().expect("repo root");
         verify_cprxd_service_manifest_staged(&root).expect("repo rootfs cprxd.toml");
         let empty = tmp_dir("missing-cprxd-toml");
@@ -643,71 +614,5 @@ mod tests {
                 "expected err for {bad}"
             );
         }
-    }
-
-    #[test]
-    fn archives_are_deterministic_select_stored_for_precompressed_and_reject_symlinks() {
-        assert_eq!(
-            zip_compression_for("guest-initramfs-hw11-fastboot.cpio.zst"),
-            CompressionMethod::Stored
-        );
-        assert_eq!(
-            zip_compression_for("stage2-overlay.cpio.gz"),
-            CompressionMethod::Stored
-        );
-        assert_eq!(
-            zip_compression_for("slot-initramfs-hw11.cpio.LZ4"),
-            CompressionMethod::Stored
-        );
-        assert_eq!(
-            zip_compression_for("cmu-boot.toml"),
-            CompressionMethod::Deflated
-        );
-        assert_eq!(zip_compression_for("zImage"), CompressionMethod::Deflated);
-
-        let dir = tmp_dir("archives");
-        let bundle = dir.join("live-usb");
-        fs::create_dir_all(bundle.join("boot")).expect("mkdir boot");
-        fs::write(bundle.join("boot/install-tips.txt"), b"tip\n").expect("tip");
-        fs::write(bundle.join("cmu-boot.toml"), b"version = \"2.0.0\"\n").expect("toml");
-        fs::write(
-            bundle.join("guest-initramfs-hw11-fastboot.cpio.zst"),
-            b"\x28\xb5\x2f\xfdprecompressed",
-        )
-        .expect("zst");
-
-        let (z1, z2) = (dir.join("a-usb.zip"), dir.join("b-usb.zip"));
-        write_zip(&bundle, &z1, 1_700_000_000).expect("zip1");
-        write_zip(&bundle, &z2, 1_700_000_000).expect("zip2");
-        assert_eq!(fs::read(&z1).expect("z1"), fs::read(&z2).expect("z2"));
-
-        let m1 = dir.join("a.mzd");
-        fs::copy(&z1, &m1).expect("copy mzd");
-        assert_eq!(fs::read(&z1).expect("z1"), fs::read(&m1).expect("m1"));
-
-        let mut za = ZipArchive::new(File::open(&z1).expect("open zip")).expect("zip archive");
-        assert_eq!(
-            za.by_name("guest-initramfs-hw11-fastboot.cpio.zst")
-                .expect("zst entry")
-                .compression(),
-            CompressionMethod::Stored
-        );
-        assert_eq!(
-            za.by_name("cmu-boot.toml")
-                .expect("toml entry")
-                .compression(),
-            CompressionMethod::Deflated
-        );
-        assert_eq!(
-            za.by_name("boot/install-tips.txt")
-                .expect("tip entry")
-                .compression(),
-            CompressionMethod::Deflated
-        );
-
-        symlink("cmu-boot.toml", bundle.join("escape")).expect("symlink");
-        assert!(write_zip(&bundle, &dir.join("bad.zip"), 1_700_000_000).is_err());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

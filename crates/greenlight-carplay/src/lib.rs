@@ -1,4 +1,5 @@
-//! Greenlight OS CarPlay Continuity & iAP2 Bridge (`greenlight-carplay`).
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Greenlight OS CarPlay Continuity Bridge (`greenlight-carplay`).
 //!
 //! Pure-Rust, clean-room Layer 2 crate bridging Apple CarPlay sessions
 //! (`cprxd`) with `greenlight-daemon`, `greenlight-kodo`, and `mzd-protocol`:
@@ -12,9 +13,9 @@
 //!   sync, brushed-silver Mazda OEM return icon loader/validator (`120`/`180`/`256px`
 //!   PNGs), CarPlay Turn-by-Turn -> `HudCommand` mapper, and active phone-call
 //!   monotonic duration tracking for Kodo's `(400, 34)` mid-call timer.
-//! - [`location`]: Strict NMEA 0183 (`$GPGGA`, `$GPRMC`, `$GPVTG` with XOR checksums)
-//!   and Apple iAP2 `LocationInformation` binary framing + deterministic bench mock
-//!   GNSS feed to suppress indoor iOS `locationd` Wi-Fi scans.
+//! - [`location`]: Strict NMEA 0183 (`$GPGGA`, `$GPRMC`, `$GPVTG`, `$GPHDT` with XOR
+//!   checksums) and deterministic bench mock GNSS feed to suppress indoor iOS `locationd`
+//!   Wi-Fi scans.
 
 pub mod ipc;
 pub mod location;
@@ -38,13 +39,8 @@ pub use ipc::{
 pub use ipc::{ContinuityUnixConn, ContinuityUnixServer};
 pub use location::{
     BENCH_GPS_ENV_VAR, BenchLocationFeed, BenchLocationProfile, GnssFix, GnssFixQuality,
-    IAP2_MSG_LOCATION_INFORMATION, IAP2_MSG_START_LOCATION_INFORMATION,
-    IAP2_MSG_STOP_LOCATION_INFORMATION, Iap2LocationComponentConfig, LocationError,
-    NmeaSentenceMask, StartLocationRequest, bench_gps_enabled, bench_gps_enabled_from,
-    decode_iap2_location_information, decode_iap2_start_location,
-    decode_iap2_start_location_request, encode_gpgga, encode_gphdt, encode_gprmc, encode_gpvtg,
-    encode_iap2_location_information, encode_iap2_start_location, encode_iap2_stop_location,
-    encode_nmea_bundle, format_nmea_sentence, is_iap2_stop_location, nmea_checksum,
+    NmeaSentenceMask, bench_gps_enabled, bench_gps_enabled_from, encode_gpgga, encode_gphdt,
+    encode_gprmc, encode_gpvtg, encode_nmea_bundle, format_nmea_sentence, nmea_checksum,
     verify_nmea_sentence,
 };
 pub use modes::{

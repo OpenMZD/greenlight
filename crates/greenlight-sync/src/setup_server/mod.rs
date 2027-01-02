@@ -50,10 +50,10 @@ const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_CONCURRENT_CLIENTS: usize = 8;
 
-/// Live gate evaluated before accepting or applying a `.zip` system update.
+/// Live gate evaluated before accepting or applying an `.mzd` system update.
 pub type UpdateInstallGateFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
-/// Synchronous supervisor trigger invoked after staging a `.zip` bundle into `p4`.
+/// Synchronous supervisor trigger invoked after atomically staging `staged-update.mzd` on `p4`.
 /// Returns `Ok(())` strictly after Layer-1 `mzdd` verifies and accepts the update.
 pub type ApplyStagedUpdateFn =
     Arc<dyn Fn(&StagedBundleReceipt) -> Result<(), ApplyStagedUpdateError> + Send + Sync>;
@@ -82,7 +82,7 @@ pub struct SetupServerConfig {
     pub initial_config: DevSyncConfig,
     /// Optional `<state_dir>` for atomic `0600` persistence of `dev-sync.json`.
     pub state_dir: Option<PathBuf>,
-    /// Optional Layer-1 `p4` persist root (`/var/lib/mzd`) for `last-boot-error.txt` and `staged-update/`.
+    /// Optional Layer-1 `p4` persist root (`/var/lib/mzd`) for `last-boot-error.txt` and `staged-update.mzd`.
     pub mzd_persist_dir: Option<PathBuf>,
     /// Optional RAM log bundle sources for `GET /api/logs/latest`.
     pub log_sources: Option<LogBundleSources>,
@@ -90,9 +90,10 @@ pub struct SetupServerConfig {
     pub status: CompanionStatusSnapshot,
     /// Optional live gate evaluated on `/api/state` and `/api/update` (e.g. HAL connectivity).
     pub update_install_gate: Option<UpdateInstallGateFn>,
-    /// Synchronous supervisor handoff invoked after staging a `.zip` bundle to `p4`.
+    /// Synchronous supervisor handoff invoked after atomically staging `staged-update.mzd` on `p4`.
     pub on_apply_staged_update: Option<ApplyStagedUpdateFn>,
-    /// Optional override for minimum free-space headroom on `mzd_persist_dir` (defaults to 64 MiB).
+    /// Optional override for upfront required free bytes on `mzd_persist_dir`
+    /// (defaults to [`crate::ota::required_p4_free_bytes_for_mzd`]).
     pub min_update_free_bytes: Option<u64>,
     /// Upload URL validation policy used for diagnostics relay metadata & Companion CSP.
     pub upload_url_policy: UploadUrlPolicy,

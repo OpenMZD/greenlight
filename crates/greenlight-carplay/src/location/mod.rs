@@ -1,27 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Apple iAP2 GPS / Location Pass-Through Encoder & Strict NMEA 0183 Generator.
+//! Strict NMEA 0183 Generator (`$GPGGA`, `$GPRMC`, `$GPVTG`, `$GPHDT` with exact XOR checksums)
+//! and deterministic indoor bench mock GNSS feed for `cprxd` CarPlay `SendLocation` pass-through.
 //!
-//! Encodes vehicle GNSS fixes (or a deterministic bench mock feed) into strict NMEA 0183
-//! sentences (`$GPGGA`, `$GPRMC`, `$GPVTG`, `$GPHDT` with exact XOR checksums) and frames them
-//! into Apple iAP2 **Control Session Message (CSM)** (`0x40 0x40`) binary packets
-//! (`StartLocationInformation 0xFFFA`, `LocationInformation 0xFFFB`,
-//! `StopLocationInformation 0xFFFC`).
-//!
-//! **Layer boundary:** This module intentionally implements the iAP2 Control Session Message
-//! layer only; iAP2 Link Layer framing (`0xFF 0x5A` SYN/ACK/retransmission) and AirPlay
-//! `iAPSendMessage` transport belong to the CarPlay receiver process (`greenlight-carplay-rx`).
-//!
-//! Providing continuous 1 Hz vehicle location over iAP2 prevents iOS `locationd` from
-//! firing periodic ~6-second indoor Wi-Fi scans over the CarPlay Wi-Fi radio.
+//! **Layer boundary:** Binary Apple iAP2 Control Session framing lives exclusively in `cprxd`.
+//! Greenlight sends validated NMEA 0183 sentences over `/run/cprxd/control.sock` so continuous
+//! 1 Hz vehicle location prevents iOS `locationd` from firing periodic ~6-second indoor Wi-Fi
+//! scans over the CarPlay Wi-Fi radio.
 
-mod iap2_and_bench;
+mod bench;
 mod nmea;
 
-pub use iap2_and_bench::{
+pub use bench::{
     BENCH_GPS_ENV_VAR, BenchLocationFeed, BenchLocationProfile, bench_gps_enabled,
-    bench_gps_enabled_from, decode_iap2_location_information, decode_iap2_start_location,
-    decode_iap2_start_location_request, encode_iap2_location_information,
-    encode_iap2_start_location, encode_iap2_stop_location, is_iap2_stop_location,
+    bench_gps_enabled_from,
 };
 pub use nmea::{
     encode_gpgga, encode_gphdt, encode_gprmc, encode_gpvtg, encode_nmea_bundle,
@@ -30,100 +21,8 @@ pub use nmea::{
 
 use serde::{Deserialize, Serialize};
 
-// ── Apple iAP2 Control Session Location Component Constants ───────────────────
-
-/// iAP2 Control Session Start-of-Message sentinel bytes (`0x40, 0x40`).
-pub const IAP2_MSG_START_BYTES: [u8; 2] = [0x40, 0x40];
-
-/// iAP2 Message ID: `StartLocationInformation` (iOS -> Accessory).
-pub const IAP2_MSG_START_LOCATION_INFORMATION: u16 = 0xFFFA;
-/// iAP2 Message ID: `LocationInformation` (Accessory -> iOS).
-pub const IAP2_MSG_LOCATION_INFORMATION: u16 = 0xFFFB;
-/// iAP2 Message ID: `StopLocationInformation` (iOS -> Accessory).
-pub const IAP2_MSG_STOP_LOCATION_INFORMATION: u16 = 0xFFFC;
-
-/// `LocationInformation` TLV Parameter ID `0`: UTF-8 NMEA sentence bytes.
-pub const IAP2_PARAM_NMEA_SENTENCE: u16 = 0x0000;
-
-/// `StartLocationInformation` TLV Parameter IDs requesting specific NMEA sentences.
-pub const IAP2_START_PARAM_GPGGA: u16 = 0x0001;
-pub const IAP2_START_PARAM_GPRMC: u16 = 0x0002;
-pub const IAP2_START_PARAM_GPGSV: u16 = 0x0003;
-pub const IAP2_START_PARAM_PASCD: u16 = 0x0004;
-pub const IAP2_START_PARAM_PAGCD: u16 = 0x0005;
-pub const IAP2_START_PARAM_PAACD: u16 = 0x0006;
-/// iAP2 `StartLocationInformation` Param 7 (`VehicleHeadingData` -> `$GPHDT`).
-pub const IAP2_START_PARAM_GPHDT: u16 = 0x0007;
-/// Legacy alias kept for callers checking param 7.
-pub const IAP2_START_PARAM_GPVTG: u16 = IAP2_START_PARAM_GPHDT;
-
-/// Optional iAP2 `StartLocationInformation` min-interval parameter range (`u32` ms, `32769..=32775`).
-pub const IAP2_START_PARAM_INTERVAL_GPGGA_MS: u16 = 32769;
-pub const IAP2_START_PARAM_INTERVAL_GPRMC_MS: u16 = 32770;
-pub const IAP2_START_PARAM_INTERVAL_GPHDT_MS: u16 = 32775;
-
-/// iAP2 `IdentificationInformation` declaration metadata for the Location component.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Iap2LocationComponentConfig {
-    pub component_id: u16,
-    pub name: String,
-    pub gpgga: bool,
-    pub gprmc: bool,
-    pub gphdt: bool,
-    pub pascd_vehicle_speed: bool,
-}
-
-impl Default for Iap2LocationComponentConfig {
-    fn default() -> Self {
-        Self {
-            component_id: 4001,
-            name: "LOC_USE".into(),
-            gpgga: true,
-            gprmc: true,
-            gphdt: true,
-            pascd_vehicle_speed: false,
-        }
-    }
-}
-
-impl Iap2LocationComponentConfig {
-    /// iAP2 Message IDs sent by the accessory (`LocationInformation 0xFFFB`).
-    pub const fn sent_message_ids() -> &'static [u16] {
-        &[IAP2_MSG_LOCATION_INFORMATION]
-    }
-
-    /// iAP2 Message IDs received from iPhone (`StartLocationInformation 0xFFFA`, `StopLocationInformation 0xFFFC`).
-    pub const fn received_message_ids() -> &'static [u16] {
-        &[
-            IAP2_MSG_START_LOCATION_INFORMATION,
-            IAP2_MSG_STOP_LOCATION_INFORMATION,
-        ]
-    }
-}
-
 /// Kilometers per hour per international knot (`1.852 km/h = 1 kt`).
 pub const KPH_PER_KNOT: f32 = 1.852;
-
-/// Errors returned while encoding or decoding iAP2 Location binary frames.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum LocationError {
-    #[error("iAP2 location frame too short ({0} bytes)")]
-    FrameTooShort(usize),
-    #[error("invalid iAP2 start sentinel: [{:#04x}, {:#04x}]", .0[0], .0[1])]
-    InvalidStartSentinel([u8; 2]),
-    #[error("iAP2 length mismatch: header={declared}, actual={actual}")]
-    LengthMismatch { declared: usize, actual: usize },
-    #[error("unexpected iAP2 message id: expected {expected:#06x}, got {actual:#06x}")]
-    UnexpectedMessageId { expected: u16, actual: u16 },
-    #[error("invalid iAP2 TLV param length {len} at offset {offset}")]
-    InvalidParamLength { offset: usize, len: usize },
-    #[error("invalid UTF-8 inside iAP2 NMEA parameter")]
-    InvalidUtf8,
-    #[error("embedded NUL byte inside iAP2 string parameter")]
-    EmbeddedNulByte,
-    #[error("iAP2 frame exceeds u16 maximum ({0} bytes)")]
-    FrameOverflow(usize),
-}
 
 /// NMEA 0183 GGA fix quality indicator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,7 +55,7 @@ impl GnssFixQuality {
     }
 }
 
-/// Bitmask of NMEA 0183 sentences to include in an iAP2 `LocationInformation` update.
+/// Bitmask of NMEA 0183 sentences to include in a `cprxd` `SendLocation` update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NmeaSentenceMask {
     pub gpgga: bool,
@@ -202,15 +101,7 @@ impl NmeaSentenceMask {
     }
 }
 
-/// Decoded Apple iAP2 `StartLocationInformation` (`0xFFFA`) request including optional cadence hint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartLocationRequest {
-    pub mask: NmeaSentenceMask,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub min_interval_ms: Option<u32>,
-}
-
-/// Vehicle/GNSS position, velocity, and quality fix used to generate NMEA 0183 + iAP2 frames.
+/// Vehicle/GNSS position, velocity, and quality fix used to generate NMEA 0183 sentences.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GnssFix {
     /// Unix UTC epoch timestamp in milliseconds.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `--local-mzd-kit` helpers: validate local `mzd-kit` checkout, compile local `mzd-check`/`mzd-pack`,
-//! and patch `mzd-*` crates.io dependencies via `--config patch.crates-io` without touching host files.
+//! `--local-mzd-kit` helpers: validate local `mzd-kit` checkout, compile local
+//! `mzd-check`/`mzd-pack`/`mzd-bootstrap`, and patch `mzd-*` crates.io dependencies via
+//! `--config patch.crates-io` without touching host files.
 
 use crate::{DynResult, reject_macos_tmp, run_ok};
 use std::fs;
@@ -17,6 +18,7 @@ pub(crate) const LOCAL_MZD_KIT_CRATES: &[(&str, &str)] = &[
 pub(crate) struct MzdTools {
     pub check_bin: PathBuf,
     pub pack_bin: PathBuf,
+    pub bootstrap_bin: PathBuf,
     pub local_kit_version: Option<String>,
 }
 
@@ -32,6 +34,7 @@ pub(crate) fn canon_local_mzd_kit(path: &Path) -> DynResult<PathBuf> {
         "Cargo.toml".to_owned(),
         "sdk/crates/mzd-check/Cargo.toml".to_owned(),
         "sdk/crates/mzd-pack/Cargo.toml".to_owned(),
+        "boot/crates/mzd-bootstrap/Cargo.toml".to_owned(),
     ];
     for (_, rel) in LOCAL_MZD_KIT_CRATES {
         required.push(format!("{rel}/Cargo.toml"));
@@ -132,7 +135,8 @@ pub(crate) fn verify_lockfile_uses_local_mzd_kit(lock_content: &str) -> DynResul
     Ok(())
 }
 
-/// Build `mzd-check` (and `mzd-pack` when `!elf_only`) from `/mzd-kit`, or use preinstalled tools.
+/// Build `mzd-check` (plus `mzd-pack` and `mzd-bootstrap` when `!elf_only`) from `/mzd-kit`,
+/// or use preinstalled tools from `/opt/mzd-tools/bin`.
 pub(crate) fn resolve_mzd_tools(
     local_mzd_kit: Option<&Path>,
     elf_only: bool,
@@ -141,6 +145,7 @@ pub(crate) fn resolve_mzd_tools(
         return Ok(MzdTools {
             check_bin: PathBuf::from("mzd-check"),
             pack_bin: PathBuf::from("mzd-pack"),
+            bootstrap_bin: PathBuf::from("mzd-bootstrap"),
             local_kit_version: None,
         });
     };
@@ -167,7 +172,7 @@ pub(crate) fn resolve_mzd_tools(
             .arg(tools_tgt)
             .args(["-p", "mzd-check"]);
         if !elf_only {
-            cmd.args(["-p", "mzd-pack"]);
+            cmd.args(["-p", "mzd-pack", "-p", "mzd-bootstrap"]);
         }
         cmd
     };
@@ -182,6 +187,7 @@ pub(crate) fn resolve_mzd_tools(
     Ok(MzdTools {
         check_bin: tools_tgt.join("release/mzd-check"),
         pack_bin: tools_tgt.join("release/mzd-pack"),
+        bootstrap_bin: tools_tgt.join("release/mzd-bootstrap"),
         local_kit_version: Some(kit_ver),
     })
 }
